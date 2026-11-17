@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Phase 6 Update 3 §5.2: the effective host-boundary attestation (scripts/capsule/host-boundary-effective),
+# model-free, against fixture snapshots of the root helper's output. No host rule is read or changed and no pfctl
+# runs. Passing these fixtures does NOT pass D-11 (docs/gates/P6-U3/d11-qualification.md).
+#
+#   scripts/lib/check-host-boundary-effective
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+hbe=$root/scripts/capsule/host-boundary-effective
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-hbe.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+
+[ -x "$hbe" ] || { record FAIL "E0 scripts/capsule/host-boundary-effective exists and is executable"; echo "check-host-boundary-effective: $failures failure(s)"; exit 1; }
+
+me=$(id -un)
+uid=$(id -u)
+now=1800000000
+anchor=com.lockstep.capsule
+
+# ---- fixtures
+cat > "$work/rules.txt" <<EOF
+block return out quick proto tcp from any to (self) user = $uid
+block return out quick proto udp from any to (self) user = $uid
+block return out quick proto tcp from any to <lockstep_private> user = $uid
+block return out quick proto udp from any to <lockstep_private> user = $uid
+EOF
+want=$(digest < "$work/rules.txt")
+cat > "$work/main.txt" <<'EOF'
+scrub-anchor "com.apple/*" all fragment reassemble
+anchor "com.apple/*" all
+anchor "com.lockstep.capsule" all
+EOF
+cat > "$work/table.txt" <<'EOF'
+   0.0.0.0/8
+   10.0.0.0/8
+   100.64.0.0/10
+   127.0.0.0/8
+   169.254.0.0/16
+   172.16.0.0/12
+   192.168.0.0/16
+   224.0.0.0/4
+   ::1
+   fc00::/7
+   fe80::/10
+EOF
+cat > "$work/ifaces.txt" <<'EOF'
+all
+en0
+lo0
+utun0
+EOF
+printf 'Status: Enabled for 0 days 01:02:03           Debug: Urgent\n' > "$work/info.txt"
+
+# snapshot NAME [written-at] : assembles $work/NAME.snap from the current fixture files
+snapshot() {
+  rm -f "$work/$1.snap"
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "${2:-$now}"
+    printf '== info\n'; cat "$work/info.txt"
+    printf '== main-rules\n'; cat "$work/main.txt"
+    printf '== anchor-rules\n'; cat "$work/rules.txt"
+    printf '== table lockstep_private\n'; cat "$work/table.txt"
+    printf '== interfaces\n'; cat "$work/ifaces.txt"
+  } > "$work/$1.snap"
+  chmod 644 "$work/$1.snap"
+}
+st=$work/state
+mkdir -p "$st/capsule"
+printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$anchor" "$me" "$want" > "$st/capsule/host-boundary"
+chmod 600 "$st/capsule/host-boundary"
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+
+run() { "$hbe" --helper-state "$st" --snapshot "$work/$1.snap" --now "$now" "${@:2}" > "$work/out" 2>&1; rc=$?; }
+expect_pass() {
+  run "$1" --unattended
+  if [ "$rc" = 0 ] && grep -qx 'PASS host-boundary-effective' "$work/out"; then record PASS "$2"; else record FAIL "$2: $(cat "$work/out")"; fi
+}
+expect_code() { # NAME CODE DESCRIPTION
+  run "$1" --unattended
+  if [ "$rc" = 1 ] && grep -q "^FAIL host-boundary-effective: $2: " "$work/out"; then record PASS "$3 (unattended FAIL $2)"; else record FAIL "$3: $(cat "$work/out")"; fi
+  run "$1"
+  if [ "$rc" = 0 ] && grep -q "^WARN host-boundary-effective: $2: " "$work/out" && ! grep -q '^PASS' "$work/out"; then record PASS "$3 (attended WARN)"; else record FAIL "$3 attended: $(cat "$work/out")"; fi
+}
+reset() { snapshot good; }
+
+# E1 the effective policy as installed
+reset
+expect_pass good "E1 enabled, reached, not skipped, recorded rules for the capsule uid, complete table"
+
+# E2 freshness and trust of the snapshot
+snapshot stale $((now - 61))
+expect_code stale snapshot-stale "E2 a snapshot older than 60 s (the helper stopped)"
+snapshot future $((now + 600))
+expect_code future snapshot-stale "E2 a snapshot from the future"
+reset
+chmod 666 "$work/good.snap"
+expect_code good snapshot-untrusted "E2 a snapshot others can write"
+reset
+if [ "$uid" = 0 ]; then
+  # Run as root (the check container): give the snapshot to another uid; only uid 0 may own it.
+  chown 65534 "$work/good.snap"
+else
+  # Run as a user: the stand-in owner is this user; withdraw it, so only root would be trusted.
+  LOCKSTEP_TEST_SNAPSHOT_OWNER=999999
+fi
+expect_code good snapshot-untrusted "E2 a snapshot not owned by root"
+LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+expect_code missing snapshot-missing "E2 no snapshot (the root helper is not installed)"
+
+# E3 pf disabled
+printf 'Status: Disabled\n' > "$work/info.txt"; snapshot off
+expect_code off pf-disabled "E3 pf disabled"
+printf 'Status: Enabled for 0 days 01:02:03           Debug: Urgent\n' > "$work/info.txt"
+
+# E4 the anchor is not reached, or something decides first
+cp "$work/main.txt" "$work/main.keep"
+sed -i.bak '/com.lockstep.capsule/d' "$work/main.txt"; snapshot unreached
+expect_code unreached anchor-unreachable "E4 /etc/pf.conf rewritten without the anchor"
+cp "$work/main.keep" "$work/main.txt"
+{ echo 'pass out quick all'; cat "$work/main.keep"; } > "$work/main.txt"; snapshot bypass
+expect_code bypass anchor-bypassed "E4 a pass quick rule before the anchor"
+{ echo 'pass out all'; cat "$work/main.keep"; } > "$work/main.txt"; snapshot nonquick
+expect_pass nonquick "E4 a non-quick pass before the anchor does not decide first"
+cp "$work/main.keep" "$work/main.txt"
+
+# E5 a skipped interface
+cp "$work/ifaces.txt" "$work/ifaces.keep"
+sed -i.bak 's/^lo0$/lo0 (skip)/' "$work/ifaces.txt"; snapshot skip
+expect_code skip interface-skipped "E5 set skip on lo0 (guest -> host-LAN goes over lo0, M1)"
+cp "$work/ifaces.keep" "$work/ifaces.txt"
+
+# E6 the anchor's rules
+cp "$work/rules.txt" "$work/rules.keep"
+: > "$work/rules.txt"; snapshot empty
+expect_code empty anchor-absent "E6 the anchor flushed"
+sed 's/block return/pass/' "$work/rules.keep" > "$work/rules.txt"; snapshot altered
+expect_code altered anchor-altered "E6 a block became pass"
+sed "s/user = $uid\$/user = $((uid + 1))/" "$work/rules.keep" > "$work/rules.txt"
+printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$anchor" "$me" "$(digest < "$work/rules.txt")" > "$st/capsule/host-boundary"
+chmod 600 "$st/capsule/host-boundary"; snapshot wronguid
+expect_code wronguid rule-uid-wrong "E6 rules recorded for another uid than the capsule user's"
+cp "$work/rules.keep" "$work/rules.txt"
+printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$anchor" "$me" "$want" > "$st/capsule/host-boundary"
+chmod 600 "$st/capsule/host-boundary"
+
+# E7 the table's contents
+cp "$work/table.txt" "$work/table.keep"
+sed -i.bak '/192.168.0.0/d' "$work/table.txt"; snapshot hole
+expect_code hole table-incomplete "E7 the LAN range missing from <lockstep_private>"
+: > "$work/table.txt"; snapshot notable
+expect_code notable table-incomplete "E7 an empty table"
+cp "$work/table.keep" "$work/table.txt"
+
+# E8 drift after a first PASS is detected by the next attestation
+reset
+expect_pass good "E8 first attestation passes"
+sed 's/block return/pass/' "$work/rules.keep" > "$work/rules.txt"; snapshot good $((now))
+expect_code good anchor-altered "E8 the same check later, after the loaded policy changed"
+cp "$work/rules.keep" "$work/rules.txt"
+
+# E9 it never runs pfctl or sudo
+if grep -v '^#' "$hbe" | grep -qwE 'pfctl|sudo'; then record FAIL "E9 the attestation runs pfctl or sudo"; else record PASS "E9 the attestation runs neither pfctl nor sudo"; fi
+
+echo "check-host-boundary-effective: $failures failure(s)"
+[ "$failures" = 0 ]

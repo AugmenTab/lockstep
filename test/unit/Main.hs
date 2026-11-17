@@ -50,6 +50,7 @@ import Lockstep.Kernel.EventCodecTest qualified as EventCodecTest
 import Lockstep.Kernel.ExecutionTest qualified as KernelExecutionTest
 import Lockstep.Kernel.FloorStrengthTest qualified as FloorStrengthTest
 import Lockstep.Kernel.GitBasisTest qualified as GitBasisTest
+import Lockstep.Kernel.HostBoundaryTest qualified as HostBoundaryTest
 import Lockstep.Kernel.IdentityTest qualified as IdentityTest
 import Lockstep.Kernel.InboxTest qualified as InboxTest
 import Lockstep.Kernel.InvalidationReviewTest qualified as InvalidationReviewTest
@@ -203,4 +204,5 @@ main =
       , UsageEvidenceTest.tests
       , PhaseGateTest.tests
       , CancellationTest.tests
+      , HostBoundaryTest.tests
       ]

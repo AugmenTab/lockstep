@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Effective host-boundary attestation (Phase 6 Update 3 §5.2; docs/gates/P6-U3/d6-sec-package.md §3, §11).
+# Read-only and unprivileged. It never runs pfctl: M7 measured that the owner's user cannot open /dev/pf. It reads
+# the snapshot that the root-owned helper com.lockstep.pf-attest writes (D6-SEC), and checks that the EFFECTIVE
+# policy protects, not only that an anchor with the recorded text exists:
+#
+#   scripts/capsule/host-boundary-effective --helper-state DIR [--snapshot FILE] [--max-age SECONDS] [--now UNIX]
+#                                           [--unattended]
+#
+#   snapshot  default /var/run/lockstep/pf-attestation; root-owned, not group/other-writable, a regular file
+#   fresh     written-at no older than --max-age (default 60) seconds        -> snapshot-stale
+#   enabled   "Status: Enabled"                                               -> pf-disabled
+#   reached   the main ruleset loads the anchor; no "pass ... quick" rule
+#             before it (which would decide first and bypass it)              -> anchor-unreachable, anchor-bypassed
+#   no skip   lo0 and the other interfaces are not "(skip)": pf filters nothing on a skipped interface,
+#             and M1 measured guest -> host-LAN traffic on lo0                 -> interface-skipped
+#   rules     the anchor's rules are the recorded ones (digest, as host-boundary), and every rule
+#             names the capsule user's uid                                    -> anchor-absent, anchor-altered,
+#                                                                                 rule-uid-wrong
+#   table     <lockstep_private> holds every required range                   -> table-incomplete
+#
+# Output: one line, PASS / FAIL (unattended, exit 1) / WARN (attended, exit 0), "host-boundary-effective: CODE: detail".
+# The expectation is the same record host-boundary reads (DIR/capsule/host-boundary, mode 0600).
+set -u
+export LC_ALL=C
+
+hstate="" snapshot=/var/run/lockstep/pf-attestation maxage=60 now="" unattended=no
+while [ $# -gt 0 ]; do
+  case $1 in
+    --helper-state) [ $# -ge 2 ] || exit 64; hstate=$2; shift 2 ;;
+    --snapshot) [ $# -ge 2 ] || exit 64; snapshot=$2; shift 2 ;;
+    --max-age) [ $# -ge 2 ] || exit 64; maxage=$2; shift 2 ;;
+    --now) [ $# -ge 2 ] || exit 64; now=$2; shift 2 ;;
+    --unattended) unattended=yes; shift ;;
+    *) echo "usage: scripts/capsule/host-boundary-effective --helper-state DIR [--snapshot FILE] [--max-age S] [--now UNIX] [--unattended]" >&2; exit 64 ;;
+  esac
+done
+[ -n "$hstate" ] || { echo "host-boundary-effective: --helper-state is required" >&2; exit 64; }
+case $maxage in "" | *[!0-9]*) echo "host-boundary-effective: --max-age must be a number" >&2; exit 64 ;; esac
+[ -n "$now" ] || now=$(date +%s)
+case $now in *[!0-9]*) echo "host-boundary-effective: --now must be a number" >&2; exit 64 ;; esac
+
+refuse() {
+  if [ "$unattended" = yes ]; then
+    printf 'FAIL host-boundary-effective: %s: %s\n' "$1" "$2"
+    exit 1
+  fi
+  printf 'WARN host-boundary-effective: %s: %s (an unattended run would not start)\n' "$1" "$2"
+  exit 0
+}
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+uid_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+
+# ---- the owner's expectation (as host-boundary)
+exp=$hstate/capsule/host-boundary
+{ [ -f "$exp" ] && [ ! -L "$exp" ]; } || refuse boundary-expected-missing "no $exp (D6-SEC not installed)"
+[ "$(mode_of "$exp")" = 600 ] || refuse boundary-expected-not-private "$exp must be mode 0600"
+anchor=$(sed -n 's/^anchor //p' "$exp")
+cuser=$(sed -n 's/^capsule-user //p' "$exp")
+want=$(sed -n 's/^rules-sha256 //p' "$exp")
+if [ "$(sed -n '1p' "$exp")" != "lockstep-host-boundary 1" ] || [ "$anchor" != com.lockstep.capsule ] || [ -z "$cuser" ] || [ ${#want} != 64 ]; then
+  refuse boundary-expected-malformed "$exp is not a lockstep-host-boundary 1 record"
+fi
+cuid=$(id -u "$cuser" 2>/dev/null)
+[ -n "$cuid" ] || refuse rule-uid-wrong "there is no user $cuser on this host"
+
+# ---- the snapshot: root's, not writable by anyone else, fresh
+{ [ -f "$snapshot" ] && [ ! -L "$snapshot" ]; } || refuse snapshot-missing "no attestation snapshot $snapshot (the root helper is not running)"
+owner=$(uid_of "$snapshot")
+[ "$owner" = 0 ] || [ "${LOCKSTEP_TEST_SNAPSHOT_OWNER:-}" = "$owner" ] || refuse snapshot-untrusted "$snapshot is owned by uid $owner, not root"
+case $(mode_of "$snapshot") in *[2367][0-7] | *[2367]) refuse snapshot-untrusted "$snapshot is writable by group or others" ;; esac
+[ "$(sed -n '1p' "$snapshot")" = "lockstep-pf-attestation 1" ] || refuse snapshot-malformed "$snapshot is not a lockstep-pf-attestation 1 snapshot"
+written=$(sed -n 's/^written-at //p' "$snapshot")
+case $written in "" | *[!0-9]*) refuse snapshot-malformed "no written-at" ;; esac
+[ $((now - written)) -le "$maxage" ] && [ "$written" -le $((now + 5)) ] || refuse snapshot-stale "written $((now - written)) s ago (at most $maxage)"
+
+section() { # NAME -> the section's lines
+  awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$snapshot"
+}
+
+# ---- pf enabled
+section info | grep -q '^Status: Enabled' || refuse pf-disabled "pf is not enabled"
+
+# ---- the anchor is reached, and nothing decides before it
+main=$(section main-rules)
+apos=$(printf '%s\n' "$main" | grep -n -F "anchor \"$anchor\"" | head -n 1 | cut -d : -f 1)
+[ -n "$apos" ] || refuse anchor-unreachable "the main ruleset does not load anchor \"$anchor\" (a rewritten /etc/pf.conf?)"
+before=$(printf '%s\n' "$main" | head -n $((apos - 1)) | grep -E '^pass[[:space:]].*[[:space:]]quick([[:space:]]|$)' | head -n 1)
+[ -z "$before" ] || refuse anchor-bypassed "a rule before the anchor decides first: $before"
+
+# ---- no skipped interface (lo0 carries guest -> host-LAN traffic, M1)
+skipped=$(section interfaces | grep -F '(skip)' | awk '{ print $1 }' | tr '\n' ' ')
+[ -z "$skipped" ] || refuse interface-skipped "pf skips $skipped(nothing is filtered there)"
+
+# ---- the anchor's rules: recorded, and each one for the capsule uid
+section anchor-rules | sed -e 's/[[:space:]]*$//' -e '/^$/d' > "${TMPDIR:-/tmp}/lockstep-hbe.$$"
+rules=${TMPDIR:-/tmp}/lockstep-hbe.$$
+trap 'rm -f "$rules"' EXIT
+[ -s "$rules" ] || refuse anchor-absent "the anchor $anchor has no rules loaded"
+[ "$(digest < "$rules")" = "$want" ] || refuse anchor-altered "the anchor's rules differ from the recorded ones"
+wrong=$(grep -v -E "[[:space:]]user = $cuid\$" "$rules" | head -n 1)
+[ -z "$wrong" ] || refuse rule-uid-wrong "a rule does not match only uid $cuid: $wrong"
+
+# ---- the table holds every required range
+table=$(section 'table lockstep_private' | tr -d ' \t')
+missing=""
+for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 ::1 fc00::/7 fe80::/10; do
+  printf '%s\n' "$table" | grep -qx -F "$r" || missing="$missing $r"
+done
+[ -z "$missing" ] || refuse table-incomplete "<lockstep_private> lacks$missing"
+
+printf 'PASS host-boundary-effective\n'
+exit 0

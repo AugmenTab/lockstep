@@ -25,6 +25,8 @@ module Lockstep.Application.EngineWorker
   , requestEngineStop
   , engineOnce
   , engineOnceWith
+  , engineOnceAttested
+  , boundaryFromEnvironment
   , PassFailure (..)
   ) where
 
@@ -36,8 +38,12 @@ import Data.List qualified as L
 import Data.Maybe (catMaybes, isJust)
 import Data.Text qualified as T
 import Flipstone.Prelude
+import System.Environment (lookupEnv)
 import System.Timeout (timeout)
 import Text.Show (Show)
+
+import Lockstep.Effects.HostBoundary (attest)
+import Lockstep.Kernel.HostBoundary (Attestation (..), BoundaryDecision (..), BoundaryMode (..), boundaryDecision)
 
 import Lockstep.Application.Cancellation (settleCancellations)
 import Lockstep.Application.Clarification (ClarificationOutcome (..), ClarificationReport (..), answerClarificationsUntil, clarificationOutcomeCode)
@@ -82,7 +88,58 @@ C-P6.5 S5: it first hands over the next unit of each approved plan, so the
 transactions it then starts include them.
 -}
 enginePass :: DatabaseRuntime -> Engine -> IO ProjectFolders -> IO Bool -> IO [(T.Text, Either PassFailure T.Text)]
-enginePass runtime engine foldersOf stopping = do
+enginePass runtime engine foldersOf stopping =
+  enginePassAttested runtime engine foldersOf stopping boundaryFromEnvironment
+
+{- | Update 3 §5.3: 'engineOnceWith' with the host-boundary check made first
+and before each step of a fix ('Lockstep.Kernel.HostBoundary').
+-}
+engineOnceAttested :: DatabaseRuntime -> Engine -> ProjectFolders -> IO BoundaryDecision -> IO [(T.Text, Either PassFailure T.Text)]
+engineOnceAttested runtime engine folders =
+  enginePassAttested runtime engine (pure folders) (pure False)
+
+{- | Update 3 §5.3: the boundary as configured. Unattended capsule execution is
+configured by @LOCKSTEP_UNATTENDED_HELPER_STATE@ (the helper state the
+attestation reads); then the boundary is required and
+@LOCKSTEP_HOST_BOUNDARY_ATTEST@ names the attestation script (absolute). A
+required boundary that cannot be checked holds the work (fail closed). Not
+configured: attended use, nothing is held.
+-}
+boundaryFromEnvironment :: IO BoundaryDecision
+boundaryFromEnvironment = do
+  hstate <- lookupEnv "LOCKSTEP_UNATTENDED_HELPER_STATE"
+  case hstate of
+    Nothing -> pure (boundaryDecision BoundaryNotRequired AttestationUnverified)
+    Just "" -> pure (boundaryDecision BoundaryNotRequired AttestationUnverified)
+    Just dir -> do
+      script <- lookupEnv "LOCKSTEP_HOST_BOUNDARY_ATTEST"
+      attestation <-
+        case script of
+          Just s@('/' : _) -> either (\(_ :: SomeException) -> AttestationUnverified) id <$> try (attest s "/" dir)
+          _ -> pure AttestationUnverified
+      pure (boundaryDecision BoundaryRequired attestation)
+
+{- | A held pass: no hand-over, no start, no step, no clarification or draft;
+only the cancels whose fixes already stopped are settled (database only).
+-}
+heldPass :: DatabaseRuntime -> T.Text -> IO [(T.Text, Either PassFailure T.Text)]
+heldPass runtime code = do
+  canceled <- settleCancellations runtime
+  pure $
+    (T.pack "host boundary", Left (PassRefused code))
+      : case canceled of
+        Left reason -> [(T.pack "cancellations", Left (PassDatabase reason))]
+        Right settled -> [(T.pack "cancel " <> task, either (Left . PassRefused) Right outcome) | (task, outcome) <- settled]
+
+enginePassAttested :: DatabaseRuntime -> Engine -> IO ProjectFolders -> IO Bool -> IO BoundaryDecision -> IO [(T.Text, Either PassFailure T.Text)]
+enginePassAttested runtime engine foldersOf stopping boundary = do
+  first <- boundary
+  case first of
+    HoldAtSafeBoundary code -> heldPass runtime code
+    Proceed -> enginePassChecked runtime engine foldersOf stopping boundary
+
+enginePassChecked :: DatabaseRuntime -> Engine -> IO ProjectFolders -> IO Bool -> IO BoundaryDecision -> IO [(T.Text, Either PassFailure T.Text)]
+enginePassChecked runtime engine foldersOf stopping boundary = do
   folders <- foldersOf
   dispatched <- dispatchOnce runtime folders
   let
@@ -110,9 +167,12 @@ enginePass runtime engine foldersOf stopping = do
           Right settled -> [(T.pack "cancel " <> task, either (Left . PassRefused) Right outcome) | (task, outcome) <- settled]
   -- C-P6.3 I4, I8: then the questions people asked, each answered once; nothing is reported when there are none.
   stop <- stopping
-  if stop
-    then pure advanced
-    else do
+  -- Update 3 §5.3: no role (clarification, draft) starts while the boundary is not shown.
+  again <- if stop then pure Proceed else boundary
+  case (stop, again) of
+    (True, _) -> pure advanced
+    (False, HoldAtSafeBoundary code) -> pure (advanced <> [(T.pack "host boundary", Left (PassRefused code)) | (T.pack "host boundary", Left (PassRefused code)) `L.notElem` advanced])
+    (False, Proceed) -> do
       clarified <- answerClarificationsUntil runtime engine stopping
       -- C-P6.4 M10: then the plans people asked the Planner to draft, each once; nothing is reported when there are none.
       drafted <- draftPlansUntil runtime engine stopping
@@ -155,8 +215,13 @@ enginePass runtime engine foldersOf stopping = do
         if stop
           then pure []
           else do
-            stepped <- one txId
-            (stepped :) <$> each rest
+            -- Update 3 §5.3: re-attested before each step; a lost boundary holds this fix and the rest where they are.
+            checked <- boundary
+            case checked of
+              HoldAtSafeBoundary code -> pure [(T.pack "host boundary", Left (PassRefused code))]
+              Proceed -> do
+                stepped <- one txId
+                (stepped :) <$> each rest
   one txId = do
     stepped <- advanceTransaction runtime engine txId
     pure

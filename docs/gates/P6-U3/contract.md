@@ -70,6 +70,59 @@ Formatted (`scripts/format`), linted (`check-step lint`: no hints), built `--ped
 Disclosed: the lint step flagged one hint (`isJust`) in `CancelLivenessTest` after the GREEN trial; it was fixed
 before the digests above (no assertion changed). No existing frozen test was changed.
 
+## U3-B §3.1 — D-10 in a real browser
+
+`GateDBrowserTest.journeyCase`: headless Chromium (the frozen `test/browser/app_driver.py`), the real `lockstep serve`
+on the PostgreSQL the actual scheduler and engine wrote (scripted roles; no constructed HTML). The operator opens the
+approved plan and sees:
+- the dependency-linked units ("needs Make f2 return 2 (needs it working)") and the human-gated phase P2 ("needs Make
+  f1 return 1 (needs your Done on it)");
+- the active fix ("Handed over"), work blocked behind the gate ("Waiting for: Make f1 return 1."), eligible work
+  waiting for the writer ("Waiting: Lockstep is working on …") and the rejected ancestor ("Stopped:");
+- technical acceptance that is not Done ("Checked and committed, waiting for your Done");
+- the rejected ancestor's affected descendant on Decisions (`ancestor-rejected`);
+- a fix's evidence on its task page ("Checks this work runs under").
+
+After the sign-in ends, a new sign-in returns to the same plan page. Looking changed nothing: no Done, 3 hand-overs.
+Browser security checks are unchanged (the same service, CSP and session).
+
+Disclosed: the first trial (`d10-browser-trial1.log`) passed every page check, but the final count expected 4 hand-overs
+where the plan gives 3 (f3 is behind the gate, f5 behind the writer). The expectation was corrected before the digests.
+Trial 2 (`u3b-trial1-integration.log`): OK.
+
+## U3-D §5.2, §5.3 — effective attestation and periodic re-attestation (nonprivileged)
+
+| # | Decision |
+|---|---|
+| H1 | **Effective-policy attestation** `scripts/capsule/host-boundary-effective`. It never runs `pfctl` (M7: unprivileged `pfctl` cannot open `/dev/pf`). It reads the root helper's snapshot (D6-SEC §3) and checks: root-owned and not group/other-writable, fresh (≤ 60 s), pf enabled, the anchor reached from the main ruleset, no `pass … quick` rule before it, no skipped interface (lo0: M1), the recorded rules, each rule for the capsule uid, and every required range in `<lockstep_private>`. The frozen C-P6.10b `host-boundary` is unchanged: its check pins exactly two `pfctl` reads on `PATH`. Moving it onto the snapshot is a later step that needs amendment authority. |
+| H2 | **Re-attestation at execution boundaries** (`Kernel.HostBoundary`, `Effects.HostBoundary.attest`, `EngineWorker`). When unattended capsule execution is configured (`LOCKSTEP_UNATTENDED_HELPER_STATE`, with `LOCKSTEP_HOST_BOUNDARY_ATTEST` naming the attestation), the boundary is attested at the start of every engine pass, before every step of a fix, and before clarifications and drafts. If it is not shown (refused, unverified, or the check cannot run), the pass hands nothing over, starts nothing, holds every active fix at the stage boundary it is at, and reports `host-boundary-lost <code>`. Cancels whose fixes already stopped are still settled (database only). Nothing is replayed; unknown-effect and cancellation semantics are unchanged. Not configured: attended use, nothing held (every existing test). |
+| H3 | **Detection window:** one role invocation. A role already running when the boundary is lost finishes (up to its own limit, e.g. 30 min for a capsule run) before the next check holds its fix. This is not a network kill switch. |
+
+Tests: unit `HostBoundaryTest` (3); integration `BoundaryHoldTest` (3: refuses new work; holds a fix mid-way and then
+resumes it to acceptance; an attestation that cannot run holds as unverified). Fixture check
+`scripts/lib/check-host-boundary-effective` (E1–E9, 34 results; in the lint step; run on the host's bash 3.2 and in
+the Linux container as root). RED: the hook and modules are new (compile-level RED). Disclosed: the first container
+run of the fixture check failed 4 cases. Its fixtures assumed a non-root user, and a rewritten snapshot kept a chowned
+owner. The fixtures were corrected before the digests. **None of this passes D-11.**
+
+## Freeze record (U3-B, U3-D)
+
+| File | sha256 |
+|---|---|
+| `test/integration/Lockstep/GateDBrowserTest.hs` | `acf88b5a3e0749918e15278e53e13d3a24c2ff7b86b707762579eb29b976f476` |
+| `test/integration/Lockstep/BoundaryHoldTest.hs` | `f1f2ac3fd977c96128bb56b4f04598b7bd552f2b21da392d295a7189bfc7d557` |
+| `test/unit/Lockstep/Kernel/HostBoundaryTest.hs` | `b5cbc439ca3ea277f7729ceab5442b5893f2c0da2dd866bb7b9abb94484ecfe7` |
+| `scripts/lib/check-host-boundary-effective` | `ab3006066b38140b07b3942eb300530ad0844f0141b2036b67b9d6de1c458dba` |
+| `test/integration/Main.hs` (shared runner, additive) | `c45765543770de2442b9e2bae0cfeb048ad99fa728a02d21248b945ccc8c7aaa` |
+| `test/unit/Main.hs` (shared runner, additive) | `5c1ace925679cbdc72f8c89555516338abb2b3620979a15a230eff488499686b` |
+
+Unit: all 1120 passed (`u3b-unit.log`). Lint step (with both host-boundary checks and the new one): clean
+(`u3b-lint-4.log`).
+
+## U3-D §5.4 — image provenance
+
+See `image-provenance.md`: digest verified by signature; pin not applied (it would reconfigure existing capsules).
+
 ## Allowed paths (U3-A)
 
 New: `src/Lockstep/Kernel/Cancellation.hs`, the freeze files, `docs/gates/P6-U3/**`. Changed:

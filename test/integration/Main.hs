@@ -11,6 +11,7 @@ import Lockstep.AppShellTest qualified as AppShellTest
 import Lockstep.AuthoritativeBasisTest qualified as AuthoritativeBasisTest
 import Lockstep.BacklogReviewTest qualified as BacklogReviewTest
 import Lockstep.BacklogTest qualified as BacklogTest
+import Lockstep.BoundaryHoldTest qualified as BoundaryHoldTest
 import Lockstep.BrowserFormTest qualified as BrowserFormTest
 import Lockstep.CancelLivenessTest qualified as CancelLivenessTest
 import Lockstep.CommandCenterTest qualified as CommandCenterTest
@@ -50,6 +51,7 @@ import Lockstep.GateCRemediationIdentityTest qualified as GateCRemediationIdenti
 import Lockstep.GateCRemediationPageTest qualified as GateCRemediationPageTest
 import Lockstep.GateCRemediationRetainTest qualified as GateCRemediationRetainTest
 import Lockstep.GateCRemediationTest qualified as GateCRemediationTest
+import Lockstep.GateDBrowserTest qualified as GateDBrowserTest
 import Lockstep.GateDPagesTest qualified as GateDPagesTest
 import Lockstep.GateDRecoveryTest qualified as GateDRecoveryTest
 import Lockstep.GateDScenariosTest qualified as GateDScenariosTest
@@ -239,4 +241,6 @@ main =
       , CancelLivenessTest.tests
       , PhaseGateInvariantTest.tests
       , GateDRecoveryTest.tests
+      , GateDBrowserTest.tests
+      , BoundaryHoldTest.tests
       ]

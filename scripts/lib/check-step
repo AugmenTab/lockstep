@@ -52,6 +52,8 @@ case "${1:-}" in
     # C-P6.10b: the host-boundary attestation, against a stand-in pfctl (model-free, no host rule).
     scripts/lib/check-host-boundary
     scripts/lib/check-host-boundary-review
+    # Update 3 §5.2: the effective-policy attestation over the root helper's snapshot (model-free; not D-11).
+    scripts/lib/check-host-boundary-effective
     ;;
 
   build)
