@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Phase 6 Update 4 §3.5: the effective host-boundary attestation (scripts/capsule/host-boundary-effective) against
+# synthetic effective-policy snapshots shaped like macOS's own pf configuration (Apple's filter, NAT and RDR anchors
+# around Lockstep's), model-free. No pfctl runs and no host rule is read or changed. Passing this does NOT pass D-11.
+#
+#   scripts/lib/check-host-boundary-effective-u4 [ATTESTATION-SCRIPT]   (default: scripts/capsule/host-boundary-effective)
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+hbe=${1:-$PWD/scripts/capsule/host-boundary-effective}
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-hbe4.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+me=$(id -un)
+uid=$(id -u)
+now=1800000000
+
+# ---- the fixture policy: D6-SEC §3 as pfctl shows it, inside a macOS-like main ruleset
+cat > "$work/rules" <<EOF
+block return out quick proto tcp from any to (self) user = $uid
+block return out quick proto udp from any to (self) user = $uid
+block return out quick proto tcp from any to <lockstep_private> user = $uid
+block return out quick proto udp from any to <lockstep_private> user = $uid
+EOF
+mkdir -p "$work/state/capsule"
+printf 'lockstep-host-boundary 1\nanchor com.lockstep.capsule\ncapsule-user %s\nrules-sha256 %s\n' "$me" "$(digest < "$work/rules")" > "$work/state/capsule/host-boundary"
+chmod 600 "$work/state/capsule/host-boundary"
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+
+reset() {
+  printf 'Status: Enabled for 0 days 01:02:03           Debug: Urgent\n' > "$work/info"
+  # Translation first (pfctl -s nat), then filtering (pfctl -s rules): Lockstep's anchor before Apple's (D6-SEC §3).
+  printf '%s\n' 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all' 'scrub-anchor "com.apple/*" all fragment reassemble' 'anchor "com.lockstep.capsule" all' 'anchor "com.apple/*" all' > "$work/main"
+  : > "$work/apple"
+  : > "$work/applenat"
+  printf '%s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8 > "$work/table"
+  printf '%s\n' all en0 lo0 utun0 bridge100 > "$work/ifaces"
+  cp "$work/rules" "$work/arules"
+  unreadable="" omit="" written=$now
+}
+# snap NAME : assembles NAME.snap from the current fixture parts
+snap() {
+  rm -f "$work/$1.snap"
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "$written"
+    [ -z "$unreadable" ] || printf '== unreadable %s\n' "$unreadable"
+    [ "$omit" = info ] || { printf '== info\n'; cat "$work/info"; }
+    [ "$omit" = main ] || { printf '== main-rules\n'; cat "$work/main"; }
+    [ "$omit" = apple ] || { printf '== anchor-contents com.apple/*\n'; cat "$work/apple"; }
+    [ "$omit" = applenat ] || { printf '== nat-contents com.apple/*\n'; cat "$work/applenat"; }
+    printf '== anchor-rules\n'; cat "$work/arules"
+    printf '== table lockstep_private\n'; sed 's/^/   /' "$work/table"
+    [ "$omit" = interfaces ] || { printf '== interfaces\n'; cat "$work/ifaces"; }
+  } > "$work/$1.snap"
+  chmod 644 "$work/$1.snap"
+}
+run() { "$hbe" --helper-state "$work/state" --snapshot "$work/$1.snap" --now "$now" --unattended > "$work/out" 2>&1; rc=$?; }
+passes() { # NAME DESCRIPTION
+  snap "$1"; run "$1"
+  if [ "$rc" = 0 ] && grep -qx 'PASS host-boundary-effective' "$work/out"; then record PASS "$2"; else record FAIL "$2: $(cat "$work/out")"; fi
+}
+refused() { # NAME CODE DESCRIPTION
+  snap "$1"; run "$1"
+  if [ "$rc" = 1 ] && grep -q "^FAIL host-boundary-effective: $2: " "$work/out"; then record PASS "$3 ($2)"; else record FAIL "$3: $(cat "$work/out")"; fi
+}
+
+# Q1 the correct policy, in the effective path
+reset; passes q1 "Q1 the D6-SEC policy, Lockstep's anchor first, Apple's anchors inspected and empty"
+reset; printf '%s\n' 'block drop in quick inet proto tcp from any to any port = 8021' 'pass in inet proto icmp all' > "$work/apple"
+passes q1b "Q1 Apple's anchor after Lockstep's, with its own rules"
+
+# Q2 a correct-looking anchor bypassed by a rule that decides first
+reset; printf '%s\n' 'pass out quick on lo0 all' 'anchor "com.lockstep.capsule" all' 'anchor "com.apple/*" all' > "$work/main"
+refused q2a anchor-bypassed "Q2 a pass quick on lo0 in the main ruleset before the anchor"
+reset; printf '%s\n' 'anchor "com.apple/*" all' 'anchor "com.lockstep.capsule" all' > "$work/main"; echo 'pass out quick all' > "$work/apple"
+refused q2b anchor-bypassed "Q2 the anchor after Apple's, with a pass quick inside Apple's"
+reset; printf '%s\n' 'anchor "com.apple/*" quick all' 'anchor "com.lockstep.capsule" all' > "$work/main"; echo 'pass out all' > "$work/apple"
+refused q2c anchor-bypassed "Q2 an earlier anchor called quick: a plain pass inside it decides first"
+reset; printf '%s\n' 'nat pass on lo0 from any to any -> (lo0)' 'anchor "com.lockstep.capsule" all' > "$work/main"
+refused q2d translation-bypass "Q2 a nat pass rule in the main ruleset skips filtering"
+reset; echo 'rdr pass on lo0 inet proto tcp from any to any port 18321 -> 127.0.0.1 port 18321' > "$work/applenat"
+refused q2e translation-bypass "Q2 an rdr pass rule inside Apple's translation anchor"
+reset; printf '%s\n' 'anchor "com.apple/*" all' 'anchor "com.lockstep.capsule" all' > "$work/main"; echo 'anchor "250.ApplicationFirewall" all' > "$work/apple"
+refused q2f anchor-uninspected "Q2 an earlier anchor with a nested anchor the snapshot did not expand"
+
+# Q3 the anchor is not invoked
+reset; printf '%s\n' 'nat-anchor "com.apple/*" all' 'anchor "com.apple/*" all' > "$work/main"
+refused q3 anchor-unreachable "Q3 pf.conf without Lockstep's anchor (a macOS update rewrote it)"
+reset; printf '%s\n' 'anchor "com.lockstep.capsule" out on en0 all' 'anchor "com.apple/*" all' > "$work/main"
+refused q3b anchor-unreachable "Q3 the anchor called only for en0 (lo0 carries guest -> host traffic, M1)"
+
+# Q4 the loaded table differs
+reset; printf '%s\n' 10.0.0.0/8 8.8.8.8 > "$work/table"
+refused q4 table-incomplete "Q4 <lockstep_private> loaded with other members"
+reset; printf '%s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::1 fe80::/10 > "$work/table"
+refused q4b table-incomplete "Q4 IPv6 unique-local fc00::/7 missing"
+reset; printf '%s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 fc00::/7 fe80::/10 > "$work/table"
+refused q4c table-incomplete "Q4 IPv6 loopback ::1 missing"
+
+# Q5 the rules match another uid
+reset; sed "s/user = $uid\$/user = $((uid + 1))/" "$work/rules" > "$work/arules"
+refused q5 anchor-altered "Q5 the loaded rules match another uid than the capsule user's"
+
+# Q6 an interface skip defeats enforcement
+reset; printf '%s\n' all en0 'lo0 (skip)' utun0 > "$work/ifaces"
+refused q6 interface-skipped "Q6 set skip on lo0"
+reset; printf '%s\n' all 'en0 (skip)' lo0 > "$work/ifaces"
+refused q6b interface-skipped "Q6 set skip on en0"
+
+# Q7 pf disabled
+reset; printf 'Status: Disabled for 0 days 00:00:10\n' > "$work/info"
+refused q7 pf-disabled "Q7 pf disabled"
+
+# Q8 the policy cannot be read, or the snapshot is partial
+reset; unreadable='main-rules: pfctl: /dev/pf: Permission denied'
+refused q8 policy-unreadable "Q8 the helper could not read the main ruleset"
+reset; omit=interfaces
+refused q8b policy-unreadable "Q8 a partial snapshot: no interfaces section"
+reset; omit=info
+refused q8c policy-unreadable "Q8 a partial snapshot: no info section"
+reset; omit=applenat
+refused q8d anchor-uninspected "Q8 Apple's translation anchor not in the snapshot"
+reset; printf '%s\n' 'anchor "com.apple/*" all' 'anchor "com.lockstep.capsule" all' > "$work/main"; omit=apple
+refused q8e anchor-uninspected "Q8 an earlier filter anchor not in the snapshot"
+
+# Q9 a stale snapshot
+reset; written=$((now - 3600))
+refused q9 snapshot-stale "Q9 a snapshot an hour old (the helper stopped)"
+
+# Q10 the correctly ordered policy restored after a refusal
+reset; printf '%s\n' 'anchor "com.apple/*" all' 'anchor "com.lockstep.capsule" all' > "$work/main"; echo 'pass out quick all' > "$work/apple"
+refused q10a anchor-bypassed "Q10 before: Apple's anchor first, deciding"
+reset; passes q10b "Q10 after: the D6-SEC order restored passes again"
+
+echo "check-host-boundary-effective-u4: $failures failure(s)"
+[ "$failures" = 0 ]

@@ -32,6 +32,17 @@ root=$(dirname "$here")
 template=$root/scripts/capsule/lima-capsule.yaml
 guest_exec=$root/scripts/capsule/guest-exec
 
+# Template versions (Phase 6 Update 4, IMG-U3-1). Every version shares the current template's settings (so a new
+# safety setting reaches every capsule, by reconfigure); a version only fixes the base image a capsule's disk was
+# made from, which cannot change after its disk exists. A capsule records the version it was made from; a record
+# without one predates versions and is v1. Only these versions are known; anything else is refused.
+#   v1  Ubuntu 24.04's floating "release" image, unpinned: existing capsules only (it never makes a new disk)
+#   v2  release-20261017, pinned by the digest verified from Ubuntu's signed SHA256SUMS
+#       (docs/gates/P6-U3/image-provenance.md); every new capsule
+template_current=v2
+template_images_v1=$root/scripts/capsule/lima-capsule-images-v1.yaml
+approved_image_digest=sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
+
 re_capsule='^[a-z][a-z0-9-]{2,30}[a-z0-9]$'
 re_project='^[a-z][a-z0-9-]{1,62}$'
 re_hex32='^[0-9a-f]{32}$'
@@ -154,19 +165,61 @@ audit_vm() { # CAPSULE -> prints "ok" or a reason
   echo ok
 }
 
-# Whether the capsule was made from today's template (its own resources substituted): current, or stale
-# after a template change (a new base image, a new setting). A stale capsule is reconfigured, never
-# silently used (P5.9; update 1 §5).
+# The template version a capsule was made from (Update 4): its record's, or v1 for a record from before versions.
+template_of() { # CAPSULE
+  local v
+  v=$(record_get "$1" template)
+  printf '%s' "${v:-v1}"
+}
+
+# A version's configuration with these resources: today's template, with that version's base image. Fails for a
+# version this runtime does not know (never a template from anywhere else).
+render_template() { # VERSION CPUS MEMORY-GIB DISK-GIB
+  case $1 in
+    v2) sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" "$template" ;;
+    v1)
+      [ -f "$template_images_v1" ] || return 1
+      sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" "$template" |
+        awk -v f="$template_images_v1" '/^images:/ { while ((getline l < f) > 0) print l; skip = 1; next } skip && /^[^ #-]/ { skip = 0 } !skip { print }'
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether the capsule was made from its template version as it is today (its own resources substituted):
+# current; stale after a template change (a new setting); unknown for a version this runtime does not know. A
+# stale capsule is reconfigured, never silently used (P5.9; update 1 §5). A new base image for new capsules is a
+# new version, so it never makes an existing capsule stale (Update 4, IMG-U3-1).
 template_state() { # CAPSULE
   local want
-  want=$(sed -e "s/@CPUS@/$(record_get "$1" cpus)/" -e "s/@MEMORY@/$(record_get "$1" memory-gib)/" \
-    -e "s/@DISK@/$(record_get "$1" disk-gib)/" "$template")
+  want=$(render_template "$(template_of "$1")" "$(record_get "$1" cpus)" "$(record_get "$1" memory-gib)" "$(record_get "$1" disk-gib)") || { echo unknown; return; }
   if [ "$want" = "$(cat "$caps/records/$1.yaml" 2>/dev/null)" ]; then echo current; else echo stale; fi
 }
 
 # The images: block of a configuration (its lines up to the next top-level key).
 images_of() { # CONFIG-FILE
   awk '/^images:/ { inside = 1; print; next } /^[^ #-]/ { inside = 0 } inside { print }' "$1" 2>/dev/null
+}
+
+# Whether the VM's disk exists (Lima 2 "disk", earlier "diffdisk"); Lima makes a missing one at start, from the image.
+disk_made() { # CAPSULE
+  local vm
+  vm=$(vm_of "$1")
+  [ -f "$LIMA_HOME/$vm/disk" ] || [ -f "$LIMA_HOME/$vm/diffdisk" ]
+}
+
+# Update 4 (IMG-U3-1): a disk is made only from a pinned base image: exactly one https image, for the VM's
+# architecture (aarch64), with the approved digest, which Lima verifies after the download. Prints ok or a reason.
+image_check() { # CONFIG-FILE
+  local block digest
+  block=$(images_of "$1")
+  [ "$(printf '%s\n' "$block" | grep -c '^- location: ')" = 1 ] || { echo image-not-single; return; }
+  printf '%s\n' "$block" | grep -q '^- location: "https://' || { echo image-not-https; return; }
+  grep -qx 'arch: aarch64' "$1" && printf '%s\n' "$block" | grep -qx '  arch: aarch64' || { echo image-arch-wrong; return; }
+  digest=$(printf '%s\n' "$block" | sed -n 's/^  digest: "\(.*\)"$/\1/p')
+  [ -n "$digest" ] || { echo image-digest-missing; return; }
+  [ "$digest" = "$approved_image_digest" ] || { echo image-digest-unapproved; return; }
+  echo ok
 }
 
 # networkOpts.hostLoopback: false, and no other hostLoopback anywhere in the file.
@@ -198,7 +251,7 @@ install_guest_exec() { # CAPSULE
 }
 
 op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
-  local cap=$1 proj=$2 profile=${3:-standard} owner vals cpus mem disk lim vm tmp st disposable=no
+  local cap=$1 proj=$2 profile=${3:-standard} owner vals cpus mem disk lim vm tmp st img disposable=no
   check_ids provision "$cap" "$proj"
   case $profile in *,disposable) disposable=yes; profile=${profile%,disposable} ;; esac
   vals=$(profile_values "$profile") || refuse provision invalid-profile
@@ -216,8 +269,8 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     fi
   else
     tmp=$(mktemp "$caps/records/.$cap.XXXXXX")
-    printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\nphase creating\n' \
-      "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" > "$tmp"
+    printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\ntemplate %s\nphase creating\n' \
+      "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" "$template_current" > "$tmp"
     mv "$tmp" "$(record_file "$cap")"
   fi
   if [ "$backend" = fixture ]; then
@@ -231,12 +284,18 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     docker cp "$guest_exec" "$vm:/opt/lockstep/guest-exec" >/dev/null || failed provision guest-exec-install-failed
   else
     if [ ! -f "$caps/records/$cap.yaml" ]; then
-      sed -e "s/@CPUS@/$cpus/" -e "s/@MEMORY@/$mem/" -e "s/@DISK@/$disk/" "$template" > "$caps/records/$cap.yaml"
+      render_template "$(template_of "$cap")" "$cpus" "$mem" "$disk" > "$caps/records/$cap.yaml" ||
+        { rm -f "$caps/records/$cap.yaml"; refuse provision template-unknown; }
     fi
     lima_supports_host_loopback || failed provision lima-too-old-for-host-loopback
     if [ "$(vm_status "$cap")" = absent ]; then
-      limactl create --tty=false --name="$vm" "$caps/records/$cap.yaml" > "$caps/records/$cap.create.log" 2>&1 ||
+      # Update 4 (IMG-U3-1): a new disk only from the pinned, approved base image.
+      img=$(image_check "$caps/records/$cap.yaml")
+      [ "$img" = ok ] || refuse provision "$img"
+      if ! limactl create --tty=false --name="$vm" "$caps/records/$cap.yaml" > "$caps/records/$cap.create.log" 2>&1; then
+        grep -qiE 'expected digest|digest mismatch' "$caps/records/$cap.create.log" && failed provision image-digest-mismatch
         failed provision vm-create-failed
+      fi
     fi
     # Lima only warns about a field it does not know; for the isolation setting that is a refusal.
     if grep -qE 'unknown field.*(networkOpts|hostLoopback)' "$caps/records/$cap.create.log" 2>/dev/null; then
@@ -244,7 +303,12 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     fi
     [ "$(audit_vm "$cap")" = ok ] || failed provision "audit-$(audit_vm "$cap")"
     if [ "$(vm_status "$cap")" != Running ]; then
-      limactl start --tty=false "$vm" > "$caps/records/$cap.start.log" 2>&1 || failed provision vm-start-failed
+      # R-U4-8: a start that would make the disk is a new disk too: only from the pinned image.
+      disk_made "$cap" || { img=$(image_check "$caps/records/$cap.yaml"); [ "$img" = ok ] || refuse provision "$img"; }
+      if ! limactl start --tty=false "$vm" > "$caps/records/$cap.start.log" 2>&1; then
+        grep -qiE 'expected digest|digest mismatch' "$caps/records/$cap.start.log" && failed provision image-digest-mismatch
+        failed provision vm-start-failed
+      fi
     fi
     install_guest_exec "$cap" || failed provision guest-exec-install-failed
     guest "$cap" sudo install -d -m 0755 -o "$(id -un)" /work || failed provision workspace-failed
@@ -272,6 +336,8 @@ op_lifecycle() { # OP CAPSULE PROJECT
         "template=$([ "$backend" = lima ] && template_state "$cap" || echo fixture)"
       ;;
     start)
+      # Update 4: a capsule recording a template version this runtime does not know is never started.
+      [ "$backend" = fixture ] || [ "$(template_state "$cap")" != unknown ] || refuse start template-unknown
       if [ "$st" = Running ]; then
         # Running already: still audited (drift since it started is refused, never silently used).
         [ "$backend" = fixture ] || [ "$(audit_vm "$cap")" = ok ] || failed start "audit-$(audit_vm "$cap")"
@@ -283,6 +349,8 @@ op_lifecycle() { # OP CAPSULE PROJECT
       if [ "$backend" = fixture ]; then docker start "$vm" >/dev/null || failed start start-failed
       else
         [ "$(audit_vm "$cap")" = ok ] || failed start "audit-$(audit_vm "$cap")"
+        # R-U4-8: Lima would make a missing disk from the image at start: only from the pinned one.
+        disk_made "$cap" || [ "$(image_check "$caps/records/$cap.yaml")" = ok ] || refuse start "disk-missing-$(image_check "$caps/records/$cap.yaml")"
         limactl start --tty=false "$vm" >> "$caps/records/$cap.start.log" 2>&1 || failed start start-failed
       fi
       install_guest_exec "$cap" || failed start guest-exec-install-failed
@@ -323,8 +391,9 @@ op_reconfigure() { # CAPSULE PROJECT
   cfg=$LIMA_HOME/$vm/lima.yaml
   [ -f "$cfg" ] && [ ! -L "$cfg" ] || failed reconfigure config-missing
   new=$caps/records/.$cap.yaml.new
-  sed -e "s/@CPUS@/$(record_get "$cap" cpus)/" -e "s/@MEMORY@/$(record_get "$cap" memory-gib)/" \
-    -e "s/@DISK@/$(record_get "$cap" disk-gib)/" "$template" > "$new"
+  # Update 4: today's settings, with the base image of the version the capsule was made from.
+  render_template "$(template_of "$cap")" "$(record_get "$cap" cpus)" "$(record_get "$cap" memory-gib)" "$(record_get "$cap" disk-gib)" > "$new" ||
+    { rm -f "$new"; refuse reconfigure template-unknown; }
   host_loopback_off "$new" || { rm -f "$new"; failed reconfigure template-without-isolation; }
   # The base image is used only when a disk is made: a template with another image cannot be applied to an
   # existing disk. That needs a new capsule (an operator's decision for a non-disposable one).

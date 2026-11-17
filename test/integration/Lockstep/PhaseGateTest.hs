@@ -40,7 +40,7 @@ tests :: TestTree
 tests =
   testGroup
     "DG-08 Phase signoff where the plan designates a human gate (real Git, processes, PostgreSQL; scripted roles)"
-    [ testCase "a human gate holds the later phase's unit until the person signs off; a boundary without a gate advances provisionally (DG-08 C, B)" gateHolds
+    [ testCase "a human gate holds every unit of the later phase until the person signs off, even one whose own edge is technical (DG-08 C; A-U3-1)" gateHolds
     , testCase "a Planner refinement that removes a human gate is refused; the owner's own revision may remove it (DG-08 C)" plannerCannotRemove
     ]
 
@@ -55,7 +55,7 @@ inPhase :: Int -> T.Text -> PlanUnit
 inPhase n phase =
   (valueUnit n) {unitPhase = phase, unitSubphase = phase <> ".1"}
 
--- | f1 in P1; f2 in P2 behind a human gate on f1; f3 in P2 after f1 by a technical edge (no gate).
+-- | f1 in P1; f2 in P2 behind a human gate on f1; f3 in P2 after f1 by a technical edge (held by the gate too: A-U3-1).
 gated :: PlanDocument
 gated =
   planOf "Values" Brownfield [inPhase 1 "P1", inPhase 2 "P2", inPhase 3 "P2"] [PlanEdge (k "f2") (k "f1") HumanAcceptance, PlanEdge (k "f3") (k "f1") Technical]
@@ -82,13 +82,13 @@ gateHolds =
     (view, _) <- projectWith sc prefix "gated" (valueFiles 3) True
     _ <- approveIn sc prefix view "gated" gated
     engine <- engineFor sc (fmap valueScripts [1, 2, 3])
-    -- f1, then f3 past the ungated boundary, provisionally, with no Done.
-    passesUntil sc engine 120 ((== 2) <$> acceptedCount sc)
+    -- A-U3-1: f1 only. f3 is in the gated phase P2, so it waits for the signoff too, though its own edge is technical.
+    passesUntil sc engine 120 ((== 1) <$> acceptedCount sc)
     traverse_ (const (engineOnceWith (scRuntime sc) engine (folders sc))) [1 :: Int, 2, 3]
-    count sc "lockstep_bug_admissions" >>= (@?= 2)
+    count sc "lockstep_bug_admissions" >>= (@?= 1)
     count sc "lockstep_transactions WHERE state = 'done'" >>= (@?= 0)
     gatesOf sc view >>= (@?= [("f2", "f1", "waiting-for-signoff")])
-    -- The person signs f1 off: the gate opens and the scheduler hands f2 over by itself.
+    -- The person signs f1 off: the gate opens and the scheduler hands f2 and f3 over by itself.
     t1 <- taskTitled sc view (valueTitle 1)
     f1 <- fixOfTask sc (taskId t1)
     void (accepted (ready (decideCompletion (scRuntime sc) (viewId f1) (SenderHuman ApplicationChannel) "done")))

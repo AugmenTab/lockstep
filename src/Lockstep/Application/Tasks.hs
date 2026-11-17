@@ -19,6 +19,7 @@ module Lockstep.Application.Tasks
   , findTask
   , findTaskById
   , findTaskIn
+  , projectTaskReader
   , findTaskWithProjectIn
   , fixFactOf
   , basisCandidates
@@ -39,11 +40,13 @@ import Lockstep.Application.Identity (newUuid)
 import Lockstep.Application.Invalidations (invalidationOf)
 import Lockstep.Application.Ledger (createTicketIn, decideTicketIn, reviseTicketIn, ticketFactsIn)
 import Lockstep.Application.LedgerRefusal (LedgerError (..), LedgerRefusal (StaleRevision), ledgerRefusalCode)
+import Lockstep.Application.PlanDocument (decodePlanDocumentText)
 import Lockstep.Application.Profiles (sha256Hasher)
 import Lockstep.Kernel.Dispatch (BasisSource (..), FixFact (..), PrerequisiteFact (..), basisCommits, prerequisiteSatisfied, readinessWith)
 import Lockstep.Kernel.Evidence (mkHumanSignoff)
 import Lockstep.Kernel.Identity (ProjectId (..), TaskId (..), TicketId (..), TransactionId, WorkOrderId, identityText, parseIdentity)
-import Lockstep.Kernel.Plan (EdgeKind, parseEdgeKind)
+import Lockstep.Kernel.PhaseGate (gateHolds)
+import Lockstep.Kernel.Plan (EdgeKind (HumanAcceptance), parseEdgeKind, unitKeyText)
 import Lockstep.Kernel.Profile (Hasher (..), contentDigestText)
 import Lockstep.Kernel.Task
   ( Priority
@@ -174,23 +177,38 @@ fixFactOf :: TaskId -> O.Orville FixFact
 fixFactOf tid =
   fst <$> fixOf tid
 
--- | The effective plan's units and edges of a project, by task: which units are provisional, and each edge's kind.
+{- | The effective plan's units and edges of a project, by task: which units
+are provisional, each edge's kind, and (Update 4, A-U3-1) the human gates that
+hold each unit of a gated phase.
+-}
 data PlanLinks
   = PlanLinks
   { linkProvisional :: [(TaskId, Bool)]
   , linkEdges :: [((TaskId, TaskId), EdgeKind)]
+  , linkGates :: [(TaskId, [TaskId])]
+  -- ^ DG-08: each unit of a gated phase, with the gates' prerequisites whose Done releases it.
   }
+
+noLinks :: PlanLinks
+noLinks =
+  PlanLinks [] [] []
 
 planLinks :: ProjectId -> O.Orville PlanLinks
 planLinks project = do
   effective <- Plans.effectiveRevision project
   case effective of
-    Nothing -> pure (PlanLinks [] [])
+    Nothing -> pure noLinks
     Just revision -> do
       units <- Plans.revisionUnits (Plans.revisionRowId revision)
       edges <- Plans.revisionEdges (Plans.revisionRowId revision)
+      -- The approved document is the gates' authority; one that does not decode is never read as "no gate".
+      document <- either (const (integrityViolation "the effective plan revision does not decode")) pure (decodePlanDocumentText (Plans.revisionRowDocument revision))
       let
         taskOf k = Plans.unitRowTask <$> L.find ((== k) . Plans.unitRowKey) units
+        taskOfKey = taskOf . unitKeyText
+        gateTasks = traverse (\(u, ps) -> (,) <$> taskOfKey u <*> traverse taskOfKey ps) (gateHolds document)
+      -- A gate whose unit or prerequisite has no task could release nothing: an integrity violation, never read as open.
+      gates <- maybe (integrityViolation "a gated unit of the effective plan has no task") pure gateTasks
       pure
         PlanLinks
           { linkProvisional = [(Plans.unitRowTask u, Plans.unitRowProvisional u) | u <- units]
@@ -202,12 +220,21 @@ planLinks project = do
               , Just prerequisite <- [taskOf (Plans.edgeRowPrerequisite e)]
               , Just kind <- [parseEdgeKind (Plans.edgeRowKind e)]
               ]
+          , linkGates = gates
           }
 
--- | The plan links a task's prerequisites need: none to read for a task without dependencies.
-linksFor :: Store.TaskRow -> [TaskId] -> O.Orville PlanLinks
-linksFor row deps =
-  if L.null deps then pure (PlanLinks [] []) else planLinks (Store.rowProjectId row)
+{- | The plan links a task's readiness needs. Update 4 (A-U3-1): always read,
+because a unit of a gated phase is held by the gate even when it has no
+dependency at all.
+-}
+linksFor :: Store.TaskRow -> O.Orville PlanLinks
+linksFor row =
+  planLinks (Store.rowProjectId row)
+
+-- | DG-08: the gate prerequisites that hold this task (none outside a gated phase).
+gatePrerequisitesOf :: PlanLinks -> TaskId -> [TaskId]
+gatePrerequisitesOf links tid =
+  fromMaybe [] (L.lookup tid (linkGates links))
 
 -- | A task's prerequisites (its dependencies, given) as S1 reads them, each with its fix's transaction.
 prerequisitesOf :: PlanLinks -> Store.TaskRow -> [TaskId] -> O.Orville (Either T.Text [(PrerequisiteFact, Maybe Transactions.TransactionRow)])
@@ -225,7 +252,8 @@ prerequisitesOf links row deps = do
                   ( PrerequisiteFact
                       { prerequisiteTitle = title
                       , prerequisiteTicketState = state
-                      , prerequisiteEdge = L.lookup (tid, d) (linkEdges links)
+                      , -- DG-08: a gate prerequisite needs the person's Done, whatever edge (if any) reaches it.
+                        prerequisiteEdge = if d `L.elem` gatePrerequisitesOf links tid then Just HumanAcceptance else L.lookup (tid, d) (linkEdges links)
                       , prerequisiteProvisional = fromMaybe False (L.lookup d (linkProvisional links))
                       , prerequisiteFix = fix
                       }
@@ -253,7 +281,8 @@ basisCandidates tid = do
     Nothing -> pure (Right (refuse "unknown-task"))
     Just row -> do
       deps <- Store.dependenciesOf tid
-      links <- linksFor row deps
+      links <- linksFor row
+      -- Only the task's dependencies give a basis; a gate holds the start, it gives no commit (DG-08).
       prerequisites <- prerequisitesOf links row deps
       pure $ do
         ps <- prerequisites
@@ -276,15 +305,21 @@ basisCandidates tid = do
 loadView :: Store.TaskRow -> O.Orville (Either T.Text TaskView)
 loadView row = do
   deps <- Store.dependenciesOf (Store.rowTaskId row)
-  links <- linksFor row deps
+  links <- linksFor row
   loadViewWith links row deps
 
--- | 'loadView' with the project's plan links already read (R-P6.5-12: a listing reads them once per project).
+{- | 'loadView' with the project's plan links already read (R-P6.5-12: a
+listing reads them once per project). Update 4 (A-U3-1): the readiness also
+waits for every gate prerequisite holding the task, so the scheduler and a
+person's own hand-over both wait for the signoff; they are not dependencies.
+-}
 loadViewWith :: PlanLinks -> Store.TaskRow -> [TaskId] -> O.Orville (Either T.Text TaskView)
 loadViewWith links row deps = do
   facts <- ticketFactsIn (taskTicket (Store.rowTaskId row))
   own <- ledgerStep facts
-  prerequisites <- prerequisitesOf links row deps
+  let
+    gated = [g | g <- gatePrerequisitesOf links (Store.rowTaskId row), g `L.notElem` deps]
+  prerequisites <- prerequisitesOf links row (deps <> gated)
   pure $ do
     (state, reason, revision, _) <- own
     prerequisiteFacts <- fmap fst <$> prerequisites
@@ -517,10 +552,11 @@ never silently left out.
 views :: [Store.TaskRow] -> O.Orville [TaskView]
 views rows = do
   withDeps <- traverse (\r -> (,) r <$> Store.dependenciesOf (Store.rowTaskId r)) rows
-  -- R-P6.5-12: each project's plan links once, for the projects whose listed tasks have dependencies.
-  links <- traverse (\p -> (,) p <$> planLinks p) (L.nub [Store.rowProjectId r | (r, deps) <- withDeps, not (L.null deps)])
+  -- R-P6.5-12: each project's plan links once. Update 4 (A-U3-1): for every listed project, since a gate holds
+  -- units without dependencies too.
+  links <- traverse (\p -> (,) p <$> planLinks p) (L.nub (fmap Store.rowProjectId rows))
   traverse
-    (\(r, deps) -> loadViewWith (fromMaybe (PlanLinks [] []) (L.lookup (Store.rowProjectId r) links)) r deps >>= orViolation r)
+    (\(r, deps) -> loadViewWith (fromMaybe noLinks (L.lookup (Store.rowProjectId r) links)) r deps >>= orViolation r)
     withDeps
 
 -- | One row's view; a Ticket that does not replay aborts the read.
@@ -549,6 +585,22 @@ findTaskById runtime tid =
 findTaskIn :: TaskId -> O.Orville (Maybe (Either T.Text TaskView))
 findTaskIn tid =
   fmap (fmap snd) <$> findTaskWithProjectIn tid
+
+{- | Update 4 (R-U4-2): a reader of tasks of one project that reads the project's
+plan links once (the dispatcher looks at every unit of a plan on each pass).
+-}
+projectTaskReader :: ProjectId -> O.Orville (TaskId -> O.Orville (Maybe (Either T.Text TaskView)))
+projectTaskReader project = do
+  links <- planLinks project
+  pure $ \tid -> do
+    found <- Store.findTaskRow tid
+    traverse
+      ( \row ->
+          if Store.rowProjectId row == project
+            then Store.dependenciesOf tid >>= loadViewWith links row
+            else loadView row
+      )
+      found
 
 -- | 'findTaskIn' with the task's project identity, typed (the view carries it as text).
 findTaskWithProjectIn :: TaskId -> O.Orville (Maybe (Either T.Text (ProjectId, TaskView)))

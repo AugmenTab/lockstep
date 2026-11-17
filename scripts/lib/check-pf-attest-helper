@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Phase 6 Update 4 §3.4: the D6-SEC root snapshot helper (scripts/capsule/pf-attest-helper) against a stand-in pfctl,
+# model-free: what it writes is what the attestation (scripts/capsule/host-boundary-effective) checks, it flattens
+# nested anchors, it records a read it could not make, and it only ever reads pf. Nothing is installed; no real
+# pfctl runs. The real helper's output is checked attended at D-11 (V1, V2: it is compared with sudo pfctl).
+#
+#   scripts/lib/check-pf-attest-helper
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+helper=$root/scripts/capsule/pf-attest-helper
+hbe=$root/scripts/capsule/host-boundary-effective
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-pfah.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+me=$(id -un)
+uid=$(id -u)
+
+# ---- a stand-in pfctl answering from fixture files; every call is logged
+mkdir -p "$work/pf"
+cat > "$work/pfctl" <<'EOF'
+#!/usr/bin/env bash
+d=$(dirname "$0")/pf
+printf '%s\n' "$*" >> "$d/calls"
+key=$(printf '%s' "$*" | tr ' /*' '__+')
+[ -f "$d/fail-$key" ] && { echo "pfctl: /dev/pf: Permission denied" >&2; exit 1; }
+[ -f "$d/$key" ] && cat "$d/$key"
+exit 0
+EOF
+chmod +x "$work/pfctl"
+pf() { printf '%s\n' "${@:2}" > "$work/pf/$(printf '%s' "$1" | tr ' /*' '__+')"; }
+
+reset() {
+  rm -f "$work/pf/"*
+  pf '-s info' 'Status: Enabled for 0 days 01:02:03           Debug: Urgent'
+  pf '-s nat' 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all'
+  pf '-s rules' 'scrub-anchor "com.apple/*" all fragment reassemble' 'anchor "com.lockstep.capsule" all' 'anchor "com.apple/*" all'
+  pf '-a com.apple -s Anchors' '  com.apple/200.AirDrop' '  com.apple/250.ApplicationFirewall'
+  pf '-a com.apple/250.ApplicationFirewall -s rules' 'block drop in quick inet proto tcp from any to any port = 8021' 'anchor "sub" all'
+  pf '-a com.apple/250.ApplicationFirewall/sub -s rules' 'pass in inet proto icmp all'
+  pf '-a com.lockstep.capsule -s rules' "block return out quick proto tcp from any to (self) user = $uid" "block return out quick proto udp from any to (self) user = $uid" \
+    "block return out quick proto tcp from any to <lockstep_private> user = $uid" "block return out quick proto udp from any to <lockstep_private> user = $uid"
+  pf '-a com.lockstep.capsule -t lockstep_private -T show' '   0.0.0.0/8' '   10.0.0.0/8' '   100.64.0.0/10' '   127.0.0.0/8' '   169.254.0.0/16' '   172.16.0.0/12' \
+    '   192.168.0.0/16' '   224.0.0.0/4' '   ::1' '   fc00::/7' '   fe80::/10' '   ff00::/8'
+  pf '-s Interfaces -v' 'all' 'en0' 'lo0' 'utun0'
+}
+mkdir -p "$work/state/capsule"
+reset
+printf 'lockstep-host-boundary 1\nanchor com.lockstep.capsule\ncapsule-user %s\nrules-sha256 %s\n' "$me" "$(digest < "$work/pf/-a_com.lockstep.capsule_-s_rules")" > "$work/state/capsule/host-boundary"
+chmod 600 "$work/state/capsule/host-boundary"
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+
+snap() { "$helper" --output "$work/out/pf-attestation" --pfctl "$work/pfctl" > "$work/helper.out" 2>&1; hrc=$?; }
+attest() { "$hbe" --helper-state "$work/state" --snapshot "$work/out/pf-attestation" --unattended > "$work/hbe.out" 2>&1; arc=$?; }
+passes() { snap; attest; if [ "$hrc" = 0 ] && [ "$arc" = 0 ]; then record PASS "$1"; else record FAIL "$1: $(cat "$work/helper.out" "$work/hbe.out")"; fi; }
+refused() { # CODE DESCRIPTION
+  snap; attest
+  if [ "$hrc" = 0 ] && [ "$arc" = 1 ] && grep -q "^FAIL host-boundary-effective: $1: " "$work/hbe.out"; then record PASS "$2 ($1)"; else record FAIL "$2: $(cat "$work/helper.out" "$work/hbe.out")"; fi
+}
+
+# H1 the D6-SEC order: the helper's snapshot passes the attestation
+reset; passes "H1 the installed order (Lockstep's anchor first): the helper's snapshot passes"
+if [ "$(stat -c %a "$work/out/pf-attestation" 2>/dev/null || stat -f %Lp "$work/out/pf-attestation")" = 644 ]; then record PASS "H1 the snapshot is mode 0644"; else record FAIL "H1 the snapshot is mode 0644"; fi
+if [ "$(find "$work/out" -name '.pf-attestation*' | wc -l | tr -d ' ')" = 0 ]; then record PASS "H1 no temporary file is left"; else record FAIL "H1 no temporary file is left"; fi
+grep -qxF '== nat-contents com.apple/*' "$work/out/pf-attestation" && record PASS "H1 Apple's translation anchor is in the snapshot" || record FAIL "H1 Apple's translation anchor is in the snapshot"
+
+# H2 Apple's anchor first: flattened with its nested sub-anchor; a pass quick deep inside is found
+reset; pf '-s rules' 'anchor "com.apple/*" all' 'anchor "com.lockstep.capsule" all'
+passes "H2 Apple's anchor first, nothing in it deciding: passes"
+if awk '/^== anchor-contents com.apple\/\*$/ { on = 1; next } /^== / { on = 0 } on' "$work/out/pf-attestation" | grep -qx 'pass in inet proto icmp all' &&
+  ! awk '/^== anchor-contents com.apple\/\*$/ { on = 1; next } /^== / { on = 0 } on' "$work/out/pf-attestation" | grep -q '^anchor '; then
+  record PASS "H2 the nested sub-anchor's rule is flattened in place of its call"
+else record FAIL "H2 the nested sub-anchor's rule is flattened in place of its call"; fi
+pf '-a com.apple/250.ApplicationFirewall/sub -s rules' 'pass out quick on lo0 all'
+refused anchor-bypassed "H2 a pass quick two anchors deep, before Lockstep's"
+pf '-a com.apple/250.ApplicationFirewall -s rules' 'anchor "sub" quick all'
+refused anchor-uninspected "H2 a nested anchor called quick is left as its call (never guessed)"
+
+# H3 translation: a nat pass in Apple's anchor
+reset; pf '-a com.apple/200.AirDrop -s nat' 'nat pass on lo0 from any to any -> (lo0)'
+refused translation-bypass "H3 a nat pass rule inside Apple's translation anchor"
+
+# H4 a read the helper could not make
+reset; : > "$work/pf/fail--s_Interfaces_-v"
+refused policy-unreadable "H4 the interfaces could not be read"
+reset; pf '-s rules' 'anchor "com.apple/*" all' 'anchor "com.lockstep.capsule" all'; : > "$work/pf/fail--a_com.apple_250.ApplicationFirewall_sub_-s_rules"
+refused policy-unreadable "H4 a nested anchor could not be read while flattening"
+
+# H6 (R-U4-5) an output directory others can write, or a snapshot path that is a link: nothing is written
+mkdir -p "$work/open"; chmod 777 "$work/open"
+"$helper" --output "$work/open/pf-attestation" --pfctl "$work/pfctl" > "$work/h6" 2>&1
+if [ $? = 70 ] && [ ! -e "$work/open/pf-attestation" ] && [ -z "$(ls -A "$work/open")" ]; then record PASS "H6 a group/other-writable output directory is refused, nothing written"; else record FAIL "H6 a group/other-writable output directory is refused: $(cat "$work/h6")"; fi
+mkdir -p "$work/linked"; chmod 755 "$work/linked"; ln -s "$work/victim" "$work/linked/pf-attestation"
+"$helper" --output "$work/linked/pf-attestation" --pfctl "$work/pfctl" > "$work/h6b" 2>&1
+if [ $? = 70 ] && [ ! -e "$work/victim" ]; then record PASS "H6 a snapshot path that is a link is refused"; else record FAIL "H6 a snapshot path that is a link is refused: $(cat "$work/h6b")"; fi
+
+# H5 it only reads pf
+if grep -v -E '(^|[[:space:]])-s[[:space:]]|-T show' "$work/pf/calls" | grep -q .; then
+  record FAIL "H5 every pfctl call only reads (-s, -T show): $(grep -v -E '(^|[[:space:]])-s[[:space:]]|-T show' "$work/pf/calls" | head -n 1)"
+else record PASS "H5 every pfctl call only reads (-s, -T show)"; fi
+# Statically: pfctl runs in exactly one place (read_pf), and every read_pf call shows (-s) or lists a table (-T show).
+calls=$(grep -v '^[[:space:]]*#' "$helper" | grep -c '"$pfctl"')
+writes=$(grep -v '^[[:space:]]*#' "$helper" | grep -E 'read_pf "' | grep -v -E '(^|[[:space:]])-s[[:space:]]|-T show' | grep -v '^read_pf()' | head -n 1)
+if [ "$calls" = 1 ] && [ -z "$writes" ] && ! grep -v '^[[:space:]]*#' "$helper" | grep -qw sudo; then
+  record PASS "H5 pfctl runs only through read_pf, whose every call shows or lists; no sudo"
+else record FAIL "H5 pfctl runs only through read_pf, whose every call shows or lists ($calls call sites; $writes)"; fi
+
+echo "check-pf-attest-helper: $failures failure(s)"
+[ "$failures" = 0 ]

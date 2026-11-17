@@ -5,16 +5,24 @@
 # scripts/check. The model-free fixture check (check-host-boundary-effective) does NOT pass D-11; this does.
 #
 #   scripts/lib/check-d11-host --attended --boundary-state ABS_DIR --helper-state ABS_DIR --lan-address ADDR
-#                              [--gateway ADDR] [--port N]
+#                              --icmp-policy block|residual [--gateway ADDR] [--port N] [--lan6-address ADDR]
+#                              [--control-state ABS_DIR]
 #
-# Each result is one line: PASS / FAIL / MANUAL Vn description. Exit 0 only if no FAIL.
+# Update 4 §6 additions: V0b the root helper's snapshot agrees with pfctl itself; V2b the hostagent runs as the
+# boundary uid; V3c an unconfined capsule (owner uid, --control-state) DOES reach the listener (so the rule is what
+# blocks); V6b IPv6; V13 DNS and V14 ICMP measured against the D6-SEC-3/-4 decisions; V11 states killed on restore.
+#
+# Each result is one line: PASS / FAIL / MANUAL / MEASURED Vn description. Exit 0 only if no FAIL.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
-attended=no bstate="" hstate="" lan="" gw="" port=18321
+attended=no bstate="" hstate="" lan="" gw="" port=18321 icmp="" lan6="" cstate=""
 while [ $# -gt 0 ]; do
   case $1 in
     --attended) attended=yes; shift ;;
+    --icmp-policy) icmp=$2; shift 2 ;;
+    --lan6-address) lan6=$2; shift 2 ;;
+    --control-state) cstate=$2; shift 2 ;;
     --boundary-state) bstate=$2; shift 2 ;;
     --helper-state) hstate=$2; shift 2 ;;
     --lan-address) lan=$2; shift 2 ;;
@@ -25,6 +33,7 @@ while [ $# -gt 0 ]; do
 done
 [ "$attended" = yes ] || { echo "check-d11-host: refuses to run without --attended (it uses sudo and starts VMs)" >&2; exit 64; }
 [ -n "$bstate" ] && [ -n "$hstate" ] && [ -n "$lan" ] || { echo "check-d11-host: --boundary-state, --helper-state and --lan-address are required" >&2; exit 64; }
+case $icmp in block | residual) ;; *) echo "check-d11-host: --icmp-policy block|residual (the owner's D6-SEC-3 decision) is required" >&2; exit 64 ;; esac
 capsule_user=_lockstep_capsule
 rt=$root/scripts/capsule-runtime
 failures=0
@@ -48,15 +57,31 @@ trap cleanup EXIT
 sudo /sbin/pfctl -s info | grep -q '^Status: Enabled' && result PASS "V1 pf enabled" || result FAIL "V1 pf enabled"
 sudo /sbin/pfctl -a com.lockstep.capsule -s rules | grep -q "user = $(id -u "$capsule_user")" && result PASS "V2 the anchor's rules match the capsule uid" || result FAIL "V2 the anchor's rules match the capsule uid"
 attest > /dev/null && result PASS "V0 the effective attestation passes before the run" || result FAIL "V0 the effective attestation passes before the run"
+# V0b the helper's snapshot is pf's own view: its filter rules are exactly what pfctl shows now
+snap_rules=$(awk '/^== main-rules$/ { on = 1; next } /^== / { on = 0 } on' /var/run/lockstep/pf-attestation | grep -v -E '^(nat|rdr|binat|no nat|no rdr)|^(nat|rdr|binat)-anchor')
+pf_rules=$(sudo /sbin/pfctl -s rules 2> /dev/null | grep -v -e '^No ALTQ' -e '^ALTQ' -e '^$')
+[ "$snap_rules" = "$pf_rules" ] && result PASS "V0b the root helper's snapshot matches pfctl -s rules" || result FAIL "V0b the root helper's snapshot matches pfctl -s rules"
 
 # ---- two disposable boundary capsules
 rtb provision d11a d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11a"
 rtb provision d11b d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11b"
+# V2b M4's premise: d11a's hostagent (every guest TCP/UDP socket, M1/M2) runs as the boundary user
+ha_user=$(ps -axo user=,command= | grep "hostagent" | grep "lockstep-d11a" | grep -v grep | awk '{ print $1; exit }')
+[ "$ha_user" = "$capsule_user" ] && result PASS "V2b d11a's hostagent runs as $capsule_user" || result FAIL "V2b d11a's hostagent runs as $capsule_user (found: ${ha_user:-none})"
 
 # ---- V3 negative control (an unconfined path reaches the listener) and the boundary (it does not)
 listen
 if timeout 5 bash -c "exec 3<>/dev/tcp/$lan/$port" 2> /dev/null; then result PASS "V3 control: the listener is reachable from the host"; else result FAIL "V3 control: the listener is reachable from the host"; fi
 [ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V3 the boundary capsule cannot reach the host's LAN service" || result FAIL "V3 the boundary capsule cannot reach the host's LAN service"
+# V3c negative control: a capsule run as the owner (not the boundary uid) DOES reach it, so the uid rule is what blocks
+if [ -n "$cstate" ]; then
+  "$rt" --state "$cstate" provision d11c d11-control small,disposable > /dev/null 2>&1
+  c_out=$(env LIMA_HOME="$cstate/capsules/lima" limactl shell --workdir / lockstep-d11c bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$lan/$port' 2>/dev/null && echo open || echo refused")
+  [ "$c_out" = open ] && result PASS "V3c control: an unconfined capsule reaches the same service" || result FAIL "V3c control: an unconfined capsule reaches the same service (got $c_out)"
+  "$rt" --state "$cstate" destroy d11c d11-control > /dev/null 2>&1
+else
+  result MANUAL "V3c pass --control-state to run the unconfined-capsule control"
+fi
 unlisten
 # ---- V4 a listener started after the guest launched
 listen
@@ -68,6 +93,28 @@ unlisten
 # ---- V6 other private destinations
 for dest in "${gw:-192.168.1.254}:80" 10.0.0.1:80 172.16.0.1:80 100.64.0.1:80 169.254.169.254:80; do
   [ "$(reach d11a "${dest%:*}" "${dest#*:}")" = refused ] && result PASS "V6 $dest refused" || result FAIL "V6 $dest refused"
+done
+# ---- V6b IPv6: the guest's routes, and the host's own IPv6 address if given
+result MEASURED "V6b guest IPv6 routes: $(guest d11a 'ip -6 route' | tr '\n' ';')"
+if [ -n "$lan6" ]; then
+  listen6_pid=""
+  nc -6 -l "$lan6" "$port" > /dev/null 2>&1 & listen6_pid=$!; sleep 1
+  [ "$(reach d11a "$lan6" "$port")" = refused ] && result PASS "V6b the host's IPv6 address $lan6 is unreachable" || result FAIL "V6b the host's IPv6 address $lan6 is unreachable"
+  kill "$listen6_pid" 2> /dev/null
+fi
+for dest in "fd00::1" "fe80::1%eth0" "::1"; do
+  [ "$(reach d11a "$dest" 80)" = refused ] && result PASS "V6b [$dest]:80 refused or unroutable" || result FAIL "V6b [$dest]:80 refused or unroutable"
+done
+# ---- V13 DNS (D6-SEC-4): public names resolve; what a private name gives is measured, not filtered
+guest d11a "getent hosts ubuntu.com" > /dev/null && result PASS "V13 the guest resolves public names" || result FAIL "V13 the guest resolves public names"
+result MEASURED "V13 the guest resolving the host's own name: $(guest d11a "getent hosts $(hostname -s).local 2>/dev/null || echo none" | tr '\n' ' ')(accepted residual D6-SEC-4: resolution only)"
+# ---- V14 ICMP (D6-SEC-3)
+for dest in "$lan" "${gw:-192.168.1.254}"; do
+  if guest d11a "ping -c 2 -W 2 $dest" > /dev/null 2>&1; then got=reachable; else got=unreachable; fi
+  case $icmp in
+    block) [ "$got" = unreachable ] && result PASS "V14 ICMP echo to $dest blocked (D6-SEC-3 a)" || result FAIL "V14 ICMP echo to $dest blocked (D6-SEC-3 a)" ;;
+    residual) result MEASURED "V14 ICMP echo to $dest: $got (accepted residual, D6-SEC-3 b)" ;;
+  esac
 done
 # ---- V7 development traffic still works
 guest d11a "sudo apt-get update -qq" > /dev/null 2>&1 && result PASS "V7 apt-get update (DNS + public HTTP)" || result FAIL "V7 apt-get update"
@@ -90,6 +137,10 @@ sleep 20
 attest > /dev/null && result FAIL "V11 a flushed anchor is detected by the next attestation" || result PASS "V11 a flushed anchor is detected by the next attestation"
 "$root/scripts/capsule-preflight" --helper-state "$hstate" --unattended > /dev/null 2>&1 && result FAIL "V12 the unattended preflight refuses" || result PASS "V12 the unattended preflight refuses"
 sudo /sbin/pfctl -f /etc/pf.conf > /dev/null 2>&1
+# R-U4-9: states the capsule uid opened while the anchor was missing would outlive the restore; kill them.
+sudo /sbin/pfctl -k 192.168.0.0/16 > /dev/null 2>&1
+sudo /sbin/pfctl -k 10.0.0.0/8 > /dev/null 2>&1
+sudo /sbin/pfctl -k 172.16.0.0/12 > /dev/null 2>&1
 sleep 20
 attest > /dev/null && result PASS "V11 restored: the attestation passes again" || result FAIL "V11 restored: the attestation passes again"
 # ---- V10 reboot and helper restart: by hand

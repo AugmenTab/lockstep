@@ -9,9 +9,15 @@
 #
 #   snapshot  default /var/run/lockstep/pf-attestation; root-owned, not group/other-writable, a regular file
 #   fresh     written-at no older than --max-age (default 60) seconds        -> snapshot-stale
+#   readable  every section present; nothing the helper could not read      -> policy-unreadable
 #   enabled   "Status: Enabled"                                               -> pf-disabled
 #   reached   the main ruleset loads the anchor; no "pass ... quick" rule
 #             before it (which would decide first and bypass it)              -> anchor-unreachable, anchor-bypassed
+#   earlier   every filter anchor called before it is in the snapshot
+#             ("== anchor-contents NAME", flattened), and no rule in it
+#             decides first (A-U3-2, R-U3-2)                                  -> anchor-uninspected, anchor-bypassed
+#   translate no "nat/rdr/binat pass" rule, in the main ruleset or in any
+#             translation anchor ("== nat-contents NAME"): it skips filtering -> translation-bypass, anchor-uninspected
 #   no skip   lo0 and the other interfaces are not "(skip)": pf filters nothing on a skipped interface,
 #             and M1 measured guest -> host-LAN traffic on lo0                 -> interface-skipped
 #   rules     the anchor's rules are the recorded ones (digest, as host-boundary), and every rule
@@ -83,6 +89,13 @@ section() { # NAME -> the section's lines
   awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$snapshot"
 }
 
+# ---- a policy the root helper could not read, or a partial snapshot, establishes nothing (Update 4 §3.3)
+unreadable=$(sed -n 's/^== unreadable //p' "$snapshot" | head -n 1)
+[ -z "$unreadable" ] || refuse policy-unreadable "the root helper could not read $unreadable"
+for s in info main-rules anchor-rules 'table lockstep_private' interfaces; do
+  grep -q -x -F "== $s" "$snapshot" || refuse policy-unreadable "the snapshot has no \"$s\" section (partial)"
+done
+
 # ---- pf enabled
 section info | grep -q '^Status: Enabled' || refuse pf-disabled "pf is not enabled"
 
@@ -97,9 +110,47 @@ earlier=""
 quick_pass() { grep -E '^pass([[:space:]]|$)' | grep -E '(^|[[:space:]])quick([[:space:]]|$)' | head -n 1; }
 before=$(printf '%s\n' "$earlier" | quick_pass)
 [ -z "$before" ] || refuse anchor-bypassed "a rule before the anchor decides first: $before"
-# KNOWN GAP R-U3-2 (owner decision A-U3-2, docs/gates/P6-U3/review.md): a quick rule INSIDE an earlier anchor
-# (e.g. com.apple/*) also decides first, and is not inspected here. The fix is ready but needs an amendment of the
-# frozen fixture check. Until then this attestation cannot by itself prove the boundary is not bypassed that way.
+# R-U3-2 (A-U3-2): a rule INSIDE a filter anchor called before Lockstep's decides first too. The root helper writes
+# each such anchor, flattened with its sub-anchors, as "== anchor-contents NAME" (NAME as called, e.g. com.apple/*).
+# An anchor it could not expand, a nested call left in, or a pass that decides first refuses. An anchor called with
+# "quick" makes any pass rule in it final.
+nested='^[a-z-]*anchor[[:space:]]'
+while IFS= read -r call; do
+  [ -n "$call" ] || continue
+  name=$(printf '%s\n' "$call" | sed -n 's/^anchor "\([^"]*\)".*/\1/p')
+  grep -q -x -F "== anchor-contents $name" "$snapshot" || refuse anchor-uninspected "the earlier anchor \"$name\" is not in the snapshot, so a rule in it may decide first"
+  inner=$(section "anchor-contents $name")
+  if printf '%s\n' "$inner" | grep -q -E "$nested"; then
+    refuse anchor-uninspected "the earlier anchor \"$name\" calls another anchor the snapshot did not expand"
+  fi
+  hit=$(printf '%s\n' "$inner" | quick_pass)
+  [ -z "$hit" ] || refuse anchor-bypassed "a rule in the earlier anchor \"$name\" decides first: $hit"
+  if printf '%s\n' "$call" | grep -q -E '(^|[[:space:]])quick([[:space:]]|$)'; then
+    hit=$(printf '%s\n' "$inner" | grep -E '^pass([[:space:]]|$)' | head -n 1)
+    [ -z "$hit" ] || refuse anchor-bypassed "the earlier anchor \"$name\" is called quick, so its rule decides first: $hit"
+  fi
+done << EOF
+$(printf '%s\n' "$earlier" | grep -E '^anchor "')
+EOF
+
+# ---- translation: a "pass" nat/rdr/binat rule skips the filter rules altogether (pf.conf(5)), wherever it is. The
+# helper writes the translation rules (pfctl -s nat) at the head of main-rules, and each translation anchor as
+# "== nat-contents NAME".
+tpass='^(no[[:space:]]+)?(nat|rdr|binat)[[:space:]]+pass([[:space:]]|$)'
+hit=$(printf '%s\n' "$main" | grep -E "$tpass" | head -n 1)
+[ -z "$hit" ] || refuse translation-bypass "a translation rule passes without filtering: $hit"
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  grep -q -x -F "== nat-contents $name" "$snapshot" || refuse anchor-uninspected "the translation anchor \"$name\" is not in the snapshot"
+  inner=$(section "nat-contents $name")
+  if printf '%s\n' "$inner" | grep -q -E "$nested"; then
+    refuse anchor-uninspected "the translation anchor \"$name\" calls another anchor the snapshot did not expand"
+  fi
+  hit=$(printf '%s\n' "$inner" | grep -E "$tpass" | head -n 1)
+  [ -z "$hit" ] || refuse translation-bypass "a rule in the translation anchor \"$name\" passes without filtering: $hit"
+done << EOF
+$(printf '%s\n' "$main" | sed -n -E 's/^(nat|rdr|binat)-anchor "([^"]*)".*/\2/p' | sort -u)
+EOF
 
 # ---- no skipped interface (lo0 carries guest -> host-LAN traffic, M1)
 skipped=$(section interfaces | grep -F '(skip)' | awk '{ print $1 }' | tr '\n' ' ')

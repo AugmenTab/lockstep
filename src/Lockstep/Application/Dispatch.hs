@@ -28,7 +28,7 @@ import Lockstep.Application.Execution (Admission (..), AdmitOptions (..), admitT
 import Lockstep.Application.PlanDocument (decodePlanDocumentText)
 import Lockstep.Application.Profiles (sha256Hasher)
 import Lockstep.Application.Projects (ProjectFolders)
-import Lockstep.Application.Tasks (TaskView (..), findTaskIn, fixFactOf)
+import Lockstep.Application.Tasks (TaskView (..), findTaskIn, fixFactOf, projectTaskReader)
 import Lockstep.Kernel.Dispatch
   ( BudgetFact (..)
   , DispatchDecision (..)
@@ -101,7 +101,9 @@ decideIn project = do
       enablement <- Execution.findEnablementByProject project
       admissions <- Execution.projectAdmissions project
       writers <- catMaybes <$> traverse busyWriter admissions
-      facts <- catMaybes <$> traverse (unitFacts document) units
+      -- R-U4-2: the plan's links (gates among them) read once for the pass, not once per unit.
+      readTask <- projectTaskReader project
+      facts <- catMaybes <$> traverse (unitFacts readTask document) units
       let
         projectFacts =
           ProjectFacts
@@ -120,8 +122,8 @@ decideIn project = do
     case fix of
       FixUnderWay -> Just . maybe (identityText task) (either (const (identityText task)) taskTitle) <$> findTaskIn task
       _ -> pure Nothing
-  unitFacts document u = do
-    found <- findTaskIn (Plans.unitRowTask u)
+  unitFacts readTask document u = do
+    found <- readTask (Plans.unitRowTask u)
     fix <- fixFactOf (Plans.unitRowTask u)
     let
       planUnit = L.find ((== Plans.unitRowKey u) . unitKeyText . unitKey) (planUnits document)

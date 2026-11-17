@@ -57,6 +57,7 @@ import Lockstep.Kernel.InvalidationReviewTest qualified as InvalidationReviewTes
 import Lockstep.Kernel.InvalidationTest qualified as InvalidationTest
 import Lockstep.Kernel.LifecyclePropertyTest qualified as LifecyclePropertyTest
 import Lockstep.Kernel.PhaseGateTest qualified as PhaseGateTest
+import Lockstep.Kernel.PhaseGateWideTest qualified as PhaseGateWideTest
 import Lockstep.Kernel.PlanTest qualified as PlanTest
 import Lockstep.Kernel.PolicyTest qualified as PolicyTest
 import Lockstep.Kernel.ProfileTest qualified as ProfileTest
@@ -205,4 +206,5 @@ main =
       , PhaseGateTest.tests
       , CancellationTest.tests
       , HostBoundaryTest.tests
+      , PhaseGateWideTest.tests
       ]

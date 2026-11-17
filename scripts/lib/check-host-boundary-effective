@@ -58,6 +58,11 @@ lo0
 utun0
 EOF
 printf 'Status: Enabled for 0 days 01:02:03           Debug: Urgent\n' > "$work/info.txt"
+# A-U3-2: the earlier anchor's flattened contents, as the root helper writes them (Apple's, with no rule deciding first).
+cat > "$work/apple.txt" <<'EOF'
+block drop in quick inet proto tcp from any to any port = 8021
+pass in inet proto icmp all
+EOF
 
 # snapshot NAME [written-at] : assembles $work/NAME.snap from the current fixture files
 snapshot() {
@@ -66,6 +71,7 @@ snapshot() {
     printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "${2:-$now}"
     printf '== info\n'; cat "$work/info.txt"
     printf '== main-rules\n'; cat "$work/main.txt"
+    if [ -f "$work/apple.txt" ]; then printf '== anchor-contents com.apple/*\n'; cat "$work/apple.txt"; fi
     printf '== anchor-rules\n'; cat "$work/rules.txt"
     printf '== table lockstep_private\n'; cat "$work/table.txt"
     printf '== interfaces\n'; cat "$work/ifaces.txt"
@@ -165,6 +171,24 @@ expect_pass good "E8 first attestation passes"
 sed 's/block return/pass/' "$work/rules.keep" > "$work/rules.txt"; snapshot good $((now))
 expect_code good anchor-altered "E8 the same check later, after the loaded policy changed"
 cp "$work/rules.keep" "$work/rules.txt"
+
+# E10 (A-U3-2, R-U3-2) a rule inside an anchor called before Lockstep's decides first too
+cp "$work/apple.txt" "$work/apple.keep"
+rm -f "$work/apple.txt"; snapshot uninspected
+expect_code uninspected anchor-uninspected "E10 the earlier anchor com.apple/* is not in the snapshot"
+{ cat "$work/apple.keep"; echo 'pass out quick all'; } > "$work/apple.txt"; snapshot inner
+expect_code inner anchor-bypassed "E10 a pass quick rule inside the earlier anchor"
+{ cat "$work/apple.keep"; echo 'pass quick on lo0 all'; } > "$work/apple.txt"; snapshot innerlo0
+expect_code innerlo0 anchor-bypassed "E10 a pass quick on lo0 inside the earlier anchor"
+{ cat "$work/apple.keep"; echo 'anchor "250.ApplicationFirewall" all'; } > "$work/apple.txt"; snapshot nested
+expect_code nested anchor-uninspected "E10 a nested anchor inside the earlier anchor the snapshot did not expand"
+{ cat "$work/apple.keep"; echo 'pass out all'; } > "$work/apple.txt"; snapshot innernonquick
+expect_pass innernonquick "E10 a non-quick pass inside the earlier anchor does not decide first"
+: > "$work/apple.txt"; snapshot innerempty
+expect_pass innerempty "E10 an empty earlier anchor"
+cp "$work/apple.keep" "$work/apple.txt"
+reset
+expect_pass good "E10 restored: the earlier anchor without a deciding rule passes again"
 
 # E9 it never runs pfctl or sudo
 if grep -v '^#' "$hbe" | grep -qwE 'pfctl|sudo'; then record FAIL "E9 the attestation runs pfctl or sudo"; else record PASS "E9 the attestation runs neither pfctl nor sudo"; fi

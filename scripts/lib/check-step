@@ -55,6 +55,10 @@ case "${1:-}" in
     # Update 3 §5.2: the effective-policy attestation over the root helper's snapshot (model-free; not D-11).
     scripts/lib/check-host-boundary-effective
     scripts/lib/check-host-boundary-effective-review
+    # Update 4 §3.5, §3.4, §4: effective-policy fixtures, the root snapshot helper, versioned capsule templates.
+    scripts/lib/check-host-boundary-effective-u4
+    scripts/lib/check-pf-attest-helper
+    scripts/lib/check-capsule-template
     ;;
 
   build)

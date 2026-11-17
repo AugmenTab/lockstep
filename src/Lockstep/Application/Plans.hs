@@ -50,7 +50,7 @@ import Lockstep.Application.Tasks (requestDigest)
 import Lockstep.Effects.Roles (RoleOutcome (..), Runner (..), invokeRole)
 import Lockstep.Foundation.Fleece (encodeText)
 import Lockstep.Kernel.Identity (PlanDraftId (..), PlanId (..), PlanRevisionId (..), ProjectId (..), TaskId (..), TicketId (..), TransactionId, Uuid, identityText, parseIdentity)
-import Lockstep.Kernel.PhaseGate (gatesRemoved)
+import Lockstep.Kernel.PhaseGate (gateCycle, gatesRemoved)
 import Lockstep.Kernel.Plan
   ( PlanContext (..)
   , PlanCriterion (..)
@@ -236,6 +236,8 @@ proposeIn planUuid revisionUuid keyText project proposer document = do
   case (found, validatePlan (PlanContext profiles) document) of
     (Nothing, _) -> pure (refusal "unknown-project")
     (_, Left problems) -> pure (Left (ProposalRefusal (T.pack "invalid-plan") (fmap planProblemText problems)))
+    -- Update 4 (A-U3-1): gates that could never open (a unit waiting, through edges and gates, for itself).
+    (_, Right valid) | gateCycle valid -> pure (Left (ProposalRefusal (T.pack "invalid-plan") [T.pack "gate-cycle"]))
     (Just _, Right valid) -> do
       let
         digest = planDigestText sha256Hasher valid
@@ -411,13 +413,16 @@ decidePlan runtime actor rawProject number digest decision =
                   current <- traverse stored (L.take 1 previous)
                   let
                     removesGate = Store.revisionRowProposedBy row == T.pack "Planner" && L.any (\c -> not (L.null (gatesRemoved c candidate))) current
-                  if removesGate
-                    then pure (refuse "human-gate-removed")
-                    else do
-                      approved <- approve project row previous [r | (r, Just d) <- decided, Store.decisionRowDecision d == T.pack "approved"] uuids actor
-                      case approved of
-                        Left code -> pure (Left code)
-                        Right () -> Right <$> viewAmong (Just (Store.revisionRowNumber row)) row
+                  case () of
+                    _
+                      | removesGate -> pure (refuse "human-gate-removed")
+                      -- R-U4-4: a revision proposed before gate cycles were refused is never approved with one.
+                      | gateCycle candidate -> pure (refuse "gate-cycle")
+                      | otherwise -> do
+                          approved <- approve project row previous [r | (r, Just d) <- decided, Store.decisionRowDecision d == T.pack "approved"] uuids actor
+                          case approved of
+                            Left code -> pure (Left code)
+                            Right () -> Right <$> viewAmong (Just (Store.revisionRowNumber row)) row
 
 {- | M6, M7: the approval's writes. Every refusal is decided before the first
 write; a write that fails afterwards aborts the transaction.
