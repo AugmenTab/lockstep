@@ -119,6 +119,7 @@ import Lockstep.SummaryTest qualified as SummaryTest
 import Lockstep.TasksBrowserTest qualified as TasksBrowserTest
 import Lockstep.TasksPageTest qualified as TasksPageTest
 import Lockstep.TasksTest qualified as TasksTest
+import Lockstep.UpdateThreeReviewTest qualified as UpdateThreeReviewTest
 import Lockstep.UpdateTwoReviewTest qualified as UpdateTwoReviewTest
 import Lockstep.UsageEvidenceTest qualified as UsageEvidenceTest
 
@@ -243,4 +244,5 @@ main =
       , GateDRecoveryTest.tests
       , GateDBrowserTest.tests
       , BoundaryHoldTest.tests
+      , UpdateThreeReviewTest.tests
       ]

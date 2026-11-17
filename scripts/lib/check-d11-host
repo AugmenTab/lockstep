@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Gate D D-11, REAL host-enforcement qualification (Phase 6 Update 3 §6; docs/gates/P6-U3/d6-sec-package.md §11).
+# Run ONLY in the attended session after D6-SEC is installed. It uses sudo for the pf reads and the one
+# drift fault (V11), and it starts and destroys two disposable boundary capsules. It is never run by
+# scripts/check. The model-free fixture check (check-host-boundary-effective) does NOT pass D-11; this does.
+#
+#   scripts/lib/check-d11-host --attended --boundary-state ABS_DIR --helper-state ABS_DIR --lan-address ADDR
+#                              [--gateway ADDR] [--port N]
+#
+# Each result is one line: PASS / FAIL / MANUAL Vn description. Exit 0 only if no FAIL.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+attended=no bstate="" hstate="" lan="" gw="" port=18321
+while [ $# -gt 0 ]; do
+  case $1 in
+    --attended) attended=yes; shift ;;
+    --boundary-state) bstate=$2; shift 2 ;;
+    --helper-state) hstate=$2; shift 2 ;;
+    --lan-address) lan=$2; shift 2 ;;
+    --gateway) gw=$2; shift 2 ;;
+    --port) port=$2; shift 2 ;;
+    *) echo "usage: see the header of $0" >&2; exit 64 ;;
+  esac
+done
+[ "$attended" = yes ] || { echo "check-d11-host: refuses to run without --attended (it uses sudo and starts VMs)" >&2; exit 64; }
+[ -n "$bstate" ] && [ -n "$hstate" ] && [ -n "$lan" ] || { echo "check-d11-host: --boundary-state, --helper-state and --lan-address are required" >&2; exit 64; }
+capsule_user=_lockstep_capsule
+rt=$root/scripts/capsule-runtime
+failures=0
+result() { printf '%s %s\n' "$1" "$2"; [ "$1" != FAIL ] || failures=$((failures + 1)); }
+# rtb OP ARGS: the Capsule Runtime as the boundary user (D6-SEC §4 sudoers rule)
+rtb() { sudo -u "$capsule_user" "$rt" --state "$bstate" "$@"; }
+guest() { # CAPSULE COMMAND (runs in the boundary capsule)
+  sudo -u "$capsule_user" env LIMA_HOME="$bstate/capsules/lima" limactl shell --workdir / "lockstep-$1" bash -c "$2"
+}
+# reach CAPSULE HOST PORT -> prints "open" or "refused" (5 s at most; a refusal must be immediate: block return)
+reach() { guest "$1" "timeout 5 bash -c 'exec 3<>/dev/tcp/$2/$3' 2>/dev/null && echo open || echo refused"; }
+attest() { "$root/scripts/capsule/host-boundary-effective" --helper-state "$hstate" --unattended; }
+
+listener_pid=""
+listen() { nc -l "$lan" "$port" > /dev/null 2>&1 & listener_pid=$!; sleep 1; }
+unlisten() { [ -z "$listener_pid" ] || kill "$listener_pid" 2> /dev/null; listener_pid=""; }
+cleanup() { unlisten; rtb stop d11a d11-qual > /dev/null 2>&1; rtb stop d11b d11-qual > /dev/null 2>&1; }
+trap cleanup EXIT
+
+# ---- V1, V2 the policy as pf has it
+sudo /sbin/pfctl -s info | grep -q '^Status: Enabled' && result PASS "V1 pf enabled" || result FAIL "V1 pf enabled"
+sudo /sbin/pfctl -a com.lockstep.capsule -s rules | grep -q "user = $(id -u "$capsule_user")" && result PASS "V2 the anchor's rules match the capsule uid" || result FAIL "V2 the anchor's rules match the capsule uid"
+attest > /dev/null && result PASS "V0 the effective attestation passes before the run" || result FAIL "V0 the effective attestation passes before the run"
+
+# ---- two disposable boundary capsules
+rtb provision d11a d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11a"
+rtb provision d11b d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11b"
+
+# ---- V3 negative control (an unconfined path reaches the listener) and the boundary (it does not)
+listen
+if timeout 5 bash -c "exec 3<>/dev/tcp/$lan/$port" 2> /dev/null; then result PASS "V3 control: the listener is reachable from the host"; else result FAIL "V3 control: the listener is reachable from the host"; fi
+[ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V3 the boundary capsule cannot reach the host's LAN service" || result FAIL "V3 the boundary capsule cannot reach the host's LAN service"
+unlisten
+# ---- V4 a listener started after the guest launched
+listen
+[ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V4 a service started after guest launch stays unreachable" || result FAIL "V4 a service started after guest launch stays unreachable"
+# ---- V5 guest root cannot undo it
+guest d11a "sudo iptables -F; sudo iptables -P OUTPUT ACCEPT; sudo ip route replace default via 192.168.5.2" > /dev/null 2>&1
+[ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V5 guest root (iptables flush, route change) does not reopen it" || result FAIL "V5 guest root does not reopen it"
+unlisten
+# ---- V6 other private destinations
+for dest in "${gw:-192.168.1.254}:80" 10.0.0.1:80 172.16.0.1:80 100.64.0.1:80 169.254.169.254:80; do
+  [ "$(reach d11a "${dest%:*}" "${dest#*:}")" = refused ] && result PASS "V6 $dest refused" || result FAIL "V6 $dest refused"
+done
+# ---- V7 development traffic still works
+guest d11a "sudo apt-get update -qq" > /dev/null 2>&1 && result PASS "V7 apt-get update (DNS + public HTTP)" || result FAIL "V7 apt-get update"
+guest d11a "curl -fsS -o /dev/null https://pypi.org/simple/" && result PASS "V7 public HTTPS download" || result FAIL "V7 public HTTPS download"
+guest d11a "docker run --rm hello-world" > /dev/null 2>&1 && result PASS "V7 guest Docker pull and run" || result FAIL "V7 guest Docker pull and run"
+guest d11a "mkdir -p /tmp/c && printf 'services:\n  h:\n    image: hello-world\n' > /tmp/c/compose.yaml && cd /tmp/c && docker compose up --abort-on-container-exit" > /dev/null 2>&1 && result PASS "V7 guest Compose" || result FAIL "V7 guest Compose"
+# ---- V8 the Supervisor's own channels (host loopback services through the gateway)
+for p in 5432 8320 22; do
+  [ "$(reach d11a 192.168.5.2 "$p")" = refused ] && result PASS "V8 host service on port $p unreachable via the gateway" || result FAIL "V8 host service on port $p unreachable via the gateway"
+done
+guest d11a "env | grep -ci -e anthropic -e claude -e token" | grep -qx 0 && result PASS "V8 no provider credential in the guest environment" || result FAIL "V8 no provider credential in the guest environment"
+# ---- V9 two capsules (also M5)
+b_addr=$(guest d11b "ip -4 -o addr show eth0 | awk '{ split(\$4, a, \"/\"); print a[1] }'")
+[ "$(reach d11a "$b_addr" 22)" = refused ] && result PASS "V9 capsule A cannot reach capsule B's address ($b_addr)" || result FAIL "V9 capsule A cannot reach capsule B's address"
+b_ssh=$(sudo -u "$capsule_user" env LIMA_HOME="$bstate/capsules/lima" limactl list --format '{{.SSHLocalPort}}' lockstep-d11b)
+[ "$(reach d11a 127.0.0.1 "$b_ssh")" = refused ] && result PASS "V9 capsule A cannot reach B's forwarded SSH port ($b_ssh)" || result FAIL "V9 capsule A cannot reach B's forwarded SSH port"
+# ---- V11 drift: the anchor flushed while running; the attestation and the preflight refuse
+sudo /sbin/pfctl -a com.lockstep.capsule -F rules > /dev/null 2>&1
+sleep 20
+attest > /dev/null && result FAIL "V11 a flushed anchor is detected by the next attestation" || result PASS "V11 a flushed anchor is detected by the next attestation"
+"$root/scripts/capsule-preflight" --helper-state "$hstate" --unattended > /dev/null 2>&1 && result FAIL "V12 the unattended preflight refuses" || result PASS "V12 the unattended preflight refuses"
+sudo /sbin/pfctl -f /etc/pf.conf > /dev/null 2>&1
+sleep 20
+attest > /dev/null && result PASS "V11 restored: the attestation passes again" || result FAIL "V11 restored: the attestation passes again"
+# ---- V10 reboot and helper restart: by hand
+result MANUAL "V10 reboot the Mac, then: scripts/capsule/host-boundary-effective --helper-state $hstate --unattended (expect PASS within 60 s); and sudo launchctl kickstart -k system/com.lockstep.pf-attest (expect PASS)"
+
+rtb destroy d11a d11-qual > /dev/null 2>&1 || result FAIL "teardown: destroy d11a"
+rtb destroy d11b d11-qual > /dev/null 2>&1 || result FAIL "teardown: destroy d11b"
+echo "check-d11-host: $failures failure(s)"
+[ "$failures" = 0 ]

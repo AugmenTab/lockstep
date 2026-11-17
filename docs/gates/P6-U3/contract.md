@@ -119,6 +119,19 @@ owner. The fixtures were corrected before the digests. **None of this passes D-1
 Unit: all 1120 passed (`u3b-unit.log`). Lint step (with both host-boundary checks and the new one): clean
 (`u3b-lint-4.log`).
 
+## Review remediation (R-U3; `review.md`)
+
+| File | sha256 |
+|---|---|
+| `test/integration/Lockstep/UpdateThreeReviewTest.hs` | `c3003c78234c6ea8304064a71a4cc8b33f6b7b6cd39808669e27948084e7b3cf` |
+| `scripts/lib/check-host-boundary-effective-review` | `bdbc0b98940c037892ee94dcfd0f6666c8b73b1724e535249a4971e881f4f1c9` |
+| `test/integration/Main.hs` (shared runner, additive) | `ce0a27f7935fcfd06611ead0a20b81958673b2b09f44aa77118a357abc478cbd` |
+
+RED: the review check against the reviewed script (`hbe-at-55d0ebe`), 6/8 fail at their defects;
+`UpdateThreeReviewTest.draftHeld` against the reviewed `EngineWorker` (`ru3-5-red.log`): fails (the draft ran, 1
+revision). `stepHeld` and `rejectionWithScripts` are guards that hold before and after. GREEN: `ru3-trial1-integration.log`
+(17/17, with R6.3, R-U2-8 and the re-attestation suites), the lint step (`ru3-lint.log`).
+
 ## U3-D §5.4 — image provenance
 
 See `image-provenance.md`: digest verified by signature; pin not applied (it would reconfigure existing capsules).

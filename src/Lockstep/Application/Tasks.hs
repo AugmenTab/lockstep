@@ -495,7 +495,9 @@ cancelUnstartedIn session tid workOrder = do
                         Left (LedgerRefusedBy _) -> pure (refuse "not-allowed-now")
                         Left (LedgerCorrupt message) -> integrityViolation (T.unpack message)
                         Right _ -> loadView row
-    (Just _, _, Nothing) -> pure (refuse "superseded")
+    (Just _, Just _, Nothing) -> pure (refuse "superseded")
+    -- R-U3-6: no hand-over at all is not a newer one.
+    (Just _, Nothing, Nothing) -> pure (refuse "not-admitted")
 
 listTasks :: DatabaseRuntime -> T.Text -> IO (Either NotReadyReason [TaskView])
 listTasks runtime rawProject =

@@ -54,6 +54,7 @@ case "${1:-}" in
     scripts/lib/check-host-boundary-review
     # Update 3 §5.2: the effective-policy attestation over the root helper's snapshot (model-free; not D-11).
     scripts/lib/check-host-boundary-effective
+    scripts/lib/check-host-boundary-effective-review
     ;;
 
   build)

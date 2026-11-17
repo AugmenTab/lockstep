@@ -173,9 +173,12 @@ enginePassChecked runtime engine foldersOf stopping boundary = do
     (True, _) -> pure advanced
     (False, HoldAtSafeBoundary code) -> pure (advanced <> [(T.pack "host boundary", Left (PassRefused code)) | (T.pack "host boundary", Left (PassRefused code)) `L.notElem` advanced])
     (False, Proceed) -> do
-      clarified <- answerClarificationsUntil runtime engine stopping
+      -- R-U3-5: re-attested before each clarification and each draft too (each is a role invocation).
+      let
+        stoppingOrHeld = (||) <$> stopping <*> ((/= Proceed) <$> boundary)
+      clarified <- answerClarificationsUntil runtime engine stoppingOrHeld
       -- C-P6.4 M10: then the plans people asked the Planner to draft, each once; nothing is reported when there are none.
-      drafted <- draftPlansUntil runtime engine stopping
+      drafted <- draftPlansUntil runtime engine stoppingOrHeld
       pure $
         advanced
           <> case clarified of

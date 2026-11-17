@@ -194,7 +194,8 @@ settleCancellations runtime =
         CancelNeverStarted -> do
           canceled <- cancelUnstartedIn (Store.cancellationSession c) (Store.cancellationTask c) workOrder
           case canceled of
-            Left code -> pure (Just (Left code))
+            -- R-U3-6: nothing was settled; the next pass reads it again (not reported as a settlement).
+            Left _ -> pure Nothing
             Right _ ->
               case settles CancelNeverStarted of
                 Just (o, reason) -> Store.insertSettlement (Store.SettlementRow workOrder o reason) >> pure (Just (Right o))

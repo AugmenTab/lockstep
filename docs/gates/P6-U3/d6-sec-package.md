@@ -47,7 +47,9 @@ Changed from the P6.10a draft: no DNS pass rule. M2 shows guest DNS does not lea
 would pass nothing and imply a control that does not exist. `(self)` is re-evaluated as interfaces change. `block
 return` fails a connection at once.
 
-`/etc/pf.conf`: one line appended after Apple's `anchor "com.apple/*"`:
+`/etc/pf.conf`: Lockstep's filter anchor goes **before** Apple's `anchor "com.apple/*"` (R-U3-2). Then no other
+anchor's `quick` rule can decide first, and the attestation's main-ruleset check (`anchor-bypassed`) covers
+everything before it. `load anchor` goes with Apple's `load anchor` lines:
 
 ```
 anchor "com.lockstep.capsule"
@@ -96,8 +98,8 @@ itself. The helper only reads (`-s`, `-T show`). It never takes arguments from L
 ## 5. Effective policy and packet paths
 
 Guest → gvisor stack in the hostagent (uid 499) → host socket → `pf` out-rules → `lo0` (host addresses) or `en0`.
-Evaluation order: Apple's `com.apple/*` anchors (Apple ships no `pass quick` there that matches uid 499), then
-`com.lockstep.capsule`. Its rules are `quick`, so a later rule cannot reopen them. Attestation (§11) checks for the
+Evaluation order: `com.lockstep.capsule` first among the filter rules, then Apple's `com.apple/*` (R-U3-2). Whether
+Apple's anchors hold any `pass … quick` rule is then irrelevant to the boundary. Its rules are `quick`, so a later rule cannot reopen them. Attestation (§11) checks for the
 bypass this order allows: a `pass … quick` ahead of the anchor in the main ruleset, or `set skip on lo0`, would make
 `lo0` traffic unfiltered.
 

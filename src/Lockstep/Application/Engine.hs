@@ -167,7 +167,7 @@ import Lockstep.Kernel.Transaction
   )
 import Lockstep.Kernel.Transition (Principal (..), principalLabel)
 import Lockstep.Kernel.WorkPolicy (TestFirst (GreenOnly), WorkPolicy (..), pathClassOf, workPolicy)
-import Lockstep.Persistence.Cancellations (pendingCancellation, settlementFor)
+import Lockstep.Persistence.Cancellations (SettlementRow (..), pendingCancellation, settlementFor)
 import Lockstep.Persistence.Dispatch qualified as Dispatches
 import Lockstep.Persistence.Transactions qualified as Store
 
@@ -384,7 +384,10 @@ startTransactionFor runtime workOrder =
       settledCancel <- settlementFor workOrder
       case (existing, settledCancel) of
         (Just row, _) -> maybe (Left (T.pack "transaction-unreadable")) Right <$> loadView (Store.txRowId row)
-        (Nothing, Just _) -> pure (Left (T.pack "cancel-settled"))
+        -- R-U3-7: a hand-over whose cancel settled never starts; the code says how it settled.
+        (Nothing, Just s)
+          | settlementOutcome s == T.pack "canceled" -> pure (Left (T.pack "cancel-settled"))
+          | otherwise -> pure (Left (T.pack "hand-over-superseded"))
         (Nothing, Nothing) -> do
           facts <- Store.admissionFacts workOrder
           case facts of

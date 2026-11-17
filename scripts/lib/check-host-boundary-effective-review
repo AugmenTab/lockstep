@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Phase 6 Update 3, the independent review of the effective attestation (R-U3-1, -3, -4, -8;
+# docs/gates/P6-U3/review.md), model-free against fixture snapshots. No pfctl runs.
+#
+#   scripts/lib/check-host-boundary-effective-review [ATTESTATION-SCRIPT]   (default: scripts/capsule/host-boundary-effective)
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+hbe=${1:-$PWD/scripts/capsule/host-boundary-effective}
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-hber.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+me=$(id -un)
+uid=$(id -u)
+now=1800000000
+printf 'block return out quick proto tcp from any to (self) user = %s\nblock return out quick proto tcp from any to <lockstep_private> user = %s\n' "$uid" "$uid" > "$work/rules.txt"
+mkdir -p "$work/state/capsule"
+printf 'lockstep-host-boundary 1\nanchor com.lockstep.capsule\ncapsule-user %s\nrules-sha256 %s\n' "$me" "$(digest < "$work/rules.txt")" > "$work/state/capsule/host-boundary"
+chmod 600 "$work/state/capsule/host-boundary"
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+table='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::1 fc00::/7 fe80::/10'
+
+# snap NAME MAIN-RULES [EXTRA-TABLE-LINE]
+snap() {
+  rm -f "$work/$1.snap"
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\n== info\nStatus: Enabled for 0 days 01:00:00\n== main-rules\n%s\n' "$now" "$2"
+    printf '== anchor-rules\n'; cat "$work/rules.txt"
+    printf '== table lockstep_private\n'; printf '   %s\n' $table; [ $# -lt 3 ] || printf '   %s\n' "$3"
+    printf '== interfaces\nen0\nlo0\n'
+  } > "$work/$1.snap"
+  chmod 644 "$work/$1.snap"
+}
+refused() { # NAME CODE DESCRIPTION
+  "$hbe" --helper-state "$work/state" --snapshot "$work/$1.snap" --now "$now" --unattended > "$work/out" 2>&1
+  rc=$?
+  if [ "$rc" = 1 ] && grep -q "^FAIL host-boundary-effective: $2: " "$work/out"; then record PASS "$3"; else record FAIL "$3: $(cat "$work/out")"; fi
+}
+passes() { # NAME DESCRIPTION
+  "$hbe" --helper-state "$work/state" --snapshot "$work/$1.snap" --now "$now" --unattended > "$work/out" 2>&1
+  if [ $? = 0 ]; then record PASS "$2"; else record FAIL "$2: $(cat "$work/out")"; fi
+}
+anchor='anchor "com.lockstep.capsule" all'
+
+snap control "$anchor"
+passes control "R0 control: the anchor alone passes"
+
+# R-U3-1 any pass rule with quick before the anchor, whatever lies between "pass" and "quick"
+snap q1 "$(printf 'pass quick all\n%s' "$anchor")"
+refused q1 anchor-bypassed "R-U3-1 'pass quick all' (no direction) before the anchor"
+snap q2 "$(printf 'pass quick on lo0 all\n%s' "$anchor")"
+refused q2 anchor-bypassed "R-U3-1 'pass quick on lo0 all' before the anchor"
+snap q3 "$(printf 'pass log quick inet all\n%s' "$anchor")"
+refused q3 anchor-bypassed "R-U3-1 'pass log quick ...' before the anchor"
+
+# R-U3-3 only the filter anchor's own, unconditioned line counts
+snap s1 "$(printf 'scrub-anchor "com.lockstep.capsule" all\npass out quick all\n%s' "$anchor")"
+refused s1 anchor-bypassed "R-U3-3 a scrub-anchor of the same name does not hide a pass quick before the real anchor"
+snap s2 'anchor "com.lockstep.capsule" in on en0 all'
+refused s2 anchor-unreachable "R-U3-3 an anchor call limited to en0 inbound is not the boundary"
+
+# R-U3-8 a negated table entry punches a hole
+snap n1 "$anchor" '!192.168.1.10'
+refused n1 table-incomplete "R-U3-8 an exception in <lockstep_private>"
+
+# R-U3-4 nothing is written to a shared temporary file
+if grep -v '^#' "$hbe" | grep -q -E 'TMPDIR|/tmp|mktemp'; then record FAIL "R-U3-4 the attestation writes no temporary file"; else record PASS "R-U3-4 the attestation writes no temporary file"; fi
+
+echo "check-host-boundary-effective-review: $failures failure(s)"
+[ "$failures" = 0 ]

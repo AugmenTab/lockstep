@@ -88,26 +88,35 @@ section info | grep -q '^Status: Enabled' || refuse pf-disabled "pf is not enabl
 
 # ---- the anchor is reached, and nothing decides before it
 main=$(section main-rules)
-apos=$(printf '%s\n' "$main" | grep -n -F "anchor \"$anchor\"" | head -n 1 | cut -d : -f 1)
-[ -n "$apos" ] || refuse anchor-unreachable "the main ruleset does not load anchor \"$anchor\" (a rewritten /etc/pf.conf?)"
-before=$(printf '%s\n' "$main" | head -n $((apos - 1)) | grep -E '^pass[[:space:]].*[[:space:]]quick([[:space:]]|$)' | head -n 1)
+# R-U3-3: the filter anchor's own line, unconditioned (not a scrub-, nat- or rdr-anchor, not "anchor ... on en0").
+apos=$(printf '%s\n' "$main" | grep -n -x -F "anchor \"$anchor\" all" | head -n 1 | cut -d : -f 1)
+[ -n "$apos" ] || refuse anchor-unreachable "the main ruleset does not load anchor \"$anchor\" for all traffic (a rewritten /etc/pf.conf?)"
+earlier=""
+[ "$apos" -le 1 ] || earlier=$(printf '%s\n' "$main" | head -n $((apos - 1)))
+# R-U3-1: any pass rule with quick decides first, whatever comes between "pass" and "quick".
+quick_pass() { grep -E '^pass([[:space:]]|$)' | grep -E '(^|[[:space:]])quick([[:space:]]|$)' | head -n 1; }
+before=$(printf '%s\n' "$earlier" | quick_pass)
 [ -z "$before" ] || refuse anchor-bypassed "a rule before the anchor decides first: $before"
+# KNOWN GAP R-U3-2 (owner decision A-U3-2, docs/gates/P6-U3/review.md): a quick rule INSIDE an earlier anchor
+# (e.g. com.apple/*) also decides first, and is not inspected here. The fix is ready but needs an amendment of the
+# frozen fixture check. Until then this attestation cannot by itself prove the boundary is not bypassed that way.
 
 # ---- no skipped interface (lo0 carries guest -> host-LAN traffic, M1)
 skipped=$(section interfaces | grep -F '(skip)' | awk '{ print $1 }' | tr '\n' ' ')
 [ -z "$skipped" ] || refuse interface-skipped "pf skips $skipped(nothing is filtered there)"
 
 # ---- the anchor's rules: recorded, and each one for the capsule uid
-section anchor-rules | sed -e 's/[[:space:]]*$//' -e '/^$/d' > "${TMPDIR:-/tmp}/lockstep-hbe.$$"
-rules=${TMPDIR:-/tmp}/lockstep-hbe.$$
-trap 'rm -f "$rules"' EXIT
-[ -s "$rules" ] || refuse anchor-absent "the anchor $anchor has no rules loaded"
-[ "$(digest < "$rules")" = "$want" ] || refuse anchor-altered "the anchor's rules differ from the recorded ones"
-wrong=$(grep -v -E "[[:space:]]user = $cuid\$" "$rules" | head -n 1)
+# R-U3-4: held in memory, never in a shared temporary file another user could swap.
+rules=$(section anchor-rules | sed -e 's/[[:space:]]*$//' -e '/^$/d')
+[ -n "$rules" ] || refuse anchor-absent "the anchor $anchor has no rules loaded"
+[ "$(printf '%s\n' "$rules" | digest)" = "$want" ] || refuse anchor-altered "the anchor's rules differ from the recorded ones"
+wrong=$(printf '%s\n' "$rules" | grep -v -E "[[:space:]]user = $cuid\$" | head -n 1)
 [ -z "$wrong" ] || refuse rule-uid-wrong "a rule does not match only uid $cuid: $wrong"
 
-# ---- the table holds every required range
+# ---- the table holds every required range, and no exception (R-U3-8: a negated entry punches a hole)
 table=$(section 'table lockstep_private' | tr -d ' \t')
+negated=$(printf '%s\n' "$table" | grep -F '!' | head -n 1)
+[ -z "$negated" ] || refuse table-incomplete "<lockstep_private> has an exception: $negated"
 missing=""
 for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 ::1 fc00::/7 fe80::/10; do
   printf '%s\n' "$table" | grep -qx -F "$r" || missing="$missing $r"

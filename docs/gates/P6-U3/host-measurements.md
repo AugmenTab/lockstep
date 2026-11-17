@@ -13,7 +13,8 @@ Capsule Runtime in a fresh state directory `.local/u3-measure` (its own `LIMA_HO
 networking and `hostLoopback: false`, the current template. `brigid1`, `brigidv` and every other capsule were not touched.
 Host LAN address `192.168.1.197` (`en0`); default gateway `192.168.1.254`. Afterwards the capsule was **stopped**. It
 was not destroyed: the runtime refuses `destroy` for a capsule not marked disposable (C-P5.2 L6), and the guard was
-not worked around. **Owner action:** destroy `.local/u3-measure` when convenient.
+not worked around. **Implementer's slip:** it should have been provisioned with the profile `small,disposable` (as
+`check-capsule-vm` does). The record was not edited after the fact. **Owner action:** destroy `.local/u3-measure` when convenient.
 
 ## M1 — guest → host-LAN traffic ownership
 
