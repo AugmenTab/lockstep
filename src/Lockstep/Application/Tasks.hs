@@ -13,6 +13,7 @@ module Lockstep.Application.Tasks
   , createTask
   , editTask
   , decideTask
+  , cancelUnstartedIn
   , listTasks
   , listAllTasks
   , findTask
@@ -41,7 +42,7 @@ import Lockstep.Application.LedgerRefusal (LedgerError (..), LedgerRefusal (Stal
 import Lockstep.Application.Profiles (sha256Hasher)
 import Lockstep.Kernel.Dispatch (BasisSource (..), FixFact (..), PrerequisiteFact (..), basisCommits, prerequisiteSatisfied, readinessWith)
 import Lockstep.Kernel.Evidence (mkHumanSignoff)
-import Lockstep.Kernel.Identity (ProjectId (..), TaskId (..), TicketId (..), TransactionId, identityText, parseIdentity)
+import Lockstep.Kernel.Identity (ProjectId (..), TaskId (..), TicketId (..), TransactionId, WorkOrderId, identityText, parseIdentity)
 import Lockstep.Kernel.Plan (EdgeKind, parseEdgeKind)
 import Lockstep.Kernel.Profile (Hasher (..), contentDigestText)
 import Lockstep.Kernel.Task
@@ -459,6 +460,42 @@ decideTask runtime session rawId expected decision =
         | otherwise -> Right (TicketBlock (T.strip reason))
       CancelTask ->
         maybe (refuse "not-allowed-now") (Right . TicketCancel) (mkHumanSignoff (T.pack "canceled in the application (" <> session <> T.pack ")"))
+
+{- | R-U2-8 (Update 3): cancels the task of a hand-over that never started,
+inside the caller's database transaction. The caller holds the hand-over's
+start lock ('Transactions.lockWorkOrder'), so no start can happen until this
+transaction ends, and the start refuses once its cancel is settled. Checked
+again here under the task lock: the hand-over has no transaction
+(@fix-started@ otherwise) and is still the task's latest (@superseded@
+otherwise). A task already canceled is the same task.
+-}
+cancelUnstartedIn :: T.Text -> TaskId -> WorkOrderId -> O.Orville (Either T.Text TaskView)
+cancelUnstartedIn session tid workOrder = do
+  Store.lockTasks
+  found <- Store.findTaskRow tid
+  admission <- Execution.findAdmissionByTask tid
+  tx <- Transactions.findTransactionByWorkOrder workOrder
+  case (found, admission, tx) of
+    (Nothing, _, _) -> pure (refuse "unknown-task")
+    (_, _, Just _) -> pure (refuse "fix-started")
+    (Just row, Just a, Nothing)
+      | Execution.admissionRowWorkOrder a == workOrder -> do
+          current <- loadView row
+          case current of
+            Left code -> pure (Left code)
+            Right view
+              | taskState view == T.pack "canceled" -> pure (Right view)
+              | otherwise ->
+                  case mkHumanSignoff (T.pack "canceled in the application (" <> session <> T.pack "); its hand-over never started") of
+                    Nothing -> pure (refuse "not-allowed-now")
+                    Just signoff -> do
+                      decided <- decideTicketIn (taskTicket tid) (taskTicketRevision view) (Command Human (TicketCancel signoff))
+                      case decided of
+                        Left (LedgerRefusedBy (StaleRevision _)) -> pure (refuse "stale-revision")
+                        Left (LedgerRefusedBy _) -> pure (refuse "not-allowed-now")
+                        Left (LedgerCorrupt message) -> integrityViolation (T.unpack message)
+                        Right _ -> loadView row
+    (Just _, _, Nothing) -> pure (refuse "superseded")
 
 listTasks :: DatabaseRuntime -> T.Text -> IO (Either NotReadyReason [TaskView])
 listTasks runtime rawProject =

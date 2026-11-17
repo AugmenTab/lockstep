@@ -19,6 +19,7 @@ module Lockstep.Persistence.Transactions
   , findTransactionByWorkOrder
   , transactionsForWorkOrders
   , lockEngineer
+  , lockWorkOrder
   , busyTransactions
   , runningTransactions
   , activeTransactions
@@ -45,7 +46,7 @@ import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Raw.SqlValue qualified as SqlValue
 
-import Lockstep.Kernel.Identity (InvocationId (..), ProjectId, RepositoryId, TaskId, TransactionId (..), WorkOrderId)
+import Lockstep.Kernel.Identity (InvocationId (..), ProjectId, RepositoryId, TaskId, TransactionId (..), WorkOrderId (..), identityText)
 import Lockstep.Kernel.Plan (WorkKind)
 import Lockstep.Kernel.Transaction
   ( RecordKind
@@ -373,6 +374,27 @@ lockEngineer engineer =
               (Expr.functionName "hashtextextended")
               [ Expr.cast (Expr.valueExpression (SqlValue.fromText engineer)) Expr.text
               , Expr.cast (Expr.valueExpression (SqlValue.fromInt64 7371)) Expr.bigInt
+              ]
+          ]
+      )
+      (O.unboundedTextField "v")
+
+{- | R-U2-8 (Update 3): holds one hand-over's start lock until the database
+transaction ends, so the start of a Work Order's transaction and the
+settlement of a cancel of a hand-over that never started happen one after the
+other (never a transaction started behind a task canceled as never started).
+@pg_advisory_xact_lock(hashtextextended(work order, 7373))@.
+-}
+lockWorkOrder :: O.MonadOrville m => WorkOrderId -> m ()
+lockWorkOrder workOrder =
+  void $
+    selectValue
+      ( Expr.functionCall
+          (Expr.functionName "pg_advisory_xact_lock")
+          [ Expr.functionCall
+              (Expr.functionName "hashtextextended")
+              [ Expr.cast (Expr.valueExpression (SqlValue.fromText (identityText workOrder))) Expr.text
+              , Expr.cast (Expr.valueExpression (SqlValue.fromInt64 7373)) Expr.bigInt
               ]
           ]
       )

@@ -18,17 +18,18 @@ module Lockstep.Application.Cancellation
   ) where
 
 import Data.List qualified as L
-import Data.Maybe (catMaybes, isNothing)
+import Data.Maybe (catMaybes, isJust)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Text.Show (Show)
 
 import Lockstep.Application.Database (DatabaseRuntime, NotReadyReason, Readiness (..), checkReadiness, withDatabase)
-import Lockstep.Application.Tasks (TaskDecision (CancelTask), TaskView (..), decideTask, findTaskIn, fixFactOf)
+import Lockstep.Application.Tasks (TaskDecision (CancelTask), TaskView (..), cancelUnstartedIn, decideTask, findTaskIn, fixFactOf)
+import Lockstep.Kernel.Cancellation (CancelDisposition (..), CancelFacts (..), FixStart (..), cancelDisposition, settles)
 import Lockstep.Kernel.Dispatch (FixFact (..))
 import Lockstep.Kernel.Identity (TaskId (..), identityText, parseIdentity)
-import Lockstep.Kernel.Transaction (TxState (..), uncertainOutstanding)
+import Lockstep.Kernel.Transaction (uncertainOutstanding)
 import Lockstep.Persistence.Cancellations qualified as Store
 import Lockstep.Persistence.Execution qualified as Execution
 import Lockstep.Persistence.Tasks qualified as Tasks
@@ -102,6 +103,27 @@ requestCancel runtime session rawId expected =
         | fix `L.elem` [FixAccepted, FixAcceptanceInvalidated] -> pure (Refused (T.pack "fix-accepted"))
       (Just (Right _), _) -> pure CancelNow
 
+{- | R-U2-8 (Update 3): the records of one cancel, read in the caller's
+database transaction, and its disposition by the one rule
+('cancelDisposition').
+-}
+factsOf :: Store.CancellationRow -> O.Orville CancelFacts
+factsOf c = do
+  let
+    workOrder = Store.cancellationWorkOrder c
+  settlement <- Store.settlementFor workOrder
+  tx <- Transactions.findTransactionByWorkOrder workOrder
+  latest <- Execution.findAdmissionByTask (Store.cancellationTask c)
+  records <- maybe (pure []) (Transactions.transactionRecords . Transactions.txRowId) tx
+  pure
+    CancelFacts
+      { factSettled = isJust settlement
+      , factSuperseded = maybe False ((/= workOrder) . Execution.admissionRowWorkOrder) latest
+      , factStart = maybe NotStarted (StartedAs . Transactions.txRowState) tx
+      , -- R-U2-1: read from the records, whatever the halt code now says.
+        factUncertain = uncertainOutstanding (fmap Transactions.recordRowKind records)
+      }
+
 -- | Where the latest cancel of the task stands, if one was made while its fix was live.
 cancellationOf :: DatabaseRuntime -> T.Text -> IO (Either NotReadyReason (Maybe CancellationView))
 cancellationOf runtime rawId =
@@ -115,59 +137,71 @@ cancellationOf runtime rawId =
             Nothing -> pure Nothing
             Just c -> do
               settlement <- Store.settlementFor (Store.cancellationWorkOrder c)
-              tx <- Transactions.findTransactionByWorkOrder (Store.cancellationWorkOrder c)
-              records <- maybe (pure []) (Transactions.transactionRecords . Transactions.txRowId) tx
-              pure (Just (viewOf settlement (Transactions.txRowState <$> tx) (uncertainOutstanding (fmap Transactions.recordRowKind records))))
+              facts <- factsOf c
+              pure (Just (viewOf settlement (cancelDisposition facts)))
  where
-  viewOf settled state uncertain =
-    case (settled, state) of
+  viewOf settled disposition =
+    case (settled, disposition) of
       (Just s, _)
-        | Store.settlementOutcome s == T.pack "canceled" -> CancellationView (T.pack "canceled") (T.pack "Canceled: its fix stopped first.")
+        | Store.settlementOutcome s == T.pack "canceled" -> CancellationView (T.pack "canceled") (T.pack "Canceled: " <> Store.settlementReason s <> T.pack ".")
         | otherwise -> CancellationView (T.pack "not-canceled") (T.pack "Not canceled: " <> Store.settlementReason s)
-      -- R-U2-1: read from the records, whatever the halt code now says.
-      (Nothing, Just (Halted _ _))
-        | uncertain ->
-            CancellationView (T.pack "waiting-for-you") (T.pack "Waiting for you: what a helper did is not known, so Lockstep does not stop the fix by itself. Decide on its request; the task is canceled once the fix has stopped.")
+      (Nothing, CancelWaitsForPerson) ->
+        CancellationView (T.pack "waiting-for-you") (T.pack "Waiting for you: what a helper did is not known, so Lockstep does not stop the fix by itself. Decide on its request; the task is canceled once the fix has stopped.")
+      (Nothing, CancelNeverStarted) ->
+        CancellationView (T.pack "stopping") (T.pack "Cancel requested: its fix has not started; Lockstep cancels the task at its next pass and never starts the fix.")
       _ -> CancellationView (T.pack "stopping") (T.pack "Cancel requested: Lockstep stops its fix at the next safe point, then cancels the task.")
 
-{- | Settles every pending cancel whose fix has stopped (the task is canceled)
-or was accepted first (not canceled: the person decides Done or Not done).
-A fix still running or waiting is left for a later pass. What was settled,
-by task.
+{- | Settles every pending cancel by the one rule ('cancelDisposition'): its
+fix stopped (the task is canceled), its hand-over never started (R-U2-8: the
+task is canceled and the hand-over never starts), it was accepted or Done
+first, or a newer fix was handed over (not canceled). A fix still running or
+waiting for the person is left for a later pass. Settling again settles
+nothing more. What was settled, by task.
 -}
 settleCancellations :: DatabaseRuntime -> IO (Either NotReadyReason [(T.Text, Either T.Text T.Text)])
 settleCancellations runtime =
   whenReady runtime $ do
     pending <- withDatabase runtime $ do
       all' <- Store.allCancellations
-      catMaybes
-        <$> traverse
-          ( \c -> do
-              settlement <- Store.settlementFor (Store.cancellationWorkOrder c)
-              tx <- Transactions.findTransactionByWorkOrder (Store.cancellationWorkOrder c)
-              latest <- Execution.findAdmissionByTask (Store.cancellationTask c)
-              let
-                superseded = maybe False ((/= Store.cancellationWorkOrder c) . Execution.admissionRowWorkOrder) latest
-              pure (if isNothing settlement then Just (c, Transactions.txRowState <$> tx, superseded) else Nothing)
-          )
-          all'
+      catMaybes <$> traverse (\c -> (\f -> if factSettled f then Nothing else Just (c, cancelDisposition f)) <$> factsOf c) all'
     case pending of
       Left reason -> pure (Left reason)
       Right cs -> fmap catMaybes . sequenceA <$> traverse settle cs
  where
-  settle (c, state, superseded) =
-    case state of
-      -- R-U2-3: a cancel of an earlier fix never acts on a newer one; it is settled, not applied.
-      _ | superseded -> notCanceled c (T.pack "a newer fix of the task was handed over after this cancel")
-      Just (Stopped _) -> cancelTask c
-      Just Accepted -> notCanceled c (T.pack "its fix was accepted before it stopped; decide Done or Not done")
-      Just Done -> notCanceled c (T.pack "its fix was marked Done before it stopped")
+  settle (c, disposition) =
+    case (disposition, settles disposition) of
+      (CancelAfterStop, _) -> cancelTask c
+      (CancelNeverStarted, _) -> neverStarted c
+      (_, Just (outcome, reason)) | outcome == T.pack "not-canceled" -> notCanceled c reason
       _ -> pure (Right Nothing)
   task c =
     identityText (Store.cancellationTask c)
   notCanceled c reason = do
     written <- withDatabase runtime (Store.insertSettlement (Store.SettlementRow (Store.cancellationWorkOrder c) (T.pack "not-canceled") reason))
     pure (fmap (const (Just (task c, Left reason))) written)
+  {- R-U2-8: under the hand-over's start lock, the rule is read again (a start, a
+  newer hand-over or another settlement may have come first); only a hand-over
+  that still never started is settled, in the same database transaction as the
+  task's cancel. A start waiting on the lock then refuses @cancel-settled@.
+  -}
+  neverStarted c = do
+    let
+      workOrder = Store.cancellationWorkOrder c
+    outcome <- withDatabase runtime . O.withTransaction $ do
+      Transactions.lockWorkOrder workOrder
+      again <- cancelDisposition <$> factsOf c
+      case again of
+        CancelNeverStarted -> do
+          canceled <- cancelUnstartedIn (Store.cancellationSession c) (Store.cancellationTask c) workOrder
+          case canceled of
+            Left code -> pure (Just (Left code))
+            Right _ ->
+              case settles CancelNeverStarted of
+                Just (o, reason) -> Store.insertSettlement (Store.SettlementRow workOrder o reason) >> pure (Just (Right o))
+                Nothing -> pure Nothing
+        -- Changed meanwhile: the next pass reads it again.
+        _ -> pure Nothing
+    pure (fmap (fmap (\r -> (task c, r))) outcome)
   cancelTask c = do
     current <- withDatabase runtime (findTaskIn (Store.cancellationTask c))
     case current of

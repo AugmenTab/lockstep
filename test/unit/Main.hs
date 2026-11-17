@@ -38,6 +38,7 @@ import Lockstep.Foundation.SystemConfigTest qualified as SystemConfigTest
 import Lockstep.Kernel.ActivityTest qualified as ActivityTest
 import Lockstep.Kernel.BacklogTest qualified as BacklogTest
 import Lockstep.Kernel.BasisAuthorityTest qualified as BasisAuthorityTest
+import Lockstep.Kernel.CancellationTest qualified as CancellationTest
 import Lockstep.Kernel.CandidateTest qualified as KernelCandidateTest
 import Lockstep.Kernel.ConversationTest qualified as ConversationTest
 import Lockstep.Kernel.DecisionTest qualified as DecisionTest
@@ -201,4 +202,5 @@ main =
       , FloorStrengthTest.tests
       , UsageEvidenceTest.tests
       , PhaseGateTest.tests
+      , CancellationTest.tests
       ]

@@ -167,7 +167,7 @@ import Lockstep.Kernel.Transaction
   )
 import Lockstep.Kernel.Transition (Principal (..), principalLabel)
 import Lockstep.Kernel.WorkPolicy (TestFirst (GreenOnly), WorkPolicy (..), pathClassOf, workPolicy)
-import Lockstep.Persistence.Cancellations (pendingCancellation)
+import Lockstep.Persistence.Cancellations (pendingCancellation, settlementFor)
 import Lockstep.Persistence.Dispatch qualified as Dispatches
 import Lockstep.Persistence.Transactions qualified as Store
 
@@ -348,18 +348,26 @@ projectStarted :: DatabaseRuntime -> ProjectId -> IO (Either NotReadyReason Bool
 projectStarted runtime project =
   whenReady runtime (withDatabase runtime (Store.projectStarted project))
 
--- | C-P4.15 W1: the handed-over bug Work Orders with no transaction yet, in hand-over order.
+{- | C-P4.15 W1: the handed-over bug Work Orders with no transaction yet, in
+hand-over order. R-U2-8 (Update 3): a hand-over whose cancel was settled
+before it started is never started, so it is not listed.
+-}
 pendingWorkOrders :: DatabaseRuntime -> IO (Either NotReadyReason [WorkOrderId])
 pendingWorkOrders runtime =
-  whenReady runtime (withDatabase runtime Store.pendingAdmissions)
+  whenReady runtime . withDatabase runtime $ do
+    pending <- Store.pendingAdmissions
+    settled <- traverse settlementFor pending
+    pure [w | (w, Nothing) <- L.zip pending settled]
 
 -- Starting -----------------------------------------------------------------------------
 
 {- | E1: the transaction for an admitted bug Work Order (C-P4.1), at the basis
 stage. Again for the same Work Order: the same transaction. Refused:
 @unknown-work-order@, @not-admitted@, @engineer-busy@ (the Engineer's one
-writer holds another running or halted transaction). The text is parsed here;
-'startTransactionFor' is the same for a Work Order identity.
+writer holds another running or halted transaction), @cancel-settled@ (R-U2-8:
+a person's cancel of this hand-over was settled before it started; it never
+starts). The text is parsed here; 'startTransactionFor' is the same for a
+Work Order identity.
 -}
 startTransaction :: DatabaseRuntime -> T.Text -> IO (Either NotReadyReason (Either T.Text TransactionView))
 startTransaction runtime raw =
@@ -370,10 +378,14 @@ startTransactionFor runtime workOrder =
   whenReady runtime $ do
     txId <- newIdentity
     withDatabase runtime . O.withTransaction $ do
+      -- R-U2-8: a start and the settlement of a cancel of this hand-over happen one after the other.
+      Store.lockWorkOrder workOrder
       existing <- Store.findTransactionByWorkOrder workOrder
-      case existing of
-        Just row -> maybe (Left (T.pack "transaction-unreadable")) Right <$> loadView (Store.txRowId row)
-        Nothing -> do
+      settledCancel <- settlementFor workOrder
+      case (existing, settledCancel) of
+        (Just row, _) -> maybe (Left (T.pack "transaction-unreadable")) Right <$> loadView (Store.txRowId row)
+        (Nothing, Just _) -> pure (Left (T.pack "cancel-settled"))
+        (Nothing, Nothing) -> do
           facts <- Store.admissionFacts workOrder
           case facts of
             Nothing -> pure (Left (T.pack "not-admitted"))
