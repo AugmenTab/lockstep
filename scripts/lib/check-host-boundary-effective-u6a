@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Phase 6 Update 6A §6.1: the effective host-boundary attestation (scripts/capsule/host-boundary-effective) against
+# the owner's Mac's MEASURED pf state (I0, 2026-11-23: .local/evals/phase-06-u6/i0-host.log, i0-pf-conflict.log),
+# and against the variants an installation could produce. Model-free: no pfctl runs, nothing on the host is read or
+# changed. It shows what Lockstep refuses; passing it does NOT pass D-11 and qualifies no enforcement mechanism.
+#
+#   scripts/lib/check-host-boundary-effective-u6a [ATTESTATION-SCRIPT]   (default: scripts/capsule/host-boundary-effective)
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+hbe=${1:-$PWD/scripts/capsule/host-boundary-effective}
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-hbe6a.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+me=$(id -un)
+uid=$(id -u)
+now=1800000000
+
+cat > "$work/rules" <<EOF
+block return out quick proto tcp from any to (self) user = $uid
+block return out quick proto udp from any to (self) user = $uid
+block return out quick proto tcp from any to <lockstep_private> user = $uid
+block return out quick proto udp from any to <lockstep_private> user = $uid
+EOF
+mkdir -p "$work/state/capsule"
+printf 'lockstep-host-boundary 1\nanchor com.lockstep.capsule\ncapsule-user %s\nrules-sha256 %s\n' "$me" "$(digest < "$work/rules")" > "$work/state/capsule/host-boundary"
+chmod 600 "$work/state/capsule/host-boundary"
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+
+# The measured translation and filter rules (pfctl -s nat, pfctl -s rules), verbatim.
+measured_main() {
+  printf '%s\n' 'nat-anchor "com.apple/*" all' 'nat-anchor "com.apple.internet-sharing" all' \
+    'rdr-anchor "com.apple/*" all' 'rdr-anchor "com.apple.internet-sharing" all' \
+    'scrub-anchor "com.apple/*" all fragment reassemble' 'scrub-anchor "com.apple.internet-sharing" all fragment reassemble' \
+    'anchor "com.apple/*" all' 'anchor "com.apple.internet-sharing" all'
+}
+# com.apple.internet-sharing/network_isolation's filter rules, measured (the bridges of the owner's three vmnet VMs).
+measured_sharing() {
+  printf '%s\n' \
+    'pass quick on bridge103 inet from 192.168.228.0/24 to 192.168.228.0/24 flags any keep state' \
+    'pass quick on bridge101 inet from 192.168.223.0/24 to 192.168.223.0/24 flags any keep state' \
+    'pass quick on bridge100 inet from 192.168.138.0/23 to 192.168.138.0/23 flags any keep state' \
+    'pass quick on bridge103 inet6 from fd6d:cf63:94fe:c1c6::/64 to fd6d:cf63:94fe:c1c6::/64 flags any keep state' \
+    'pass quick on bridge101 inet6 from fd6d:5edc:43bd:a702::/64 to fd6d:5edc:43bd:a702::/64 flags any keep state' \
+    'pass quick on bridge100 inet6 from fd70:10f4:493e:781c::/64 to fd70:10f4:493e:781c::/64 flags any keep state' \
+    'block drop quick inet from <network_isolation_table_v4> to <network_isolation_table_v4>' \
+    'block drop quick inet6 from <network_isolation_table_v6> to <network_isolation_table_v6>'
+}
+measured_ifaces() {
+  printf '%s\n' ALL anpi0 anpi1 anpi2 ap1 awdl0 bridge0 bridge100 bridge101 bridge103 en0 en1 en2 en3 en4 en5 en6 gif0 llw0 \
+    'lo0 (skip)' stf0 utun0 utun1 utun2 utun3 vmenet0 vmenet1 vmenet3
+}
+
+reset() {
+  printf 'Status: Enabled for 21 days 18:55:47          Debug: Urgent\n' > "$work/info"
+  measured_main > "$work/main"
+  : > "$work/apple"
+  measured_sharing > "$work/sharing"
+  printf '%s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8 > "$work/table"
+  measured_ifaces > "$work/ifaces"
+  cp "$work/rules" "$work/arules"
+  written=$now nosnap=""
+}
+snap() {
+  rm -f "$work/$1.snap"
+  [ -z "$nosnap" ] || return 0
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "$written"
+    printf '== info\n'; cat "$work/info"
+    printf '== main-rules\n'; cat "$work/main"
+    printf '== anchor-contents com.apple/*\n'; cat "$work/apple"
+    printf '== anchor-contents com.apple.internet-sharing\n'; cat "$work/sharing"
+    printf '== nat-contents com.apple/*\n'
+    printf '== nat-contents com.apple.internet-sharing\n'
+    printf '== anchor-rules\n'; cat "$work/arules"
+    printf '== table lockstep_private\n'; sed 's/^/   /' "$work/table"
+    printf '== interfaces\n'; cat "$work/ifaces"
+  } > "$work/$1.snap"
+  chmod 644 "$work/$1.snap"
+}
+run() { "$hbe" --helper-state "$work/state" --snapshot "$work/$1.snap" --now "$now" --unattended > "$work/out" 2>&1; rc=$?; }
+passes() {
+  snap "$1"; run "$1"
+  if [ "$rc" = 0 ] && grep -qx 'PASS host-boundary-effective' "$work/out"; then record PASS "$2"; else record FAIL "$2: $(cat "$work/out")"; fi
+}
+refused() {
+  snap "$1"; run "$1"
+  if [ "$rc" = 1 ] && grep -q "^FAIL host-boundary-effective: $2: " "$work/out"; then record PASS "$3 ($2)"; else record FAIL "$3: $(cat "$work/out")"; fi
+}
+add_first() { { printf '%s\n' "$1"; cat "$work/main"; } > "$work/main.new"; mv "$work/main.new" "$work/main"; }
+noskip() { measured_ifaces | sed 's/^lo0 (skip)$/lo0/' > "$work/ifaces"; }
+
+# M1 the Mac as it is: no Lockstep anchor, lo0 skipped
+reset; refused m1 anchor-unreachable "M1 the measured host as it is"
+# M2 the U6 proposal's outcome (a main-ruleset reload from a rewritten pf.conf): Lockstep first, lo0 still skipped
+reset; add_first 'anchor "com.lockstep.capsule" all'
+refused m2 interface-skipped "M2 Lockstep's anchor first, but lo0 still skipped (the skip is not in pf.conf)"
+# M3 Lockstep's anchor appended after the dynamic InternetSharing anchor: its pass quick rules decide first
+reset; echo 'anchor "com.lockstep.capsule" all' >> "$work/main"; noskip
+refused m3 anchor-bypassed "M3 the anchor after com.apple.internet-sharing (its pass quick rules decide first)"
+# M4 an anchor whose rules are loaded but that the main ruleset never calls: a child under com.apple/* is not
+# recognised by this attestation, so it refuses rather than assume the wildcard reaches it (fails closed)
+reset; noskip
+refused m4 anchor-unreachable "M4 rules loaded but the main ruleset does not call com.lockstep.capsule"
+# M5 an earlier quick pass placed before Lockstep's anchor
+reset; add_first 'anchor "com.lockstep.capsule" all'; add_first 'pass out quick all'; noskip
+refused m5 anchor-bypassed "M5 an earlier pass quick in the main ruleset"
+# M6 a dynamic anchor the snapshot did not expand (InternetSharing's contents missing) before Lockstep's
+reset; echo 'anchor "com.lockstep.capsule" all' >> "$work/main"; noskip; echo 'anchor "network_isolation" all' > "$work/sharing"
+refused m6 anchor-uninspected "M6 the dynamic anchor not flattened in the snapshot"
+# M7 wrong boundary uid in the loaded rules
+reset; add_first 'anchor "com.lockstep.capsule" all'; noskip; sed "s/user = $uid\$/user = $((uid + 1))/" "$work/rules" > "$work/arules"
+refused m7 anchor-altered "M7 the loaded rules name another uid"
+# M8 stale and missing attestation
+reset; add_first 'anchor "com.lockstep.capsule" all'; noskip; written=$((now - 3600))
+refused m8 snapshot-stale "M8 a snapshot an hour old"
+reset; nosnap=yes; snap m8b; run m8b
+if [ "$rc" = 1 ] && grep -q '^FAIL host-boundary-effective: ' "$work/out"; then record PASS "M8 no snapshot at all ($(sed -n 's/^FAIL host-boundary-effective: \([a-z-]*\):.*/\1/p' "$work/out"))"; else record FAIL "M8 no snapshot: $(cat "$work/out")"; fi
+# M9 host interface changes: a new skipped interface refuses; a new VM bridge, filtered, does not
+reset; add_first 'anchor "com.lockstep.capsule" all'; noskip; echo 'bridge104 (skip)' >> "$work/ifaces"
+refused m9 interface-skipped "M9 a newly skipped interface"
+reset; add_first 'anchor "com.lockstep.capsule" all'; noskip; printf '%s\n' bridge104 vmenet4 >> "$work/ifaces"
+passes m9b "M9 a new (unskipped) VM bridge does not by itself refuse"
+# M10 LIMITATION, recorded not hidden: a reload that DROPPED InternetSharing's dynamic anchors (other VMs lose their
+# isolation) is not a Lockstep bypass, so this attestation passes it. Preserving other services' rules is the
+# installer's and D-11's pre/post comparison, not this check.
+reset; printf '%s\n' 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all' 'scrub-anchor "com.apple/*" all fragment reassemble' \
+  'anchor "com.lockstep.capsule" all' 'anchor "com.apple/*" all' > "$work/main"; noskip
+passes m10 "M10 (limitation) dynamic references removed: the attestation does not detect it"
+
+echo "check-host-boundary-effective-u6a: $failures failure(s)"
+[ "$failures" = 0 ]

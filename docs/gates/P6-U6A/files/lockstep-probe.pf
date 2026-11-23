@@ -1,0 +1,6 @@
+# E-U6A-1 stage A (attended only; NOT loaded in Update 6A): an INERT probe child of Apple's com.apple/* anchor.
+# Its one rule can never match (192.0.2.1 is TEST-NET-1, RFC 5737, never routed), so it changes no packet's fate;
+# its evaluation counter shows whether pf actually reaches the child, in order, for the host's outbound traffic.
+#   load:     sudo pfctl -a com.apple/100.lockstep-probe -f docs/gates/P6-U6A/files/lockstep-probe.pf
+#   remove:   sudo pfctl -a com.apple/100.lockstep-probe -F rules
+block drop out quick inet proto tcp from any to 192.0.2.1 port 9

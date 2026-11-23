@@ -84,6 +84,20 @@ sudo -n -H -u "$capsule_user" -- "$rt" --state /tmp inspect d11-none d11-qual 2>
   result PASS "V0c sudo refuses the runtime on another state" || result FAIL "V0c sudo refuses the runtime on another state"
 env PATH="/nonexistent:$PATH" BASH_ENV=/nonexistent/env sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" inspect d11-none d11-qual 2>&1 | grep -q 'refused reason=capsule-unknown' &&
   result PASS "V0c the caller's PATH and BASH_ENV do not reach the runtime (it still answers itself)" || result FAIL "V0c the caller's environment"
+# Update 6A (U6-D1, U6-D3): the shared tree, exactly as install-boundary-dirs made it, verified as the owner (no
+# privilege); the state and exchange are its levels; the rule's command-scoped environment line is installed.
+[ "$bstate" = /Users/Shared/lockstep/cvm-boundary ] && [ "$exchange" = /Users/Shared/lockstep/cvm-exchange ] &&
+  result PASS "V0d the boundary state and exchange are the shared tree's (U6-D1)" || result FAIL "V0d the boundary state and exchange are the shared tree's (U6-D1)"
+"$root/scripts/capsule/install-boundary-dirs" --user "$capsule_user" --owner "$(id -un)" --check > /dev/null 2>&1 &&
+  result PASS "V0d the shared tree's owners and modes are exact (install-boundary-dirs --check)" || result FAIL "V0d the shared tree's owners and modes are exact (install-boundary-dirs --check)"
+# (the file is root:wheel 0440: read with the owner's own sudo, as the pf reads are)
+[ "$(sudo /usr/bin/shasum -a 256 /etc/sudoers.d/lockstep-capsule 2> /dev/null | cut -d ' ' -f 1)" = "$(shasum -a 256 "$root/docs/gates/P6-U6A/files/lockstep-capsule.sudoers" | cut -d ' ' -f 1)" ] &&
+  result PASS "V0d the installed sudoers file is the package's, byte for byte (U6-D3)" || result FAIL "V0d the installed sudoers file is the package's, byte for byte (U6-D3)"
+# On macOS's own sudo (the container qualification used Debian's): the owner's agent socket does not reach the runtime.
+# The runtime cannot print its environment, so this asks sudo itself what it would pass (-l lists the rule's Defaults).
+sudo -l 2> /dev/null | grep -q -e '!env_keep' &&
+  result PASS "V0d macOS sudo lists the command's !env_keep for the rule" || result FAIL "V0d macOS sudo lists the command's !env_keep for the rule"
+result MANUAL "V0d after install, once: confirm SSH_AUTH_SOCK is absent for the command (sudo -n -H -u _lockstep_capsule -- RUNTIME --state STATE inspect with SSH_AUTH_SOCK set produces no difference; record sudo's -V)"
 
 # ---- V1, V2 the policy as pf has it
 sudo /sbin/pfctl -s info | grep -q '^Status: Enabled' && result PASS "V1 pf enabled" || result FAIL "V1 pf enabled"

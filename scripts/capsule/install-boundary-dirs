@@ -1,0 +1,88 @@
+#!/bin/bash
+# Creates, or checks, the boundary capsules' shared directories (Phase 6 Update 6A, owner decision U6-D1). Run by the
+# owner, attended, with sudo, during the D6-SEC installation. Never run by Lockstep, by scripts/check, or by a model.
+#
+#   sudo scripts/capsule/install-boundary-dirs --user _lockstep_capsule --owner tab            create
+#   scripts/capsule/install-boundary-dirs --user _lockstep_capsule --owner tab --check         verify only
+#
+# The tree (outside every user's home; /Users/Shared is root's, 1777):
+#
+#   /Users/Shared/lockstep/                     root:wheel                 0755   the trusted parent
+#     cvm-boundary/                             USER:USER-GROUP            0750   the runtime's state
+#     cvm-boundary-home/                        USER:USER-GROUP            0700   the boundary user's home (Lima's caches)
+#     cvm-exchange/                             OWNER:USER-GROUP           0750   the run exchange (the owner's)
+#
+# Every directory above the tree must be root's and not writable by others, or root's and sticky. Each level is made
+# with mkdir (never -p) and checked as it now is: a link, a file, or a directory with any other owner or mode is
+# refused, never adjusted. A level that already exists exactly as wanted is accepted (a rerun changes nothing).
+#
+# Exit 0 done (or checked); 64 usage; 65 refused (what was there is left as it was).
+set -u
+umask 077
+export LC_ALL=C
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+top=/Users/Shared/lockstep
+user="" owner="" check=no
+while [ $# -gt 0 ]; do
+  case $1 in
+    --user) [ $# -ge 2 ] || exit 64; user=$2; shift 2 ;;
+    --owner) [ $# -ge 2 ] || exit 64; owner=$2; shift 2 ;;
+    --root) [ $# -ge 2 ] || exit 64; top=$2; shift 2 ;;
+    --check) check=yes; shift ;;
+    *) echo "usage: install-boundary-dirs --user USER --owner OWNER [--check]" >&2; exit 64 ;;
+  esac
+done
+refuse() { echo "install-boundary-dirs: refused: $*" >&2; exit 65; }
+uid_of() { stat -c %u "$1" 2> /dev/null || stat -f %u "$1" 2> /dev/null; }
+gid_of() { stat -c %g "$1" 2> /dev/null || stat -f %g "$1" 2> /dev/null; }
+mode_of() { stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1" 2> /dev/null; }
+
+[[ $user =~ ^_?[a-z][a-z0-9_-]{0,30}$ ]] && [[ $owner =~ ^_?[a-z][a-z0-9_-]{0,30}$ ]] || refuse "--user and --owner name accounts"
+case $top in /*) ;; *) refuse "--root must be absolute" ;; esac
+uid=$(id -u "$user" 2> /dev/null)
+gid=$(id -g "$user" 2> /dev/null)
+ouid=$(id -u "$owner" 2> /dev/null)
+[[ $uid =~ ^[0-9]+$ ]] && [ "$uid" != 0 ] || refuse "there is no non-root user $user"
+[[ $ouid =~ ^[0-9]+$ ]] && [ "$ouid" != 0 ] && [ "$ouid" != "$uid" ] || refuse "there is no non-root owner $owner (other than $user)"
+# The boundary user's group shares the state and exchange (0750): it must be its own, never a shared system group
+# (review L3: wheel 0, staff 20, the owner's primary group).
+[[ $gid =~ ^[0-9]+$ ]] && [ "$gid" != 0 ] && [ "$gid" != 20 ] && [ "$gid" != "$(id -g "$owner")" ] || refuse "$user's primary group ($gid) must be its own, not a shared group"
+if [ "$check" = no ]; then [ "$(id -u)" = 0 ] || refuse "run it with sudo (the parent is root's)"; fi
+
+# Every directory above the tree.
+d=$(dirname "$top")
+while :; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ "$(uid_of "$d")" = 0 ] || refuse "$d is not a real directory of root's"
+  if [ ! -k "$d" ]; then
+    case $(mode_of "$d") in *[2367][0-7] | *[2367]) refuse "$d is writable by group or others" ;; esac
+  fi
+  [ "$d" = / ] && break
+  d=$(dirname "$d")
+done
+
+# exact PATH UID GID MODE: the level is a real directory with exactly this owner, group and mode.
+exact() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(uid_of "$1")" = "$2" ] && [ "$(gid_of "$1")" = "$3" ] && [ "$(mode_of "$1")" = "$4" ]
+}
+# level PATH UID GID MODE: made (by mkdir, root's and private until it is complete) or accepted as it exactly is.
+level() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    exact "$@" || refuse "$1 exists, and is not a directory $2:$3 mode $4 (left as it is)"
+    echo "install-boundary-dirs: $1 is as wanted"
+    return
+  fi
+  [ "$check" = no ] || refuse "$1 is missing"
+  mkdir -m 0700 "$1" || refuse "could not make $1 (made by someone else meanwhile?)"
+  exact "$1" 0 "$(gid_of "$1")" 700 || refuse "$1 is not the directory just made"
+  chown "$2:$3" "$1" && chmod "$4" "$1" || refuse "could not set $1's owner and mode"
+  exact "$@" || refuse "$1 did not come out as $2:$3 mode $4"
+  echo "install-boundary-dirs: made $1 ($2:$3 $4)"
+}
+
+level "$top" 0 0 755
+level "$top/cvm-boundary" "$uid" "$gid" 750
+level "$top/cvm-boundary-home" "$uid" "$gid" 700
+level "$top/cvm-exchange" "$ouid" "$gid" 750
+echo "install-boundary-dirs: $([ "$check" = yes ] && echo checked || echo done): state $top/cvm-boundary, home $top/cvm-boundary-home, exchange $top/cvm-exchange"

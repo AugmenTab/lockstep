@@ -57,6 +57,9 @@ case "${1:-}" in
     scripts/lib/check-host-boundary-effective-review
     # Update 4 §3.5, §3.4, §4: effective-policy fixtures, the root snapshot helper, versioned capsule templates.
     scripts/lib/check-host-boundary-effective-u4
+    # Update 6A §6.1: the same attestation over the owner's Mac's measured pf state and its install variants.
+    # (check-sudoers-env, U6-D3, needs a package download for real sudo; it runs separately, see its header.)
+    scripts/lib/check-host-boundary-effective-u6a
     scripts/lib/check-pf-attest-helper
     scripts/lib/check-capsule-template
     # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation

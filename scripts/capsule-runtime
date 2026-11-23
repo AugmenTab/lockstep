@@ -181,6 +181,27 @@ else
   export PATH
 fi
 
+if [ "$installed" = yes ]; then
+  # Update 6A: checked before anything is created. The state path is a plain absolute path (sudo joins arguments with
+  # spaces before matching the rule's `*`, so a space or a `.`/`..` component must never be accepted here).
+  case $state in /*) ;; *) say "$op" refused "reason=runtime-state-path-untrusted"; exit 65 ;; esac
+  case $state in *[!A-Za-z0-9._/-]* | */ | *//* | */./* | */. | */../* | */..) say "$op" refused "reason=runtime-state-path-untrusted"; exit 65 ;; esac
+  # (U6-D1): the state lives outside any user's home (/Users/Shared/lockstep/cvm-boundary). Every directory above it
+  # must be root's and not writable by others, or root's and sticky (/Users/Shared, 1777): nobody else can replace
+  # or rename a component of the path.
+  r_ancestor=$(dirname "$state")
+  while :; do
+    [ -d "$r_ancestor" ] && [ ! -L "$r_ancestor" ] && [ "$(r_uid "$r_ancestor")" = 0 ] || { say "$op" refused "reason=runtime-state-path-untrusted"; exit 65; }
+    # Sticky (test -k: macOS stat %Lp does not show the bit) protects root's entries from others' renames.
+    if [ ! -k "$r_ancestor" ]; then
+      case $(r_mode "$r_ancestor") in *[2367][0-7] | *[2367]) say "$op" refused "reason=runtime-state-path-untrusted"; exit 65 ;; esac
+    fi
+    [ "$r_ancestor" = / ] && break
+    r_ancestor=$(dirname "$r_ancestor")
+  done
+  # The state itself exists already (install-boundary-dirs made it); the runtime never creates it.
+  [ -d "$state" ] && [ ! -L "$state" ] || { say "$op" refused "reason=runtime-state-not-owned"; exit 65; }
+fi
 caps=$state/capsules
 for d in "$state" "$caps" "$caps/records" "$caps/invocations" "$caps/snapshots"; do
   [ -L "$d" ] && { echo "capsule-runtime: $d must not be a symlink" >&2; exit 66; }
@@ -190,7 +211,27 @@ if [ "$installed" = yes ]; then
   # The boundary user's state: its own, never writable by its group, closed to others.
   [ "$(r_uid "$state")" = "$(id -u)" ] || { say "$op" refused "reason=runtime-state-not-owned"; exit 65; }
   case $(r_mode "$state") in *[0-7][0145]0) ;; *) say "$op" refused "reason=runtime-state-open-to-others"; exit 65 ;; esac
+  # The private home sudo -H gives this user (Lima keeps its caches there): its own, 0700, a real directory.
+  { [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ ! -L "$HOME" ] && [ "$(r_uid "$HOME")" = "$(id -u)" ] && [ "$(r_mode "$HOME")" = 700 ]; } ||
+    { say "$op" refused "reason=boundary-home-unusable"; exit 65; }
 fi
+# Update 6A: an installed release takes a run only from its own project's place in the exchange
+# (EXCHANGE/PROJECT/RUN): a run filed under another project is not this capsule's to use. The place is anchored, not
+# only named: PROJECT and EXCHANGE are real directories this user neither owns nor can write (the owner's 0750
+# exchange), and the path resolves to itself (no link anywhere in it). So a directory named PROJECT made somewhere
+# this user can write (e.g. inside a run's .capsule-out) is refused.
+run_in_owner_exchange() { # PATH-OF-A-RUN-DIRECTORY
+  local p x d
+  p=$(dirname "$1") x=$(dirname "$(dirname "$1")")
+  [ "$(cd -P "$1" 2> /dev/null && pwd)" = "$1" ] || return 1
+  for d in "$p" "$x"; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ ! -O "$d" ] && [ ! -w "$d" ] || return 1
+  done
+}
+run_in_project() { # PATH-OF-A-RUN-DIRECTORY PROJECT
+  [ "$installed" = yes ] || return 0
+  [ "$(basename "$(dirname "$1")")" = "$2" ] && run_in_owner_exchange "$1"
+}
 journal() { printf '%s %s\n' "$(date +%s)" "$*" >> "$caps/journal"; }
 
 # Lima's own state lives under the runtime's state, not ~/.lima (the owner's other VMs are never
@@ -634,6 +675,8 @@ op_import() { # CAPSULE PROJECT BUNDLE
 run_dir_ok() { # DIR
   case $1 in /*) ;; *) return 1 ;; esac
   case $1 in *[!A-Za-z0-9._/-]*) return 1 ;; esac
+  # Update 6A (review M3): no `.`/`..` component, no empty one, no trailing slash: the path names the run itself.
+  case $1 in */ | *//* | */./* | */. | */../* | */..) return 1 ;; esac
   [ -d "$1" ] && [ ! -L "$1" ] && [ -d "$1/tree" ] && [ ! -L "$1/tree" ] && [ -d "$1/input" ] && [ ! -L "$1/input" ] &&
     [ -d "$1/output" ] && [ ! -L "$1/output" ]
 }
@@ -647,6 +690,7 @@ op_push() { # CAPSULE PROJECT RUN-DIR exact|keep-ignored
   check_ids push "$cap" "$proj"
   owned push "$cap" "$proj"
   run_dir_ok "$dir" || refuse push run-dir-invalid
+  run_in_project "$dir" "$proj" || refuse push run-dir-of-another-project
   case $mode in exact | keep-ignored) ;; *) refuse push invalid-what ;; esac
   [ "$(vm_status "$cap")" = Running ] || unavailable push vm-not-running
   u=$(guest_user)
@@ -677,6 +721,7 @@ op_exec_argv() { # CAPSULE PROJECT ARGV-FILE LIMIT OUT-DIR
   [ -f "$argv" ] && [ ! -L "$argv" ] || refuse exec-argv argv-missing
   [[ $lim =~ ^[0-9]{1,6}$ ]] && [ "$lim" -ge 1 ] && [ "$lim" -le "$(record_get "$cap" exec-limit)" ] || refuse exec-argv invalid-limit
   case $out in /*) ;; *) refuse exec-argv out-dir-invalid ;; esac
+  run_in_project "$(dirname "$out")" "$proj" && run_in_project "$(dirname "$argv")" "$proj" || refuse exec-argv run-dir-of-another-project
   [ -d "$out" ] && [ ! -L "$out" ] || refuse exec-argv out-dir-invalid
   [ "$(vm_status "$cap")" = Running ] || unavailable exec-argv vm-not-running
   u=$(guest_user)
@@ -745,6 +790,7 @@ op_pull() { # CAPSULE PROJECT RUN-DIR output|tree
   check_ids pull "$cap" "$proj"
   owned pull "$cap" "$proj"
   run_dir_ok "$dir" || refuse pull run-dir-invalid
+  run_in_project "$dir" "$proj" || refuse pull run-dir-of-another-project
   [ "$(vm_status "$cap")" = Running ] || unavailable pull vm-not-running
   u=$(guest_user)
   t=$dir/.pull.tar
@@ -796,6 +842,7 @@ op_export() { # RUN-DIR stdout|stderr|output|tree
   local dir=$1 name=$2 f
   [ "$installed" = yes ] || { echo "capsule-runtime 1 export refused reason=not-an-installed-release" >&2; exit 65; }
   run_dir_ok "$dir" || { echo "capsule-runtime 1 export refused reason=run-dir-invalid" >&2; exit 65; }
+  run_in_owner_exchange "$dir" || { echo "capsule-runtime 1 export refused reason=run-dir-outside-exchange" >&2; exit 65; }
   [ -d "$dir/.capsule-out" ] && [ ! -L "$dir/.capsule-out" ] || { echo "capsule-runtime 1 export refused reason=out-dir-invalid" >&2; exit 65; }
   case $name in
     stdout | stderr) f=$dir/.capsule-out/$name ;;

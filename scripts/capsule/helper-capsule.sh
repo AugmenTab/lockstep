@@ -98,12 +98,23 @@ capsule_boundary_check() {
 capsule_exchange() { # RUN-DIR RUN
   local dir=$1 run=$2 xd
   if [ "$cap_v2" != 1 ]; then printf '%s' "$dir"; return 0; fi
-  xd=$cap_exchange/$run
+  # Update 6A: each project's runs in its own place (EXCHANGE/PROJECT/RUN); the runtime refuses one filed elsewhere.
+  capsule_project_exchange || return 1
+  xd=$cap_exchange/$cap_project/$run
   rm -rf "$xd" && mkdir -m 0700 "$xd" || return 1
   cp -R "$dir/tree" "$xd/tree" && cp -R "$dir/input" "$xd/input" && mkdir "$xd/output" "$xd/.capsule-out" || return 1
   if [ -f "$dir/argv" ]; then cp "$dir/argv" "$xd/argv" || return 1; fi
   chgrp -R "$cap_gid" "$xd" && chmod -R g+rX,g-w,o-rwx "$xd" && chmod 2770 "$xd/.capsule-out" && chmod 0750 "$xd" || return 1
   printf '%s' "$xd"
+}
+
+# Version 2: this project's place in the exchange: this user's, a real directory, the boundary user's group, 0750.
+capsule_project_exchange() {
+  local p=$cap_exchange/$cap_project
+  if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+    mkdir -m 0700 "$p" && chgrp "$cap_gid" "$p" && chmod 0750 "$p" || return 1
+  fi
+  [ -d "$p" ] && [ ! -L "$p" ] && [ -O "$p" ] && [ "$(bl_gid "$p")" = "$cap_gid" ] && [ "$(bl_mode "$p")" = 750 ]
 }
 
 # A stream the runtime exports from a run's exchange (version 2), into this helper's private FILE.
@@ -150,7 +161,7 @@ capsule_stream() { # EXCHANGE NAME LIMIT
 # (mkdir never follows a link the boundary user could have put there; that directory's parent is this user's).
 capsule_cancel() { # RUN
   [ -d "$runner_work/$1/.capsule-out" ] && : > "$runner_work/$1/.capsule-out/.cancel"
-  if [ "$cap_v2" = 1 ] && [ -n "$cap_exchange" ]; then mkdir "$cap_exchange/$1/.capsule-out/.cancel" 2> /dev/null; fi
+  if [ "$cap_v2" = 1 ] && [ -n "$cap_exchange" ]; then mkdir "$cap_exchange/$cap_project/$1/.capsule-out/.cancel" 2> /dev/null; fi
   return 0
 }
 
@@ -272,7 +283,7 @@ init_capsule() {
   # Version 2: an exchange a crashed run left is removed (its run was answered interrupted above).
   if [ "$cap_v2" = 1 ]; then
     local x try
-    for x in "$cap_exchange"/*; do
+    for x in "$cap_exchange/$cap_project"/*; do
       [ -d "$x" ] && [ ! -L "$x" ] || continue
       # Its runtime call was just cancelled and may still be ending (it writes there until it does).
       for try in 1 2 3 4 5; do

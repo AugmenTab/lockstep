@@ -150,9 +150,27 @@ bl_running_hostagent() {
   [ -n "$(bl_hostagent_lines "$1" "$2")" ]
 }
 
+# bl_ancestors_ok DIR: every directory above DIR is a real directory of root's that nobody else can write, or root's
+# and sticky (/Users/Shared): no one but root can replace or rename a component of the path (Update 6A, U6-D1).
+# Prints the reason when not. (Sticky by test -k: macOS stat %Lp does not show the bit.)
+bl_ancestors_ok() {
+  local d
+  d=$(dirname "$1")
+  while :; do
+    [ -d "$d" ] && [ ! -L "$d" ] || { echo "$d, above $1, is not a real directory"; return 0; }
+    [ "$(bl_uid "$d")" = 0 ] || { echo "$d, above $1, is not root's"; return 0; }
+    if [ ! -k "$d" ] && bl_writable_by_others "$(bl_mode "$d")"; then echo "$d, above $1, is writable by group or others"; return 0; fi
+    [ "$d" = / ] && break
+    d=$(dirname "$d")
+  done
+}
+
 # bl_state_ok STATE UID: the runtime state belongs to the boundary user, its group cannot write it, others cannot
-# use it. Prints the reason.
+# use it, and its path is root's. Prints the reason.
 bl_state_ok() {
+  local why
+  why=$(bl_ancestors_ok "$1")
+  [ -z "$why" ] || { echo "the runtime state's path is not trusted: $why"; return 0; }
   [ -d "$1" ] && [ ! -L "$1" ] || { echo "the runtime state $1 is not a directory"; return 0; }
   [ "$(bl_uid "$1")" = "$2" ] || { echo "the runtime state $1 belongs to uid $(bl_uid "$1"), not the boundary user's $2"; return 0; }
   case $(bl_mode "$1") in *[0-7][0145]0) ;; *) echo "the runtime state $1 is writable by its group or open to others"; return 0 ;; esac
@@ -161,6 +179,9 @@ bl_state_ok() {
 # bl_exchange_ok DIR GID: the run exchange is this user's own real directory, its group the boundary user's, mode
 # 0750: the boundary user can read what is put there but cannot add, rename or replace anything in it.
 bl_exchange_ok() {
+  local why
+  why=$(bl_ancestors_ok "$1")
+  [ -z "$why" ] || { echo "the exchange's path is not trusted: $why"; return 0; }
   [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || { echo "the exchange $1 is not a directory of this user's"; return 0; }
   [ "$(bl_gid "$1")" = "$2" ] || { echo "the exchange $1 is not in the boundary user's group"; return 0; }
   [ "$(bl_mode "$1")" = 750 ] || { echo "the exchange $1 must have mode 0750"; return 0; }

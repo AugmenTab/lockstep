@@ -34,6 +34,9 @@ fi
 for p in /usr/bin/sudo /usr/local/libexec/lockstep /usr/local/libexec/lockstep.previous /usr/local/bin/limactl /usr/local/bin/rsync /usr/local/bin/docker /usr/bin/cp.lsreal /usr/bin/tar.lsreal /etc/lockstep-sudo-standin /usr/local/lib/lockstep-sudo-standin; do
   [ ! -e "$p" ] || { echo "NOT_RUN check-capsule-boundary: $p exists already"; exit 2; }
 done
+for p in /Users/Shared/lockstep; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "NOT_RUN check-capsule-boundary: $p exists already"; exit 2; }
+done
 ! grep -q -e '^_lockstep_capsule:' -e '^lsowner:' -e '^lsother:' /etc/passwd || { echo "NOT_RUN check-capsule-boundary: the fixture accounts exist already"; exit 2; }
 
 W=$(mktemp -d /tmp/lsb.XXXXXX)
@@ -62,19 +65,22 @@ cleanup() {
     /var/log/lockstep-sudo-standin.log /var/log/lockstep-limactl.log
   cp -p "$W/passwd.keep" /etc/passwd
   cp -p "$W/group.keep" /etc/group
-  rm -rf "$W"
+  rm -rf "$W" /Users/Shared/lockstep
 }
 trap cleanup EXIT
 
 # ---- accounts: the boundary user (its own group, which the owner shares), the owner, another user
 B=_lockstep_capsule
-printf '%s:x:4499:4499::%s/bhome:/usr/sbin/nologin\nlsowner:x:4501:4501::%s/ohome:/bin/bash\nlsother:x:4502:4502::%s/xhome:/bin/bash\n' "$B" "$W" "$W" "$W" >> /etc/passwd
+# Update 6A (U6-D1): the boundary user's home, state and exchange are where the package puts them on the Mac, under
+# /Users/Shared/lockstep (in this disposable container only).
+SH=/Users/Shared/lockstep
+BH=$SH/cvm-boundary-home
+printf '%s:x:4499:4499::%s:/usr/sbin/nologin\nlsowner:x:4501:4501::%s/ohome:/bin/bash\nlsother:x:4502:4502::%s/xhome:/bin/bash\n' "$B" "$BH" "$W" "$W" >> /etc/passwd
 printf '%s:x:4499:lsowner\nlsowner:x:4501:\nlsother:x:4502:\n' "$B" >> /etc/group
-install -d -o 4499 -g 4499 -m 0700 "$W/bhome"
 install -d -o 4501 -g 4501 -m 0700 "$W/ohome"
 install -d -o 4502 -g 4502 -m 0700 "$W/xhome"
 as_owner() { setpriv --reuid=4501 --regid=4501 --init-groups env -i HOME="$W/ohome" PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C "$@"; }
-as_boundary() { setpriv --reuid=4499 --regid=4499 --init-groups env -i HOME="$W/bhome" PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C "$@"; }
+as_boundary() { setpriv --reuid=4499 --regid=4499 --init-groups env -i HOME="$BH" PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C "$@"; }
 as_other() { setpriv --reuid=4502 --regid=4502 --init-groups env -i HOME="$W/xhome" PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C "$@"; }
 
 # ---- the sudo stand-in: setuid root; an argument-pinned rule (as the D6-SEC sudoers line); a real uid change
@@ -139,7 +145,7 @@ chmod 0755 /usr/local/lib/lockstep-sudo-standin/policy
 : > /var/log/lockstep-sudo-standin.log
 chmod 0644 /var/log/lockstep-sudo-standin.log
 RT=/usr/local/libexec/lockstep/scripts/capsule-runtime
-S=$W/cvm
+S=$SH/cvm-boundary
 rule() { printf '4501 %s %s %s\n' "$B" "$RT" "$S" > /etc/lockstep-sudo-standin; chmod 0644 /etc/lockstep-sudo-standin; }
 rule
 
@@ -277,11 +283,31 @@ chmod 0755 "$co/scripts/capsule-runtime" "$co/scripts/capsule/guest-exec"
 chmod 0666 "$W/repo-used"
 chown -R 4501:4501 "$co"
 
-# The boundary state (D6-SEC §C: the boundary user's, its group the owner's too, nothing for others).
-install -d -o 4499 -g 4499 -m 0750 "$S"
-# The run exchange (D6-SEC §C step 7): the OWNER's, its group the boundary user's, 0750.
-X=$W/xch
-install -d -o 4501 -g 4499 -m 0750 "$X"
+# ======================================================================== U6A-1 the shared tree (U6-D1)
+# Made by the real scripts/capsule/install-boundary-dirs, as root, under a root-owned sticky /Users/Shared (macOS).
+X=$SH/cvm-exchange
+IBD=$src/scripts/capsule/install-boundary-dirs
+[ -d /Users/Shared ] || install -d -o 0 -g 0 -m 1777 /Users/Shared
+# P3, P4 refusals first, while nothing of ours exists: a file, or a link, where the parent should be
+printf 'not a directory\n' > "$SH"
+expect "P3 an existing file where the tree goes is refused" not quiet "$IBD" --user "$B" --owner lsowner
+rm -f "$SH"
+ln -s "$W" "$SH"
+expect "P4 a link where the tree goes is refused (never followed)" not quiet "$IBD" --user "$B" --owner lsowner
+expect "P4 and nothing is made through it" test ! -e "$W/cvm-boundary"
+rm -f "$SH"
+"$IBD" --user "$B" --owner lsowner > "$W/p1" 2>&1
+expect "P1 the tree is made" grep -q '^install-boundary-dirs: done' "$W/p1"
+tree_modes=$(stat -c '%u:%g %a' "$SH" "$S" "$BH" "$X" | tr '\n' ' ')
+expect "P1 owners and modes: root 0755; boundary 0750; boundary 0700; owner:boundary-group 0750" test "$tree_modes" = "0:0 755 4499:4499 750 4499:4499 700 4501:4499 750 "
+expect "P2 a rerun changes nothing and accepts it" quiet "$IBD" --user "$B" --owner lsowner
+expect "P6 --check verifies as an ordinary user" quiet as_owner "$IBD" --user "$B" --owner lsowner --check
+chmod 0770 "$X"
+expect "P5 a level with another mode is refused, not adjusted" not quiet "$IBD" --user "$B" --owner lsowner
+expect "P5 and left as it was" test "$(stat -c %a "$X")" = 770
+chmod 0750 "$X"
+expect "P7 the boundary user reaches its state, home and the exchange" quiet as_boundary ls "$S" "$BH" "$X"
+expect "P7 without any access to the owner's home" not quiet as_boundary ls "$W/ohome"
 rtb() { as_owner /usr/bin/sudo -n -H -u "$B" -- "$RT" --state "$S" "$@"; }
 
 # C1, C8 a capsule provisioned by the installed release: its template, the pinned image
@@ -350,6 +376,44 @@ expect "C11 it refuses any user but its execution user (runtime-user-wrong)" gre
 out=$(cd "$L/scripts" && as_boundary ./capsule-runtime --state "$S" inspect bcap1 bproj 2>&1)
 expect "C12 it refuses to start by a relative path (runtime-not-started-by-its-path)" grep -q 'refused reason=runtime-not-started-by-its-path' <<< "$out"
 expect "C3-C12 after every refusal the restored release works again" test "$(rtb inspect bcap1 bproj 2>&1 | grep -c 'inspect ok')" = 1
+
+# U6A-1 the shared tree's integrity, as the runtime checks it (the helper's and the attestation's checks: D8, D9)
+chown 4501 "$SH"
+expect "P8 a parent of the state the owner could replace is refused (runtime-state-path-untrusted)" test "$(reason)" = runtime-state-path-untrusted
+chown 0 "$SH"
+chmod 0775 "$SH"
+expect "P9 a group-writable parent of the state is refused" test "$(reason)" = runtime-state-path-untrusted
+chmod 0755 "$SH"
+chmod 0755 "$BH"
+expect "P10 a boundary home others can read is refused (boundary-home-unusable)" test "$(reason)" = boundary-home-unusable
+chmod 0700 "$BH"
+chown 4501 "$BH"
+expect "P10 a boundary home the owner owns is refused" test "$(reason)" = boundary-home-unusable
+chown 4499 "$BH"
+install -d -o 4501 -g 4499 -m 0750 "$X/otherproj" "$X/otherproj/r1" "$X/otherproj/r1/tree" "$X/otherproj/r1/input" "$X/otherproj/r1/output"
+out=$(rtb push bcap1 bproj "$X/otherproj/r1" exact 2>&1)
+expect "P11 a run filed under another project is refused (run-dir-of-another-project)" grep -q 'refused reason=run-dir-of-another-project' <<< "$out"
+rm -rf "$X/otherproj"
+# Review M3: the project place is anchored, not only named
+install -d -o 4501 -g 4499 -m 0750 "$X/bproj" "$X/bproj/r2" "$X/bproj/r2/tree" "$X/bproj/r2/input" "$X/bproj/r2/output"
+out=$(rtb push bcap1 bproj "$X/bproj/r2/../r2" exact 2>&1)
+expect "P13 a run path with a .. component is refused (run-dir-invalid)" grep -q 'refused reason=run-dir-invalid' <<< "$out"
+as_boundary mkdir -p "$S/look/bproj/r3/tree" "$S/look/bproj/r3/input" "$S/look/bproj/r3/output"
+out=$(rtb push bcap1 bproj "$S/look/bproj/r3" exact 2>&1)
+expect "P14 a directory named like the project where the boundary user writes is refused" grep -q 'refused reason=run-dir-of-another-project' <<< "$out"
+out=$(rtb export "$S/look/bproj/r3" stdout 2>&1)
+expect "P15 export of a run outside the owner's exchange is refused" grep -q 'export refused reason=run-dir-outside-exchange' <<< "$out"
+as_boundary rm -rf "$S/look"
+rm -rf "$X/bproj/r2"
+# Review L1: a state path the sudo rule's `*` could let through (a space, a .. component) is refused by the runtime
+out=$(as_boundary "$RT" --state "$S/../cvm-boundary" inspect bcap1 bproj 2>&1)
+expect "P16 a state path with a .. component is refused (runtime-state-path-untrusted)" grep -q 'refused reason=runtime-state-path-untrusted' <<< "$out"
+out=$(as_boundary "$RT" --state "$S /../x" inspect bcap1 bproj 2>&1)
+expect "P16 a state path with a space is refused" grep -q 'refused reason=runtime-state-path-untrusted' <<< "$out"
+expect "P16 and nothing was created for it" test ! -e "$S /"
+out=$(as_owner /usr/bin/sudo -n -H -u "$B" -- "$RT" --state /tmp/elsewhere inspect bcap1 bproj 2>&1)
+expect "P12 the runtime on any other state is refused by sudo (the rule pins the state)" grep -q '^sudo: ' <<< "$out"
+expect "P8-P12 restored, the runtime answers again" test "$(rtb inspect bcap1 bproj 2>&1 | grep -c 'inspect ok')" = 1
 
 # ======================================================================== U5-B the helper, boundary-user execution
 hs=$W/hs
@@ -443,7 +507,7 @@ expect "B2 a writing run exits 0" test "$(outcome)" = exited
 expect "B2 the guest's file came back into the run's tree" grep -qx made-in-guest "$dir/tree/made.txt"
 expect "B2 the guest program ran as the boundary user (uid 4499), not the owner" grep -qx 4499 "$dir/tree/whoami.txt"
 expect "B2 the returned tree is the owner's own (uid 4501), not the boundary user's" test "$(stat -c %u "$dir/tree/made.txt")" = 4501
-expect "B2 the exchange is gone after the run" test ! -e "$X/$run"
+expect "B2 the exchange is gone after the run" test ! -e "$X/bproj/$run"
 # B3 read-only and verification runs
 new_run
 send run-readonly "$run" sh -c 'cat seed.txt'
@@ -477,7 +541,7 @@ mv "$hs/runner/requests/.$cid" "$hs/runner/requests/$cid.rreq"
 await 300
 expect "B12 a cancelled run answers cancelled" test "$(outcome)" = cancelled
 expect "B12 its tree did not come back" test ! -e "$dir/tree/late.txt"
-expect "B12 its exchange is gone" test ! -e "$X/$run"
+expect "B12 its exchange is gone" test ! -e "$X/bproj/$run"
 
 # B13 a helper killed during a run: the next one cancels it through the exchange, answers it interrupted
 new_run
@@ -490,7 +554,7 @@ crashed=$run
 start_helper
 sleep 1
 expect "B13 the restarted helper answered the crashed run interrupted (never replayed)" grep -q "^outcome interrupted" "$res" 2> /dev/null
-expect "B13 the crashed run's exchange is cleared" test ! -e "$X/$crashed"
+expect "B13 the crashed run's exchange is cleared" test ! -e "$X/bproj/$crashed"
 expect "B13 its tree never came back" test ! -e "$hs/runner/work/$crashed/tree/late.txt"
 
 # B14 single writer, and an open invocation from before a restart is closed by the boundary user's runtime
@@ -536,20 +600,20 @@ chown 4501:4501 "$W/ohome/secret"
 chmod 600 "$W/ohome/secret"
 new_run
 send run-write "$run" sh -c 'sleep 3; echo normal-output'
-for i in $(seq 1 40); do [ -d "$X/$run/.capsule-out" ] && break; sleep 0.1; done
+for i in $(seq 1 40); do [ -d "$X/bproj/$run/.capsule-out" ] && break; sleep 0.1; done
 sleep 0.5
-as_boundary bash -c "rm -f '$X/$run/.capsule-out/stdout' && ln -s '$W/ohome/secret' '$X/$run/.capsule-out/stdout'"
+as_boundary bash -c "rm -f '$X/bproj/$run/.capsule-out/stdout' && ln -s '$W/ohome/secret' '$X/bproj/$run/.capsule-out/stdout'"
 await
 expect "B18 the run still answers" test -n "$(outcome)"
 expect "B18 the owner's file never reaches the run's output through the boundary user's link" not grep -q owner-secret "$dir/stdout"
 # B19-B21 the helper's exchange functions against a boundary user acting on its own (R-U5-B1/B2), through a
 # harness that sources the real helper-capsule.sh as the owner in version 2.
-xr=$X/hostile
+xr=$X/bproj/hostile
 install -d -o 4501 -g 4499 -m 0750 "$xr" "$xr/tree" "$xr/input" "$xr/output"
 install -d -o 4501 -g 4499 -m 2770 "$xr/.capsule-out"
 install -d -o 4501 -g 4501 -m 0700 "$W/xd" "$W/xd/a" "$W/xd/b" "$W/xd/c"
 harness() { # FUNCTION ARGS... as the owner, version 2, the real helper code
-  as_owner bash -c "state=$W/none root=$co runner=$W/xd; log() { :; }; . $co/scripts/capsule/helper-capsule.sh; cap_v2=1 cap_user=$B cap_rt=$RT cap_state=$S cap_exchange=$X; \"\$@\"" harness "$@"
+  as_owner bash -c "state=$W/none root=$co runner=$W/xd; log() { :; }; . $co/scripts/capsule/helper-capsule.sh; cap_v2=1 cap_user=$B cap_rt=$RT cap_state=$S cap_exchange=$X cap_project=bproj; \"\$@\"" harness "$@"
 }
 # B19 an archive with a link in it, made by the boundary user (after any check of the runtime's): refused whole
 mkdir -p "$W/arch/sub"
@@ -645,6 +709,10 @@ sed -i "s/^written-at .*/written-at $(($(date +%s) - 300))/" "$snapdir/pf-attest
 expect "D7 the host boundary lost (a stale snapshot: the root helper stopped) refuses the next dispatch" grep -q '^FAIL host-boundary-effective: snapshot-stale:' <<< "$(attest)"
 mksnap
 expect "D7 restored, it passes again" grep -qx 'PASS host-boundary-effective' <<< "$(attest)"
+chmod 0775 "$SH"
+expect "D8 a shared parent others could change refuses the unattended attestation" grep -q '^FAIL host-boundary-effective: ' <<< "$(attest)"
+chmod 0755 "$SH"
+expect "D8 restored, it passes again" grep -qx 'PASS host-boundary-effective' <<< "$(attest)"
 
 # B6, B7 the installed release changes or goes while the helper runs: refused, never run as the owner
 cp -p "$L/release-manifest" "$W/manifest.keep"
