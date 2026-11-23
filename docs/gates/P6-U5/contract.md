@@ -56,7 +56,7 @@ exchange; D1–D7 attestation; B16 version 1 unchanged.
 | `test/unit/Lockstep/Kernel/PhaseSignoffTest.hs` (new) | `087fbd196b10c58be46f1a8ddd7ea274cac192a25a022b1545efd3475d018cb4` |
 | `test/integration/Main.hs` (additive: `PhaseSignoffTest.tests`; was `f4a69232…eaefd70`) | `322a7920ce6e05f0bbb197673d29693e5eb699b71bfcd3538c07da91bb5925d1` |
 | `test/unit/Main.hs` (additive; was `10a751c8…5b24ba`) | `775e10e10f73bc35948c4115b206e05a95b7d9b43dddec784e0f5d5e11f223d3` |
-| `scripts/lib/check-capsule-boundary` (new) | in the return packet (after the full check) |
+| `scripts/lib/check-capsule-boundary` (new) | `5b3416f70960ab710b63a5d57aef257248c3f46aec6e078c12e969cbe557dd42` |
 
 Unchanged (verified): `PhaseGateTest.hs` `f4a3df68…942967d`, `PhaseGateWideTest.hs` `84371398…d27d34c`,
 `PhaseGateInvariantTest.hs` `c0768b32…9ceab9ef`, unit `PhaseGateWideTest.hs` `d17fadea…99c0115`,
