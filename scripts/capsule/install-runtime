@@ -1,0 +1,112 @@
+#!/bin/bash
+# Installs, or rolls back, the root-owned Capsule Runtime release the boundary user runs (Phase 6 Update 5, U5-C;
+# D6-SEC-2 option b). Run by the owner, attended, with sudo, from a clean checkout of the qualified revision. Never
+# run by Lockstep, by scripts/check, or by a model.
+#
+#   sudo scripts/capsule/install-runtime --source CHECKOUT --release ID --user USER
+#   sudo scripts/capsule/install-runtime --rollback --user USER
+#
+# The release is laid out as the repository is (the runtime finds its resources beside it, as there):
+#
+#   /usr/local/libexec/lockstep/                       root, 0755
+#     release-manifest                                 root, 0444   (format: scripts/capsule-runtime header)
+#     scripts/                                         root, 0755
+#       capsule-runtime                                root, 0755   (interpreter line: #!/bin/bash)
+#       capsule/                                       root, 0755
+#         guest-exec                                   root, 0755
+#         lima-capsule.yaml                            root, 0644
+#         lima-capsule-images-v1.yaml                  root, 0644
+#
+# Staged: the new release is built and checked complete in /usr/local/libexec/lockstep.staging, then the current one
+# is renamed lockstep.previous and the staged one lockstep, two renames (between them the runtime's path does not
+# exist, so a call then is refused by sudo, never served by a mix). Nothing is installed while any process of USER
+# runs (a capsule runtime or a Lima host agent) or while the release would be replaced under a running call.
+# --rollback swaps lockstep.previous back the same way. The manifest's sha256, printed last, is what the capsule
+# configuration's runtime-release line must name.
+#
+# Exit 0 done; 64 usage; 65 refused (nothing changed); 70 failed (the previous release is left in place).
+set -u
+umask 022
+export LC_ALL=C
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+prefix=/usr/local/libexec/lockstep
+source="" release="" user="" rollback=no
+while [ $# -gt 0 ]; do
+  case $1 in
+    --source) [ $# -ge 2 ] || exit 64; source=$2; shift 2 ;;
+    --release) [ $# -ge 2 ] || exit 64; release=$2; shift 2 ;;
+    --user) [ $# -ge 2 ] || exit 64; user=$2; shift 2 ;;
+    --rollback) rollback=yes; shift ;;
+    *) echo "usage: install-runtime --source CHECKOUT --release ID --user USER | --rollback --user USER" >&2; exit 64 ;;
+  esac
+done
+refuse() { echo "install-runtime: refused: $*" >&2; exit 65; }
+fail() { echo "install-runtime: failed: $*" >&2; exit 70; }
+sha() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" | cut -d ' ' -f 1
+  else sha256sum "$1" | cut -d ' ' -f 1
+  fi
+}
+
+[ "$(id -u)" = 0 ] || refuse "run it with sudo (the release is root's)"
+[[ $user =~ ^_?[a-z][a-z0-9_-]{0,30}$ ]] || refuse "--user names the boundary user"
+uid=$(id -u "$user" 2> /dev/null)
+[[ $uid =~ ^[0-9]+$ ]] && [ "$uid" != 0 ] || refuse "there is no non-root user $user"
+
+# Nothing runs as the boundary user: no runtime call, no host agent, could rely on the release being replaced.
+active=$(ps -A -o uid= -o args= 2> /dev/null | awk -v u="$uid" '$1 == u' | head -n 3)
+[ -n "$(ps -A -o pid= 2> /dev/null)" ] || refuse "the process list cannot be read"
+[ -z "$active" ] || refuse "processes of $user are running (stop the Lockstep service and every boundary capsule first): $active"
+# R-U5-B5: nor any helper or runtime of anyone's (a sudo about to start one, a helper about to call one).
+active=$(ps -ww -A -o args= 2> /dev/null | grep -E '(^|/| )(control-helper|capsule-runtime)( |$)' | grep -v -E 'install-runtime|grep' | head -n 3)
+[ -z "$active" ] || refuse "a Lockstep helper or Capsule Runtime is running (stop the Lockstep service first): $active"
+
+if [ "$rollback" = yes ]; then
+  [ -d "$prefix.previous" ] && [ ! -L "$prefix.previous" ] || refuse "there is no previous release ($prefix.previous)"
+  rm -rf "$prefix.failed"
+  if [ -e "$prefix" ]; then mv "$prefix" "$prefix.failed" || fail "could not set the current release aside"; fi
+  mv "$prefix.previous" "$prefix" || { mv "$prefix.failed" "$prefix" 2> /dev/null; fail "could not restore the previous release"; }
+  echo "install-runtime: rolled back; the release now in place: $(sed -n 's/^release //p' "$prefix/release-manifest")"
+  echo "runtime-release sha256:$(sha "$prefix/release-manifest")"
+  exit 0
+fi
+
+[[ $release =~ ^[A-Za-z0-9._-]{1,64}$ ]] || refuse "--release must be a plain identifier (the source revision)"
+case $source in /*) ;; *) refuse "--source must be an absolute path" ;; esac
+files="scripts/capsule-runtime scripts/capsule/guest-exec scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml"
+for f in $files; do
+  [ -f "$source/$f" ] && [ ! -L "$source/$f" ] || refuse "$source/$f is not a regular file"
+done
+[ "$(sed -n '1p' "$source/scripts/capsule-runtime")" = "#!/usr/bin/env bash" ] || refuse "the source runtime's interpreter line is not the expected one"
+
+stage=$prefix.staging
+rm -rf "$stage" || fail "could not clear $stage"
+install -d -o 0 -g 0 -m 0755 "$(dirname "$prefix")" "$stage" "$stage/scripts" "$stage/scripts/capsule" || fail "could not make $stage"
+# The interpreter is fixed to the system's /bin/bash (never one found on a caller's PATH); nothing else changes.
+{ echo '#!/bin/bash'; tail -n +2 "$source/scripts/capsule-runtime"; } > "$stage/scripts/capsule-runtime" || fail "could not copy the runtime"
+chown 0:0 "$stage/scripts/capsule-runtime" && chmod 0755 "$stage/scripts/capsule-runtime" || fail "could not set the runtime's owner and mode"
+install -o 0 -g 0 -m 0755 "$source/scripts/capsule/guest-exec" "$stage/scripts/capsule/guest-exec" || fail "could not copy guest-exec"
+install -o 0 -g 0 -m 0644 "$source/scripts/capsule/lima-capsule.yaml" "$stage/scripts/capsule/lima-capsule.yaml" || fail "could not copy the template"
+install -o 0 -g 0 -m 0644 "$source/scripts/capsule/lima-capsule-images-v1.yaml" "$stage/scripts/capsule/lima-capsule-images-v1.yaml" || fail "could not copy the v1 images"
+{
+  echo "lockstep-capsule-runtime-release 1"
+  echo "release $release"
+  echo "execution-user $user"
+  for f in $files; do echo "file $f $(sha "$stage/$f")"; done
+} > "$stage/release-manifest" || fail "could not write the manifest"
+chown 0:0 "$stage/release-manifest" && chmod 0444 "$stage/release-manifest" || fail "could not set the manifest's owner and mode"
+# The staged copy is exactly the source (but for the interpreter line) before it is put in place.
+for f in scripts/capsule/guest-exec scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml; do
+  cmp -s "$source/$f" "$stage/$f" || fail "the staged $f differs from the source"
+done
+cmp -s <(tail -n +2 "$stage/scripts/capsule-runtime") <(tail -n +2 "$source/scripts/capsule-runtime") ||
+  fail "the staged runtime differs from the source beyond its interpreter line"
+[ "$(find "$stage" ! -type d | wc -l | tr -d ' ')" = 5 ] || fail "the staged release has other files than the inventory"
+
+rm -rf "$prefix.previous" || fail "could not clear $prefix.previous"
+if [ -e "$prefix" ]; then mv "$prefix" "$prefix.previous" || fail "could not set the current release aside (it is unchanged)"; fi
+mv "$stage" "$prefix" || { [ -e "$prefix.previous" ] && mv "$prefix.previous" "$prefix"; fail "could not put the new release in place (the previous one is restored)"; }
+echo "install-runtime: installed release $release for $user at $prefix (previous kept at $prefix.previous)"
+echo "runtime-release sha256:$(sha "$prefix/release-manifest")"

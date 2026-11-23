@@ -1032,4 +1032,29 @@ CREATE TRIGGER lockstep_task_cancellation_settlements_immutable BEFORE UPDATE OR
 CREATE TRIGGER lockstep_task_cancellation_settlements_no_truncate BEFORE TRUNCATE ON lockstep_task_cancellation_settlements FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
 |]
       )
+    ,
+      ( [Interpolate.i|Update 5 DG08-U4-1: phase-gate signoffs, each bound to the gate prerequisite's approved content digest (no foreign key to the projects or tasks tables, which writers lock EXCLUSIVE: a key check there would order a Done's lock after lockTasks; the unit is pinned by revision and key)|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_phase_signoffs (
+  id uuid PRIMARY KEY,
+  idempotency_key text NOT NULL UNIQUE CHECK (char_length(idempotency_key) BETWEEN 1 AND 300),
+  request_digest text NOT NULL CHECK (char_length(request_digest) BETWEEN 1 AND 200),
+  project_id uuid NOT NULL,
+  revision_id uuid NOT NULL REFERENCES lockstep_plan_decisions (revision_id),
+  prerequisite_key text NOT NULL CHECK (char_length(prerequisite_key) BETWEEN 1 AND 200),
+  prerequisite_task_id uuid NOT NULL,
+  gated_phase text NOT NULL CHECK (char_length(gated_phase) BETWEEN 1 AND 200),
+  prerequisite_digest text NOT NULL CHECK (char_length(prerequisite_digest) BETWEEN 1 AND 200),
+  source text NOT NULL CHECK (source IN ('done', 'signoff')),
+  transaction_id uuid REFERENCES lockstep_transactions (id),
+  actor text NOT NULL CHECK (char_length(actor) BETWEEN 1 AND 200),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK ((source = 'done' AND transaction_id IS NOT NULL) OR (source = 'signoff' AND transaction_id IS NULL)),
+  FOREIGN KEY (revision_id, prerequisite_key) REFERENCES lockstep_plan_units (revision_id, unit_key)
+);
+CREATE UNIQUE INDEX lockstep_phase_signoffs_one ON lockstep_phase_signoffs (project_id, prerequisite_key, gated_phase, prerequisite_digest);
+CREATE TRIGGER lockstep_phase_signoffs_immutable BEFORE UPDATE OR DELETE ON lockstep_phase_signoffs FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_phase_signoffs_no_truncate BEFORE TRUNCATE ON lockstep_phase_signoffs FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
     ]

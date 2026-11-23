@@ -10,6 +10,7 @@ next and why each other unit waits.
 module Lockstep.Web.PlanPage
   ( planPage
   , planDecisionWords
+  , signoffRefusalWords
   ) where
 
 import Brigid.HTML.Attributes qualified as A
@@ -27,16 +28,20 @@ import Lockstep.Application.Dispatch (DispatchView (..))
 import Lockstep.Application.Plans (DraftView (..), PlanView (..), RevisionView (..))
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Kernel.Plan (EdgeKind (..), PlanDocument (..), PlanEdge (..), PlanUnit (..), Uncertainty (..), unitKeyText)
-import Lockstep.Web.Fields (choiceField, decisionField, digestField, expectedField, expectedSetField, revisionField)
+import Lockstep.Web.Fields (choiceField, decisionField, digestField, expectedField, expectedSetField, keyField, phaseField, prerequisiteField, revisionField)
 import Lockstep.Web.Fragment (attr, cls, elementId, fragment)
-import Lockstep.Web.Routes.App (chooseChecksAction, decidePlanAction, projectLink)
+import Lockstep.Web.Routes.App (chooseChecksAction, decidePlanAction, projectLink, signoffGateAction)
 
 hidden :: B.Name -> T.Text -> E.ChildHTML E.Form E.Division
 hidden name value =
   E.input [A.type_ HTML.InputHidden, A.name name, attr "value" value]
 
-planPage :: ProjectId -> T.Text -> PlanView -> Maybe DispatchView -> Maybe T.Text -> Maybe T.Text -> LBS.ByteString
-planPage project name view next currentChecks notice =
+{- | The page. @gates@: each human gate of the plan in effect (dependent unit,
+prerequisite unit, where it stands; 'Lockstep.Application.PhaseGates'), each
+with a fresh key for its own signoff form.
+-}
+planPage :: ProjectId -> T.Text -> PlanView -> Maybe DispatchView -> Maybe T.Text -> [((T.Text, T.Text, T.Text), T.Text)] -> Maybe T.Text -> LBS.ByteString
+planPage project name view next currentChecks gates notice =
   fragment $
     [E.h1 [] [E.text ("Plan: " <> name)]]
       <> maybe [] (\n -> [E.p [A.id (elementId 'n' "otice"), attr "role" "status"] [E.text n]]) notice
@@ -45,6 +50,7 @@ planPage project name view next currentChecks notice =
          , E.p [A.id (elementId 'e' "ffective")] [E.text effectiveWords]
          ]
       <> maybe [] runsNext next
+      <> phaseSignoffs
       <> engineeringOffer
       <> L.concatMap revision (planViewRevisions view)
       <> drafts
@@ -86,6 +92,44 @@ planPage project name view next currentChecks notice =
           | (k, code) <- dispatchViewWaiting d
           ]
       ]
+  {- Update 5 (DG08-U4-1): each phase gate, and for one whose prerequisite is Done but whose current requirement
+  has no signoff (a revision changed it, or added the gate after the Done), the owner's signoff of exactly the
+  revision in effect. The earlier Done stays as it is; nothing is redone. -}
+  phaseSignoffs =
+    case (planViewEffective view, gates) of
+      (Just effective, _ : _) ->
+        let
+          document = revisionDocument effective
+          unitOf k = L.find ((== k) . unitKeyText . unitKey) (planUnits document)
+          titleOf k = maybe k unitTitle (unitOf k)
+          phaseOf k = maybe "" unitPhase (unitOf k)
+        in
+          [ E.h2 [] [E.text "Phase signoffs"]
+          , E.p [] [E.text "Work in a phase that needs your signoff starts only after you accept what it builds on, as this revision states it. When a revision changes that work, or adds a signoff after you accepted it, your earlier Done stays recorded but you sign off again here."]
+          , E.ul
+              [A.id (elementId 's' "ignoffs")]
+              [ E.li
+                  [attr "data-status" status]
+                  ( [E.text (titleOf dependent <> " (" <> phaseOf dependent <> ") needs your signoff of " <> titleOf prerequisite <> ": " <> signoffWords status)]
+                      <> [ E.div
+                             []
+                             [ E.form
+                                 [A.id (elementId 's' ("ignoff-" <> prerequisite <> "-" <> phaseOf dependent)), A.method B.FormPOST, A.action (signoffGateAction project)]
+                                 [ hidden keyField signoffKey
+                                 , hidden revisionField (T.pack (show (revisionNumber effective)))
+                                 , hidden digestField (revisionDigest effective)
+                                 , hidden prerequisiteField prerequisite
+                                 , hidden phaseField (phaseOf dependent)
+                                 , E.button [attr "type" "submit"] [E.text ("Sign off " <> titleOf prerequisite <> " for " <> phaseOf dependent)]
+                                 ]
+                             ]
+                         | status == "signoff-required"
+                         ]
+                  )
+              | ((dependent, prerequisite, status), signoffKey) <- gates
+              ]
+          ]
+      _ -> []
   effectiveWords =
     case planViewEffective view of
       Nothing -> "No plan is approved for this project."
@@ -198,6 +242,26 @@ draftWords d =
       | draftCode d == Just "worker-stopped" -> "Lockstep stopped while drafting; nothing was proposed. Ask again if you still want a draft."
       | otherwise -> "Lockstep could not tell whether the Planner finished, so nothing was proposed. Ask again if you still want a draft."
     Just _ -> "Lockstep could not draft a plan: " <> fromMaybe "" (draftCode d)
+
+signoffWords :: T.Text -> T.Text
+signoffWords status =
+  case T.unpack status of
+    "signed-off" -> "signed off."
+    "signoff-required" -> "accepted earlier, but not as this revision states it; sign it off again."
+    _ -> "waiting for your Done on it."
+
+-- | A refused phase signoff in words.
+signoffRefusalWords :: T.Text -> T.Text
+signoffRefusalWords code =
+  case T.unpack code of
+    "stale-digest" -> "The plan changed since this page was shown. Look at it again before signing off."
+    "superseded" -> "A newer revision is in effect; sign off on it instead."
+    "unknown-revision" -> "There is no such revision of this plan."
+    "unknown-gate" -> "The plan in effect has no such signoff."
+    "prerequisite-not-done" -> "That work is not accepted yet: your Done on it signs it off."
+    "no-effective-plan" -> "No plan is approved for this project."
+    "key-conflict" -> "This form was already used. Look at the plan again."
+    _ -> "Lockstep could not record your signoff. Look at the plan again."
 
 -- | A refused plan decision in words.
 planDecisionWords :: T.Text -> T.Text

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- D6-SEC-5: the read-only pf snapshot every 15 s, for scripts/capsule/host-boundary-effective. No arguments. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.lockstep.pf-attest</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/lockstep-pf-attest</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>15</integer>
+</dict>
+</plist>

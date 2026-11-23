@@ -70,6 +70,7 @@ module Lockstep.Web.Routes.App
   , HaltDecision (..)
   , AskQuestion (..)
   , DecidePlan (..)
+  , SignoffGate (..)
   , Completion (..)
   , Decide (..)
   , createProjectAction
@@ -84,6 +85,7 @@ module Lockstep.Web.Routes.App
   , haltDecisionAction
   , askQuestionAction
   , decidePlanAction
+  , signoffGateAction
   , completionAction
   , decideAction
   ) where
@@ -343,6 +345,7 @@ type ActionRoutes =
     , HaltDecision
     , AskQuestion
     , DecidePlan
+    , SignoffGate
     , Completion
     , Decide
     ]
@@ -364,6 +367,7 @@ actionRoutes =
       /: R.post haltDecision
       /: R.post askQuestion
       /: R.post decidePlan
+      /: R.post signoffGate
       /: R.post completion
       /: R.post decide
       /: R.emptyRoutes
@@ -498,6 +502,17 @@ decidePlan =
 decidePlanAction :: ProjectId -> B.RelativeURL B.Post
 decidePlanAction pid =
   B.post (DecidePlan pid) decidePlan
+
+-- | Update 5 (DG08-U4-1): the owner's signoff of one phase gate of the plan in effect.
+newtype SignoffGate = SignoffGate {signoffGateProject :: ProjectId}
+
+signoffGate :: R.Router r => R.Builder r SignoffGate SignoffGate
+signoffGate =
+  api SignoffGate /- "projects" /+ R.Param projectIdParam signoffGateProject /- "plan" /- "signoffs"
+
+signoffGateAction :: ProjectId -> B.RelativeURL B.Post
+signoffGateAction pid =
+  B.post (SignoffGate pid) signoffGate
 
 newtype Completion = Completion {completionTransaction :: TransactionId}
 

@@ -1928,8 +1928,8 @@ handle_runner() { # NAME
     if [ -n "$active_pid" ] && [ "$active_run" = "$run" ]; then
       : > "$runner_work/$run/.cancelled"
       docker kill "$runner_name_prefix$run" >/dev/null 2>&1 || true
-      # A capsule run: the runtime watches for this and ends the guest program.
-      [ -d "$runner_work/$run/.capsule-out" ] && : > "$runner_work/$run/.capsule-out/.cancel"
+      # A capsule run: the runtime watches for this and ends the guest program (where it watches: capsule_cancel).
+      declare -F capsule_cancel > /dev/null && capsule_cancel "$run"
       now=$(date +%s)
       write_result "$id" "$op" ok - "$now" "$now" "" "run $run" || true
     else
@@ -1968,7 +1968,7 @@ runner_tick() {
     # once, interrupted (never replayed), instead of leaving the engine to wait out the run's whole limit.
     if ! grep -qx "[0-9]* end $active_id .*" "$helper/runner-journal" 2>/dev/null; then
       # Its guest program, if any, is ended (the runtime watches this file) and its tree never taken.
-      [ -d "$runner_work/$active_run/.capsule-out" ] && : > "$runner_work/$active_run/.capsule-out/.cancel"
+      declare -F capsule_cancel > /dev/null && capsule_cancel "$active_run"
       [ "$capsule_mode" = 1 ] || docker rm -f "$runner_name_prefix$active_run" > /dev/null 2>&1 || true
       now=$(date +%s)
       ipad=$ripad opad=$ropad results=$runner_results write_result "$active_id" "$active_op" interrupted - "$now" "$now" "the run's process ended without an answer" || true
@@ -2044,7 +2044,7 @@ done
 if [ -n "$active_pid" ]; then
   docker rm -f "$runner_name_prefix$active_run" >/dev/null 2>&1 || true
   # A capsule run is ended too (the runtime stops the guest program and the run's tree is not taken).
-  [ -d "$runner_work/$active_run/.capsule-out" ] && : > "$runner_work/$active_run/.capsule-out/.cancel"
+  declare -F capsule_cancel > /dev/null && capsule_cancel "$active_run"
   wait "$active_pid" 2>/dev/null
 fi
 log "stopped"

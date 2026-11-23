@@ -5,18 +5,25 @@
 # scripts/check. The model-free fixture check (check-host-boundary-effective) does NOT pass D-11; this does.
 #
 #   scripts/lib/check-d11-host --attended --boundary-state ABS_DIR --helper-state ABS_DIR --lan-address ADDR
-#                              --icmp-policy block|residual [--gateway ADDR] [--port N] [--lan6-address ADDR]
-#                              [--control-state ABS_DIR]
+#                              --icmp-policy block|residual --release SHA256 --exchange ABS_DIR [--gateway ADDR] [--port N]
+#                              [--lan6-address ADDR] [--control-state ABS_DIR]
 #
 # Update 4 §6 additions: V0b the root helper's snapshot agrees with pfctl itself; V2b the hostagent runs as the
 # boundary uid; V3c an unconfined capsule (owner uid, --control-state) DOES reach the listener (so the rule is what
 # blocks); V6b IPv6; V13 DNS and V14 ICMP measured against the D6-SEC-3/-4 decisions; V11 states killed on restore.
 #
+# Update 5 (U5-F): the capsules are made and run by the INSTALLED release (/usr/local/libexec/lockstep, D6-SEC-2 b)
+# through the narrow sudoers rule, noninteractively (sudo -n: a password prompt fails it, as it would the helper).
+# --release is the runtime-release digest install-runtime printed. --helper-state is a helper state dedicated to
+# D-11 (it holds the owner's host-boundary record, §C step 11): V0 writes its version 2 capsule configuration for
+# d11a/d11b and starts the real helper with it (scripts/control-helper --runner); V15 sends one signed run through
+# Supervisor -> helper -> sudo -> installed runtime -> d11a, and checks it ran as the boundary user.
+#
 # Each result is one line: PASS / FAIL / MANUAL / MEASURED Vn description. Exit 0 only if no FAIL.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
-attended=no bstate="" hstate="" lan="" gw="" port=18321 icmp="" lan6="" cstate=""
+attended=no bstate="" hstate="" lan="" gw="" port=18321 icmp="" lan6="" cstate="" release="" exchange=""
 while [ $# -gt 0 ]; do
   case $1 in
     --attended) attended=yes; shift ;;
@@ -28,18 +35,23 @@ while [ $# -gt 0 ]; do
     --lan-address) lan=$2; shift 2 ;;
     --gateway) gw=$2; shift 2 ;;
     --port) port=$2; shift 2 ;;
+    --release) release=$2; shift 2 ;;
+    --exchange) exchange=$2; shift 2 ;;
     *) echo "usage: see the header of $0" >&2; exit 64 ;;
   esac
 done
 [ "$attended" = yes ] || { echo "check-d11-host: refuses to run without --attended (it uses sudo and starts VMs)" >&2; exit 64; }
 [ -n "$bstate" ] && [ -n "$hstate" ] && [ -n "$lan" ] || { echo "check-d11-host: --boundary-state, --helper-state and --lan-address are required" >&2; exit 64; }
 case $icmp in block | residual) ;; *) echo "check-d11-host: --icmp-policy block|residual (the owner's D6-SEC-3 decision) is required" >&2; exit 64 ;; esac
+[[ $release =~ ^[0-9a-f]{64}$ ]] || { echo "check-d11-host: --release SHA256 (the runtime-release install-runtime printed) is required" >&2; exit 64; }
+case $exchange in /*) ;; *) echo "check-d11-host: --exchange ABS_DIR (the owner's run exchange, D6-SEC §C step 7) is required" >&2; exit 64 ;; esac
 capsule_user=_lockstep_capsule
-rt=$root/scripts/capsule-runtime
+rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
 failures=0
 result() { printf '%s %s\n' "$1" "$2"; [ "$1" != FAIL ] || failures=$((failures + 1)); }
-# rtb OP ARGS: the Capsule Runtime as the boundary user (D6-SEC §4 sudoers rule)
-rtb() { sudo -u "$capsule_user" "$rt" --state "$bstate" "$@"; }
+# rtb OP ARGS: the installed Capsule Runtime as the boundary user, exactly as the helper runs it (the D6-SEC sudoers
+# rule, noninteractive); never the repository's runtime.
+rtb() { sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" "$@"; }
 guest() { # CAPSULE COMMAND (runs in the boundary capsule)
   sudo -u "$capsule_user" env LIMA_HOME="$bstate/capsules/lima" limactl shell --workdir / "lockstep-$1" bash -c "$2"
 }
@@ -50,24 +62,87 @@ attest() { "$root/scripts/capsule/host-boundary-effective" --helper-state "$hsta
 listener_pid=""
 listen() { nc -l "$lan" "$port" > /dev/null 2>&1 & listener_pid=$!; sleep 1; }
 unlisten() { [ -z "$listener_pid" ] || kill "$listener_pid" 2> /dev/null; listener_pid=""; }
-cleanup() { unlisten; rtb stop d11a d11-qual > /dev/null 2>&1; rtb stop d11b d11-qual > /dev/null 2>&1; }
+helper_pid=""
+cleanup() {
+  unlisten
+  [ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; }
+  rtb stop d11a d11-qual > /dev/null 2>&1
+  rtb stop d11b d11-qual > /dev/null 2>&1
+}
 trap cleanup EXIT
+
+# ---- the installed release and the rule (U5-F): the release is the one given; the rule needs no password
+[ "$(shasum -a 256 /usr/local/libexec/lockstep/release-manifest 2> /dev/null | cut -d ' ' -f 1)" = "$release" ] &&
+  result PASS "V0c the installed release is the one install-runtime reported" || result FAIL "V0c the installed release is the one install-runtime reported"
+sudo -k
+rtb inspect d11-none d11-qual 2>&1 | grep -q '^capsule-runtime 1 inspect refused reason=capsule-unknown' &&
+  result PASS "V0c the sudoers rule runs the installed runtime as $capsule_user without a password" || result FAIL "V0c the sudoers rule runs the installed runtime as $capsule_user without a password"
+# R-U5-B7: the refusal must be sudo's own (not the runtime refusing for another reason after sudo ran it).
+sudo -n -H -u "$capsule_user" -- "$root/scripts/capsule-runtime" --state "$bstate" inspect d11-none d11-qual 2>&1 | grep -q '^sudo: ' &&
+  result PASS "V0c sudo refuses the repository's runtime" || result FAIL "V0c sudo refuses the repository's runtime"
+sudo -n -H -u "$capsule_user" -- "$rt" --state /tmp inspect d11-none d11-qual 2>&1 | grep -q '^sudo: ' &&
+  result PASS "V0c sudo refuses the runtime on another state" || result FAIL "V0c sudo refuses the runtime on another state"
+env PATH="/nonexistent:$PATH" BASH_ENV=/nonexistent/env sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" inspect d11-none d11-qual 2>&1 | grep -q 'refused reason=capsule-unknown' &&
+  result PASS "V0c the caller's PATH and BASH_ENV do not reach the runtime (it still answers itself)" || result FAIL "V0c the caller's environment"
 
 # ---- V1, V2 the policy as pf has it
 sudo /sbin/pfctl -s info | grep -q '^Status: Enabled' && result PASS "V1 pf enabled" || result FAIL "V1 pf enabled"
 sudo /sbin/pfctl -a com.lockstep.capsule -s rules | grep -q "user = $(id -u "$capsule_user")" && result PASS "V2 the anchor's rules match the capsule uid" || result FAIL "V2 the anchor's rules match the capsule uid"
-attest > /dev/null && result PASS "V0 the effective attestation passes before the run" || result FAIL "V0 the effective attestation passes before the run"
+# V0 (pf part): the dedicated helper state has no capsule configuration yet, so this is the policy alone.
+[ ! -e "$hstate/capsule/config" ] || result FAIL "setup: $hstate/capsule/config exists already (use a helper state dedicated to D-11)"
+attest > /dev/null && result PASS "V0 the effective attestation of the policy passes before the run" || result FAIL "V0 the effective attestation of the policy passes before the run"
 # V0b the helper's snapshot is pf's own view: its filter rules are exactly what pfctl shows now
 snap_rules=$(awk '/^== main-rules$/ { on = 1; next } /^== / { on = 0 } on' /var/run/lockstep/pf-attestation | grep -v -E '^(nat|rdr|binat|no nat|no rdr)|^(nat|rdr|binat)-anchor')
 pf_rules=$(sudo /sbin/pfctl -s rules 2> /dev/null | grep -v -e '^No ALTQ' -e '^ALTQ' -e '^$')
 [ "$snap_rules" = "$pf_rules" ] && result PASS "V0b the root helper's snapshot matches pfctl -s rules" || result FAIL "V0b the root helper's snapshot matches pfctl -s rules"
 
-# ---- two disposable boundary capsules
+# ---- two disposable boundary capsules (d11b with a trusted "verify" snapshot: it is the verification capsule)
 rtb provision d11a d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11a"
 rtb provision d11b d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11b"
+rtb snapshot d11b d11-qual verify > /dev/null || result FAIL "setup: d11b's verify snapshot"
+rtb start d11b d11-qual > /dev/null || result FAIL "setup: start d11b"
+
+# ---- V0, V15 the trusted chain: the real helper, version 2 boundary-user execution, then one signed run
+mkdir -p -m 700 "$hstate/helper" "$hstate/pane" "$hstate/capsule"
+rules=$(sed -n 's/^rules-sha256 //p' "$hstate/capsule/host-boundary")
+printf 'lockstep-capsule 2\nruntime-state %s\ncapsule d11a\nproject d11-qual\nverify-capsule d11b\nlockstep-project %s\nexecution boundary-user\nboundary-user %s\nruntime %s\nruntime-release sha256:%s\nhost-boundary-rules sha256:%s\nexchange %s\n' \
+  "$bstate" "$(uuidgen | tr 'A-Z' 'a-z')" "$capsule_user" "$rt" "$release" "$rules" "$exchange" > "$hstate/capsule/config"
+chmod 600 "$hstate/capsule/config"
+"$root/scripts/control-helper" --state "$hstate" --instance d11 --runner < /dev/null >> "$hstate/d11-helper.out" 2>&1 &
+helper_pid=$!
+for _ in $(seq 1 600); do grep -q "started (pid $helper_pid" "$hstate/helper/helper.log" 2> /dev/null && break; sleep 0.1; done
+grep -q "runtime as $capsule_user (uid $(id -u "$capsule_user")), release sha256:$release" "$hstate/helper/helper.log" &&
+  result PASS "V15 the helper runs the installed runtime as $capsule_user (version 2)" || result FAIL "V15 the helper runs the installed runtime as $capsule_user (version 2): $(grep 'capsule mode' "$hstate/helper/helper.log" | tail -n 1)"
+attest > /dev/null && result PASS "V0 the whole chain attests (policy, execution user, release, state, host agents, helper)" || result FAIL "V0 the whole chain attests: $(attest)"
+d11_sha() { shasum -a 256 | cut -d ' ' -f 1; }
+key=$(head -c 64 "$hstate/runner/channel.key")
+ipad="" opad="" j=0
+while [ $j -lt 64 ]; do
+  if [ $j -lt 32 ]; then b=$((16#${key:$((j * 2)):2})); else b=0; fi
+  ipad="$ipad$(printf '\\x%02x' $((b ^ 0x36)))"
+  opad="$opad$(printf '\\x%02x' $((b ^ 0x5c)))"
+  j=$((j + 1))
+done
+hexesc() { local h=$1 o="" i=0; while [ $i -lt ${#h} ]; do o="$o\\x${h:$i:2}"; i=$((i + 2)); done; printf '%s' "$o"; }
+hmac() { local inner; inner=$({ printf "$ipad"; cat; } | d11_sha); { printf "$opad"; printf "$(hexesc "$inner")"; } | d11_sha; }
+run=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+id=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+dir=$hstate/runner/work/$run
+mkdir -p -m 700 "$dir/tree" "$dir/input" "$dir/output"
+printf 'seed\n' > "$dir/tree/seed.txt"
+printf '{}\n' > "$dir/input/context.json"
+printf '%s\0' sh -c 'id -un > who.txt; echo d11 > made.txt' > "$dir/argv"
+body=$(printf 'lockstep-runner-request 1\nid %s\nissued %s\nop run-write\nexpect run-%s\nargv %s\n' "$id" "$(date +%s)" "$run" "$(d11_sha < "$dir/argv")")
+printf '%s\nmac %s\n' "$body" "$(printf '%s\n' "$body" | hmac)" > "$hstate/runner/requests/.$id"
+mv "$hstate/runner/requests/.$id" "$hstate/runner/requests/$id.rreq"
+for _ in $(seq 1 3000); do [ -f "$hstate/runner/results/$id.res" ] && break; sleep 0.2; done
+grep -qx 'outcome exited' "$hstate/runner/results/$id.res" 2> /dev/null && [ "$(cat "$dir/tree/made.txt" 2> /dev/null)" = d11 ] &&
+  result PASS "V15 a signed run went Supervisor -> helper -> sudo -> installed runtime -> d11a and its tree came back" || result FAIL "V15 a signed run through the helper chain"
+result MEASURED "V15 the guest user the run ran as: $(cat "$dir/tree/who.txt" 2> /dev/null)"
 # V2b M4's premise: d11a's hostagent (every guest TCP/UDP socket, M1/M2) runs as the boundary user
-ha_user=$(ps -axo user=,command= | grep "hostagent" | grep "lockstep-d11a" | grep -v grep | awk '{ print $1; exit }')
-[ "$ha_user" = "$capsule_user" ] && result PASS "V2b d11a's hostagent runs as $capsule_user" || result FAIL "V2b d11a's hostagent runs as $capsule_user (found: ${ha_user:-none})"
+# Every host agent of d11a in this Lima home (R-U5-B7: by uid, all of them; the arguments name the instance dir).
+ha_uids=$(ps -ww -axo uid=,args= | grep -F "$bstate/capsules/lima/lockstep-d11a/" | grep hostagent | grep -v grep | awk '{ print $1 }' | sort -u | tr '\n' ' ')
+[ "$ha_uids" = "$(id -u "$capsule_user") " ] && result PASS "V2b every d11a host agent runs as $capsule_user" || result FAIL "V2b every d11a host agent runs as $capsule_user (found uids: ${ha_uids:-none})"
 
 # ---- V3 negative control (an unconfined path reaches the listener) and the boundary (it does not)
 listen
@@ -75,10 +150,11 @@ if timeout 5 bash -c "exec 3<>/dev/tcp/$lan/$port" 2> /dev/null; then result PAS
 [ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V3 the boundary capsule cannot reach the host's LAN service" || result FAIL "V3 the boundary capsule cannot reach the host's LAN service"
 # V3c negative control: a capsule run as the owner (not the boundary uid) DOES reach it, so the uid rule is what blocks
 if [ -n "$cstate" ]; then
-  "$rt" --state "$cstate" provision d11c d11-control small,disposable > /dev/null 2>&1
+  # The control is the attended path: the repository's runtime as the owner (version 1), not the boundary user.
+  "$root/scripts/capsule-runtime" --state "$cstate" provision d11c d11-control small,disposable > /dev/null 2>&1
   c_out=$(env LIMA_HOME="$cstate/capsules/lima" limactl shell --workdir / lockstep-d11c bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$lan/$port' 2>/dev/null && echo open || echo refused")
   [ "$c_out" = open ] && result PASS "V3c control: an unconfined capsule reaches the same service" || result FAIL "V3c control: an unconfined capsule reaches the same service (got $c_out)"
-  "$rt" --state "$cstate" destroy d11c d11-control > /dev/null 2>&1
+  "$root/scripts/capsule-runtime" --state "$cstate" destroy d11c d11-control > /dev/null 2>&1
 else
   result MANUAL "V3c pass --control-state to run the unconfined-capsule control"
 fi
@@ -146,7 +222,10 @@ attest > /dev/null && result PASS "V11 restored: the attestation passes again" |
 # ---- V10 reboot and helper restart: by hand
 result MANUAL "V10 reboot the Mac, then: scripts/capsule/host-boundary-effective --helper-state $hstate --unattended (expect PASS within 60 s); and sudo launchctl kickstart -k system/com.lockstep.pf-attest (expect PASS)"
 
+[ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; helper_pid=""; }
 rtb destroy d11a d11-qual > /dev/null 2>&1 || result FAIL "teardown: destroy d11a"
 rtb destroy d11b d11-qual > /dev/null 2>&1 || result FAIL "teardown: destroy d11b"
+# The D-11 capsule configuration goes with its capsules (V10's attestation after the reboot is then the policy's).
+rm -f "$hstate/capsule/config" "$hstate/runner/capsule-boundary"
 echo "check-d11-host: $failures failure(s)"
 [ "$failures" = 0 ]

@@ -61,6 +61,7 @@ library
       Lockstep.Application.LedgerView
       Lockstep.Application.OperatorTrust
       Lockstep.Application.PhaseGates
+      Lockstep.Application.PhaseSignoffs
       Lockstep.Application.PlanDocument
       Lockstep.Application.Plans
       Lockstep.Application.ProfileDocument
@@ -164,6 +165,7 @@ library
       Lockstep.Persistence.Migration
       Lockstep.Persistence.Migrations
       Lockstep.Persistence.OperatorSessions
+      Lockstep.Persistence.PhaseSignoffs
       Lockstep.Persistence.Plans
       Lockstep.Persistence.Profiles
       Lockstep.Persistence.Projects
@@ -451,6 +453,7 @@ test-suite lockstep-integration
       Lockstep.PhaseGateInvariantTest
       Lockstep.PhaseGateTest
       Lockstep.PhaseGateWideTest
+      Lockstep.PhaseSignoffTest
       Lockstep.PlanPageTest
       Lockstep.PlanProfileTest
       Lockstep.PlanReviewTest
@@ -613,6 +616,7 @@ test-suite lockstep-unit
       Lockstep.Kernel.LifecyclePropertyTest
       Lockstep.Kernel.PhaseGateTest
       Lockstep.Kernel.PhaseGateWideTest
+      Lockstep.Kernel.PhaseSignoffTest
       Lockstep.Kernel.PlanTest
       Lockstep.Kernel.PolicyTest
       Lockstep.Kernel.ProfileTest

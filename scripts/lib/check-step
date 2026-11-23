@@ -59,6 +59,9 @@ case "${1:-}" in
     scripts/lib/check-host-boundary-effective-u4
     scripts/lib/check-pf-attest-helper
     scripts/lib/check-capsule-template
+    # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation
+    # (in this container, as root: accounts, a setuid sudo stand-in, the real installer, helper and runtime).
+    scripts/lib/check-capsule-boundary
     ;;
 
   build)

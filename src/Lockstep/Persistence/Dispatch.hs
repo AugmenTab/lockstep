@@ -5,6 +5,7 @@ was built on. Both are written once and never changed.
 module Lockstep.Persistence.Dispatch
   ( DispatchRow (..)
   , insertDispatch
+  , dispatchOfWorkOrder
   , FixBaseRow (..)
   , insertFixBase
   , fixBasesOf
@@ -48,6 +49,11 @@ dispatchTable =
 insertDispatch :: O.MonadOrville m => DispatchRow -> m ()
 insertDispatch =
   O.insertEntity dispatchTable
+
+-- | Update 5 (DG08-U4-1): the scheduler's hand-over that made this work order, if the scheduler made it.
+dispatchOfWorkOrder :: O.MonadOrville m => WorkOrderId -> m (Maybe DispatchRow)
+dispatchOfWorkOrder workOrder =
+  O.findFirstEntityBy dispatchTable (O.where_ (O.fieldEquals (keyField "work_order_id") workOrder))
 
 -- | A fix and one accepted ancestor it was built on (S8).
 data FixBaseRow

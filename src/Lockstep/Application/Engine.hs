@@ -91,6 +91,7 @@ import Lockstep.Application.EngineRecords
 import Lockstep.Application.EngineRecords qualified as Records
 import Lockstep.Application.Identity (newIdentity)
 import Lockstep.Application.Invalidations (invalidationOf, rejectedIn)
+import Lockstep.Application.PhaseSignoffs (recordDoneSignoffsIn)
 import Lockstep.Application.Repositories (ownershipHolds)
 import Lockstep.Application.Tasks (TaskView (..), basisCandidates, findTaskIn)
 import Lockstep.Effects.GitSupervisor (Basis (..), CommitMeta (..), advanceBranch, branchHead, commitBasis, commitChanges, commitTime, createWorkBranch, isAncestor, observeBasis, snapshotChanges, treeEntries, writeSnapshot)
@@ -711,7 +712,13 @@ decideCompletion runtime raw sender choice =
                         _ -> Nothing
                 | otherwise = pure Nothing
             -- C-P6.7 V2: Not done rejects this fix; every fix built on it stops counting, in the same transaction.
-            applied <- applyInputGuarded runtime txId (Store.txRowRevision row) Human input [(RecordCompletion, body)] id (when (input == HumanStop) (rejectedIn txId)) doneGuard
+            -- Update 5 (DG08-U4-1): Done signs off the gates the effective plan has on this fix's unit, as it states it now.
+            let
+              settled
+                | input == HumanStop = rejectedIn txId
+                | input == HumanDone = recordDoneSignoffsIn txId
+                | otherwise = pure ()
+            applied <- applyInputGuarded runtime txId (Store.txRowRevision row) Human input [(RecordCompletion, body)] id settled doneGuard
             case applied of
               Left code -> pure (Right (Left code))
               Right _ -> Right <$> db runtime (maybe (Left (T.pack "unknown-transaction")) Right <$> loadView txId)

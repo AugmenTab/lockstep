@@ -17,6 +17,12 @@ module Lockstep.Kernel.PhaseGate
   , gateHolds
   , gateCycle
   , gatesRemoved
+
+    -- * Revision-bound signoff (Update 5, DG08-U4-1)
+  , GateRequirement (..)
+  , gateRequirements
+  , requirementsOf
+  , unsignedHolds
   ) where
 
 import Data.Graph qualified as G
@@ -27,7 +33,8 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (Show)
 
-import Lockstep.Kernel.Plan (EdgeKind (HumanAcceptance), PlanDocument (..), PlanEdge (..), PlanUnit (..), UnitKey)
+import Lockstep.Kernel.Plan (EdgeKind (HumanAcceptance), PlanDocument (..), PlanEdge (..), PlanUnit (..), UnitKey, unitDigestText)
+import Lockstep.Kernel.Profile (Hasher)
 
 -- | A human gate: the units of a later phase start only after the person's acceptance of the prerequisite.
 data PhaseGate
@@ -113,3 +120,48 @@ gatesRemoved old new =
   held = gateHolds new
   released g u =
     u `L.elem` newKeys && gatePrerequisite g `L.notElem` fromMaybe [] (L.lookup u held)
+
+{- | Update 5 (owner decision DG08-U4-1): what one signoff authorizes. Entry
+into the gated phase on the gate's prerequisite exactly as the approved plan
+states it: the prerequisite unit's content digest ('unitDigestText': its
+fields, the edges into it and the sources it cites). A signoff recorded for one
+digest does not satisfy another: a revision that changes the prerequisite
+needs a new signoff, and the old one stays as history. No change is treated as
+administrative; equality of the digest is the only equivalence.
+-}
+data GateRequirement
+  = GateRequirement
+  { requirementPrerequisite :: UnitKey
+  , requirementPhase :: T.Text
+  , requirementDigest :: T.Text
+  }
+  deriving (Eq, Show)
+
+-- | Every requirement the plan's gates set, once each, by prerequisite then phase.
+gateRequirements :: Hasher -> PlanDocument -> [GateRequirement]
+gateRequirements hasher document =
+  L.nub
+    [ r
+    | g <- L.sortOn (\g -> (gatePrerequisite g, gateToPhase g)) (humanGates document)
+    , r <- requirementsOf hasher document (gatePrerequisite g) [gateToPhase g]
+    ]
+
+-- | The requirements on this prerequisite for entering these phases (none for a unit the plan does not have).
+requirementsOf :: Hasher -> PlanDocument -> UnitKey -> [T.Text] -> [GateRequirement]
+requirementsOf hasher document prerequisite phases =
+  [GateRequirement prerequisite phase d | Just d <- [unitDigestText hasher document prerequisite], phase <- phases]
+
+{- | Each unit some gate governs, with the gate prerequisites whose current
+requirement has no recorded signoff (only units with at least one). A
+prerequisite listed here holds the unit even when it is Done: its Done, or its
+signoff, was of other requirements, or of no gate into this phase at all.
+-}
+unsignedHolds :: Hasher -> PlanDocument -> [GateRequirement] -> [(UnitKey, [UnitKey])]
+unsignedHolds hasher document signed =
+  [ (u, missing)
+  | (u, prerequisites) <- gateHolds document
+  , Just phase <- [unitPhase <$> L.find ((== u) . unitKey) (planUnits document)]
+  , let
+      missing = [p | p <- prerequisites, not (L.any (`L.elem` signed) (requirementsOf hasher document p [phase]))]
+  , not (L.null missing)
+  ]

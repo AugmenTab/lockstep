@@ -54,9 +54,56 @@ vcap=$(sed -n 's/^verify-capsule //p' "$cfg")
 lproj=$(sed -n 's/^lockstep-project //p' "$cfg")
 case $(stat -f %Lp "$cfg" 2>/dev/null || stat -c %a "$cfg") in 600) pass capsule-config ;; *) fail capsule-config "$cfg must be mode 0600" ;; esac
 
+# ---- Update 5 (E-U4-1): a version 2 configuration runs the Capsule Runtime as the boundary user, through sudo's
+# noninteractive transition, the installed release only (scripts/capsule/boundary-lib.sh); the checks below use the
+# same path. Version 1 is the attended mode (the runtime as this user).
+v2=no
+if [ "$(sed -n '1p' "$cfg")" = "lockstep-capsule 2" ]; then
+  v2=yes
+  # shellcheck source=scripts/capsule/boundary-lib.sh
+  . "$here/capsule/boundary-lib.sh"
+  if ! msg=$(bl_config "$cfg"); then
+    fail boundary-user-execution "$msg"
+    echo "capsule-preflight: $failures failure(s)"
+    exit 1
+  fi
+  bl_config "$cfg" > /dev/null
+  buid=$(bl_user_ok "$bl_user") || buid=""
+  why=""
+  [ -n "$buid" ] || why="there is no usable boundary user $bl_user"
+  [ -n "$why" ] || id -G | tr ' ' '\n' | grep -qx "$(id -g "$bl_user")" || why="this user is not in the boundary user's group"
+  [ -n "$why" ] || why=$(bl_runtime_trusted "$bl_runtime" "$bl_release")
+  [ -n "$why" ] || why=$(bl_state_ok "$cstate" "$buid")
+  if [ -z "$why" ] && ! { grep -qx "capsule-user $bl_user" "$hstate/capsule/host-boundary" 2> /dev/null && grep -qx "rules-sha256 $bl_rules" "$hstate/capsule/host-boundary" 2> /dev/null; }; then
+    why="the host-boundary record does not name the configured boundary user and policy"
+  fi
+  if [ -z "$why" ]; then pass boundary-user-execution
+  else
+    fail boundary-user-execution "$why"
+    echo "capsule-preflight: $failures failure(s)"
+    exit 1
+  fi
+fi
+# The runtime, the one way this configuration runs it (a refused transition fails the check; nothing is retried).
+rtc() {
+  if [ "$v2" = yes ]; then /usr/bin/sudo -n -H -u "$bl_user" -- "$bl_runtime" --state "$cstate" "$@"
+  else "$rt" --state "$cstate" "$@"
+  fi
+}
+# A file the runtime reads: in version 2 a copy in its exchange, readable by its group (it cannot read this user's).
+for_runtime() { # FILE -> prints the path the runtime is given
+  local c
+  if [ "$v2" = yes ]; then
+    # The exchange is this user's (0750): the copy is made, given to the group and made readable there, and the
+    # boundary user can neither replace it nor have anything written through it (R-U5-B1).
+    c=$(mktemp "$bl_exchange/preflight.XXXXXX") && cp "$1" "$c" && chgrp "$(id -g "$bl_user")" "$c" && chmod 640 "$c" && printf '%s' "$c"
+  else printf '%s' "$1"
+  fi
+}
+
 # ---- the capsule: exists, belongs to the project, audited, healthy
-"$rt" --state "$cstate" start "$cap" "$proj" > /dev/null 2>&1
-out=$("$rt" --state "$cstate" inspect "$cap" "$proj" 2>&1)
+rtc start "$cap" "$proj" > /dev/null 2>&1
+out=$(rtc inspect "$cap" "$proj" 2>&1)
 case $out in
   *"inspect ok"*"status=Running"*"audit=ok"*) pass capsule-healthy ;;
   *"capsule-owned-by-another-project"*) fail capsule-ownership "the capsule belongs to another project" ;;
@@ -69,7 +116,10 @@ case $out in
 esac
 # D4 (update 1): the capsule's effective configuration keeps the gateway off the host's loopback.
 ecfg=$cstate/capsules/lima/lockstep-$cap/lima.yaml
-if [ "$(grep -c hostLoopback "$ecfg" 2>/dev/null)" = 1 ] && grep -qx '  hostLoopback: false' "$ecfg"; then pass host-loopback-isolation
+if [ "$v2" = yes ]; then
+  # Version 2: Lima's own files are the boundary user's; the runtime's audit (audit=ok, above) includes this check.
+  case $out in *"audit=ok"*) pass host-loopback-isolation ;; *) fail host-loopback-isolation "the runtime's audit of the capsule's effective configuration did not pass" ;; esac
+elif [ "$(grep -c hostLoopback "$ecfg" 2>/dev/null)" = 1 ] && grep -qx '  hostLoopback: false' "$ecfg"; then pass host-loopback-isolation
 else fail host-loopback-isolation "the capsule's effective Lima configuration does not set networkOpts.hostLoopback: false"
 fi
 
@@ -85,11 +135,12 @@ docker run --rm busybox:1.36 true >/dev/null 2>&1 && echo docker-ok || { docker 
 test -x /opt/lockstep/guest-exec && echo guest-exec-present
 EOF
 gout=$cstate/capsules/records/$cap.run.out
-rm -f "$gout"
-# Fresh output only, from a probe that ran to its end: a stale or failed probe proves nothing.
-if ! "$rt" --state "$cstate" run "$cap" "$proj" "$probe_script" 300 > /dev/null 2>&1; then
+[ "$v2" = yes ] || rm -f "$gout"
+# Fresh output only, from a probe that ran to its end: a stale or failed probe proves nothing. (Version 2: the
+# record is the boundary user's, not this user's to remove; a failed probe reads nothing instead.)
+if ! rtc run "$cap" "$proj" "$(for_runtime "$probe_script")" 300 > /dev/null 2>&1; then
   fail guest-probe "the in-guest probe did not complete; the checks below have no evidence"
-  : > "$gout"
+  if [ "$v2" = yes ]; then gout=/dev/null; else : > "$gout"; fi
 fi
 grep -q workspace-writable "$gout" 2>/dev/null && pass workspace-writable || fail workspace-writable "cannot write /work/tree in the capsule"
 free=$(sed -n 's/^disk-free-mib=//p' "$gout" 2>/dev/null)
@@ -105,7 +156,7 @@ grep -q guest-exec-present "$gout" 2>/dev/null && pass bridge-executor || fail b
 # ---- the project's toolchain (a trusted, project-declared probe)
 if [ -n "$probe" ]; then
   rm -f "$gout"
-  if "$rt" --state "$cstate" run "$cap" "$proj" "$probe" 3600 > /dev/null 2>&1; then pass toolchain
+  if rtc run "$cap" "$proj" "$(for_runtime "$probe")" 3600 > /dev/null 2>&1; then pass toolchain
   else fail toolchain "the project's toolchain probe failed: $(tail -n 3 "$gout" 2>/dev/null | tr '\n' ' ' | cut -c 1-200)"
   fi
 fi
@@ -119,7 +170,7 @@ fi
 # ---- verification environment
 if [ -z "$vcap" ]; then
   fail verification-environment "no verify-capsule in $cfg"
-elif [ -f "$cstate/capsules/snapshots/$vcap/verify.disk" ] && "$rt" --state "$cstate" inspect "$vcap" "$proj" 2>&1 | grep -q 'audit=ok'; then
+elif [ -f "$cstate/capsules/snapshots/$vcap/verify.disk" ] && rtc inspect "$vcap" "$proj" 2>&1 | grep -q 'audit=ok'; then
   pass verification-environment
 else
   fail verification-environment "the verification capsule $vcap or its 'verify' snapshot is missing or not audited"
@@ -230,6 +281,17 @@ if [ -f "$hbrec" ] && [ ! -L "$hbrec" ]; then
     [ -n "$c" ] || continue
     pidf=$cstate/capsules/lima/lockstep-$c/ha.pid
     why=""
+    if [ "$v2" = yes ]; then
+      # Version 2: Lima's pid files are the boundary user's; the process list is read instead.
+      why=$(bl_hostagents "${hbuid:-x}" "$cstate" "$c")
+      if [ -z "$why" ] && [ "$c" = "$cap" ] && ! bl_running_hostagent "$cstate" "$c"; then why="no host agent runs for the running capsule $c"; fi
+      if [ -z "$why" ]; then
+        bl_running_hostagent "$cstate" "$c" && pass "host-boundary-runtime $c"
+      elif [ "$unattended" = yes ]; then fail "host-boundary-runtime $c" "$why"
+      else warn "host-boundary-runtime $c" "$why (an unattended run would not start)"
+      fi
+      continue
+    fi
     if [ ! -f "$pidf" ]; then
       # The verification capsule may be stopped; the Engineer's capsule was started above.
       [ "$c" = "$cap" ] && why="no hostagent pid for the running capsule $c ($pidf)"
@@ -249,5 +311,6 @@ if [ -f "$hbrec" ] && [ ! -L "$hbrec" ]; then
   done
 fi
 
+[ "$v2" = yes ] && rm -f "$bl_exchange"/preflight.*
 echo "capsule-preflight: $failures failure(s)"
 [ "$failures" = 0 ]

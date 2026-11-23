@@ -1,0 +1,15 @@
+# D6-SEC-2 (b), Phase 6 Update 5: the owner's user may run the root-owned installed Capsule Runtime as
+# _lockstep_capsule, without a password, ONLY on the boundary capsules' state. Installed as
+# /etc/sudoers.d/lockstep-capsule, root:wheel 0440, checked with `visudo -cf` before it takes effect.
+#
+# - The command is the installed release's runtime (install-runtime), never the repository's copy.
+# - Its first two arguments are pinned: --state and the one boundary state directory; the operation and its
+#   arguments follow (the runtime's own fixed vocabulary, which it validates).
+# - No SETENV: the caller cannot pass environment variables (sudo's env_reset applies; the runtime sets its own PATH).
+# - The helper always calls it as: sudo -n -H -u _lockstep_capsule -- RUNTIME --state STATE OP ARGS...
+#   (-n: a password prompt fails the call; it is never retried as the owner).
+# - R-U5-B3: the environment is reset and PATH fixed for this command whatever the global defaults are (macOS sets
+#   no secure_path), so the caller's PATH never reaches it; the runtime also fixes its own PATH before anything.
+# The attended D-11 script uses this rule for the runtime and the owner's own (password) sudo for pf reads.
+Defaults!/usr/local/libexec/lockstep/scripts/capsule-runtime env_reset, !setenv, secure_path="/usr/bin:/bin:/usr/sbin:/sbin"
+tab ALL=(_lockstep_capsule) NOPASSWD: /usr/local/libexec/lockstep/scripts/capsule-runtime --state /Users/tab/personal/lockstep/.local/cvm-boundary *

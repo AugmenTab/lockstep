@@ -174,5 +174,35 @@ for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8 169.2
 done
 [ -z "$missing" ] || refuse table-incomplete "<lockstep_private> lacks$missing"
 
+# ---- the capsules run as the boundary's user, through the installed runtime (Update 5, E-U4-1). The rules match
+# only that uid, so an unattended run is protected only if the helper runs the Capsule Runtime as that user: a
+# version 2 capsule configuration (scripts/capsule/boundary-lib.sh) naming the same user and policy, the
+# root-owned release it names, the state that user's, every host agent of its capsules that user's, and the helper
+# having announced exactly this configuration. A version 1 configuration (the runtime as the owner) never passes.
+# With no capsule configuration no capsule runs at all, so there is nothing to bind.
+cfg=$hstate/capsule/config
+if [ -e "$cfg" ] || [ -L "$cfg" ]; then
+  libdir=$(cd "$(dirname "$0")" && pwd -P)
+  [ -f "$libdir/boundary-lib.sh" ] || refuse runtime-binding-unverified "scripts/capsule/boundary-lib.sh is missing"
+  # shellcheck source=scripts/capsule/boundary-lib.sh
+  . "$libdir/boundary-lib.sh"
+  [ "$(bl_version "$cfg")" = 2 ] || refuse runtime-user-wrong "the capsule configuration runs the Capsule Runtime as the owner (version 1); unattended capsules need boundary-user execution (version 2)"
+  why=$(bl_config "$cfg") || refuse runtime-binding-malformed "$why"
+  bl_config "$cfg" > /dev/null
+  [ "$bl_user" = "$cuser" ] || refuse runtime-binding-stale "the capsule configuration's boundary user $bl_user is not the host boundary's $cuser"
+  [ "$bl_rules" = "$want" ] || refuse runtime-binding-stale "the capsule configuration names another host-boundary policy than the one recorded"
+  why=$(bl_runtime_trusted "$bl_runtime" "$bl_release")
+  [ -z "$why" ] || refuse runtime-untrusted "$why"
+  why=$(bl_state_ok "$bl_state" "$cuid")
+  [ -z "$why" ] || refuse runtime-user-wrong "$why"
+  why=$(bl_hostagents "$cuid" "$bl_state" "$bl_capsule" "$bl_verify")
+  [ -z "$why" ] || refuse runtime-user-wrong "$why"
+  why=$(bl_exchange_ok "$bl_exchange" "$(id -g "$cuser" 2> /dev/null)")
+  [ -z "$why" ] || refuse runtime-binding-unsafe "$why"
+  ann=$hstate/runner/capsule-boundary
+  { [ -f "$ann" ] && [ ! -L "$ann" ] && grep -qx "config-sha256 $(bl_sha256 "$cfg")" "$ann" && grep -qx "uid $cuid" "$ann"; } ||
+    refuse runtime-binding-stale "the helper has not announced boundary-user execution for this configuration (restart it)"
+fi
+
 printf 'PASS host-boundary-effective\n'
 exit 0

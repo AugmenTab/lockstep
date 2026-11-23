@@ -45,7 +45,7 @@ import Lockstep.Application.Profiles (sha256Hasher)
 import Lockstep.Kernel.Dispatch (BasisSource (..), FixFact (..), PrerequisiteFact (..), basisCommits, prerequisiteSatisfied, readinessWith)
 import Lockstep.Kernel.Evidence (mkHumanSignoff)
 import Lockstep.Kernel.Identity (ProjectId (..), TaskId (..), TicketId (..), TransactionId, WorkOrderId, identityText, parseIdentity)
-import Lockstep.Kernel.PhaseGate (gateHolds)
+import Lockstep.Kernel.PhaseGate (GateRequirement (..), gateHolds, gateRequirements, unsignedHolds)
 import Lockstep.Kernel.Plan (EdgeKind (HumanAcceptance), parseEdgeKind, unitKeyText)
 import Lockstep.Kernel.Profile (Hasher (..), contentDigestText)
 import Lockstep.Kernel.Task
@@ -66,6 +66,7 @@ import Lockstep.Kernel.Transaction (TxState (..))
 import Lockstep.Kernel.Transition (Command (..), Principal (Human))
 import Lockstep.Persistence.Execution qualified as Execution
 import Lockstep.Persistence.Integrity (integrityViolation)
+import Lockstep.Persistence.PhaseSignoffs qualified as Signoffs
 import Lockstep.Persistence.Plans qualified as Plans
 import Lockstep.Persistence.Projects qualified as Projects
 import Lockstep.Persistence.Tasks qualified as Store
@@ -187,11 +188,16 @@ data PlanLinks
   , linkEdges :: [((TaskId, TaskId), EdgeKind)]
   , linkGates :: [(TaskId, [TaskId])]
   -- ^ DG-08: each unit of a gated phase, with the gates' prerequisites whose Done releases it.
+  , linkUnsigned :: [(TaskId, [TaskId])]
+  {- ^ Update 5 (DG08-U4-1): each unit of a gated phase, with the gate
+  prerequisites whose requirement as the effective plan now states it has no
+  recorded signoff ('Lockstep.Kernel.PhaseGate.unsignedHolds').
+  -}
   }
 
 noLinks :: PlanLinks
 noLinks =
-  PlanLinks [] [] []
+  PlanLinks [] [] [] []
 
 planLinks :: ProjectId -> O.Orville PlanLinks
 planLinks project = do
@@ -203,12 +209,24 @@ planLinks project = do
       edges <- Plans.revisionEdges (Plans.revisionRowId revision)
       -- The approved document is the gates' authority; one that does not decode is never read as "no gate".
       document <- either (const (integrityViolation "the effective plan revision does not decode")) pure (decodePlanDocumentText (Plans.revisionRowDocument revision))
+      -- DG08-U4-1: the signoffs recorded for the project, matched to what the effective plan's gates require now.
+      signoffs <- Signoffs.projectSignoffs project
       let
         taskOf k = Plans.unitRowTask <$> L.find ((== k) . Plans.unitRowKey) units
         taskOfKey = taskOf . unitKeyText
-        gateTasks = traverse (\(u, ps) -> (,) <$> taskOfKey u <*> traverse taskOfKey ps) (gateHolds document)
+        holdsOf = traverse (\(u, ps) -> (,) <$> taskOfKey u <*> traverse taskOfKey ps)
+        recorded r =
+          L.any
+            ( \s ->
+                Signoffs.signoffRowPrerequisiteKey s == unitKeyText (requirementPrerequisite r)
+                  && Signoffs.signoffRowPhase s == requirementPhase r
+                  && Signoffs.signoffRowDigest s == requirementDigest r
+            )
+            signoffs
+        signed = L.filter recorded (gateRequirements sha256Hasher document)
       -- A gate whose unit or prerequisite has no task could release nothing: an integrity violation, never read as open.
-      gates <- maybe (integrityViolation "a gated unit of the effective plan has no task") pure gateTasks
+      gates <- maybe (integrityViolation "a gated unit of the effective plan has no task") pure (holdsOf (gateHolds document))
+      unsigned <- maybe (integrityViolation "a gated unit of the effective plan has no task") pure (holdsOf (unsignedHolds sha256Hasher document signed))
       pure
         PlanLinks
           { linkProvisional = [(Plans.unitRowTask u, Plans.unitRowProvisional u) | u <- units]
@@ -221,6 +239,7 @@ planLinks project = do
               , Just kind <- [parseEdgeKind (Plans.edgeRowKind e)]
               ]
           , linkGates = gates
+          , linkUnsigned = unsigned
           }
 
 {- | The plan links a task's readiness needs. Update 4 (A-U3-1): always read,
@@ -318,11 +337,28 @@ loadViewWith links row deps = do
   facts <- ticketFactsIn (taskTicket (Store.rowTaskId row))
   own <- ledgerStep facts
   let
-    gated = [g | g <- gatePrerequisitesOf links (Store.rowTaskId row), g `L.notElem` deps]
+    tid = Store.rowTaskId row
+    gated = [g | g <- gatePrerequisitesOf links tid, g `L.notElem` deps]
+    unsigned = fromMaybe [] (L.lookup tid (linkUnsigned links))
+    -- DG08-U4-1: a gate prerequisite that is Done but whose current requirement has no signoff still holds the
+    -- task, as a prerequisite of its own the person's signoff satisfies (never the old Done alone).
+    signoffNeeded (d, p)
+      | d `L.elem` unsigned && prerequisiteTicketState p /= T.pack "canceled" && prerequisiteSatisfied p =
+          [ p
+              { prerequisiteTitle = prerequisiteTitle p <> T.pack " (phase signoff)"
+              , -- A state the readiness knows: waiting for the person's signoff (so the task reads "Waiting for").
+                prerequisiteTicketState = T.pack "ready-for-signoff"
+              , prerequisiteEdge = Just HumanAcceptance
+              , prerequisiteFix = NoFix
+              }
+          ]
+      | otherwise = []
   prerequisites <- prerequisitesOf links row (deps <> gated)
   pure $ do
     (state, reason, revision, _) <- own
-    prerequisiteFacts <- fmap fst <$> prerequisites
+    ordinary <- fmap fst <$> prerequisites
+    let
+      prerequisiteFacts = ordinary <> L.concatMap signoffNeeded (L.zip (deps <> gated) ordinary)
     pure
       TaskView
         { taskKey = Store.rowTaskId row

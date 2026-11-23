@@ -79,6 +79,7 @@ import Lockstep.OperatorTrustTest qualified as OperatorTrustTest
 import Lockstep.PhaseGateInvariantTest qualified as PhaseGateInvariantTest
 import Lockstep.PhaseGateTest qualified as PhaseGateTest
 import Lockstep.PhaseGateWideTest qualified as PhaseGateWideTest
+import Lockstep.PhaseSignoffTest qualified as PhaseSignoffTest
 import Lockstep.PlanPageTest qualified as PlanPageTest
 import Lockstep.PlanProfileTest qualified as PlanProfileTest
 import Lockstep.PlanReviewTest qualified as PlanReviewTest
@@ -248,4 +249,5 @@ main =
       , UpdateThreeReviewTest.tests
       , PhaseGateInvariantTest.invariantGaps
       , PhaseGateWideTest.tests
+      , PhaseSignoffTest.tests
       ]

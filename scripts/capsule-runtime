@@ -26,6 +26,12 @@
 set -u
 umask 077
 export LC_ALL=C
+# Update 5 (R-U5-B3): until it is known whether this is an installed release, only the system's own tools are found
+# (sudo may pass the caller's PATH through); a runtime from the repository gets the caller's PATH back below.
+caller_path=${PATH:-/usr/bin:/bin}
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+unset BASH_ENV ENV CDPATH
 
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(dirname "$here")
@@ -72,11 +78,119 @@ esac
 op=$1
 shift
 
+# ---------------------------------------------------------------- an installed release (Phase 6 Update 5, U5-C)
+#
+# D6-SEC-2 (b): the runtime the boundary user runs is a root-owned copy under /usr/local/libexec/lockstep, laid out
+# as in the repository (scripts/capsule-runtime, scripts/capsule/...), beside a root-owned release-manifest:
+#
+#   lockstep-capsule-runtime-release 1
+#   release ID                    the source revision it was installed from
+#   execution-user USER           the only user it runs as (never root)
+#   file PATH SHA256              one line per file of the release, PATH relative to the release root
+#
+# A runtime beside a manifest is an installed release: before anything else it checks that it is exactly that
+# release (every file listed, root-owned, not writable by anyone else, with its digest; no other file; no link; every
+# directory up to / root-owned and not writable by others), that it was started by its own absolute path, and that
+# it runs as the execution user. Its resources come only from its own release root, each checked again right before
+# use, so an old and a new release never mix within one run. Then it runs with a fixed PATH and its files open to
+# the boundary user's group (the owner's helper exchanges runs through it). A runtime without a manifest (the
+# repository's) is unchanged.
+manifest=$root/release-manifest
+installed=no
+dmode=700
+[ -e "$manifest" ] || [ -L "$manifest" ] && installed=yes
+r_uid() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null; }
+r_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+r_sha() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" | cut -d ' ' -f 1
+  else sha256sum "$1" | cut -d ' ' -f 1
+  fi
+}
+r_protected() { # PATH: root's and not writable by group or others
+  [ "$(r_uid "$1")" = 0 ] || return 1
+  case $(r_mode "$1") in *[2367][0-7] | *[2367]) return 1 ;; esac
+}
+# The digest the manifest lists for a release file (empty when it lists none).
+release_digest() { sed -n "s|^file $1 \([0-9a-f]\{64\}\)\$|\1|p" "$manifest" | head -n 1; }
+verify_release() { # prints the reason the release cannot be trusted, or nothing
+  local d f want listed n=0 line
+  [ -f "$manifest" ] && [ ! -L "$manifest" ] && r_protected "$manifest" || { echo release-manifest-untrusted; return; }
+  [ "$(sed -n '1p' "$manifest")" = "lockstep-capsule-runtime-release 1" ] || { echo release-manifest-malformed; return; }
+  grep -qE '^release [A-Za-z0-9._-]{1,64}$' "$manifest" || { echo release-manifest-malformed; return; }
+  while IFS= read -r line; do
+    n=$((n + 1))
+    case $line in
+      "lockstep-capsule-runtime-release 1" | release\ * | execution-user\ * | file\ *) ;;
+      *) echo release-manifest-malformed; return ;;
+    esac
+    case $line in file\ *) [[ $line =~ ^file\ [A-Za-z0-9._/-]+\ [0-9a-f]{64}$ ]] && [[ $line != *..* ]] || { echo release-manifest-malformed; return; } ;; esac
+  done < "$manifest"
+  [ "$n" -le 64 ] || { echo release-manifest-malformed; return; }
+  # Started as itself: the absolute path of the release's own runtime, through no link.
+  case $0 in /*) ;; *) echo runtime-not-started-by-its-path; return ;; esac
+  [ ! -L "$0" ] && [ "$(dirname "$0")" = "$here" ] && [ "$0" = "$root/scripts/capsule-runtime" ] || { echo runtime-path-redirected; return; }
+  d=$root
+  while :; do
+    [ -d "$d" ] && [ ! -L "$d" ] && r_protected "$d" || { echo "release-directory-untrusted"; return; }
+    [ "$d" = / ] && break
+    d=$(dirname "$d")
+  done
+  [ -n "$(release_digest scripts/capsule-runtime)" ] || { echo release-runtime-unlisted; return; }
+  for f in scripts/capsule-runtime scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml scripts/capsule/guest-exec; do
+    [ -n "$(release_digest "$f")" ] || { echo "release-resource-unlisted-${f##*/}"; return; }
+  done
+  # Every file listed is there, root's, unchanged; every directory in the release is root's; nothing else is in it.
+  listed=$(sed -n 's/^file \([^ ]*\) .*/\1/p' "$manifest" | sort)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$root/$f" ] && [ ! -L "$root/$f" ] || { echo "release-resource-missing-${f##*/}"; return; }
+    r_protected "$root/$f" || { echo "release-resource-untrusted-${f##*/}"; return; }
+    want=$(release_digest "$f")
+    [ "$(r_sha "$root/$f")" = "$want" ] || { echo "release-resource-changed-${f##*/}"; return; }
+  done <<< "$listed"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ ! -L "$d" ] && r_protected "$d" || { echo release-directory-untrusted; return; }
+  done <<< "$(find "$root" -type d 2>/dev/null)"
+  [ "$(find "$root" ! -type d ! -path "$root/release-manifest" 2>/dev/null | sed "s|^$root/||" | sort)" = "$listed" ] || { echo release-has-unlisted-files; return; }
+  # Never root, and only the execution user it was installed for.
+  [ "$(id -u)" != 0 ] || { echo runtime-as-root; return; }
+  [ "$(id -un)" = "$(sed -n 's/^execution-user \([A-Za-z0-9_-]*\)$/\1/p' "$manifest")" ] || { echo runtime-user-wrong; return; }
+}
+# A release file, checked again right before it is used: its digest is still the one the manifest lists, and the
+# manifest is still the one this call started with (R-U5-B5: a release swapped in under a running call refuses).
+resource_ok() { # RELEASE-PATH
+  [ "$installed" = yes ] || return 0
+  [ "$(r_sha "$manifest")" = "$manifest_at_start" ] &&
+    [ -f "$root/$1" ] && [ ! -L "$root/$1" ] && r_protected "$root/$1" && [ "$(r_sha "$root/$1")" = "$(release_digest "$1")" ]
+}
+manifest_at_start=""
+if [ "$installed" = yes ]; then
+  why=$(verify_release)
+  if [ -n "$why" ]; then say "$op" refused "reason=$why"; exit 65; fi
+  manifest_at_start=$(r_sha "$manifest")
+  # The system's tools first; Lima where Homebrew (or /usr/local) installs it. Never the caller's PATH.
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin
+  export PATH
+  # The state is the boundary user's; its group (the owner's helper) may read records, bindings and the channel,
+  # never write anything (R-U5-B4); Lima's own directory is the user's alone.
+  umask 027
+  dmode=750
+else
+  PATH=$caller_path
+  export PATH
+fi
+
 caps=$state/capsules
 for d in "$state" "$caps" "$caps/records" "$caps/invocations" "$caps/snapshots"; do
   [ -L "$d" ] && { echo "capsule-runtime: $d must not be a symlink" >&2; exit 66; }
-  [ -d "$d" ] || mkdir -m 700 "$d" || exit 66
+  [ -d "$d" ] || mkdir -m "$dmode" "$d" || exit 66
 done
+if [ "$installed" = yes ]; then
+  # The boundary user's state: its own, never writable by its group, closed to others.
+  [ "$(r_uid "$state")" = "$(id -u)" ] || { say "$op" refused "reason=runtime-state-not-owned"; exit 65; }
+  case $(r_mode "$state") in *[0-7][0145]0) ;; *) say "$op" refused "reason=runtime-state-open-to-others"; exit 65 ;; esac
+fi
 journal() { printf '%s %s\n' "$(date +%s)" "$*" >> "$caps/journal"; }
 
 # Lima's own state lives under the runtime's state, not ~/.lima (the owner's other VMs are never
@@ -89,6 +203,8 @@ export LIMA_HOME=$caps/lima
 # every result it produces says backend=fixture).
 backend=lima
 if [ -f "$caps/fixture-backend" ] && [ ! -L "$caps/fixture-backend" ]; then backend=fixture; fi
+# An installed release runs boundary capsules only: never the Docker stand-in.
+if [ "$installed" = yes ] && [ "$backend" = fixture ]; then say "$op" refused "reason=fixture-backend-not-allowed"; exit 65; fi
 
 vm_of() { printf 'lockstep-%s' "$1"; }
 record_file() { printf '%s/records/%s' "$caps" "$1"; }
@@ -175,10 +291,13 @@ template_of() { # CAPSULE
 # A version's configuration with these resources: today's template, with that version's base image. Fails for a
 # version this runtime does not know (never a template from anywhere else).
 render_template() { # VERSION CPUS MEMORY-GIB DISK-GIB
+  # An installed release's template, as its manifest lists it (U5-C): a changed one renders nothing.
+  resource_ok scripts/capsule/lima-capsule.yaml || return 1
   case $1 in
     v2) sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" "$template" ;;
     v1)
       [ -f "$template_images_v1" ] || return 1
+      resource_ok scripts/capsule/lima-capsule-images-v1.yaml || return 1
       sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" "$template" |
         awk -v f="$template_images_v1" '/^images:/ { while ((getline l < f) > 0) print l; skip = 1; next } skip && /^[^ #-]/ { skip = 0 } !skip { print }'
       ;;
@@ -242,6 +361,7 @@ lima_supports_host_loopback() {
 install_guest_exec() { # CAPSULE
   local vm
   vm=$(vm_of "$1")
+  resource_ok scripts/capsule/guest-exec || return 1
   if [ "$backend" = fixture ]; then
     docker cp "$guest_exec" "$vm:/opt/lockstep/guest-exec" >/dev/null 2>&1
     return
@@ -271,6 +391,8 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     tmp=$(mktemp "$caps/records/.$cap.XXXXXX")
     printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\ntemplate %s\nphase creating\n' \
       "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" "$template_current" > "$tmp"
+    # mktemp makes 0600; an installed release's records are its group's to read (the helper reads the limit).
+    [ "$installed" = yes ] && chmod 640 "$tmp"
     mv "$tmp" "$(record_file "$cap")"
   fi
   if [ "$backend" = fixture ]; then
@@ -429,7 +551,7 @@ op_snapshot() { # OP CAPSULE PROJECT NAME
   [ -f "$disk" ] || disk=$LIMA_HOME/$vm/diffdisk
   [ -f "$disk" ] && [ ! -L "$disk" ] || failed "$o" vm-disk-missing
   dir=$caps/snapshots/$cap
-  [ -d "$dir" ] || mkdir -m 700 "$dir"
+  [ -d "$dir" ] || mkdir -m "$dmode" "$dir"
   if [ "$o" = snapshot ]; then
     [ -e "$dir/$name.disk" ] && refuse snapshot snapshot-exists
   else
@@ -626,6 +748,12 @@ op_pull() { # CAPSULE PROJECT RUN-DIR output|tree
   [ "$(vm_status "$cap")" = Running ] || unavailable pull vm-not-running
   u=$(guest_user)
   t=$dir/.pull.tar
+  # An installed release (U5-B): the run directory is the owner's and not this user's to write; only its
+  # .capsule-out is. The checked archive is kept there for export (the owner's helper never reads this user's files).
+  if [ "$installed" = yes ]; then
+    [ -d "$dir/.capsule-out" ] && [ ! -L "$dir/.capsule-out" ] || refuse pull out-dir-invalid
+    t=$dir/.capsule-out/.pull-$what.part
+  fi
   rm -f "$t"
   journal "start pull $cap $what"
   case $what in
@@ -642,14 +770,44 @@ op_pull() { # CAPSULE PROJECT RUN-DIR output|tree
   # Capped on the way in (4 GiB + 1): a larger stream is refused, never stored in full.
   [ "$(wc -c < "$t" | tr -d ' ')" -le 4294967296 ] || { rm -f "$t"; refuse pull too-large; }
   tar_safe "$t" || { rm -f "$t"; refuse pull entry-not-allowed; }
+  if [ "$installed" = yes ]; then
+    mv -f "$t" "$dir/.capsule-out/pulled-$what.tar" || { rm -f "$t"; failed pull store-failed; }
+    journal "end pull $cap $what ok"
+    say pull ok "capsule=$cap" "what=$what" "into=export"
+    return 0
+  fi
   rm -rf "$dest"
-  mkdir -m 700 "$dest"
+  mkdir -m "$dmode" "$dest"
   tar -xof "$t" -C "$dest" 2>/dev/null || { rm -rf "$dest" "$t"; failed pull extract-failed; }
   # Modes as the host needs them: readable and writable by this user, never writable by others.
   chmod -R u+rwX,go-w "$dest" 2>/dev/null
   rm -f "$t"
   journal "end pull $cap $what ok"
   say pull ok "capsule=$cap" "what=$what" "into=$dest"
+}
+
+# Update 5 (U5-B, R-U5-B1/B2): an installed release's results go back to the owner's helper as a stream on this
+# call's standard output, read by this user: the helper never opens a path this user can write or link, so nothing
+# it reads can be a file of the owner's that this user could not read itself. NAME: stdout, stderr (the run's
+# program output, exec-argv's OUT-DIR), output, tree (the archive pull checked). Only from the run directory's
+# .capsule-out; only regular files this user owns with a single link. No reply line: the stream is the answer
+# (exit 0); a refusal is said on standard error (exit 65).
+op_export() { # RUN-DIR stdout|stderr|output|tree
+  local dir=$1 name=$2 f
+  [ "$installed" = yes ] || { echo "capsule-runtime 1 export refused reason=not-an-installed-release" >&2; exit 65; }
+  run_dir_ok "$dir" || { echo "capsule-runtime 1 export refused reason=run-dir-invalid" >&2; exit 65; }
+  [ -d "$dir/.capsule-out" ] && [ ! -L "$dir/.capsule-out" ] || { echo "capsule-runtime 1 export refused reason=out-dir-invalid" >&2; exit 65; }
+  case $name in
+    stdout | stderr) f=$dir/.capsule-out/$name ;;
+    output | tree) f=$dir/.capsule-out/pulled-$name.tar ;;
+    *) echo "capsule-runtime 1 export refused reason=invalid-what" >&2; exit 65 ;;
+  esac
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(r_uid "$f")" = "$(id -u)" ] || { echo "capsule-runtime 1 export refused reason=nothing-to-export" >&2; exit 65; }
+  [ "$(stat -c %h "$f" 2>/dev/null || stat -f %l "$f" 2>/dev/null)" = 1 ] || { echo "capsule-runtime 1 export refused reason=not-a-single-link" >&2; exit 65; }
+  case $name in
+    stdout | stderr) head -c 8388609 "$f" ;;
+    *) head -c 4294967297 "$f" ;;
+  esac
 }
 
 # ---------------------------------------------------------------- invocation channels
@@ -676,7 +834,7 @@ op_bind() { # INVOCATION CAPSULE PROJECT TRANSACTION ROLE LIMIT
   [ -e "$dir" ] && refuse bind invocation-exists
   # Single writer (C-P5.6): at most one live implementer binding per project, checked and made under
   # the project's lock so two binds cannot both pass the check.
-  [ -d "$caps/locks" ] || mkdir -m 700 "$caps/locks"
+  [ -d "$caps/locks" ] || mkdir -m "$dmode" "$caps/locks"
   local lock=$caps/locks/bind-$proj other n=0 holder
   until mkdir "$lock" 2>/dev/null; do
     # A lock whose holder is gone (a runtime killed while binding) is stale.
@@ -698,7 +856,7 @@ op_bind() { # INVOCATION CAPSULE PROJECT TRANSACTION ROLE LIMIT
   fi
   # requests/ is the only directory the provider's container may write (mounted read-write);
   # results/ is mounted read-only there, so nothing but this runtime writes a result.
-  mkdir -m 700 "$dir" "$dir/channel" "$dir/private"
+  mkdir -m "$dmode" "$dir" "$dir/channel" "$dir/private"
   mkdir -m 777 "$dir/channel/requests"
   mkdir -m 755 "$dir/channel/results"
   chmod 711 "$dir/channel"
@@ -845,6 +1003,7 @@ case $op in
   push) [ $# = 4 ] || exit 64; op_push "$@" ;;
   exec-argv) [ $# = 5 ] || exit 64; op_exec_argv "$@" ;;
   pull) [ $# = 4 ] || exit 64; op_pull "$@" ;;
+  export) [ $# = 2 ] || exit 64; op_export "$@" ;;
   bind) [ $# = 6 ] || exit 64; op_bind "$@" ;;
   serve) [ $# = 1 ] || exit 64; op_serve "$@" ;;
   close) [ $# = 1 ] && [[ $1 =~ $re_hex32 ]] && [ -d "$caps/invocations/$1" ] || exit 64; : > "$caps/invocations/$1/closed"; say close ok "invocation=$1" ;;

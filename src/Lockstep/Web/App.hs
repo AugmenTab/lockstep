@@ -55,6 +55,8 @@ import Lockstep.Application.Inbox (inboxEntries, recentRequests)
 import Lockstep.Application.Inbox qualified as Inbox
 import Lockstep.Application.LedgerView (EffectLine (..), LedgerProjection (..), OrderLine (..), projectLedger)
 import Lockstep.Application.OperatorTrust (Session (..), exchangeSignIn, lookupSession, revokeSession)
+import Lockstep.Application.PhaseGates (phaseGatesOf)
+import Lockstep.Application.PhaseSignoffs (SignoffRequest (..), signoffPhaseGate)
 import Lockstep.Application.Plans (PlanDecision (..), decidePlan, planView)
 import Lockstep.Application.Progress (loadProgress)
 import Lockstep.Application.ProjectChecks (ChecksChoice (..), ChecksOutcome (..), ChecksRefusal (FewerChecksUnconfirmed), ExpectedChecks (..), ProjectChecks (..), QueueEntry (..), checksRefusalCode, chooseChecksTyped, projectChecks)
@@ -112,6 +114,8 @@ import Lockstep.Web.Fields
   , nameField
   , outcomeField
   , pathField
+  , phaseField
+  , prerequisiteField
   , priorityField
   , questionField
   , reasonField
@@ -125,7 +129,7 @@ import Lockstep.Web.Fields
 import Lockstep.Web.Form (Form, FormField, readForm)
 import Lockstep.Web.Fragment (attr, cls, elementId, fragment)
 import Lockstep.Web.Json (SessionBody (..), sessionSchema)
-import Lockstep.Web.PlanPage (planDecisionWords, planPage)
+import Lockstep.Web.PlanPage (planDecisionWords, planPage, signoffRefusalWords)
 import Lockstep.Web.ProgressPage (progressPageWith)
 import Lockstep.Web.RequestGuard (RouteClass (..))
 import Lockstep.Web.Routes.App
@@ -157,6 +161,7 @@ import Lockstep.Web.Routes.App
   , SectionFragment (..)
   , ShellRoutes
   , SignOut
+  , SignoffGate (..)
   , StopCapsuleRun (..)
   , TaskFragment (..)
   , checksLink
@@ -318,6 +323,7 @@ actionRoute route ctx =
         . Shrubbery.branch (\(HaltDecision xid) -> haltDecisionRoute ctx xid)
         . Shrubbery.branch (\(AskQuestion rid) -> askQuestionRoute ctx rid)
         . Shrubbery.branch (\(DecidePlan pid) -> decidePlanRoute ctx pid)
+        . Shrubbery.branch (\(SignoffGate pid) -> signoffGateRoute ctx pid)
         . Shrubbery.branch (\(Completion xid) -> completionRoute ctx xid)
         . Shrubbery.branch (\(Decide key) -> decideRoute ctx key)
         $ Shrubbery.branchEnd
@@ -848,6 +854,31 @@ decidePlanRoute ctx pid =
           Right (Right _) -> planAnswer db pid Nothing
           Right (Left code) -> planAnswer db pid (Just (planDecisionWords code))
 
+{- | Update 5 (DG08-U4-1): the owner's signoff of one phase gate of the plan
+in effect, named by the revision's number and digest. The answer is the plan
+page, with a refusal in words.
+-}
+signoffGateRoute :: Ctx -> ProjectId -> IO Wai.Response
+signoffGateRoute ctx pid =
+  withForm ctx $ \fields -> do
+    let
+      db = ctxDb ctx
+      values =
+        (,,,,)
+          <$> keyField `V.required` idempotencyKey
+          <*> revisionField `V.required` V.decimalUpTo integerMax
+          <*> digestField `V.required` V.text
+          <*> prerequisiteField `V.required` V.text
+          <*> phaseField `V.required` V.text
+    case V.runValidator values fields of
+      Left _ -> planAnswer db pid (Just unreadableTryAgain)
+      Right (key, number, digest, prerequisite, phase) -> do
+        signed <- signoffPhaseGate db (SenderHuman ApplicationChannel) "application" (SignoffRequest key (identityText pid) (fromInteger number) digest prerequisite phase)
+        case signed of
+          Left _ -> pure notReady
+          Right (Right _) -> planAnswer db pid Nothing
+          Right (Left code) -> planAnswer db pid (Just (signoffRefusalWords code))
+
 -- | The project's plan page, with a notice; 404 for an unknown project.
 planAnswer :: DatabaseRuntime -> ProjectId -> Maybe T.Text -> IO Wai.Response
 planAnswer db pid notice = do
@@ -857,14 +888,19 @@ planAnswer db pid notice = do
   next <- dispatchView db (identityText pid)
   -- C-P6.6 G3: the project's current checks, for the offer of Lockstep's engineering checks.
   checks <- projectChecks db (identityText pid)
+  -- Update 5 (DG08-U4-1): the plan's phase gates, and a key for a signoff form.
+  gates <- phaseGatesOf db (identityText pid)
+  -- R-U5-A4: one key per signoff form, so signing off one gate never makes another's form a conflict.
+  signoffKeys <- traverse (const (idempotencyKeyText <$> generateIdempotencyKey)) (either (const []) (fromRight []) gates)
   pure $
-    case (project, view, next, checks) of
-      (_, _, Left _, _) -> notReady
-      (_, _, _, Left _) -> notReady
-      (Right (Just p), Right (Right v), Right n, Right c) ->
-        pathAnswer (planLink pid) (planPage pid (projectName p) v (either (const Nothing) Just n) (currentChecksOf <$> c) notice)
-      (Right Nothing, _, _, _) -> notFound
-      (_, Right (Left _), _, _) -> notFound
+    case (project, view, next, checks, gates) of
+      (_, _, Left _, _, _) -> notReady
+      (_, _, _, Left _, _) -> notReady
+      (_, _, _, _, Left _) -> notReady
+      (Right (Just p), Right (Right v), Right n, Right c, Right g) ->
+        pathAnswer (planLink pid) (planPage pid (projectName p) v (either (const Nothing) Just n) (currentChecksOf <$> c) (L.zip (fromRight [] g) signoffKeys) notice)
+      (Right Nothing, _, _, _, _) -> notFound
+      (_, Right (Left _), _, _, _) -> notFound
       _ -> notReady
  where
   -- The current choice's id, or "none" when nothing is chosen (the checks form's own expectation).
