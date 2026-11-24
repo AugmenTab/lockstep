@@ -10,9 +10,10 @@
 #   2. asks the owner to type UNSKIP;
 #   3. B2: loads lo0-unskip.pf (options only), snapshots SB2a and requires the ONLY difference from S1 to be lo0's skip;
 #   4. watches every 30 s until the deadline: lo0 flag (a re-skip is recorded with its time), pf's lo0 pass/block
-#      counters, the enable holders, every anchor, InternetSharing's isolation tables, the loopback workload;
+#      counters, the enable holders, every anchor, InternetSharing's isolation tables, the loopback workload, and an
+#      outbound request from an existing OrbStack container (a representative VM network);
 #   5. restores with lo0-reskip.pf (the B1-qualified file) at the deadline, on any stop condition, on Ctrl-C and on
-#      any other exit, then snapshots SB-restored and requires it to equal S1.
+#      any other exit, then snapshots SB-restored, requires it to equal S1, and re-checks the workload and VM network.
 # Privileged operations: exactly the two documented options loads and pfctl reads. Nothing else. Log: EVIDENCE-DIR/b2.log.
 #
 # Test hooks (B2_TEST=1, PFCTL, SNAPSHOT) exist for the offline fixture only; sudo's env_reset removes them in real use.
@@ -25,6 +26,9 @@ ev=${1:?usage: sudo e-u6a-1-b2.sh EVIDENCE-DIR [MINUTES 1..10]}
 minutes=${2:-10}
 interval=${B2_INTERVAL:-30}
 urls=${B2_URLS:-http://127.0.0.1:8080/ http://127.0.0.1:8082/}
+# a representative existing VM's network: an outbound request from an existing OrbStack container (read-only; no
+# container or VM is started, stopped or reconfigured)
+vm_container=personal-site-preview-1 docker=/usr/local/bin/docker
 s1=$ev/S1 reskip=$ev/S1-opts/lo0-reskip.pf unskip=$ev/S1-opts/lo0-unskip.pf log=$ev/b2.log
 
 die() { echo "e-u6a-1-b2: $*" >&2; exit 1; }
@@ -55,9 +59,12 @@ workload() { # every URL must answer 200 (fetched as the owner, not root)
   local u c bad=0
   for u in $urls; do
     if [ "${B2_TEST:-}" = 1 ]; then c=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 "$u" 2>&1)
-    else c=$(sudo -u "$SUDO_USER" curl -sS -o /dev/null -w '%{http_code}' -m 5 "$u" 2>&1); fi
+    else c=$(sudo -H -u "$SUDO_USER" curl -sS -o /dev/null -w '%{http_code}' -m 5 "$u" 2>&1); fi
     [ "$c" = 200 ] || { say "workload FAILED: $u -> $c"; bad=1; }
   done
+  if [ "${B2_TEST:-}" = 1 ]; then c=$(${B2_VMCHECK:-true} 2>&1)
+  else c=$(sudo -H -u "$SUDO_USER" "$docker" exec "$vm_container" wget -q --spider -T 5 https://www.apple.com 2>&1); fi
+  [ $? = 0 ] || { say "VM network check FAILED ($vm_container): $c"; bad=1; }
   return $bad
 }
 
@@ -75,6 +82,8 @@ restore() { # REASON
   else
     say "!!! SB-restored differs from S1 or could not be taken (see $log); restore by hand and stop"
   fi
+  if workload; then say "after the restore: loopback workload and VM network OK"
+  else say "!!! after the restore: the loopback workload or the VM network check fails"; fi
 }
 stop() { say "STOP: $1"; restore "$1"; exit "${2:-3}"; }
 
@@ -85,7 +94,7 @@ lo0_skipped || die "lo0 is not skipped now; the S1 premise does not hold"
 diff "$s1/compare.txt" "$ev/SB2pre/compare.txt" >> "$log" || die "the live state drifted from S1 (diff in $log); no B2"
 ref_holders=$(holders) ref_anchors=$(anchors) ref_tables=$(isotables)
 [ "$ref_holders" = "pfd " ] || die "enable holders are '$ref_holders', not pfd alone"
-workload || die "the loopback workload fails before any change"
+workload || die "the loopback workload or the VM network check fails before any change"
 set -- $(lo0_counts) # the counter baseline is taken BEFORE the change, so anything B2 causes is counted
 p0=$1 b0=$2
 say "pre-flight passed: state == S1, holders: pfd, workload: $urls; lo0 counters pass $p0 block $b0"
@@ -133,11 +142,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   [ "$(holders)" = "$ref_holders" ] || stop "enable holders changed: '$(holders)'"
   [ "$(anchors)" = "$ref_anchors" ] || stop "the anchor set changed"
   [ "$(isotables)" = "$ref_tables" ] || stop "InternetSharing's isolation tables changed"
-  workload || stop "loopback workload failed"
+  workload || stop "loopback workload or VM network check failed"
 done
 set -- $(lo0_counts)
 say "window over: lo0 re-skipped: ${reskipped:-no}; pf saw $(($1 - p0)) loopback packets, blocked $(($2 - b0))"
 [ "$(($1 - p0))" -gt 0 ] || say "NOTE: pf counted no loopback packets while un-skipped"
 restore "end of the ${minutes}-minute window"
 trap - EXIT
-grep -q '^.\{9\}RESTORED:' "$log" || exit 3
+grep -q '^.\{9\}RESTORED:' "$log" && grep -q '^.\{9\}after the restore: loopback workload and VM network OK' "$log" || exit 3
