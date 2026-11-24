@@ -54,6 +54,9 @@ Claude's is running).
 
 ## Record (2026-11-24, CST; UTC in the snapshots)
 
+**Planner disposition 6C: this first B2 is PARTIALLY QUALIFIED (not a fully observed success). One observed repeat is
+authorized; see "Repeat (6C)" below.**
+
 **Outcome: B2 ran for about 9 minutes and was restored exactly (SB-restored == S1, same digest). But B2 was NOT
 observed during its window: the 30-second lo0 checks did not happen. The re-skip question is therefore unanswered.
 Returned for a fresh disposition (plan §5: a new deviation needs one before any retry). B2 was not retried.**
@@ -111,7 +114,53 @@ existed. Claude read SB2a, saw lo0 un-skipped, and had the owner restore at once
     a B1-style no-op proof of the restore file before installation relies on it, D1 lifecycle handling, D2 residue.
     D-11: V16 amended, V17 added, V11b still open.
 
-### Requested disposition
+## Repeat (6C), 2026-11-24 00:39–00:58 CST
+
+Authority: `.local/plans/phase-06_update6c.md`. Evidence: `.local/evals/phase-06-u6a-e1b/` (its `S1` is **S1b**), copied
+to `docs/gates/P6-U6A/evidence/e-u6a-1-repeat/` together with `b2.log` and `dns-diagnosis.txt`.
+
+**Outcome: the observed window ran 579 s with lo0 un-skipped at every check. At the final check before the deadline
+(t+579 s of 600) the representative-VM check failed on DNS, a stop condition. The script restored at once and
+exactly (SB-restored == S1b). The failure is shown to be external (below), but per 6C §5 and §7 this run is recorded as
+"stop condition occurred", not as observed stability. No further repeat was run.**
+
+1. **Script verification (6C §2).** Script changed for 6C (a representative VM check every tick and after the restore),
+   offline suite passed: clean, block, vmfail, Ctrl-C, refuse, drift. Committed. sha256: `e-u6a-1-b2.sh`
+   `ee041a3b…a9789`, `e-u6a-1-snapshot.sh` `a41c54a4…ab3e`; the owner verified both before running with sudo. No
+   manual B2 command was run.
+2. **S1b (6C §3).** Identical to S1 (sha256 `8eeb31c7…8778d`): `lo0 (skip)`, pfd the sole holder, InternetSharing's
+   anchors and tables recorded. Workload and container network ok. Restore/unskip files regenerated from S1b; they
+   differ from the B1-qualified files only in the comment header.
+3. **B1 repeat (6C §4).** Parse ok; `pfctl -O -f lo0-reskip.pf` → SB1 == S1b (only live counters moved). The owner had
+   the independent restore command ready in a second terminal.
+4. **Observed window (6C §5)** (`b2.log`).
+   - **Before the change:** pre-flight SB2pre == S1b; the lo0 counter baseline was pass 7 320 (from the first B2),
+     block 0. The owner typed UNSKIP; un-skip at 00:47:52, and SB2a differs from S1b **only** by `lo0 (skip)`.
+   - **Checks t+30 s to t+579 s (19, every ~30 s):** lo0 **un-skipped at every one**. pf passed 1 402 loopback packets
+     and blocked 0. Holders, the anchor set and InternetSharing's isolation tables were unchanged. The loopback
+     workload returned 200 and the container network check passed through t+548 s.
+5. **Stop at t+579 s (00:57:31).** `wget: bad address 'www.apple.com'` from the container, then an automatic restore:
+   lo0 skipped again, SB-restored == S1b. The post-restore check failed the same way.
+6. **Diagnosis** (`dns-diagnosis.txt`). The failure is the AT&T gateway's DNS (192.168.1.254, on **en0**) returning an
+   AT&T-specific Akamai chain (`user-att-…akamaiedge.net`) without a usable address for this one name:
+   - it persisted with lo0 skipped;
+   - the Mac itself (not only the container) failed to resolve it;
+   - google.com worked from the Mac and the container;
+   - 1.1.1.1 resolved www.apple.com normally;
+   - the loopback workload stayed at 200.
+
+   lo0 carried no blocked packet at any time.
+7. **Final state (6C §6).** Equal to S1b: `lo0 (skip)`; no anchor or table change; loopback services ok; the VM network
+   ok except DNS for www.apple.com (external); no Lockstep firewall installed.
+
+**Interpretation (6C §7).** Formally a stop condition occurred. On the evidence: lo0 stayed un-skipped and filtered,
+with nothing blocked, for 579 s of a 10-minute window with every other check passing, and the stop was caused
+upstream of pf. **Claude's recommendation:** treat short-term persistence as observed for 579 s and proceed to
+D6-SEC v4, stating that the run ended on an external DNS failure. Future VM checks should use two independent targets
+(a name and an IP address) so that one upstream DNS fault cannot stand in for a network failure. That decision is the
+planner's; it is not taken here.
+
+### Requested disposition (first run; answered by 6C)
 
 Authorize **one observed repeat of B2**, using the offline-tested `e-u6a-1-b2.sh` (about 12 min), with S1 retaken as
 **S1b** under the same rules, as the only way to close item 9's persistence question before D6-SEC v4. Alternatively,

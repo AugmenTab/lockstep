@@ -1,0 +1,13 @@
+# Claude, 2026-11-24 00:58–01:00 CST, after the automatic restore (lo0 skipped again, SB-restored == S1b)
+docker exec personal-site-preview-1 wget --spider https://www.apple.com   -> wget: bad address 'www.apple.com' (twice)
+docker exec personal-site-preview-1 nslookup www.apple.com               -> CNAME chain to e6858.dsce9.akamaiedge.net, NO address
+curl https://www.apple.com (the Mac itself, not via the container)       -> curl: (6) Could not resolve host
+curl https://www.google.com (the Mac)                                   -> 200
+docker exec personal-site-preview-1 wget --spider https://www.google.com -> ok
+curl http://127.0.0.1:8080/ and :8082/ (loopback workload)               -> 200, 200
+dig +short e6858.dsce9.akamaiedge.net (system resolver)                  -> user-att-104-180-80-0.e6858..., user-att-71-143-200-0..., 23.213.44.247
+dig +short www.apple.com (system resolver; later)                        -> ... user-att-107-192-216-0.e6858.dsce9.akamaiedge.net., 23.52.117.51
+dig +short @1.1.1.1 www.apple.com                                        -> normal chain, 23.52.117.51
+scutil --dns: resolver #1 = 2600:1700:197c:4810::1 and 192.168.1.254 (the AT&T gateway) on en0
+Interpretation: the AT&T gateway's DNS answers for this one name (AT&T-specific Akamai mapping) were intermittently
+unusable from 00:57:31, on en0, and persisted after lo0 was skipped again; other names and the loopback workload worked.
