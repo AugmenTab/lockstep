@@ -1,0 +1,6 @@
+com.apple
+com.apple.internet-sharing
+com.apple.internet-sharing/network_isolation
+com.apple/100.lockstep-probe
+com.apple/200.AirDrop
+com.apple/250.ApplicationFirewall

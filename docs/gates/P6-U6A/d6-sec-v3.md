@@ -80,6 +80,10 @@ placement is refused (`anchor-unreachable`, fixture M4).
 
 ## E. E-U6A-1 — attended characterization (the 10 required elements). **Do not run under Update 6A.**
 
+> **Superseded in part (Update 6B).** Stage A ran on 2026-11-24 (`e-u6a-1-stage-a.md`; A+ with D1/D2). Stage B's
+> baseline is **S1**, not S0, and the generator now writes to a separate directory
+> (`e-u6a-1-options.sh S1-DIR OUT-DIR`). The stage B procedure and stop rules are in `e-u6a-1-stage-b.md`.
+
 | # | Element | Content |
 |---|---|---|
 | 1 | Exact privileged operations | **Stage A:** `sudo pfctl -a com.apple/100.lockstep-probe -f docs/gates/P6-U6A/files/lockstep-probe.pf` (one never-matching rule). **Stage B:** B0 `docs/gates/P6-U6A/files/e-u6a-1-options.sh S0` (unprivileged) writes `S0/lo0-reskip.pf` and `S0/lo0-unskip.pf` restating **every** S0 timeout, limit, the hostid and debug level (an options load resets what a file omits); each parse-checked with `sudo pfctl -n -O -f`; then `sudo pfctl -O -f S0/lo0-reskip.pf` (B1, must change nothing) and `sudo pfctl -O -f S0/lo0-unskip.pf` (B2, no skip). Reads: `sudo docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh DIR` (pfctl `-s` / `-T show` only). Nothing else. |

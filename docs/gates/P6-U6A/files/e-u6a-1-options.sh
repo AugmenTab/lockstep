@@ -2,17 +2,21 @@
 # E-U6A-1 stage B (attended only; NOT run in Update 6A): writes the two options-only files from the BEFORE snapshot
 # S0, so that an options load (`pfctl -O -f`, which in pfctl's lineage also loads every limit and timeout the file
 # leaves out at its default, and the hostid) restates EVERY value S0 measured:
-#   S0/lo0-reskip.pf  all S0 timeouts, limits, hostid, debug level, and `set skip on lo0`  (B1, and the RESTORE)
-#   S0/lo0-unskip.pf  the same without the skip line                                          (B2)
-# Unprivileged (reads S0's text only). Stops if S0 holds a value it cannot restate.
+#   OUT/lo0-reskip.pf  all S0 timeouts, limits, hostid, debug level, and `set skip on lo0`  (B1, and the RESTORE)
+#   OUT/lo0-unskip.pf  the same without the skip line                                          (B2)
+# Unprivileged (reads S0's text only; the snapshot directory is root's, so the files go to a separate OUT-DIR, which
+# must not exist yet). Stops if S0 holds a value it cannot restate.
 #
-#   docs/gates/P6-U6A/files/e-u6a-1-options.sh S0-DIR
+#   docs/gates/P6-U6A/files/e-u6a-1-options.sh S0-DIR OUT-DIR
 set -u
-s0=${1:?usage: e-u6a-1-options.sh S0-DIR}
+s0=${1:?usage: e-u6a-1-options.sh S0-DIR OUT-DIR}
+out=${2:?usage: e-u6a-1-options.sh S0-DIR OUT-DIR}
 for f in timeouts.txt limits.txt info-v.txt compare.txt; do
   [ -s "$s0/$f" ] || { echo "e-u6a-1-options: $s0/$f missing; take S0 with e-u6a-1-snapshot.sh" >&2; exit 64; }
 done
-body=$s0/options-body.pf
+[ ! -e "$out" ] || { echo "e-u6a-1-options: $out exists; give a new directory" >&2; exit 64; }
+mkdir -m 0755 "$out" || exit 1
+body=$out/options-body.pf
 : > "$body"
 # timeouts: "tcp.first   120s" / "adaptive.start  6000 states"
 while read -r name value _; do
@@ -37,6 +41,6 @@ case $debug in none | urgent | misc | loud) echo "set debug $debug" >> "$body" ;
 [ "$(sed -n '/^== skipped interfaces$/,/^== /p' "$s0/compare.txt" | grep -c -F '(skip)')" = 1 ] &&
   sed -n '/^== skipped interfaces$/,/^== /p' "$s0/compare.txt" | grep -q '^lo0 (skip)' ||
   { echo "e-u6a-1-options: S0 does not have exactly lo0 skipped; stop" >&2; exit 65; }
-{ echo "# generated from $s0 (B1 and the restore)"; cat "$body"; echo "set skip on lo0"; } > "$s0/lo0-reskip.pf"
-{ echo "# generated from $s0 (B2: no skip)"; cat "$body"; } > "$s0/lo0-unskip.pf"
-echo "e-u6a-1-options: $s0/lo0-reskip.pf $s0/lo0-unskip.pf (parse each first: sudo pfctl -n -O -f FILE)"
+{ echo "# generated from $s0 (B1 and the restore)"; cat "$body"; echo "set skip on lo0"; } > "$out/lo0-reskip.pf"
+{ echo "# generated from $s0 (B2: no skip)"; cat "$body"; } > "$out/lo0-unskip.pf"
+echo "e-u6a-1-options: $out/lo0-reskip.pf $out/lo0-unskip.pf (parse each first: sudo pfctl -n -O -f FILE)"

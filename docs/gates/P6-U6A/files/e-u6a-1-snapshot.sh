@@ -18,7 +18,7 @@ mkdir -m 0755 "$out" || exit 1
 pf=/sbin/pfctl
 q() { "$pf" "$@" 2>&1 | grep -v -e '^No ALTQ support in kernel' -e '^ALTQ related functions disabled'; }
 q -s timeouts > "$out/timeouts.txt"
-q -s limits > "$out/limits.txt"
+q -s memory > "$out/limits.txt" # Apple's pfctl names the limits "memory" (no "-s limits")
 q -v -s info > "$out/info-v.txt"
 # every anchor, recursively (-v -s Anchors), plus the main ruleset ("")
 q -v -s Anchors | sed 's/^ *//' | grep -v '^$' | sort -u > "$out/anchors.txt"
@@ -44,7 +44,7 @@ tables() { # ANCHOR-OR-EMPTY: name and contents of each table
   done < "$out/anchors.txt"
   echo "== dummynet"; q -s dummynet
   echo "== os fingerprints"; q -s osfp
-  echo "== skipped interfaces"; q -s Interfaces | grep -F '(skip)'
+  echo "== skipped interfaces"; q -v -s Interfaces | grep -F '(skip)' # the flag is printed only with -v
   echo "== timeouts"; cat "$out/timeouts.txt"
   echo "== limits"; cat "$out/limits.txt"
 } > "$out/compare.txt"
