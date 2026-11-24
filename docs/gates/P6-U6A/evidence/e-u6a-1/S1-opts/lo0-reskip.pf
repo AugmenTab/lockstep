@@ -1,0 +1,35 @@
+# generated from /Users/tab/personal/lockstep/.local/evals/phase-06-u6a-e1/S1 (B1 and the restore)
+set timeout tcp.first 120
+set timeout tcp.opening 30
+set timeout tcp.established 86400
+set timeout tcp.closing 900
+set timeout tcp.finwait 45
+set timeout tcp.closed 90
+set timeout tcp.tsdiff 60
+set timeout udp.first 60
+set timeout udp.single 30
+set timeout udp.multiple 120
+set timeout icmp.first 20
+set timeout icmp.error 10
+set timeout grev1.first 120
+set timeout grev1.initiating 30
+set timeout grev1.estblished 1800
+set timeout esp.first 120
+set timeout esp.estblished 900
+set timeout other.first 60
+set timeout other.single 30
+set timeout other.multiple 120
+set timeout frag 30
+set timeout interval 10
+set timeout adaptive.start 6000
+set timeout adaptive.end 12000
+set timeout src.track 0
+set limit states 10000
+set limit app-states 10000
+set limit src-nodes 10000
+set limit frags 5000
+set limit tables 1000
+set limit table-entries 200000
+set hostid 0x816b9305
+set debug urgent
+set skip on lo0

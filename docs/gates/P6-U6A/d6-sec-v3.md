@@ -97,6 +97,23 @@ placement is refused (`anchor-unreachable`, fixture M4).
 | 9 | Expected observations | **A+:** the child is listed under `com.apple`; its rule's *Evaluations* counter rises with ordinary outbound traffic (it is reached), *Packets* stays 0 (it never matches); compare.txt otherwise identical through A2–A6, including after the VM network was added and removed; after `-F` the diff with S0 is empty. **A−:** the load is refused, the child disappears by itself, its counter never rises, or anything else in compare.txt changes. **B+:** after B1 compare.txt is identical; after B2 `lo0` is not `(skip)`, nothing else changed, local workload unaffected, lo0 stays un-skipped for the 10 min (or **is re-skipped by something** — recorded with the time, the actor is then known); after the restore the diff is empty. **B−:** B2 leaves lo0 skipped (Apple's `-O` does not reconcile skips) or changes other options/rules. |
 | 10 | Decision rule | **A+ and B+ (stays un-skipped)** → A′-OK: build §D, the Part 2 LaunchDaemon, the D-11 additions (§G), return a D6-SEC v4 installation for decision. **A+ and B+ but re-skipped** → A′ only with a fail-closed re-check (the attestation already refuses `interface-skipped`): returned to the owner with the measured re-skip frequency, since unattended work would stop whenever the actor re-skips. **A+ and B−** → no supported way to filter host-self traffic in pf here: architecture amendment for C2 (user-mode network egress policy; new software authorization). **A−** → no non-reload insertion point: A′ and B both fall; C2 amendment. Any stop condition → restore, record, return; no retry in the same session. |
 
+## E2. Update 6B amendments (inputs to D6-SEC v4)
+
+- **D1, InternetSharing lifecycle.** InternetSharing can keep `shared_v4/v6` anchors, their en0 rules and isolation-table
+  entries after the VM network that caused them is gone. Its tables are never pruned: S0 held 22 subnets for 3 live
+  bridges. Qualification separates this from Lockstep-caused change by comparing each Lockstep step with a snapshot
+  taken just before it, while no VM network changes. Inside that window any unexplained change is still a refusal.
+  Across InternetSharing's own events, growth is accepted and removal or weakening is not (D-11 V16, amended).
+- **D2, flush residue.** `pfctl -a ANCHOR -F rules` leaves an empty anchor listed. Part 2's rollback (§F) is therefore
+  "empty the child", documented as restoration residue, not removal. Any removal procedure needs its own
+  qualification (D-11 V17).
+- **Options loads (stage B).** On this Mac, `pfctl -O -f FILE` applies only options. A file restating every measured
+  option (generated from a snapshot) changed nothing (B1). The same file without `set skip on lo0` changed exactly the
+  skip flag (B2). Part 2 must use the same generated, full-restating form. Its restore file is generated from the
+  pre-install snapshot and proven by a B1-style no-op load before installation relies on it.
+- **Statefulness.** Uid block rules in the child see the first packet of a connection. While InternetSharing's residue
+  `pass … keep state` rules exist, later packets on en0 match states and skip the ruleset. Blocking is unaffected.
+
 ## F. Rollback (installation, once Part 2 exists)
 
 Part 1: as v2 §D for the account, sudoers, release; the shared tree: `sudo rm -rf /Users/Shared/lockstep` only after
