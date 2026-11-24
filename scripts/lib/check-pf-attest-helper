@@ -100,6 +100,38 @@ mkdir -p "$work/linked"; chmod 755 "$work/linked"; ln -s "$work/victim" "$work/l
 "$helper" --output "$work/linked/pf-attestation" --pfctl "$work/pfctl" > "$work/h6b" 2>&1
 if [ $? = 70 ] && [ ! -e "$work/victim" ]; then record PASS "H6 a snapshot path that is a link is refused"; else record FAIL "H6 a snapshot path that is a link is refused: $(cat "$work/h6b")"; fi
 
+# H7 (Update 7, D6-SEC v4) the child placement: --anchor com.apple/100.lockstep, reached through Apple's wildcard
+child=com.apple/100.lockstep
+mkdir -p "$work/state7/capsule"
+child_setup() {
+  reset
+  pf '-s rules' 'scrub-anchor "com.apple/*" all fragment reassemble' 'anchor "com.apple/*" all' 'anchor "com.apple.internet-sharing" all'
+  pf '-s nat' 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all'
+  pf '-a com.apple -s Anchors' "  $child" '  com.apple/100.lockstep-probe' '  com.apple/200.AirDrop' '  com.apple/250.ApplicationFirewall'
+  cp "$work/pf/-a_com.lockstep.capsule_-s_rules" "$work/pf/-a_com.apple_100.lockstep_-s_rules"
+  cp "$work/pf/-a_com.lockstep.capsule_-t_lockstep_private_-T_show" "$work/pf/-a_com.apple_100.lockstep_-t_lockstep_private_-T_show"
+  printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$child" "$me" "$(digest < "$work/pf/-a_com.apple_100.lockstep_-s_rules")" > "$work/state7/capsule/host-boundary"
+  chmod 600 "$work/state7/capsule/host-boundary"
+}
+snap7() { "$helper" --anchor "$child" --output "$work/out/pf-attestation" --pfctl "$work/pfctl" > "$work/helper.out" 2>&1; hrc=$?; }
+attest7() { "$hbe" --helper-state "$work/state7" --snapshot "$work/out/pf-attestation" --unattended > "$work/hbe.out" 2>&1; arc=$?; }
+child_setup; snap7; attest7
+if [ "$hrc" = 0 ] && [ "$arc" = 0 ]; then record PASS "H7 child placement: the helper's snapshot passes the attestation"; else record FAIL "H7 child placement passes: $(cat "$work/helper.out" "$work/hbe.out")"; fi
+if grep -qx "anchor-name $child" "$work/out/pf-attestation" && awk '/^== apple-children$/ { on = 1; next } /^== / { on = 0 } on' "$work/out/pf-attestation" | head -n 1 | grep -qx "$child"; then
+  record PASS "H7 the snapshot names its anchor and lists com.apple's children in order"
+else record FAIL "H7 the snapshot names its anchor and lists com.apple's children"; fi
+child_setup; pf '-a com.apple -s Anchors' '  com.apple/050.other' "  $child" '  com.apple/200.AirDrop'; snap7; attest7
+if [ "$hrc" = 0 ] && [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: anchor-not-first: ' "$work/hbe.out"; then record PASS "H7 a child listed before Lockstep's (anchor-not-first)"; else record FAIL "H7 a child before Lockstep's: $(cat "$work/hbe.out")"; fi
+child_setup; : > "$work/pf/fail--a_com.apple_-s_Anchors"; snap7; attest7
+if [ "$hrc" = 0 ] && [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: policy-unreadable: ' "$work/hbe.out"; then record PASS "H7 com.apple's children unreadable (policy-unreadable)"; else record FAIL "H7 children unreadable: $(cat "$work/hbe.out")"; fi
+child_setup; pf '-s rules' 'pass out quick all' 'anchor "com.apple/*" all'; snap7; attest7
+if [ "$hrc" = 0 ] && [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: anchor-bypassed: ' "$work/hbe.out"; then record PASS "H7 a pass quick before Apple's call (anchor-bypassed)"; else record FAIL "H7 a pass quick before Apple's call: $(cat "$work/hbe.out")"; fi
+child_setup; snap7
+attest() { "$hbe" --helper-state "$work/state" --snapshot "$work/out/pf-attestation" --unattended > "$work/hbe.out" 2>&1; arc=$?; }; attest
+if [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: snapshot-malformed: ' "$work/hbe.out"; then record PASS "H7 a child snapshot against a main-placement record (snapshot-malformed)"; else record FAIL "H7 child snapshot vs main record: $(cat "$work/hbe.out")"; fi
+"$helper" --anchor com.apple/200.AirDrop --output "$work/out/pf-attestation" --pfctl "$work/pfctl" > "$work/h7" 2>&1
+[ $? = 64 ] && record PASS "H7 any other --anchor is refused (exit 64)" || record FAIL "H7 any other --anchor is refused: $(cat "$work/h7")"
+
 # H5 it only reads pf
 if grep -v -E '(^|[[:space:]])-s[[:space:]]|-T show' "$work/pf/calls" | grep -q .; then
   record FAIL "H5 every pfctl call only reads (-s, -T show): $(grep -v -E '(^|[[:space:]])-s[[:space:]]|-T show' "$work/pf/calls" | head -n 1)"

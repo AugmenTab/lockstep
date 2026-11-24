@@ -4,15 +4,20 @@
 # run every 15 s by the LaunchDaemon com.lockstep.pf-attest. It only reads pf (pfctl -s / -T show) and writes one
 # snapshot, atomically, for scripts/capsule/host-boundary-effective to check. It takes no input from Lockstep.
 #
-#   lockstep-pf-attest [--output FILE] [--pfctl PATH]      (defaults: /var/run/lockstep/pf-attestation, /sbin/pfctl)
+#   lockstep-pf-attest [--output FILE] [--pfctl PATH] [--anchor NAME]
+#       (defaults: /var/run/lockstep/pf-attestation, /sbin/pfctl, com.lockstep.capsule)
+#   --anchor com.apple/100.lockstep   the D6-SEC v4 child placement (Update 7), set only by the root-owned plist
 #
 # Snapshot (lockstep-pf-attestation 1):
+#   anchor-name NAME           the anchor this snapshot describes
 #   == info                    pfctl -s info
 #   == main-rules              pfctl -s nat, then pfctl -s rules (the main ruleset: translation, then filtering)
-#   == anchor-contents NAME    every filter anchor called before Lockstep's, flattened with its sub-anchors
+#   == anchor-contents NAME    every filter anchor called before Lockstep's (child placement: before Apple's
+#                              `anchor "com.apple/*" all`, which reaches it), flattened with its sub-anchors
 #   == nat-contents NAME       every translation anchor, flattened with its sub-anchors
-#   == anchor-rules            pfctl -a com.lockstep.capsule -s rules
-#   == table lockstep_private  pfctl -a com.lockstep.capsule -t lockstep_private -T show
+#   == apple-children          child placement only: pfctl -a com.apple -s Anchors, in pf's (evaluation) order
+#   == anchor-rules            pfctl -a ANCHOR -s rules
+#   == table lockstep_private  pfctl -a ANCHOR -t lockstep_private -T show
 #   == interfaces              pfctl -s Interfaces -v
 #   == unreadable WHAT         a read that failed (the attestation then refuses: policy-unreadable)
 # A nested anchor called "quick", or nesting deeper than 8, is left as its call line, so the attestation refuses
@@ -22,14 +27,21 @@ export LC_ALL=C
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 out=/var/run/lockstep/pf-attestation
 pfctl=/sbin/pfctl
+anchor=com.lockstep.capsule
 while [ $# -gt 0 ]; do
   case $1 in
     --output) [ $# -ge 2 ] || exit 64; out=$2; shift 2 ;;
     --pfctl) [ $# -ge 2 ] || exit 64; pfctl=$2; shift 2 ;;
-    *) echo "usage: lockstep-pf-attest [--output FILE] [--pfctl PATH]" >&2; exit 64 ;;
+    --anchor) [ $# -ge 2 ] || exit 64; anchor=$2; shift 2 ;;
+    *) echo "usage: lockstep-pf-attest [--output FILE] [--pfctl PATH] [--anchor com.lockstep.capsule|com.apple/100.lockstep]" >&2; exit 64 ;;
   esac
 done
-anchor=com.lockstep.capsule
+# Only Lockstep's two placements; the line in the main ruleset that reaches the anchor ends the "earlier" part.
+case $anchor in
+  com.lockstep.capsule) reach="anchor \"$anchor\" all" ;;
+  com.apple/100.lockstep) reach='anchor "com.apple/*" all' ;;
+  *) echo "lockstep-pf-attest: --anchor must be com.lockstep.capsule or com.apple/100.lockstep" >&2; exit 64 ;;
+esac
 umask 022
 # R-U4-5: the output directory must be the helper's own (root's, when installed), a real directory, writable by
 # nobody else; otherwise another user could swap the temporary file or the snapshot for a link.
@@ -87,14 +99,17 @@ rules=$(read_pf rules -s rules)
 arules=$(read_pf "anchor rules" -a "$anchor" -s rules)
 table=$(read_pf table -a "$anchor" -t lockstep_private -T show)
 ifaces=$(read_pf interfaces -s Interfaces -v)
+children=""
+[ "$anchor" = com.lockstep.capsule ] || children=$(read_pf "anchors of com.apple" -a com.apple -s Anchors)
 # The body is assembled in memory first, so every failed read (marked in a file) is known before anything is written.
 body=$(
+  printf 'anchor-name %s\n' "$anchor"
   printf '== info\n%s\n' "$info"
   printf '== main-rules\n'
   [ -z "$nat" ] || printf '%s\n' "$nat"
   [ -z "$rules" ] || printf '%s\n' "$rules"
-  # Every filter anchor called before Lockstep's, flattened.
-  printf '%s\n' "$rules" | awk -v a="anchor \"$anchor\" all" '$0 == a { exit } { print }' | sed -n 's/^anchor "\([^"]*\)".*/\1/p' | while IFS= read -r name; do
+  # Every filter anchor called before the line that reaches Lockstep's, flattened.
+  printf '%s\n' "$rules" | awk -v a="$reach" '$0 == a { exit } { print }' | sed -n 's/^anchor "\([^"]*\)".*/\1/p' | while IFS= read -r name; do
     printf '== anchor-contents %s\n' "$name"
     flatten rules "$name" 0
   done
@@ -103,6 +118,10 @@ body=$(
     printf '== nat-contents %s\n' "$name"
     flatten nat "$name" 0
   done
+  if [ "$anchor" != com.lockstep.capsule ]; then
+    printf '== apple-children\n'
+    [ -z "$children" ] || printf '%s\n' "$children" | sed 's/^[[:space:]]*//'
+  fi
   printf '== anchor-rules\n'; [ -z "$arules" ] || printf '%s\n' "$arules"
   printf '== table lockstep_private\n'; [ -z "$table" ] || printf '%s\n' "$table"
   printf '== interfaces\n'; [ -z "$ifaces" ] || printf '%s\n' "$ifaces"

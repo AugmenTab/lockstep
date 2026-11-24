@@ -1,5 +1,8 @@
 # D6-SEC — version 3: decisions applied in Update 6A, the revised package, and the experiment that must come first
 
+> **Superseded by D6-SEC v4 (Update 7): `docs/gates/P6-U7/d6-sec-v4.md`.** It contains Part 2, the attestation
+> extension (§D here, now built) and the reboot and policy-loss recovery. v3 is kept as the record of 6A, 6B and 6C.
+
 - Status: **NOT INSTALLATION-READY.** The account, shared-tree, runtime-release and sudoers parts are qualified
   model-free and ready; the network-enforcement part is **not**, because on this Mac `lo0` is skipped by pf and the only
   non-reload insertion point (a `com.apple/*` child) is undemonstrated (`pf-investigation.md`). Installing the ready

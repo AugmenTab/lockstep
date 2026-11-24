@@ -37,10 +37,10 @@ hostid=$(sed -n 's/^Hostid:[[:space:]]*\(0x[0-9a-fA-F]*\).*/\1/p' "$s0/info-v.tx
 echo "set hostid $hostid" >> "$body"
 debug=$(sed -n '1s/.*Debug:[[:space:]]*\([A-Za-z]*\).*/\1/p' "$s0/info-v.txt" | tr 'A-Z' 'a-z')
 case $debug in none | urgent | misc | loud) echo "set debug $debug" >> "$body" ;; *) echo "e-u6a-1-options: unknown debug level '$debug'" >&2; exit 65 ;; esac
-# Only lo0 may be skipped in S0 (else stop: the experiment's premise does not hold)
-[ "$(sed -n '/^== skipped interfaces$/,/^== /p' "$s0/compare.txt" | grep -c -F '(skip)')" = 1 ] &&
-  sed -n '/^== skipped interfaces$/,/^== /p' "$s0/compare.txt" | grep -q '^lo0 (skip)' ||
-  { echo "e-u6a-1-options: S0 does not have exactly lo0 skipped; stop" >&2; exit 65; }
+# No interface but lo0 may be skipped in S0 (else stop: the files below would change another interface's skip).
+# (Update 7: lo0 itself may be skipped or not; D-11 V11b generates its re-skip file from a snapshot with lo0 filtered.)
+[ "$(sed -n '/^== skipped interfaces$/,/^== /p' "$s0/compare.txt" | grep -F '(skip)' | grep -c -v '^lo0 (skip)')" = 0 ] ||
+  { echo "e-u6a-1-options: S0 has a skipped interface other than lo0; stop" >&2; exit 65; }
 { echo "# generated from $s0 (B1 and the restore)"; cat "$body"; echo "set skip on lo0"; } > "$out/lo0-reskip.pf"
 { echo "# generated from $s0 (B2: no skip)"; cat "$body"; } > "$out/lo0-unskip.pf"
 echo "e-u6a-1-options: $out/lo0-reskip.pf $out/lo0-unskip.pf (parse each first: sudo pfctl -n -O -f FILE)"

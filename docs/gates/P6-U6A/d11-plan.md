@@ -1,5 +1,8 @@
 # D-11 — revised plan (Update 6A §6.3). Status: **BLOCKED** (no installation, no packet-level qualification authorized)
 
+> **Superseded by `docs/gates/P6-U7/d11-plan-v4.md` (Update 7):** the A′ additions below are built there, and V11b,
+> V16 and V17 are revised.
+
 Basis: `P6-U5/d11-qualification.md` (V0–V15) and `scripts/lib/check-d11-host`. Update 6A changes the paths, adds V0d,
 and specifies what the recommended mechanism (A′, if E-U6A-1 says A′-OK) adds. Nothing here was run on the host.
 

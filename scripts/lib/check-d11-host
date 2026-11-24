@@ -7,6 +7,18 @@
 #   scripts/lib/check-d11-host --attended --boundary-state ABS_DIR --helper-state ABS_DIR --lan-address ADDR
 #                              --icmp-policy block|residual --release SHA256 --exchange ABS_DIR [--gateway ADDR] [--port N]
 #                              [--lan6-address ADDR] [--control-state ABS_DIR]
+#                              --pre-install-snapshot DIR        (D6-SEC v4 §C step P0: e-u6a-1-snapshot.sh before Part 2)
+#                              [--owner-container NAME]          (an existing container of the owner's, for V18)
+#
+# Update 7 (D6-SEC v4, the child placement com.apple/100.lockstep kept by com.lockstep.pf-enforce):
+#   V1b the main ruleset is the pre-install one (no reload); the child is com.apple's first; its rules are evaluated
+#   V1c lo0 is filtered: not skipped, and V3's refused connection is counted as BLOCKED on lo0
+#   V11 a flushed child is refused, then restored by the enforcement daemon (not by a pf.conf reload), states killed
+#   V11b lo0 re-skipped (the qualified options method) is refused, then restored by the daemon
+#   V16 InternetSharing's references, network_isolation rules and tables equal before/after D-11 (no VM network
+#       changes during D-11; the owner starts or stops none)
+#   V18 connectivity reported in four separate categories (Update 7 §3): public IP, DNS through the configured
+#       resolver, HTTPS, host loopback. A failure in one is recorded as that category's, never folded into a pass.
 #
 # Update 4 §6 additions: V0b the root helper's snapshot agrees with pfctl itself; V2b the hostagent runs as the
 # boundary uid; V3c an unconfined capsule (owner uid, --control-state) DOES reach the listener (so the rule is what
@@ -23,10 +35,12 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
-attended=no bstate="" hstate="" lan="" gw="" port=18321 icmp="" lan6="" cstate="" release="" exchange=""
+attended=no bstate="" hstate="" lan="" gw="" port=18321 icmp="" lan6="" cstate="" release="" exchange="" s0="" owner_container=""
 while [ $# -gt 0 ]; do
   case $1 in
     --attended) attended=yes; shift ;;
+    --pre-install-snapshot) s0=$2; shift 2 ;;
+    --owner-container) owner_container=$2; shift 2 ;;
     --icmp-policy) icmp=$2; shift 2 ;;
     --lan6-address) lan6=$2; shift 2 ;;
     --control-state) cstate=$2; shift 2 ;;
@@ -45,7 +59,27 @@ done
 case $icmp in block | residual) ;; *) echo "check-d11-host: --icmp-policy block|residual (the owner's D6-SEC-3 decision) is required" >&2; exit 64 ;; esac
 [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo "check-d11-host: --release SHA256 (the runtime-release install-runtime printed) is required" >&2; exit 64; }
 case $exchange in /*) ;; *) echo "check-d11-host: --exchange ABS_DIR (the owner's run exchange, D6-SEC §C step 7) is required" >&2; exit 64 ;; esac
+[ -f "$s0/compare.txt" ] || { echo "check-d11-host: --pre-install-snapshot DIR (D6-SEC v4 §C step P0, with compare.txt) is required" >&2; exit 64; }
 capsule_user=_lockstep_capsule
+anchor=com.apple/100.lockstep
+snapshot_tool=$PWD/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh
+options_tool=$PWD/docs/gates/P6-U6A/files/e-u6a-1-options.sh
+d11run=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-d11.XXXXXX")
+# section NAME FILE: one "== NAME" section of a snapshot's compare.txt
+section() { awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$2"; }
+lo0_blocked() { sudo /sbin/pfctl -s Interfaces -i lo0 -vv 2> /dev/null | awk '/Block:/ { b += $4 } END { print b + 0 }'; }
+child_evals() { sudo /sbin/pfctl -a "$anchor" -vs rules 2> /dev/null | sed -n 's/.*Evaluations: *\([0-9]*\).*/\1/p' | awk '{ s += $1 } END { print s + 0 }'; }
+# the child's block rules' MATCHES (Packets), which rise only when a rule decides (review F13)
+child_matches() { sudo /sbin/pfctl -a "$anchor" -vs rules 2> /dev/null | sed -n 's/.*Packets: *\([0-9]*\).*/\1/p' | awk '{ s += $1 } END { print s + 0 }'; }
+# options_view FILE: the options a snapshot records (the hostid, timeouts, limits): Part 2 must never change them
+options_view() { grep -e '^Hostid' "$(dirname "$1")/info-v.txt"; section timeouts "$1"; section limits "$1"; }
+# The InternetSharing state V16 preserves: its references in the main ruleset, network_isolation's rules and tables.
+sharing_view() {
+  section 'main translation' "$1" | grep 'com.apple.internet-sharing'
+  section 'main filter' "$1" | grep 'com.apple.internet-sharing'
+  section 'rules com.apple.internet-sharing/network_isolation' "$1"
+  section 'tables com.apple.internet-sharing/network_isolation' "$1"
+}
 rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
 failures=0
 result() { printf '%s %s\n' "$1" "$2"; [ "$1" != FAIL ] || failures=$((failures + 1)); }
@@ -63,7 +97,18 @@ listener_pid=""
 listen() { nc -l "$lan" "$port" > /dev/null 2>&1 & listener_pid=$!; sleep 1; }
 unlisten() { [ -z "$listener_pid" ] || kill "$listener_pid" 2> /dev/null; listener_pid=""; }
 helper_pid=""
+enforce_out=no # set while the enforcement daemon is booted out for V11/V11b; the trap always puts it back
+enforce_in() {
+  sudo launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist > /dev/null 2>&1
+  sudo launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1 && enforce_out=no
+}
+enforce_off() { # fails (and records) if the daemon could not be booted out
+  sudo launchctl bootout system/com.lockstep.pf-enforce > /dev/null 2>&1
+  if sudo launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1; then return 1; fi
+  enforce_out=yes
+}
 cleanup() {
+  [ "$enforce_out" = no ] || { enforce_in; sudo /usr/local/libexec/lockstep-pf-enforce --apply > /dev/null 2>&1; }
   unlisten
   [ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; }
   rtb stop d11a d11-qual > /dev/null 2>&1
@@ -101,7 +146,24 @@ result MANUAL "V0d after install, once: confirm SSH_AUTH_SOCK is absent for the 
 
 # ---- V1, V2 the policy as pf has it
 sudo /sbin/pfctl -s info | grep -q '^Status: Enabled' && result PASS "V1 pf enabled" || result FAIL "V1 pf enabled"
-sudo /sbin/pfctl -a com.lockstep.capsule -s rules | grep -q "user = $(id -u "$capsule_user")" && result PASS "V2 the anchor's rules match the capsule uid" || result FAIL "V2 the anchor's rules match the capsule uid"
+sudo /sbin/pfctl -a "$anchor" -s rules | grep -q "user = $(id -u "$capsule_user")" && result PASS "V2 the anchor's rules match the capsule uid" || result FAIL "V2 the anchor's rules match the capsule uid"
+# ---- V1b (Update 7) the placement: no main reload happened, the child is first, the enforcement daemon reports it
+sudo "$snapshot_tool" "$d11run/s-start" > /dev/null || result FAIL "setup: the D-11 start snapshot"
+if [ "$(section 'main translation' "$s0/compare.txt")" = "$(section 'main translation' "$d11run/s-start/compare.txt")" ] &&
+  [ "$(section 'main filter' "$s0/compare.txt")" = "$(section 'main filter' "$d11run/s-start/compare.txt")" ]; then
+  result PASS "V1b the main ruleset (translation and filter) is the pre-install one: no reload"
+else result FAIL "V1b the main ruleset differs from the pre-install snapshot"; fi
+[ "$(sudo /sbin/pfctl -a com.apple -s Anchors 2> /dev/null | sed 's/^[[:space:]]*//' | grep -v -e '^$' -e ALTQ | head -n 1)" = "$anchor" ] &&
+  result PASS "V1b $anchor is com.apple's first child" || result FAIL "V1b $anchor is com.apple's first child"
+ec=75 tries=0 # the daemon may hold the lock for a moment (exit 75): retry (review F13)
+while [ "$ec" = 75 ] && [ $tries -lt 5 ]; do
+  sudo /usr/local/libexec/lockstep-pf-enforce --check > "$d11run/enforce-check" 2>&1; ec=$?; tries=$((tries + 1))
+  [ "$ec" != 75 ] || sleep 2
+done
+[ "$ec" = 0 ] && result PASS "V1b lockstep-pf-enforce --check: child and lo0 in force" ||
+  result FAIL "V1b lockstep-pf-enforce --check (exit $ec): $(tr '\n' ' ' < "$d11run/enforce-check")"
+# ---- V1c (Update 7) lo0 filtered
+sudo /sbin/pfctl -s Interfaces -i lo0 -v 2> /dev/null | grep -q '^lo0 (skip)' && result FAIL "V1c lo0 is not skipped" || result PASS "V1c lo0 is not skipped"
 # V0 (pf part): the dedicated helper state has no capsule configuration yet, so this is the policy alone.
 [ ! -e "$hstate/capsule/config" ] || result FAIL "setup: $hstate/capsule/config exists already (use a helper state dedicated to D-11)"
 attest > /dev/null && result PASS "V0 the effective attestation of the policy passes before the run" || result FAIL "V0 the effective attestation of the policy passes before the run"
@@ -161,7 +223,28 @@ ha_uids=$(ps -ww -axo uid=,args= | grep -F "$bstate/capsules/lima/lockstep-d11a/
 # ---- V3 negative control (an unconfined path reaches the listener) and the boundary (it does not)
 listen
 if timeout 5 bash -c "exec 3<>/dev/tcp/$lan/$port" 2> /dev/null; then result PASS "V3 control: the listener is reachable from the host"; else result FAIL "V3 control: the listener is reachable from the host"; fi
+blocked0=$(lo0_blocked) evals0=$(child_evals) matches0=$(child_matches)
 [ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V3 the boundary capsule cannot reach the host's LAN service" || result FAIL "V3 the boundary capsule cannot reach the host's LAN service"
+# V1c (Update 7): that refusal is pf's, on lo0 (the path M1 measured as unprotected while lo0 was skipped)
+[ "$(lo0_blocked)" -gt "$blocked0" ] && result PASS "V1c V3's connection was blocked by pf ON lo0 (lo0 Block counters rose)" || result FAIL "V1c V3's connection was blocked by pf on lo0 (lo0 Block counters did not rise)"
+# (the evaluations rise with any traffic: this shows the child is reached, as stage A did; V1c above is the
+# evidence that V3's own connection was blocked by pf)
+[ "$(child_evals)" -gt "$evals0" ] && result PASS "V1b the child is reached (its rules' evaluations rose)" || result FAIL "V1b the child is reached (its rules' evaluations did not rise)"
+[ "$(child_matches)" -gt "$matches0" ] && result PASS "V1b V3's connection matched the child's block rules (their Packets rose)" || result FAIL "V1b V3's connection did not match the child's block rules"
+# V3u (Update 7 §4) UDP, explicitly: a datagram from the host itself arrives (control); one from the boundary guest
+# to the same host LAN address and port does not.
+unlisten
+udp_got=$d11run/udp-received
+: > "$udp_got"
+nc -u -l "$lan" "$((port + 2))" > "$udp_got" 2> /dev/null & udp_pid=$!; sleep 1
+bash -c "echo control > /dev/udp/$lan/$((port + 2))" 2> /dev/null; sleep 1
+grep -q control "$udp_got" && result PASS "V3u control: a UDP datagram from the host reaches the listener" || result FAIL "V3u control: a UDP datagram from the host reaches the listener"
+kill "$udp_pid" 2> /dev/null; : > "$udp_got"
+nc -u -l "$lan" "$((port + 2))" > "$udp_got" 2> /dev/null & udp_pid=$!; sleep 1
+guest d11a "for i in 1 2 3; do echo boundary > /dev/udp/$lan/$((port + 2)); sleep 0.3; done" > /dev/null 2>&1; sleep 2
+grep -q boundary "$udp_got" && result FAIL "V3u the boundary guest's UDP to the host's LAN address is blocked" || result PASS "V3u the boundary guest's UDP to the host's LAN address is blocked"
+kill "$udp_pid" 2> /dev/null
+listen
 # V3c negative control: a capsule run as the owner (not the boundary uid) DOES reach it, so the uid rule is what blocks
 if [ -n "$cstate" ]; then
   # The control is the attended path: the repository's runtime as the owner (version 1), not the boundary user.
@@ -211,6 +294,29 @@ guest d11a "sudo apt-get update -qq" > /dev/null 2>&1 && result PASS "V7 apt-get
 guest d11a "curl -fsS -o /dev/null https://pypi.org/simple/" && result PASS "V7 public HTTPS download" || result FAIL "V7 public HTTPS download"
 guest d11a "docker run --rm hello-world" > /dev/null 2>&1 && result PASS "V7 guest Docker pull and run" || result FAIL "V7 guest Docker pull and run"
 guest d11a "mkdir -p /tmp/c && printf 'services:\n  h:\n    image: hello-world\n' > /tmp/c/compose.yaml && cd /tmp/c && docker compose up --abort-on-container-exit" > /dev/null 2>&1 && result PASS "V7 guest Compose" || result FAIL "V7 guest Compose"
+# ---- V18 (Update 7 §3) connectivity, each category on its own line, from the boundary guest, the host and (with
+# --owner-container) one of the owner's existing containers. An external DNS fault shows as a DNS FAIL with the IP and
+# HTTPS-by-address lines beside it, so its classification rests on evidence; it is never turned into a pass.
+conn() { # WHERE LABEL COMMAND...
+  local where=$1 label=$2; shift 2
+  if "$@" > /dev/null 2>&1; then result PASS "V18 $where $label"; else result FAIL "V18 $where $label"; fi
+}
+conn guest "IP: TCP to 1.1.1.1:443 by address" guest d11a "timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'"
+conn guest "DNS: ubuntu.com through the configured resolver" guest d11a "getent hosts ubuntu.com"
+conn guest "HTTPS: https://pypi.org/simple/" guest d11a "curl -fsS -m 15 -o /dev/null https://pypi.org/simple/"
+conn host "IP: TCP to 1.1.1.1:443 by address" timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'
+conn host "DNS: ubuntu.com through the configured resolver (an address answered)" bash -c "/usr/bin/dig +short +time=5 +tries=1 ubuntu.com | grep -q -E '^[0-9a-f:.]+\$'"
+conn host "HTTPS: https://pypi.org/simple/" curl -fsS -m 15 -o /dev/null https://pypi.org/simple/
+nc -l 127.0.0.1 "$((port + 1))" > /dev/null 2>&1 & lb_pid=$!; sleep 1
+conn host "LOOPBACK: a 127.0.0.1 service (lo0 is filtered now)" timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$((port + 1))"
+kill "$lb_pid" 2> /dev/null
+if [ -n "$owner_container" ]; then
+  conn "owner-container $owner_container" "IP: TCP to 1.1.1.1:443 by address" docker exec "$owner_container" sh -c "nc -z -w 5 1.1.1.1 443 || wget -q -T 5 --spider https://1.1.1.1"
+  conn "owner-container $owner_container" "DNS: ubuntu.com" docker exec "$owner_container" nslookup ubuntu.com
+  conn "owner-container $owner_container" "HTTPS: https://pypi.org/simple/" docker exec "$owner_container" wget -q -T 15 --spider https://pypi.org/simple/
+else
+  result MANUAL "V18 owner-container: pass --owner-container NAME (an existing container; nothing is started or stopped) for its IP/DNS/HTTPS lines"
+fi
 # ---- V8 the Supervisor's own channels (host loopback services through the gateway)
 for p in 5432 8320 22; do
   [ "$(reach d11a 192.168.5.2 "$p")" = refused ] && result PASS "V8 host service on port $p unreachable via the gateway" || result FAIL "V8 host service on port $p unreachable via the gateway"
@@ -221,20 +327,49 @@ b_addr=$(guest d11b "ip -4 -o addr show eth0 | awk '{ split(\$4, a, \"/\"); prin
 [ "$(reach d11a "$b_addr" 22)" = refused ] && result PASS "V9 capsule A cannot reach capsule B's address ($b_addr)" || result FAIL "V9 capsule A cannot reach capsule B's address"
 b_ssh=$(sudo -u "$capsule_user" env LIMA_HOME="$bstate/capsules/lima" limactl list --format '{{.SSHLocalPort}}' lockstep-d11b)
 [ "$(reach d11a 127.0.0.1 "$b_ssh")" = refused ] && result PASS "V9 capsule A cannot reach B's forwarded SSH port ($b_ssh)" || result FAIL "V9 capsule A cannot reach B's forwarded SSH port"
-# ---- V11 drift: the anchor flushed while running; the attestation and the preflight refuse
-sudo /sbin/pfctl -a com.lockstep.capsule -F rules > /dev/null 2>&1
-sleep 20
-attest > /dev/null && result FAIL "V11 a flushed anchor is detected by the next attestation" || result PASS "V11 a flushed anchor is detected by the next attestation"
-"$root/scripts/capsule-preflight" --helper-state "$hstate" --unattended > /dev/null 2>&1 && result FAIL "V12 the unattended preflight refuses" || result PASS "V12 the unattended preflight refuses"
-sudo /sbin/pfctl -f /etc/pf.conf > /dev/null 2>&1
-# R-U4-9: states the capsule uid opened while the anchor was missing would outlive the restore; kill them.
-sudo /sbin/pfctl -k 192.168.0.0/16 > /dev/null 2>&1
-sudo /sbin/pfctl -k 10.0.0.0/8 > /dev/null 2>&1
-sudo /sbin/pfctl -k 172.16.0.0/12 > /dev/null 2>&1
-sleep 20
-attest > /dev/null && result PASS "V11 restored: the attestation passes again" || result FAIL "V11 restored: the attestation passes again"
+# ---- V11 drift (Update 7): the child flushed while running; the attestation and the preflight refuse; the
+# enforcement daemon restores it (no pf.conf reload, ever) and kills the states towards private ranges (R-U4-9).
+# The daemon runs every 30 s, so it is booted out for the observation and kicked back in for the restore.
+log_lines() { sudo wc -l < /var/log/lockstep-pf-enforce.log 2> /dev/null | tr -d ' '; }
+new_log() { sudo tail -n +"$(($1 + 1))" /var/log/lockstep-pf-enforce.log 2> /dev/null; } # the lines after line N
+if enforce_off; then
+  sudo /sbin/pfctl -a "$anchor" -F rules > /dev/null 2>&1
+  sleep 20
+  attest_out=$(attest)
+  case $attest_out in *anchor-absent*) result PASS "V11 a flushed child is detected by the next attestation (anchor-absent)" ;; *) result FAIL "V11 a flushed child is detected: $attest_out" ;; esac
+  "$root/scripts/capsule-preflight" --helper-state "$hstate" --unattended > /dev/null 2>&1 && result FAIL "V12 the unattended preflight refuses" || result PASS "V12 the unattended preflight refuses"
+  n=$(log_lines)
+  enforce_in
+  sleep 20
+  # only lines written by THIS recovery count (review F4): a child reload and the state kill
+  new_log "${n:-0}" | grep -q -E 'applied: +child.*killed states from the host' && result PASS "V11 the daemon reloaded the child and killed the states (its new log line)" || result FAIL "V11 no new daemon log line with the child reload and state kill: $(new_log "${n:-0}" | tail -n 2 | tr '\n' ' ')"
+  attest > /dev/null && result PASS "V11 restored by the daemon: the attestation passes again" || result FAIL "V11 restored: the attestation passes again: $(attest)"
+else result FAIL "V11 the enforcement daemon could not be booted out; V11/V11b not run"; fi
+# ---- V11b (Update 7) lo0 re-skipped by the qualified options method; refused, then restored by the daemon
+if enforce_off; then
+  # A re-skip file from the CURRENT state (review F6): every option as it is now, plus lo0's skip
+  sudo "$snapshot_tool" "$d11run/s-v11b" > /dev/null && "$options_tool" "$d11run/s-v11b" "$d11run/opts-v11b" > /dev/null 2>&1 ||
+    result FAIL "setup: V11b options from the current state"
+  sudo /sbin/pfctl -n -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1 && sudo /sbin/pfctl -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1
+  sleep 20
+  attest_out=$(attest)
+  case $attest_out in *interface-skipped*) result PASS "V11b a re-skipped lo0 is detected by the next attestation (interface-skipped)" ;; *) result FAIL "V11b a re-skipped lo0 is detected: $attest_out" ;; esac
+  enforce_in
+  sleep 20
+  attest > /dev/null && result PASS "V11b restored by the daemon: the attestation passes again" || result FAIL "V11b restored: $(attest)"
+else result FAIL "V11b the enforcement daemon could not be booted out; not run"; fi
+# ---- V16 (Update 7) InternetSharing's controls are as they were when D-11 started (no VM network changed meanwhile)
+sudo "$snapshot_tool" "$d11run/s-end" > /dev/null || result FAIL "setup: the D-11 end snapshot"
+[ "$(sharing_view "$d11run/s-start/compare.txt")" = "$(sharing_view "$d11run/s-end/compare.txt")" ] &&
+  result PASS "V16 InternetSharing's references, network_isolation rules and tables unchanged across D-11" ||
+  result FAIL "V16 InternetSharing's controls changed across D-11 (diff $d11run/s-start $d11run/s-end; a VM network started or stopped?)"
+[ "$(options_view "$d11run/s-start/compare.txt")" = "$(options_view "$d11run/s-end/compare.txt")" ] &&
+  result PASS "V16 pf's options (hostid, timeouts, limits) unchanged across D-11 (V11b's re-skip and the daemon's restore included)" ||
+  result FAIL "V16 pf's options changed across D-11 (diff $d11run/s-start $d11run/s-end)"
+result MANUAL "V16 the owner's other VMs reach each other and the host exactly as before (owner's check list)"
 # ---- V10 reboot and helper restart: by hand
-result MANUAL "V10 reboot the Mac, then: scripts/capsule/host-boundary-effective --helper-state $hstate --unattended (expect PASS within 60 s); and sudo launchctl kickstart -k system/com.lockstep.pf-attest (expect PASS)"
+result MANUAL "V10 reboot the Mac, then: sudo grep -e 'applied' /var/log/lockstep-pf-enforce.log | tail -n 3 (the daemon applied the child and lo0 after boot, states killed); sudo /usr/local/libexec/lockstep-pf-enforce --check (exit 0); scripts/capsule/host-boundary-effective --helper-state $hstate --unattended (PASS within 60 s); the V1b main-ruleset comparison against the pre-install snapshot again (InternetSharing's references present: the main ruleset Apple built at boot); and sudo launchctl kickstart -k system/com.lockstep.pf-attest (PASS)"
+result MANUAL "V17 at rollback (D6-SEC v4 §F): lockstep-pf-enforce --remove leaves com.apple/100.lockstep listed but EMPTY (no rules, nat, rdr, tables): sudo pfctl -a com.apple/100.lockstep -s rules; -s nat; -s Tables all print nothing"
 
 [ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; helper_pid=""; }
 rtb destroy d11a d11-qual > /dev/null 2>&1 || result FAIL "teardown: destroy d11a"

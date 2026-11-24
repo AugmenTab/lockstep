@@ -9,7 +9,7 @@
 # (D6-SEC), a regular file of mode 0600:
 #
 #   lockstep-host-boundary 1
-#   anchor com.lockstep.capsule
+#   anchor com.lockstep.capsule            (or com.apple/100.lockstep: the D6-SEC v4 child placement, Update 7)
 #   capsule-user _lockstep_capsule
 #   rules-sha256 <64 hex digits of the anchor's rules as `pfctl -a ANCHOR -s rules` prints them>
 #
@@ -64,11 +64,12 @@ anchor=$(sed -n 's/^anchor //p' "$exp")
 cuser=$(sed -n 's/^capsule-user //p' "$exp")
 want=$(sed -n 's/^rules-sha256 //p' "$exp")
 lines=$(grep -c '' "$exp")
-case $anchor in "" | *[!A-Za-z0-9._-]*) anchor="" ;; esac
+# Exactly Lockstep's two placements (Update 7: the child of Apple's anchor, D6-SEC v4); nothing else is attested.
+case $anchor in com.lockstep.capsule | com.apple/100.lockstep) ;; *) anchor="" ;; esac
 case $cuser in "" | *[!A-Za-z0-9._-]*) cuser="" ;; esac
 case $want in *[!0-9a-f]*) want="" ;; esac
 # R-P6.10b-5: only Lockstep's own anchor is attested.
-if [ "$header" != "lockstep-host-boundary 1" ] || [ "$lines" != 4 ] || [ "$anchor" != com.lockstep.capsule ] || [ -z "$cuser" ] || [ ${#want} != 64 ]; then
+if [ "$header" != "lockstep-host-boundary 1" ] || [ "$lines" != 4 ] || [ -z "$anchor" ] || [ -z "$cuser" ] || [ ${#want} != 64 ]; then
   refuse boundary-expected-malformed "$exp is not a lockstep-host-boundary 1 record (header, anchor, capsule-user, rules-sha256)"
 fi
 

@@ -18,8 +18,17 @@
 #             decides first (A-U3-2, R-U3-2)                                  -> anchor-uninspected, anchor-bypassed
 #   translate no "nat/rdr/binat pass" rule, in the main ruleset or in any
 #             translation anchor ("== nat-contents NAME"): it skips filtering -> translation-bypass, anchor-uninspected
-#   no skip   lo0 and the other interfaces are not "(skip)": pf filters nothing on a skipped interface,
-#             and M1 measured guest -> host-LAN traffic on lo0                 -> interface-skipped
+#   placement (Update 7, D6-SEC v4 §D) the record names one of two placements:
+#             com.lockstep.capsule    called by the main ruleset itself (U3-U5 design; needs a main reload)
+#             com.apple/100.lockstep  a child of Apple's anchor, reached through the main ruleset's
+#                                     unconditioned `anchor "com.apple/*" all`; pf evaluates com.apple's
+#                                     children in the order `pfctl -a com.apple -s Anchors` lists them, and
+#                                     it must be FIRST there (the snapshot's "== apple-children")
+#                                                                                -> anchor-unreachable, anchor-not-first,
+#                                                                                   anchor-absent, policy-unreadable
+#   no skip   lo0 is listed and neither it nor any other interface is "(skip)": pf filters nothing on a
+#             skipped interface, and M1 measured guest -> host-LAN traffic on lo0 -> interface-skipped,
+#                                                                                   interface-unverified
 #   rules     the anchor's rules are the recorded ones (digest, as host-boundary), and every rule
 #             names the capsule user's uid                                    -> anchor-absent, anchor-altered,
 #                                                                                 rule-uid-wrong
@@ -69,8 +78,13 @@ exp=$hstate/capsule/host-boundary
 anchor=$(sed -n 's/^anchor //p' "$exp")
 cuser=$(sed -n 's/^capsule-user //p' "$exp")
 want=$(sed -n 's/^rules-sha256 //p' "$exp")
-if [ "$(sed -n '1p' "$exp")" != "lockstep-host-boundary 1" ] || [ "$anchor" != com.lockstep.capsule ] || [ -z "$cuser" ] || [ ${#want} != 64 ]; then
-  refuse boundary-expected-malformed "$exp is not a lockstep-host-boundary 1 record"
+case $anchor in
+  com.lockstep.capsule) placement=main call="anchor \"$anchor\" all" ;;
+  com.apple/100.lockstep) placement=child call='anchor "com.apple/*" all' ;;
+  *) placement="" call="" ;;
+esac
+if [ "$(sed -n '1p' "$exp")" != "lockstep-host-boundary 1" ] || [ -z "$placement" ] || [ -z "$cuser" ] || [ ${#want} != 64 ]; then
+  refuse boundary-expected-malformed "$exp is not a lockstep-host-boundary 1 record (anchor com.lockstep.capsule or com.apple/100.lockstep)"
 fi
 cuid=$(id -u "$cuser" 2>/dev/null)
 [ -n "$cuid" ] || refuse rule-uid-wrong "there is no user $cuser on this host"
@@ -95,6 +109,11 @@ unreadable=$(sed -n 's/^== unreadable //p' "$snapshot" | head -n 1)
 for s in info main-rules anchor-rules 'table lockstep_private' interfaces; do
   grep -q -x -F "== $s" "$snapshot" || refuse policy-unreadable "the snapshot has no \"$s\" section (partial)"
 done
+[ "$placement" = main ] || grep -q -x -F "== apple-children" "$snapshot" ||
+  refuse policy-unreadable "the snapshot has no \"apple-children\" section (a helper without --anchor $anchor?)"
+# The snapshot must describe the anchor the record names (a helper configured for the other placement).
+sanchor=$(sed -n 's/^anchor-name //p' "$snapshot")
+[ -z "$sanchor" ] || [ "$sanchor" = "$anchor" ] || refuse snapshot-malformed "the snapshot describes anchor $sanchor, the record $anchor"
 
 # ---- pf enabled
 section info | grep -q '^Status: Enabled' || refuse pf-disabled "pf is not enabled"
@@ -102,8 +121,17 @@ section info | grep -q '^Status: Enabled' || refuse pf-disabled "pf is not enabl
 # ---- the anchor is reached, and nothing decides before it
 main=$(section main-rules)
 # R-U3-3: the filter anchor's own line, unconditioned (not a scrub-, nat- or rdr-anchor, not "anchor ... on en0").
-apos=$(printf '%s\n' "$main" | grep -n -x -F "anchor \"$anchor\" all" | head -n 1 | cut -d : -f 1)
-[ -n "$apos" ] || refuse anchor-unreachable "the main ruleset does not load anchor \"$anchor\" for all traffic (a rewritten /etc/pf.conf?)"
+apos=$(printf '%s\n' "$main" | grep -n -x -F "$call" | head -n 1 | cut -d : -f 1)
+[ -n "$apos" ] || refuse anchor-unreachable "the main ruleset does not call $call (unconditioned, for all traffic)"
+if [ "$placement" = child ]; then
+  # Update 7: the child is reached through Apple's wildcard call, before anything else in it. Children are
+  # evaluated in the listed (name) order; a child before Lockstep's is not inspected, so it must not exist.
+  # (E-U6A-1 stage A: a com.apple/100.* child was listed, reached and left alone by pfd and InternetSharing.)
+  children=$(section apple-children | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d')
+  printf '%s\n' "$children" | grep -q -x -F "$anchor" || refuse anchor-absent "$anchor is not among com.apple's children (not loaded)"
+  first=$(printf '%s\n' "$children" | head -n 1)
+  [ "$first" = "$anchor" ] || refuse anchor-not-first "com.apple's first child is $first, evaluated before $anchor"
+fi
 earlier=""
 [ "$apos" -le 1 ] || earlier=$(printf '%s\n' "$main" | head -n $((apos - 1)))
 # R-U3-1: any pass rule with quick decides first, whatever comes between "pass" and "quick".
@@ -155,6 +183,8 @@ EOF
 # ---- no skipped interface (lo0 carries guest -> host-LAN traffic, M1)
 skipped=$(section interfaces | grep -F '(skip)' | awk '{ print $1 }' | tr '\n' ' ')
 [ -z "$skipped" ] || refuse interface-skipped "pf skips $skipped(nothing is filtered there)"
+# Update 7: lo0 must be positively seen as filtered, not merely absent from the skipped ones.
+section interfaces | awk '{ print $1 }' | grep -q -x lo0 || refuse interface-unverified "lo0 is not in pf's interface list, so its filtering is not shown"
 
 # ---- the anchor's rules: recorded, and each one for the capsule uid
 # R-U3-4: held in memory, never in a shared temporary file another user could swap.

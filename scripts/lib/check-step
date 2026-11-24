@@ -60,6 +60,10 @@ case "${1:-}" in
     # Update 6A §6.1: the same attestation over the owner's Mac's measured pf state and its install variants.
     # (check-sudoers-env, U6-D3, needs a package download for real sudo; it runs separately, see its header.)
     scripts/lib/check-host-boundary-effective-u6a
+    # Update 7 (D6-SEC v4): the child placement com.apple/100.lockstep, and the Part 2 enforcement script against a
+    # stateful stand-in pfctl modelled on the Mac's measured state.
+    scripts/lib/check-host-boundary-effective-u7
+    scripts/lib/check-pf-enforce
     scripts/lib/check-pf-attest-helper
     scripts/lib/check-capsule-template
     # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation

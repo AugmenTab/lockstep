@@ -116,6 +116,9 @@ existed. Claude read SB2a, saw lo0 un-skipped, and had the owner restore at once
 
 ## Repeat (6C), 2026-11-24 00:39–00:58 CST
 
+**Planner disposition (Update 7 §1): `STOP_CONDITION_OCCURRED — FEASIBILITY_EVIDENCE_ACCEPTED`** (not an unconditional
+PASS). The evidence is sufficient to develop D6-SEC v4 around A′; no further B2 repeat is required.
+
 Authority: `.local/plans/phase-06_update6c.md`. Evidence: `.local/evals/phase-06-u6a-e1b/` (its `S1` is **S1b**), copied
 to `docs/gates/P6-U6A/evidence/e-u6a-1-repeat/` together with `b2.log` and `dns-diagnosis.txt`.
 
