@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8: scripts/capsule/d6-sec-install-part1 against stand-ins (dscl and dseditgroup over a file database,
+# id, sudo with a modelled sudoers rule and ticket, git, visudo, install, install-boundary-dirs, install-runtime) under
+# --test-root. Model-free: no account, file or rule is made outside the temporary directory. The real
+# install-boundary-dirs and install-runtime are checked by check-capsule-boundary; this checks the wrapper's order,
+# refusals and verification.
+#
+#   scripts/lib/check-d6-sec-install-part1
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+p1=$root/scripts/capsule/d6-sec-install-part1
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-p1.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+total=0
+record() { printf '%s %s\n' "$1" "$2"; total=$((total + 1)); [ "$1" = PASS ] || failures=$((failures + 1)); }
+bu=_lockstep_capsule
+
+stand_ins() { # T: the test root
+  local T=$1
+  mkdir -p "$T/bin" "$T/etc/sudoers.d" "$T/P0" "$T/st" "$T/ds/Users" "$T/ds/Groups"
+  echo "== status" > "$T/P0/compare.txt"
+  printf '%s\n' 'root ALL = (ALL) ALL' '#includedir /private/etc/sudoers.d' > "$T/etc/sudoers"
+  mkdir -p "$T/ds/Users/tab" "$T/ds/Users/_oahd" "$T/ds/Groups/staff"
+  echo 501 > "$T/ds/Users/tab/UniqueID"
+  echo 441 > "$T/ds/Users/_oahd/UniqueID"
+  echo 20 > "$T/ds/Groups/staff/PrimaryGroupID"
+  touch "$T/st/ticket" # the owner's cached sudo ticket from running the script
+  cat > "$T/bin/dscl" << 'EOF'
+#!/usr/bin/env bash
+D=$PART1_ROOT/ds S=$PART1_ROOT/st
+echo "dscl $*" >> "$S/calls"
+[ "$1" = . ] || exit 9
+op=$2 rec=${3:-} attr=${4:-}
+case $op in
+  -read) [ -d "$D$rec" ] || { echo "Data source (.) is not valid." >&2; exit 56; }
+    [ "$attr" = RecordName ] && { echo "RecordName: ${rec##*/}"; exit 0; }
+    [ -f "$D$rec/$attr" ] || exit 181
+    v=$(cat "$D$rec/$attr") k=$attr
+    # as the real dscl: an attribute without a standard type is printed dsAttrTypeNative:NAME (IsHidden)
+    [ "$attr" = IsHidden ] && k=dsAttrTypeNative:$attr
+    if [ -f "$S/mode-wrap" ] && [ ${#v} -gt 20 ]; then printf '%s:\n %s\n' "$k" "$v"; else printf '%s: %s\n' "$k" "$v"; fi ;;
+  -create) [ -f "$S/mode-fail-create" ] && [ "$attr" = UserShell ] && exit 1
+    mkdir -p "$D$rec"; [ -z "$attr" ] || printf '%s\n' "$5" > "$D$rec/$attr" ;;
+  -list) for r in "$D$rec"/*; do [ -f "$r/$attr" ] && printf '%s %s\n' "${r##*/}" "$(cat "$r/$attr")"; done ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/dseditgroup" << 'EOF'
+#!/usr/bin/env bash
+D=$PART1_ROOT/ds S=$PART1_ROOT/st
+echo "dseditgroup $*" >> "$S/calls"
+case "$1 $2" in
+  "-o checkmember") f=$D/Groups/$5/GroupMembership; [ -f "$f" ] && tr ' ' '\n' < "$f" | grep -qx "$4" ;;
+  "-o edit") f=$D/Groups/$7/GroupMembership; [ -d "$D/Groups/$7" ] || exit 1
+    if [ -s "$f" ]; then printf '%s %s\n' "$(cat "$f")" "$4" > "$f.n"; mv "$f.n" "$f"; else echo "$4" > "$f"; fi ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/id" << 'EOF'
+#!/usr/bin/env bash
+case $1 in
+  -u) cat "$PART1_ROOT/ds/Users/$2/UniqueID" 2> /dev/null || exit 1 ;;
+  -Gn) echo "${PART1_GROUPS:-staff admin}" ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/sudo" << 'EOF'
+#!/usr/bin/env bash
+R=$PART1_ROOT S=$PART1_ROOT/st
+echo "sudo $*" >> "$S/calls"
+[ "$1" = -k ] && { [ -f "$S/mode-no-k" ] || rm -f "$S/ticket"; exit 0; }
+[ "$1" = -l ] && { echo "User $3 may run the following commands:"; cat "$R/etc/sudoers.d/lockstep-capsule" 2> /dev/null; exit 0; }
+u=""
+while [ $# -gt 0 ]; do case $1 in -n | -H) shift ;; -u) u=$2; shift 2 ;; --) shift; break ;; *) break ;; esac; done
+rule=no
+if [ "$u" = _lockstep_capsule ] && [ -f "$R/etc/sudoers.d/lockstep-capsule" ] && [ ! -f "$S/mode-no-rule" ] &&
+  [ "$1" = "$R/usr/local/libexec/lockstep/scripts/capsule-runtime" ] && [ "${2:-}" = --state ] &&
+  [ "${3:-}" = "$R/Users/Shared/lockstep/cvm-boundary" ]; then rule=yes; fi
+[ "$u" = _lockstep_capsule ] && [ -f "$S/mode-broad" ] && rule=yes
+[ "$u" = _lockstep_capsule ] && [ -f "$S/mode-any-state" ] && [ "$1" = "$R/usr/local/libexec/lockstep/scripts/capsule-runtime" ] && rule=yes
+if [ "$rule" = yes ] || [ -f "$S/ticket" ]; then exec "$@"; fi
+echo "sudo: a password is required" >&2
+exit 1
+EOF
+  cat > "$T/bin/git" << 'EOF'
+#!/usr/bin/env bash
+S=$PART1_ROOT/st
+echo "git $*" >> "$S/calls"
+while [ $# -gt 0 ]; do case $1 in -c | -C) shift 2 ;; *) break ;; esac; done
+pkg=9f17d9de662362a984c3c4891cfb038041911893
+case $1 in
+  log) [ -f "$S/mode-no-git" ] && exit 128; echo $pkg ;;
+  rev-parse) [ "$2 $3" = "--verify -q" ] && [ "${4%%:*}" = $pkg ] || exit 9; echo "blob:${4#*:}" ;;
+  hash-object) [ "$2 $3" = "--no-filters --" ] || exit 9
+    if [ -f "$S/dirty" ] && grep -qx "$4" "$S/dirty"; then echo "blob:$4:edited"; else echo "blob:$4"; fi ;;
+  *) exit 9 ;;
+esac
+EOF
+  printf '%s\n' '#!/usr/bin/env bash' 'cat "$PART1_ROOT/st/ps" 2> /dev/null; echo "/usr/sbin/cfprefsd agent"' > "$T/bin/ps"
+  printf '%s\n' '#!/usr/bin/env bash' '[ -f "$PART1_ROOT/st/cache-$2-$5" ] && echo "name: elsewhere"; exit 0' > "$T/bin/dscacheutil"
+  cat > "$T/bin/visudo" << 'EOF'
+#!/usr/bin/env bash
+echo "visudo $*" >> "$PART1_ROOT/st/calls"
+[ -f "$PART1_ROOT/st/mode-visudo-bad" ] && { echo "syntax error" >&2; exit 1; }
+echo "parsed OK"
+EOF
+  cat > "$T/bin/install" << 'EOF'
+#!/usr/bin/env bash
+echo "install $*" >> "$PART1_ROOT/st/calls"
+[ "$*" = "-o root -g wheel -m 0440 $7 $8" ] || exit 9
+cp "$7" "$8" && chmod 0440 "$8"
+EOF
+  cat > "$T/bin/install-boundary-dirs" << 'EOF'
+#!/usr/bin/env bash
+# stand-in (version 1)
+L=$PART1_ROOT/Users/Shared/lockstep
+echo "install-boundary-dirs $*" >> "$PART1_ROOT/st/calls"
+if [ "${5:-}" = --check ]; then [ -d "$L/cvm-boundary" ] && [ -d "$L/cvm-boundary-home" ] && [ -d "$L/cvm-exchange" ]; exit; fi
+mkdir -p "$L/cvm-boundary" "$L/cvm-boundary-home" "$L/cvm-exchange"
+EOF
+  cat > "$T/bin/install-runtime" << 'EOF'
+#!/usr/bin/env bash
+# stand-in (version 1)
+P=$PART1_ROOT/usr/local/libexec/lockstep
+echo "install-runtime $*" >> "$PART1_ROOT/st/calls"
+[ -f "$PART1_ROOT/st/mode-irt-refuse" ] && { echo "install-runtime: refused: processes of _lockstep_capsule are running" >&2; exit 65; }
+mkdir -p "$P/scripts"
+printf '%s\n' '#!/usr/bin/env bash' '[ "$1" = --state ] && [ -d "$2" ] && [ "$3" = inspect ] && { echo "capsule-runtime 1 inspect refused reason=capsule-unknown"; exit 65; }' 'exit 64' > "$P/scripts/capsule-runtime"
+chmod +x "$P/scripts/capsule-runtime"
+printf '%s\n' 'lockstep-capsule-runtime-release 1' "release $4" "execution-user $6" > "$P/release-manifest"
+if [ -f "$PART1_ROOT/st/mode-bad-digest" ]; then echo "runtime-release sha256:$(printf '%064d' 0)"
+elif command -v shasum > /dev/null 2>&1; then echo "runtime-release sha256:$(shasum -a 256 "$P/release-manifest" | cut -d ' ' -f 1)"
+else echo "runtime-release sha256:$(sha256sum "$P/release-manifest" | cut -d ' ' -f 1)"; fi
+EOF
+  echo "tab ALL=(_lockstep_capsule) NOPASSWD: /usr/local/libexec/lockstep/scripts/capsule-runtime --state /Users/Shared/lockstep/cvm-boundary *" > "$T/bin/lockstep-capsule.sudoers"
+  chmod +x "$T"/bin/*
+  chmod -x "$T/bin/lockstep-capsule.sudoers"
+  write_manifest "$T"
+}
+sha() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" | cut -d ' ' -f 1; else sha256sum "$1" | cut -d ' ' -f 1; fi; }
+write_manifest() {
+  local T=$1
+  {
+    echo '| SHA-256 | File | Installed as / used for |'
+    echo '|---|---|---|'
+    echo "| \`$(sha "$T/bin/install-boundary-dirs")\` | \`scripts/capsule/install-boundary-dirs\` | Part 1 |"
+    echo "| \`$(sha "$T/bin/install-runtime")\` | \`scripts/capsule/install-runtime\` | Part 1 |"
+    echo "| \`$(sha "$T/bin/lockstep-capsule.sudoers")\` | \`docs/gates/P6-U6A/files/lockstep-capsule.sudoers\` | sudoers |"
+  } > "$T/bin/package-manifest.md"
+}
+n=0
+fresh() { n=$((n + 1)); T=$work/t$n; stand_ins "$T"; }
+run() { # ARGS...: the script under the current T; sets rc and o (its output)
+  o=$(env -u SUDO_USER PART1_ROOT="$T" "$p1" --test-root "$T" "$@" 2>&1)
+  rc=$?
+}
+inst() { run --id 401 --out "$T/out$1"; }
+nothing_made() { # no write call reached a stand-in (the visudo pre-check's copy goes to the evidence directory only)
+  ! grep -q -E '^(dscl \. -create|dseditgroup -o edit|install-boundary-dirs|install-runtime|install .*sudoers\.d)' "$T/st/calls" 2> /dev/null
+}
+attr() { cat "$T/ds/$1/$2" 2> /dev/null; }
+
+# C1 fresh install: every step, verified
+fresh; inst 1
+if [ "$rc" = 0 ] && [ "$(attr Users/$bu UniqueID)" = 401 ] && [ "$(attr Groups/$bu PrimaryGroupID)" = 401 ] &&
+  [ "$(attr Users/$bu UserShell)" = /usr/bin/false ] && [ "$(attr Users/$bu IsHidden)" = 1 ] &&
+  [ "$(attr Users/$bu NFSHomeDirectory)" = /Users/Shared/lockstep/cvm-boundary-home ] &&
+  [ "$(attr Groups/$bu GroupMembership)" = tab ] && [ -d "$T/Users/Shared/lockstep/cvm-boundary" ] &&
+  grep -q '^sha256:[0-9a-f]\{64\}$' "$T/out1/runtime-release.txt" && [ -s "$T/out1/sudo-l.txt" ] &&
+  cmp -s "$T/bin/lockstep-capsule.sudoers" "$T/etc/sudoers.d/lockstep-capsule" &&
+  grep -q 'install-runtime --source .* --release 9f17d9d --user _lockstep_capsule' "$T/st/calls" &&
+  printf '%s' "$o" | grep -q 'RESULT: Part 1 installed and verified'; then
+  record PASS "C1 fresh install: account, membership, tree, release 9f17d9d, sudoers, boundary tests"
+else record FAIL "C1 fresh install (rc=$rc): $o"; fi
+
+# C2 order: account before membership before tree before runtime before sudoers; sudo -k before the tests
+first() { grep -n -m 1 -e "$1" "$T/st/calls" | cut -d : -f 1; }
+a=$(first 'dscl . -create /Groups') b=$(first 'dseditgroup -o edit') c=$(first '^install-boundary-dirs') d=$(first '^install-runtime')
+e=$(first '^install .*sudoers\.d') p=$(first 'sudo -n -H -u _lockstep_capsule')
+v=$(first '^visudo -cf .*sudoers\.precheck') k0=$(first '^sudo -k') k=$(grep -n '^sudo -k' "$T/st/calls" | tail -n 1 | cut -d : -f 1)
+if [ -n "$a" ] && [ "$v" -lt "$a" ] && [ "$k0" -lt "$a" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] &&
+  [ "$d" -lt "$e" ] && [ "$e" -lt "$k" ] && [ "$k" -lt "$p" ]; then
+  record PASS "C2 order: sudoers pre-check and control before any change; then the runbook's order; ticket dropped again before the tests"
+else record FAIL "C2 order: v=$v k0=$k0 $a $b $c $d $e $k $p"; fi
+
+# C3 a rerun accepts what is exactly in place, creates nothing
+: > "$T/st/calls"; touch "$T/st/ticket"; inst 2
+if [ "$rc" = 0 ] && ! grep -q -e 'dscl . -create' -e 'dseditgroup -o edit' -e '^install .*sudoers\.d' "$T/st/calls" &&
+  grep -q 'account: present' "$T/out2/part1.log"; then record PASS "C3 rerun: accepted as is, no create"
+else record FAIL "C3 rerun (rc=$rc): $o"; fi
+
+# C4..C13: refusals before any change (exit 65, nothing made)
+refusal() { # NAME SETUP-FUNCTION
+  fresh; "$2"; inst x
+  if [ "$rc" = 65 ] && nothing_made && printf '%s' "$o" | grep -q 'REFUSED'; then record PASS "$1"
+  else record FAIL "$1 (rc=$rc): $o"; fi
+}
+s_ibd() { echo '# edited' >> "$T/bin/install-boundary-dirs"; }
+s_irt() { echo '# edited' >> "$T/bin/install-runtime"; }
+s_sudoers() { echo '# edited' >> "$T/bin/lockstep-capsule.sudoers"; }
+s_dirty() { echo scripts/capsule-runtime > "$T/st/dirty"; }
+s_nogit() { touch "$T/st/mode-no-git"; }
+s_uid() { mkdir -p "$T/ds/Users/_other"; echo 401 > "$T/ds/Users/_other/UniqueID"; }
+s_gid() { mkdir -p "$T/ds/Groups/_other"; echo 401 > "$T/ds/Groups/_other/PrimaryGroupID"; }
+s_partial() { mkdir -p "$T/ds/Users/$bu"; echo 401 > "$T/ds/Users/$bu/UniqueID"; }
+s_noinc() { echo 'root ALL = (ALL) ALL' > "$T/etc/sudoers"; }
+s_nop0() { rm -f "$T/P0/compare.txt"; }
+s_dst() { echo 'tab ALL=(ALL) NOPASSWD: ALL' > "$T/etc/sudoers.d/lockstep-capsule"; }
+refusal "C4 install-boundary-dirs not the manifest's: refused" s_ibd
+refusal "C5 install-runtime not the manifest's: refused" s_irt
+refusal "C6 sudoers file not the manifest's: refused" s_sudoers
+refusal "C7 runtime sources differ from the package commit: refused" s_dirty
+refusal "C8 package commit unreadable: refused" s_nogit
+refusal "C9 UniqueID taken by another user: refused" s_uid
+refusal "C10 PrimaryGroupID taken by another group: refused" s_gid
+refusal "C11 account partly present (user only): refused" s_partial
+refusal "C12 /etc/sudoers does not read sudoers.d: refused" s_noinc
+refusal "C13 P0 missing: refused" s_nop0
+# C14 an existing, different sudoers drop-in is refused and left as it was
+fresh; s_dst; inst x
+if [ "$rc" = 65 ] && grep -qx 'tab ALL=(ALL) NOPASSWD: ALL' "$T/etc/sudoers.d/lockstep-capsule" && [ ! -d "$T/ds/Users/$bu" ]; then
+  record PASS "C14 a different sudoers drop-in: refused, left as it was"
+else record FAIL "C14 (rc=$rc): $o"; fi
+# C15 present account not exactly as wanted (shell): refused
+fresh; inst 1; echo /bin/sh > "$T/ds/Users/$bu/UserShell"; inst 2
+if [ "$rc" = 65 ] && grep -q 'not as wanted' "$T/out2/part1.log"; then record PASS "C15 account present but not as wanted: refused"
+else record FAIL "C15 (rc=$rc): $o"; fi
+# C16 the sudoers rule names another owner: refused
+fresh; o=$(env -u SUDO_USER PART1_ROOT="$T" TEST_OWNER=alice "$p1" --test-root "$T" --id 401 --out "$T/outx" 2>&1); rc=$?
+if [ "$rc" = 65 ] && nothing_made; then record PASS "C16 the rule is not for this owner: refused"
+else record FAIL "C16 (rc=$rc): $o"; fi
+
+# C17..C18 usage
+fresh; run --id 500 --out "$T/o1"; r1=$rc; run --id abc --out "$T/o2"; r2=$rc; run --bogus; r3=$rc
+if [ "$r1" = 64 ] && [ "$r2" = 64 ] && [ "$r3" = 64 ] && nothing_made; then record PASS "C17 --id outside 401-499, unknown option: usage"
+else record FAIL "C17 ($r1 $r2 $r3)"; fi
+fresh; mkdir "$T/outx"; inst x
+if [ "$rc" = 65 ] && nothing_made; then record PASS "C18 an existing --out: refused"; else record FAIL "C18 (rc=$rc)"; fi
+
+# C19..C25 failures after a change: exit 1, the rollback named
+failure() { # NAME SETUP-FUNCTION PATTERN
+  fresh; "$2"; inst x
+  if [ "$rc" = 1 ] && printf '%s' "$o" | grep -q "$3" && printf '%s' "$o" | grep -q 'd6-sec-rollback --uninstall-all'; then record PASS "$1"
+  else record FAIL "$1 (rc=$rc): $o"; fi
+}
+s_create() { touch "$T/st/mode-fail-create"; }
+s_digest() { touch "$T/st/mode-bad-digest"; }
+s_nok() { touch "$T/st/mode-no-k"; }
+s_broad() { touch "$T/st/mode-broad"; }
+s_norule() { touch "$T/st/mode-no-rule"; }
+s_visudo() { touch "$T/st/mode-visudo-bad"; }
+failure "C19 a dscl create fails: stops, names the rollback" s_create 'dscl create failed'
+failure "C20 install-runtime's digest is not the installed manifest's: stops" s_digest "not the printed one"
+s_anystate() { touch "$T/st/mode-any-state"; }
+s_irt_refuse() { touch "$T/st/mode-irt-refuse"; }
+refusal "C21 the owner's ticket survives sudo -k: refused before any change (review M3)" s_nok
+failure "C22 the boundary user is reachable with another command: stops" s_broad 'negative:'
+failure "C23 the rule does not reach the runtime: stops" s_norule 'positive:'
+refusal "C24 visudo rejects the package's sudoers file: refused before it is live (review M3)" s_visudo
+failure "C31 sudo lets the runtime run with another --state (the runtime alone refuses): stops (review M2)" s_anystate 'negative: sudo let'
+failure "C32 install-runtime refuses: stops" s_irt_refuse 'install-runtime exited 65'
+# C25 another member in the group already: refused before any change (review L13)
+fresh; inst 1; echo 'tab bob' > "$T/ds/Groups/$bu/GroupMembership"; touch "$T/st/ticket"; : > "$T/st/calls"; inst 2
+if [ "$rc" = 65 ] && grep -q "members are 'tab bob'" "$T/out2/part1.log" && nothing_made; then record PASS "C25 another group member: refused"
+else record FAIL "C25 (rc=$rc): $o"; fi
+# C33..C38 refusals added after the review (M3, M4, M5, L10)
+s_shared() { mkdir -p "$T/Users/Shared/lockstep/someone-elses"; }
+s_previous() { mkdir -p "$T/usr/local/libexec/lockstep.previous"; }
+s_helper() { echo "/Users/tab/.local/bin/control-helper serve" > "$T/st/ps"; }
+s_cache_uid() { touch "$T/st/cache-user-401"; }
+s_cache_gid() { touch "$T/st/cache-group-401"; }
+s_manifest() { echo docs/gates/P6-U7/package-manifest.md > "$T/st/dirty"; }
+refusal "C33 /Users/Shared/lockstep exists before the account: refused (review M4)" s_shared
+refusal "C34 a previous runtime release exists before the account: refused (review M4)" s_previous
+refusal "C35 a Lockstep helper is running: refused before any change (review M3)" s_helper
+refusal "C36 uid 401 resolves in another directory node: refused (review L10)" s_cache_uid
+refusal "C37 gid 401 resolves in another directory node: refused (review L10)" s_cache_gid
+refusal "C38 the working tree's package-manifest.md is not the package commit's: refused (review M5)" s_manifest
+
+# C26 dscl puts a long value on the next line: still read exactly
+fresh; touch "$T/st/mode-wrap"; inst 1; rc1=$rc; touch "$T/st/ticket"; inst 2
+if [ "$rc1" = 0 ] && [ "$rc" = 0 ] && grep -q 'account: present' "$T/out2/part1.log"; then record PASS "C26 wrapped dscl values read exactly"
+else record FAIL "C26 ($rc1 $rc): $o"; fi
+
+# C27 --test-root is refused under the owner's sudo
+fresh; o=$(SUDO_USER=tab PART1_ROOT="$T" "$p1" --test-root "$T" --id 401 2>&1); rc=$?
+if [ "$rc" = 64 ] && nothing_made; then record PASS "C27 --test-root under sudo: refused"; else record FAIL "C27 (rc=$rc)"; fi
+
+# C28..C29 --session-check
+fresh; inst 1
+o=$(env -u SUDO_USER PART1_ROOT="$T" PART1_GROUPS="staff $bu" "$p1" --test-root "$T" --session-check 2>&1); rc=$?
+if [ "$rc" = 0 ] && printf '%s' "$o" | grep -q 'no new login is needed'; then record PASS "C28 --session-check: tree reachable, exit 0"
+else record FAIL "C28 (rc=$rc): $o"; fi
+rm -rf "$T/Users/Shared/lockstep/cvm-exchange"
+o=$(env -u SUDO_USER PART1_ROOT="$T" "$p1" --test-root "$T" --session-check 2>&1); rc=$?
+if [ "$rc" = 3 ] && printf '%s' "$o" | grep -q 'sudo login -f' && printf '%s' "$o" | grep -q 'NOT listed'; then
+  record PASS "C29 --session-check: not reachable, exit 3 and the login -f route"
+else record FAIL "C29 (rc=$rc): $o"; fi
+
+# C30 the script never touches pf or launchd, and never writes /etc/pf.conf
+if ! grep -n -E 'pfctl|launchctl|pf\.conf' "$p1" | grep -v -E '^[0-9]+:#' > /dev/null; then record PASS "C30 no pfctl, launchctl or pf.conf in the script"
+else record FAIL "C30 pf or launchd referenced: $(grep -n -E 'pfctl|launchctl|pf\.conf' "$p1" | head -n 3)"; fi
+
+echo "check-d6-sec-install-part1: $((total - failures))/$total passed"
+[ "$failures" = 0 ]

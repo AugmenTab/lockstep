@@ -114,6 +114,7 @@ reset() { # the Mac as measured at S1b: no Lockstep child loaded, lo0 skipped
 }
 pfe() { "$enforce" "--$1" --conf "$work/etc/pf-enforce.conf" --pfctl "$work/pfctl" --ifconfig "$work/ifconfig" --state-dir "$work/run" --log "$work/log" > "$work/out" 2>&1; rc=$?; }
 skipped() { grep -qx "$1" "$F/skips"; }
+owner_mode_of() { stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1"; }
 calls_with() { grep -c -E -- "$1" "$F/calls" | tr -d ' '; }
 no_forbidden_calls() { # LABEL: no main load, no enable/disable, no flush outside the child, no unexpected call
   local bad
@@ -244,6 +245,72 @@ reset; grep -v '^table-sha256' "$work/etc/pf-enforce.conf" > "$work/etc/c2"; mv 
 # F15 the options load leaves lo0 skipped (Apple's -O stopped reconciling skips: E-U6A-1's B-): exit 6, no kill
 reset; touch "$F/mode-reskip-after-load"; pfe apply
 if [ "$rc" = 6 ] && [ "$(calls_with '^-k ')" = 0 ] && grep -q 'not filtered after the options load' "$work/run/pf-enforce.latched"; then record PASS "F15 lo0 still skipped after the options load: latched (exit 6), no state kill"; else record FAIL "F15 still skipped: rc=$rc $(cat "$work/out")"; fi
+
+# ---- Update 8A: the state directory moved to /var/db/lockstep; its trust, and boot-scoped state
+pfe_sd() { # DIR MODE: like pfe, with another state directory
+  "$enforce" "--$2" --conf "$work/etc/pf-enforce.conf" --pfctl "$work/pfctl" --ifconfig "$work/ifconfig" --state-dir "$1" --log "$work/log" > "$work/out" 2>&1; rc=$?
+}
+other_boot=00000000-0000-4000-8000-000000000000
+# F19 the Mac's /private/var/run (root:daemon 0775, not sticky) as the state directory's parent: refused, no pfctl call
+reset; mkdir -m 775 "$work/p775"; chmod 775 "$work/p775"; pfe_sd "$work/p775/lockstep" apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && grep -q 'not a private directory' "$work/out" && record PASS "F19 a state directory under a group-writable, non-sticky parent (macOS /var/run 0775) is refused (exit 70), no pfctl call" || record FAIL "F19 0775 parent: rc=$rc $(cat "$work/out")"
+reset; mkdir -m 755 "$work/p755"; chmod 755 "$work/p755"; pfe_sd "$work/p755/lockstep" apply
+[ "$rc" = 0 ] && [ "$(owner_mode_of "$work/p755/lockstep")" = 755 ] && record PASS "F19 under a protected 0755 parent (as /var/db): accepted, the state directory made 0755" || record FAIL "F19 0755 parent: rc=$rc $(cat "$work/out")"
+reset; mkdir -p "$work/g775/mid"; chmod 775 "$work/g775"; chmod 755 "$work/g775/mid"; pfe_sd "$work/g775/mid/lockstep" apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F19 a group-writable, non-sticky ancestor further up is refused too" || record FAIL "F19 0775 grandparent: rc=$rc"
+reset; mkdir "$work/sticky"; chmod 1777 "$work/sticky"; pfe_sd "$work/sticky/lockstep" apply
+[ "$rc" = 0 ] && record PASS "F19 a sticky world-writable ancestor (as /tmp) is accepted (unchanged rule)" || record FAIL "F19 sticky: rc=$rc $(cat "$work/out")"
+# F20 a substituted or wrongly made state directory: a link, mode 0775, a regular file, another owner's; a linked boot marker
+reset; mkdir -m 755 "$work/real"; ln -s "$work/real" "$work/linked"; pfe_sd "$work/linked" apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a state directory that is a link is refused" || record FAIL "F20 linked: rc=$rc"
+reset; chmod 775 "$work/run"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a state directory of mode 0775 is refused" || record FAIL "F20 0775 state dir: rc=$rc"
+reset; rm -rf "$work/run"; echo x > "$work/run"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a regular file in the state directory's place is refused" || record FAIL "F20 file: rc=$rc"
+reset
+if [ "$uid" = 0 ]; then mkdir -m 755 "$work/theirs"; chown 65534 "$work/theirs"; theirs=$work/theirs; else theirs=/; fi # root's, when unprivileged
+pfe_sd "$theirs" check
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a state directory owned by another uid ($theirs) is refused" || record FAIL "F20 other owner: rc=$rc"
+reset; ln -s "$work/elsewhere" "$work/run/pf-enforce.boot"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a boot marker that is a link is refused" || record FAIL "F20 linked boot marker: rc=$rc"
+# F20b an ACL on the state directory, also when the directory has an extended attribute (macOS then shows "@", not
+# "+", in ls -ld: Update 8A review M1). macOS: chmod +a; Linux: setfacl; neither: reported as not run, not passed.
+acl_on() { # DIR: an ACL granting everyone write, plus an extended attribute where the platform has them
+  if chmod +a "everyone allow add_file,delete_child" "$1" 2> /dev/null; then xattr -w com.lockstep.test 1 "$1" 2> /dev/null; return 0; fi
+  command -v setfacl > /dev/null 2>&1 && setfacl -m u:65534:rwx "$1" 2> /dev/null
+}
+reset
+if acl_on "$work/run"; then
+  pfe apply
+  [ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20b a state directory with an ACL (and an extended attribute) is refused" || record FAIL "F20b ACL: rc=$rc $(cat "$work/out")"
+else echo "NOT RUN F20b (no chmod +a or setfacl here; the macOS run covers it)"; fi
+# F21 boot-scoped state: /var/db survives a reboot; the previous boot session's latch, pending marker, lock and status
+# describe nothing after pf was rebuilt (v4 §A.1: a reboot tries once more)
+reset; echo "$other_boot" > "$work/run/pf-enforce.boot"; echo "2026-01-01T00:00:00Z an old anomaly" > "$work/run/pf-enforce.latched"
+pfe check; c1=$rc; grep -q '^LATCHED' "$work/out"; l1=$?
+# --check writes no boot state (review L4): the marker and the old latch are as they were, nothing logged
+if [ "$(cat "$work/run/pf-enforce.boot")" = "$other_boot" ] && [ -f "$work/run/pf-enforce.latched" ] && ! grep -q 'boot session' "$work/log" 2> /dev/null; then
+  record PASS "F21 --check leaves the previous boot's marker and latch as they are (read-only)"
+else record FAIL "F21 --check changed boot state"; fi
+pfe apply
+if [ "$c1" = 3 ] && [ "$l1" = 1 ] && [ "$rc" = 0 ] && ! skipped lo0 && [ ! -e "$work/run/pf-enforce.latched" ] && grep -q "discarding the previous boot's latch: 2026-01-01T00:00:00Z an old anomaly" "$work/log" &&
+  [ "$(cat "$work/run/pf-enforce.boot")" != "$other_boot" ]; then
+  record PASS "F21 a latch of the previous boot session: not reported by --check, discarded (logged) by the first apply, which applies"
+else record FAIL "F21 previous-boot latch: check=$c1 latched-line=$l1 apply=$rc $(cat "$work/out")"; fi
+# the same boot's latch still holds (F7b's rule is unchanged within a boot)
+touch "$work/run/pf-enforce.latched"; echo lo0 > "$F/skips"; : > "$F/calls"; pfe apply
+[ "$rc" = 4 ] && [ "$(calls_with ' -f |^-k |-F ')" = 0 ] && record PASS "F21 a latch of this boot session still stops every change (exit 4)" || record FAIL "F21 same-boot latch: rc=$rc"
+reset; echo "$other_boot" > "$work/run/pf-enforce.boot"; printf '== status\nStatus: Enabled Debug: Urgent\n== hostid\nHostid:   0x11111111\n' > "$work/run/pf-enforce.pending"; pfe apply
+[ "$rc" = 0 ] && [ ! -e "$work/run/pf-enforce.latched" ] && [ ! -e "$work/run/pf-enforce.pending" ] && record PASS "F21 a pending marker of the previous boot (hostid regenerated at boot) is discarded, not latched" || record FAIL "F21 previous-boot pending: rc=$rc $(cat "$work/out")"
+reset; mkdir "$work/run/pf-enforce.lock"; echo $$ > "$work/run/pf-enforce.lock/pid"; echo "$other_boot" > "$work/run/pf-enforce.lock/boot"; pfe apply
+[ "$rc" = 0 ] && record PASS "F21 a fresh lock of the previous boot whose pid number is alive again is stale" || record FAIL "F21 previous-boot lock: rc=$rc $(cat "$work/out")"
+grep -q "(boot $(cat "$work/run/pf-enforce.boot"))" "$work/run/pf-enforce.status" && record PASS "F21 the status line names its boot session" || record FAIL "F21 status: $(cat "$work/run/pf-enforce.status")"
+# F22 a persisted success status is never evidence: --check reads pf, not the status file
+reset; echo "2026-01-01T00:00:00Z enforced child and lo0 in force (boot $other_boot)" > "$work/run/pf-enforce.status"; pfe check
+[ "$rc" = 3 ] && grep -q 'NOT the recorded' "$work/out" && record PASS "F22 a persisted 'enforced' status does not make --check pass with the child absent" || record FAIL "F22 status not evidence: rc=$rc"
+# F23 the default state directory is /var/db/lockstep (Update 8A)
+grep -q '^mode="" conf=/etc/lockstep/pf-enforce.conf pfctl=/sbin/pfctl ifconfig=/sbin/ifconfig sdir=/var/db/lockstep$' "$enforce" &&
+  ! grep -v '^[[:space:]]*#' "$enforce" | grep -q '/var/run' && record PASS "F23 the default state directory is /var/db/lockstep; no /var/run outside comments" || record FAIL "F23 default state directory"
 
 # F14 statically: pfctl runs only through rd and wr; every wr is one of the allowed forms; no -E/-d
 sites=$(grep -v '^[[:space:]]*#' "$enforce" | grep -c '"$pfctl"')

@@ -47,9 +47,11 @@ lo0: not skipped (options-only load restating every other option)
 
 **What `pf-enforce --apply` does.** It is idempotent: when everything is in force it only reads and logs nothing.
 
-1. **Latch first.** An earlier anomaly leaves a latch (`/var/run/lockstep/pf-enforce.latched`). While it exists the
-   script changes nothing and exits 4, until the owner has looked and removed it. A reboot clears `/var/run`, so a boot
-   tries once more. An interrupted earlier options load (power loss, a kill) is checked first; if it left options
+1. **Latch first.** An earlier anomaly leaves a latch (`/var/db/lockstep/pf-enforce.latched`; Update 8A moved the
+   state from `/var/run`, whose macOS mode `root:daemon 0775` the trust rule refuses). While it exists the script
+   changes nothing and exits 4, until the owner has looked and removed it. The state is boot-scoped
+   (`pf-enforce.boot`, the boot session id): the first run of a new boot discards the previous boot's latch, logging it,
+   so a boot tries once more. An interrupted earlier options load (power loss, a kill) is checked first; if it left options
    changed, that latches too.
 2. If pf is disabled, it does nothing (exit 2); it never runs `pfctl -E`. If lo0's state cannot be read, it is treated
    as not filtered (exit 7).
@@ -223,7 +225,7 @@ sudo rm -f /usr/local/libexec/lockstep-pf-enforce /usr/local/libexec/lockstep-pf
   /etc/pf.anchors/com.lockstep.capsule /Library/LaunchDaemons/com.lockstep.pf-enforce.plist /Library/LaunchDaemons/com.lockstep.pf-attest.plist \
   /etc/newsyslog.d/lockstep-pf-enforce.conf
 sudo rmdir /etc/lockstep
-sudo rm -rf /var/run/lockstep                                 # /var/log/lockstep-pf-enforce.log is kept as the record
+sudo rm -rf /var/db/lockstep                                  # Update 8A (was /var/run/lockstep); the log is kept as the record
 # Part 1: as v3 §F (sudoers, runtime release, group membership, the shared tree after every boundary capsule is
 # destroyed, the account). /etc/pf.conf was never written; there is nothing to restore there.
 ```

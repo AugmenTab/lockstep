@@ -1,0 +1,321 @@
+#!/bin/bash
+# D6-SEC v4 rollback (Phase 6 Update 8): the owner's one-command restoration of the host to the pre-install state P0,
+# following d6-sec-v4.md §F. It needs neither Claude nor a working loopback; every write is local (pfctl, launchctl,
+# dscl). Attended only: the owner runs it with sudo.
+#
+#   sudo scripts/capsule/d6-sec-rollback [--uninstall | --uninstall-all [--destroy-boundary-capsules]]
+#                                        [--p0 DIR] [--out DIR]
+#
+#   (default)        the NETWORK rollback: stop Lockstep's service and every boundary capsule (then sweep the boundary
+#                    user's processes), DISABLE and boot out both daemons (bootout alone would not outlast a reboot),
+#                    empty Lockstep's child and re-skip lo0 (lockstep-pf-enforce --remove; if that is missing or fails,
+#                    the FALLBACK: an options file made fresh from P0 and the child flushes, the operations E-U6A-1
+#                    qualified; refused if another interface is skipped or P0 had a loginterface), then verify pf and
+#                    compare a fresh snapshot R with P0. An unexplained difference (exit 2) stops before any uninstall.
+#   --uninstall      the network rollback, then Part 2's files (scripts, configuration, rules, plists, newsyslog,
+#                    /var/db/lockstep). The enforcement log is kept as the record.
+#   --uninstall-all  also Part 1 (sudoers, runtime release, group membership, the shared tree, the account). It refuses,
+#                    before changing anything, while a boundary capsule exists, unless --destroy-boundary-capsules is
+#                    given (the runtime's own destroy, which refuses a capsule not marked disposable).
+#   --p0 DIR         the pre-install snapshot (default .local/evals/d6-sec-v4/P0); its options file is DIR-options.
+#   --out DIR        where R and rollback.log go (default .local/evals/d6-sec-v4/rollback-<UTC time>).
+#
+# Exit: 0 restored and verified (R equals P0 but for the allowed differences); 1 the restoration is NOT complete (read
+# the log; the host may still be filtering lo0 or hold Lockstep's rules); 2 restored, but R differs from P0 beyond the
+# allowed differences (stop and report); 64 usage; 65 refused before any change.
+#
+# Allowed differences between P0 and R (d6-sec-v4.md §F): com.apple/100.lockstep listed with EMPTY rules, nat and
+# tables (E-U6A-1 D2; gone at the next reboot), and InternetSharing's anchors and tables (VM networks started or stopped
+# meanwhile, D1); both are printed. Never run: pfctl -E, -d, a main-ruleset load, -F all, a flush outside the child.
+set -u
+export LC_ALL=C
+caller_path=${PATH:-/usr/bin:/bin} # only for scripts/service (docker), run as the owner
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+level=network destroy=no p0="" out="" troot=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --uninstall) level=part2; shift ;;
+    --uninstall-all) level=all; shift ;;
+    --destroy-boundary-capsules) destroy=yes; shift ;;
+    --p0) [ $# -ge 2 ] || exit 64; p0=$2; shift 2 ;;
+    --out) [ $# -ge 2 ] || exit 64; out=$2; shift 2 ;;
+    --test-root) [ $# -ge 2 ] || exit 64; troot=$2; shift 2 ;; # the model-free check only (scripts/lib/check-d6-sec-rollback)
+    *) echo "usage: sudo $0 [--uninstall | --uninstall-all [--destroy-boundary-capsules]] [--p0 DIR] [--out DIR]" >&2; exit 64 ;;
+  esac
+done
+[ "$destroy" = no ] || [ "$level" = all ] || { echo "d6-sec-rollback: --destroy-boundary-capsules goes with --uninstall-all" >&2; exit 64; }
+# --test-root is the model-free check's alone: never under the owner's sudo, never the real root (review L4)
+if [ -n "$troot" ]; then
+  [ -z "${SUDO_USER:-}" ] && [ -d "$troot" ] && [ "$(cd "$troot" && pwd -P)" != / ] && [ -x "$troot/bin/pfctl" ] ||
+    { echo "d6-sec-rollback: --test-root is for scripts/lib/check-d6-sec-rollback only" >&2; exit 64; }
+fi
+
+# ---- paths and tools (under --test-root: the same paths below it, and stand-in tools from TEST-ROOT/bin)
+R=$troot
+bu=_lockstep_capsule
+anchor=com.apple/100.lockstep
+enforce=$R/usr/local/libexec/lockstep-pf-enforce
+runtime=$R/usr/local/libexec/lockstep/scripts/capsule-runtime
+shared=$R/Users/Shared/lockstep
+bstate=$shared/cvm-boundary
+part2_files="$enforce
+$R/usr/local/libexec/lockstep-pf-attest
+$R/etc/lockstep/pf-enforce.conf
+$R/etc/pf.anchors/com.lockstep.capsule
+$R/Library/LaunchDaemons/com.lockstep.pf-enforce.plist
+$R/Library/LaunchDaemons/com.lockstep.pf-attest.plist
+$R/etc/newsyslog.d/lockstep-pf-enforce.conf" # one path per line
+options_tool=$repo/docs/gates/P6-U6A/files/e-u6a-1-options.sh
+if [ -n "$troot" ]; then
+  T=$troot/bin
+  pfctl=$T/pfctl launchctl=$T/launchctl snapshot=$T/snapshot dscl=$T/dscl dseditgroup=$T/dseditgroup service=$T/service
+  pkill=$T/pkill pgrep=$T/pgrep limactl=$T/limactl enforce_args=$(printf '%s\n' --pfctl "$T/pfctl")
+  owner=${TEST_OWNER:-tab}
+else
+  [ "$(id -u)" = 0 ] || { echo "d6-sec-rollback: run it with sudo" >&2; exit 65; }
+  pfctl=/sbin/pfctl launchctl=/bin/launchctl snapshot=$repo/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh dscl=/usr/bin/dscl
+  dseditgroup=/usr/sbin/dseditgroup service=$repo/scripts/service pkill=/usr/bin/pkill pgrep=/usr/bin/pgrep
+  limactl=/opt/homebrew/bin/limactl
+  [ -x "$limactl" ] || limactl=/usr/local/bin/limactl
+  enforce_args=""
+  owner=${SUDO_USER:-}
+  [ -n "$owner" ] && [ "$owner" != root ] || { echo "d6-sec-rollback: run it with sudo from the owner's account (SUDO_USER unset)" >&2; exit 65; }
+fi
+[ -n "$p0" ] || p0=$repo/.local/evals/d6-sec-v4/P0
+p0=${p0%/}
+[ -f "$p0/compare.txt" ] || { echo "d6-sec-rollback: $p0/compare.txt is missing (the pre-install snapshot P0)" >&2; exit 65; }
+[ -n "$out" ] || out=$repo/.local/evals/d6-sec-v4/rollback-$(date -u '+%Y%m%dT%H%M%SZ')
+[ ! -e "$out" ] || { echo "d6-sec-rollback: $out exists; give a new directory" >&2; exit 65; }
+mkdir -p "$out" || exit 65
+# the fallback's options file is always made fresh from P0, never a copy left from earlier (review M2)
+p0opts=$out/P0-options/lo0-reskip.pf
+log=$out/rollback.log
+# the evidence is the owner's to keep and clean up, not root's (review L5)
+[ -n "$troot" ] || trap 'chown -R "$owner" "$out" 2> /dev/null' EXIT
+
+say() { printf '%s %s\n' "$(date -u '+%H:%M:%SZ')" "$*" | tee -a "$log"; }
+pf() { printf 'pfctl %s\n' "$*" >> "$log"; "$pfctl" "$@" 2>&1 | grep -v -e '^No ALTQ' -e '^ALTQ'; return "${PIPESTATUS[0]}"; }
+as_user() { # USER COMMAND...: the command as USER (root's sudo; no password); directly under --test-root
+  local u=$1; shift
+  if [ -n "$troot" ]; then "$@"; else sudo -n -H -u "$u" -- "$@"; fi
+}
+loaded() { "$launchctl" print "system/$1" > /dev/null 2>&1; }
+lo0_state() { # skipped | filtered | unknown
+  local l
+  l=$(pf -s Interfaces -i lo0 -v) || { echo unknown; return; }
+  case $l in *'lo0 (skip)'*) echo skipped ;; *lo0*) echo filtered ;; *) echo unknown ;; esac
+}
+child_empty() { # a read that fails is not "empty" (review L6)
+  local r n t
+  r=$(pf -a "$anchor" -s rules) && n=$(pf -a "$anchor" -s nat) && t=$(pf -a "$anchor" -s Tables) || return 1
+  [ -z "$r" ] && [ -z "$n" ] && [ -z "$t" ]
+}
+other_skips() { # interfaces other than lo0 that pf skips now ("unreadable" if it cannot tell)
+  local l
+  l=$(pf -v -s Interfaces) || { echo unreadable; return; }
+  printf '%s\n' "$l" | grep -F '(skip)' | awk '$1 != "lo0" { print $1 }'
+}
+records() { # the boundary capsules' records: CAPSULE PROJECT DISPOSABLE per line
+  local f
+  for f in "$bstate"/capsules/records/*; do
+    [ -f "$f" ] || continue
+    case ${f##*/} in *.* | .*) continue ;; esac
+    printf '%s %s %s\n' "${f##*/}" "$(sed -n 's/^project //p' "$f" | head -n 1)" "$(sed -n 's/^disposable //p' "$f" | head -n 1)"
+  done
+}
+running_vms() { # the boundary user's Lima instances that are not Stopped (a best effort: the pkill below decides)
+  [ -d "$bstate/capsules/lima" ] && [ -x "$limactl" ] || return 0
+  as_user "$bu" env LIMA_HOME="$bstate/capsules/lima" "$limactl" list --format '{{.Name}} {{.Status}}' < /dev/null 2> /dev/null | awk '$2 != "Stopped" { print $1 }'
+}
+# stdin is closed for every command run inside a `while read` loop (review L1)
+rtb() { as_user "$bu" "$runtime" --state "$bstate" "$@" < /dev/null; }
+labels="com.lockstep.pf-attest com.lockstep.pf-enforce"
+disabled() { "$launchctl" print-disabled system 2> /dev/null | grep -q -E "\"$1\" => (disabled|true)"; }
+
+say "d6-sec-rollback: level=$level P0=$p0 out=$out"
+incomplete=0
+
+# ---- --uninstall-all refuses BEFORE any change while a boundary capsule exists (no --destroy-boundary-capsules)
+if [ "$level" = all ] && [ "$destroy" = no ] && [ -n "$(records)" ]; then
+  say "REFUSED: boundary capsules still exist ($(records | awk '{ print $1 }' | tr '\n' ' ')); destroy them first or add --destroy-boundary-capsules. Nothing changed."
+  exit 65
+fi
+
+# ---- 1. stop Lockstep execution: the service, then every boundary capsule
+if [ -x "$service" ]; then
+  as_user "$owner" env PATH="$caller_path" "$service" stop < /dev/null >> "$log" 2>&1 && say "service stopped" || say "WARNING scripts/service stop failed (continuing)"
+fi
+if [ -x "$runtime" ]; then
+  while read -r cap proj _; do
+    [ -n "$cap" ] || continue
+    rtb stop "$cap" "$proj" >> "$log" 2>&1 && say "boundary capsule $cap stopped" || say "WARNING runtime stop $cap $proj failed"
+  done << EOF
+$(records)
+EOF
+fi
+for vm in $(running_vms); do
+  as_user "$bu" env LIMA_HOME="$bstate/capsules/lima" "$limactl" stop --force "$vm" < /dev/null >> "$log" 2>&1
+done
+# Whatever the listing said (it can fail silently, review M1): no process of the boundary user may outlive its
+# boundary. pkill -u matches that one user only; the owner's VMs run as the owner.
+"$pkill" -TERM -u "$bu" >> "$log" 2>&1
+sleep 3
+"$pkill" -KILL -u "$bu" >> "$log" 2>&1
+sleep 1
+if "$pgrep" -u "$bu" > /dev/null 2>&1; then
+  say "ERROR processes of $bu are still running: $("$pgrep" -l -u "$bu" 2> /dev/null | tr '\n' ' ')"; incomplete=1
+else
+  say "no process of $bu is running"
+fi
+
+# ---- 2. both daemons out, and DISABLED so that a reboot does not load them again (review H1: bootout does not
+# outlast a reboot, and both plists have RunAtLoad). Re-enable with: sudo launchctl enable system/LABEL
+for label in $labels; do
+  "$launchctl" disable "system/$label" >> "$log" 2>&1
+  if loaded "$label"; then "$launchctl" bootout "system/$label" >> "$log" 2>&1; fi
+  if loaded "$label"; then
+    say "ERROR $label is still loaded after bootout; pf is NOT changed (the daemon would undo it). Nothing more done."
+    exit 1
+  fi
+  if disabled "$label"; then say "$label not loaded, and disabled (stays out across a reboot)"
+  else say "ERROR $label could not be disabled: a reboot would load it and re-apply the boundary"; incomplete=1; fi
+done
+
+# ---- 3. pf: lockstep-pf-enforce --remove, else the fallback
+removed=no
+if [ -x "$enforce" ]; then
+  # shellcheck disable=SC2086 # enforce_args is empty, or the test's one --pfctl pair
+  if "$enforce" --remove $enforce_args >> "$log" 2>&1; then removed=yes; say "lockstep-pf-enforce --remove: done"
+  else say "WARNING lockstep-pf-enforce --remove failed (exit $?); using the fallback"; fi
+else
+  say "lockstep-pf-enforce is not installed; using the fallback"
+fi
+if [ "$removed" = yes ] && { [ "$(lo0_state)" != skipped ] || ! child_empty; }; then
+  say "WARNING --remove reported success but lo0 or the child is not as expected; using the fallback"; removed=no
+fi
+if [ "$removed" = no ]; then
+  pf -a "$anchor" -F rules >> "$log" 2>&1 || say "WARNING flushing the child's rules failed"
+  pf -a "$anchor" -F Tables >> "$log" 2>&1 || say "WARNING flushing the child's tables failed"
+  if [ "$(lo0_state)" != skipped ]; then
+    # P0's options file restates P0's timeouts, limits, hostid and debug level and skips lo0 only. It is loaded only
+    # when that is all there is to restate (review M2): no other interface skipped now, no loginterface in P0.
+    others=$(other_skips)
+    if [ -n "$others" ]; then
+      say "ERROR other interfaces are skipped now ($(echo $others)); P0's options file would un-skip them: not loaded"
+    elif grep -q '^Interface Stats for' "$p0/info-v.txt" 2> /dev/null; then
+      say "ERROR P0 has a loginterface, which P0's options file does not restate: not loaded"
+    elif ! "$options_tool" "$p0" "$out/P0-options" >> "$log" 2>&1; then
+      say "ERROR P0's options file cannot be generated from P0"
+    elif pf -n -O -f "$p0opts" >> "$log" 2>&1; then
+      pf -O -f "$p0opts" >> "$log" 2>&1 && say "P0's options loaded (lo0 skipped again)" || say "ERROR loading P0's options failed"
+    else say "ERROR P0's options file does not parse; lo0 is not re-skipped"; fi
+  fi
+fi
+
+# ---- 4. verify pf
+pf -s info | grep -q '^Status: Enabled' && say "pf: enabled (never changed)" || { say "ERROR pf is not enabled"; incomplete=1; }
+s=$(lo0_state); say "lo0: $s"
+[ "$s" = skipped ] || incomplete=1
+if child_empty; then say "child $anchor: empty"; else say "ERROR child $anchor still has rules, nat or tables"; incomplete=1; fi
+
+# ---- 5. R against P0
+verdict=unknown
+if "$snapshot" "$out/R" >> "$log" 2>&1 && [ -f "$out/R/compare.txt" ]; then
+  # the comparable view: everything but InternetSharing's anchors and tables and Lockstep's child (checked above)
+  # Lockstep's child and E-U6A-1's probe may be listed (empty) or not (after a reboot): left out here, and their
+  # contents must be empty (review L2)
+  core() {
+    awk '/^== / { s = $0; skip = (index(s, "com.apple.internet-sharing") > 0) || (s ~ / com\.apple\/100\.lockstep(-probe)?$/); if (!skip) print; next }
+      skip { next }
+      s == "== all anchors, recursively" && ($0 ~ /^com\.apple\/100\.lockstep(-probe)?$/ || index($0, "com.apple.internet-sharing") == 1) { next }
+      { print }' "$1"
+  }
+  lockstep_contents() { awk '/^== / { on = ($0 ~ / com\.apple\/100\.lockstep(-probe)?$/); next } on' "$1"; }
+  sharing() { awk '/^== / { on = (index($0, "com.apple.internet-sharing") > 0) } on || index($0, "com.apple.internet-sharing") == 1' "$1"; }
+  diff <(core "$p0/compare.txt") <(core "$out/R/compare.txt") > "$out/core.diff"
+  c=$(lockstep_contents "$out/R/compare.txt")
+  if [ ! -s "$out/core.diff" ] && [ -z "$c" ]; then
+    verdict=equal
+    say "R equals P0 (but for the allowed differences)"
+  else
+    verdict=differs
+    say "R DIFFERS from P0 beyond the allowed differences ($out/core.diff):"
+    head -n 40 "$out/core.diff" | tee -a "$log"
+    [ -z "$c" ] || say "and a Lockstep or probe anchor is not empty: $(printf '%s\n' "$c" | head -n 5 | tr '\n' ' ')"
+  fi
+  grep -qx "$anchor" "$out/R/compare.txt" && say "allowed: $anchor still listed, empty (E-U6A-1 D2; gone at the next reboot)"
+  if ! diff <(sharing "$p0/compare.txt") <(sharing "$out/R/compare.txt") > "$out/internet-sharing.diff"; then
+    # allowed (D1), but shown, not only named (review L3): a removed rule of a live bridge would need a look
+    say "allowed: InternetSharing changed since P0 (D1, a VM network started or stopped); check it is only that:"
+    head -n 20 "$out/internet-sharing.diff" | tee -a "$log"
+  fi
+else
+  say "ERROR the snapshot R could not be taken; the comparison with P0 is not done"
+  incomplete=1
+fi
+
+if [ "$incomplete" = 1 ]; then
+  say "RESULT: the restoration is NOT complete. Do not go on; keep $out and report it."
+  exit 1
+fi
+# an unexplained difference stops here: nothing is uninstalled while it is unexplained (review M3)
+if [ "$verdict" != equal ]; then
+  [ "$level" = network ] || say "the uninstall was NOT done: R differs from P0"
+  say "RESULT: restored, but R differs from P0 beyond the allowed differences: stop and report ($out)."
+  exit 2
+fi
+
+# ---- 6. --uninstall: Part 2's files (the enforcement log stays)
+if [ "$level" != network ]; then
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    rm -f "$f" && [ ! -e "$f" ] || { say "ERROR could not remove $f"; incomplete=1; }
+  done << EOF
+$part2_files
+EOF
+  rmdir "$R/etc/lockstep" 2> /dev/null
+  rm -rf "$R/var/db/lockstep"
+  [ ! -e "$R/etc/lockstep" ] && [ ! -e "$R/var/db/lockstep" ] || { say "ERROR /etc/lockstep or /var/db/lockstep remains"; incomplete=1; }
+  if [ "$incomplete" = 0 ]; then
+    # the plists are gone, so the disable override is no longer needed; clearing it keeps a later reinstall working
+    for label in $labels; do "$launchctl" enable "system/$label" >> "$log" 2>&1; done
+    say "Part 2 files removed (the enforcement log is kept)"
+  fi
+fi
+
+# ---- 7. --uninstall-all: Part 1
+if [ "$level" = all ] && [ "$incomplete" = 0 ]; then
+  if [ "$destroy" = yes ]; then
+    while read -r cap proj disp; do
+      [ -n "$cap" ] || continue
+      rtb destroy "$cap" "$proj" >> "$log" 2>&1 && say "boundary capsule $cap destroyed" ||
+        { say "ERROR destroy $cap $proj refused or failed (disposable=$disp); Part 1 is kept"; incomplete=1; }
+    done << EOF
+$(records)
+EOF
+  fi
+  if [ "$incomplete" = 0 ] && [ -n "$(records)" ]; then say "ERROR boundary capsules remain; Part 1 is kept"; incomplete=1; fi
+  if [ "$incomplete" = 0 ]; then
+    rm -f "$R/etc/sudoers.d/lockstep-capsule"
+    rm -rf "$R/usr/local/libexec/lockstep" "$R/usr/local/libexec/lockstep.previous" "$R/usr/local/libexec/lockstep.staging"
+    "$dseditgroup" -o edit -d "$owner" -t user "$bu" >> "$log" 2>&1 || say "WARNING removing $owner from $bu failed"
+    rm -rf "$shared"
+    "$dscl" . -delete "/Users/$bu" >> "$log" 2>&1 || say "WARNING deleting the user $bu failed"
+    "$dscl" . -delete "/Groups/$bu" >> "$log" 2>&1 || say "WARNING deleting the group $bu failed"
+    for f in "$R/etc/sudoers.d/lockstep-capsule" "$R/usr/local/libexec/lockstep" "$shared"; do
+      [ ! -e "$f" ] || { say "ERROR $f remains"; incomplete=1; }
+    done
+    if "$dscl" . -read "/Users/$bu" > /dev/null 2>&1 || "$dscl" . -read "/Groups/$bu" > /dev/null 2>&1; then
+      say "ERROR the $bu account or group remains"; incomplete=1
+    fi
+    [ "$incomplete" = 0 ] && say "Part 1 removed (log out and in to drop the group from your session)"
+  fi
+fi
+
+if [ "$incomplete" = 1 ]; then say "RESULT: pf is restored, but the uninstall is NOT complete; keep $out and report it."; exit 1; fi
+[ "$level" != network ] || say "the daemons stay DISABLED; to use D6-SEC again: sudo launchctl enable system/LABEL, then bootstrap"
+say "RESULT: restored and verified against P0 ($out)."
+exit 0

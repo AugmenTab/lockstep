@@ -6,8 +6,17 @@
 #
 #   lockstep-pf-enforce --apply | --check | --remove  [--conf FILE] [--pfctl PATH] [--ifconfig PATH] [--state-dir DIR]
 #                                                     [--log FILE]
-#     defaults: /etc/lockstep/pf-enforce.conf, /sbin/pfctl, /sbin/ifconfig, /var/run/lockstep,
+#     defaults: /etc/lockstep/pf-enforce.conf, /sbin/pfctl, /sbin/ifconfig, /var/db/lockstep,
 #               /var/log/lockstep-pf-enforce.log
+#
+# State directory (Update 8A): /var/db/lockstep, shared with the attestation helper's snapshot. macOS's /var/run
+# (root:daemon 0775, not sticky) fails the trust rule below, so the state lives in /var/db (root:wheel 0755). /var/db
+# survives a reboot, /var/run did not; so the state is BOOT-SCOPED: STATE-DIR/pf-enforce.boot names the boot session
+# (kern.bootsessionuuid; Linux: /proc/sys/kernel/random/boot_id; never the clock) the latch, the pending marker, the
+# lock and the status belong to. The first --apply or --remove of a new boot session discards the previous one's
+# (pf is rebuilt at boot: v4 §A.1 "a reboot ... tries once more"), and --check reports a latch of this boot only. The
+# status file is a log of the last result, never evidence that the boundary is in force: --check and the attestation
+# read pf itself.
 #
 # Configuration (root-owned, not group/other-writable, not a link, no ACL; every directory above it likewise):
 #   lockstep-pf-enforce 1
@@ -48,7 +57,7 @@ export LC_ALL=C
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 
-mode="" conf=/etc/lockstep/pf-enforce.conf pfctl=/sbin/pfctl ifconfig=/sbin/ifconfig sdir=/var/run/lockstep
+mode="" conf=/etc/lockstep/pf-enforce.conf pfctl=/sbin/pfctl ifconfig=/sbin/ifconfig sdir=/var/db/lockstep
 log=/var/log/lockstep-pf-enforce.log
 while [ $# -gt 0 ]; do
   case $1 in
@@ -64,7 +73,7 @@ done
 [ -n "$mode" ] || { echo "usage: lockstep-pf-enforce --apply|--check|--remove [--conf FILE] [--pfctl PATH] [--ifconfig PATH] [--state-dir DIR] [--log FILE]" >&2; exit 64; }
 
 say() { printf '%s %s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$mode" "$*" >> "$log" 2> /dev/null; printf '%s\n' "$*"; }
-status() { printf '%s %s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2" > "$sdir/pf-enforce.status.tmp" 2> /dev/null && mv -f "$sdir/pf-enforce.status.tmp" "$sdir/pf-enforce.status"; }
+status() { printf '%s %s %s (boot %s)\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2" "${boot:-unknown}" > "$sdir/pf-enforce.status.tmp" 2> /dev/null && mv -f "$sdir/pf-enforce.status.tmp" "$sdir/pf-enforce.status"; }
 die() { say "ERROR $2"; [ "$mode" = check ] || status error "$2"; exit "$1"; }
 latch() { # CODE REASON: stop re-applying until the owner has looked (sudo rm STATE-DIR/pf-enforce.latched)
   printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$2" > "$sdir/pf-enforce.latched"
@@ -78,7 +87,14 @@ latch() { # CODE REASON: stop re-applying until the owner has looked (sudo rm ST
 me=$(id -u)
 mode_of() { stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1"; }
 uid_of() { stat -c %u "$1" 2> /dev/null || stat -f %u "$1"; }
-has_acl() { case $(ls -ld "$1" 2> /dev/null | awk '{ print $1 }') in *+) return 0 ;; esac; return 1; }
+has_acl() { # macOS: ls -lde lists each ACL entry on a line of its own (the mode column shows "@", not "+", when there
+  # are extended attributes too: Update 8A review M1); elsewhere ls -ld's "+". An unreadable listing counts as an ACL.
+  local l
+  l=$(ls -lde "$1" 2> /dev/null) || l=$(ls -ld "$1" 2> /dev/null) || return 0
+  [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" -gt 1 ] && return 0
+  case $(printf '%s\n' "$l" | awk 'NR == 1 { print $1 }') in *+) return 0 ;; esac
+  return 1
+}
 owner_ok() { # PATH: ours, not group/other-writable, not a link, no ACL
   [ -e "$1" ] && [ ! -L "$1" ] && [ "$(uid_of "$1")" = "$me" ] && ! has_acl "$1" || return 1
   case $(mode_of "$1") in *[2367][0-7] | *[2367]) return 1 ;; esac
@@ -109,6 +125,14 @@ case $twant in *[!0-9a-f]*) twant="" ;; esac
 [ ${#want} = 64 ] && [ ${#twant} = 64 ] || die 70 "$conf: rules-sha256 and table-sha256 must be 64 hex digits"
 case $rfile in /*) ;; *) die 70 "$conf: rules-file must be absolute" ;; esac
 trusted_file "$rfile" || die 70 "$rfile is missing, or it or a directory above it is not trusted"
+[ ! -L "$sdir/pf-enforce.boot" ] && { [ ! -e "$sdir/pf-enforce.boot" ] || [ -f "$sdir/pf-enforce.boot" ]; } ||
+  die 70 "$sdir/pf-enforce.boot is not a regular file"
+
+# ---- the boot session the state belongs to (Update 8A: /var/db survives a reboot). A session id, not a time: a clock
+# step must never make an old latch look like another boot's.
+boot=$( { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null || cat /proc/sys/kernel/random/boot_id 2> /dev/null; } | head -n 1 | tr -d '[:space:]')
+[[ $boot =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || die 70 "this boot's session id cannot be read"
+same_boot() { [ "$(cat "$sdir/pf-enforce.boot" 2> /dev/null)" = "$boot" ]; }
 
 # ---- one run at a time (launchd never overlaps a job's runs; this guards manual runs). A lock older than 5 min, or
 # whose pid is gone, is stale.
@@ -116,6 +140,9 @@ lock=$sdir/pf-enforce.lock
 if ! mkdir "$lock" 2> /dev/null; then
   holder=$(cat "$lock/pid" 2> /dev/null)
   fresh=$([ -z "$(find "$lock" -maxdepth 0 -mmin +5 2> /dev/null)" ] && echo yes)
+  # a lock of another boot session is stale whatever its age: its pid number may be anyone's now (Update 8A)
+  lboot=$(cat "$lock/boot" 2> /dev/null)
+  [ -z "$lboot" ] || [ "$lboot" = "$boot" ] || fresh=no
   # busy: a recent lock whose pid lives, or whose pid is not written yet (the holder is between mkdir and echo)
   if [ "$fresh" = yes ] && { [ -z "$holder" ] || kill -0 "$holder" 2> /dev/null; }; then
     say "busy (lock held by pid ${holder:-not yet written}); nothing done"; exit 75
@@ -123,7 +150,18 @@ if ! mkdir "$lock" 2> /dev/null; then
   say "taking over a stale lock (pid ${holder:-none})"
   rm -rf "$lock"; mkdir "$lock" || exit 75
 fi
+echo "$boot" > "$lock/boot"
 echo $$ > "$lock/pid"
+# ---- a new boot session (Update 8A): the previous boot's latch, pending marker, status and work directories are
+# discarded by the first writer of this boot; pf was rebuilt from Apple's configuration, so they describe nothing now
+if [ "$mode" != check ] && ! same_boot; then
+  if [ -f "$sdir/pf-enforce.latched" ]; then say "new boot session: discarding the previous boot's latch: $(cat "$sdir/pf-enforce.latched")"; fi
+  if [ -f "$sdir/pf-enforce.pending" ]; then say "new boot session: discarding the previous boot's pending options marker"; fi
+  rm -f "$sdir/pf-enforce.latched" "$sdir/pf-enforce.pending" "$sdir/pf-enforce.status"
+  rm -rf "$sdir"/.pf-enforce.??????
+  { echo "$boot" > "$sdir/pf-enforce.boot.tmp" && mv -f "$sdir/pf-enforce.boot.tmp" "$sdir/pf-enforce.boot"; } || exit 70
+  say "boot session $boot: state directory $sdir reset (latch, pending marker, status)"
+fi
 work=$(mktemp -d "$sdir/.pf-enforce.XXXXXX") || exit 70
 trap 'rm -rf "$work" "$lock"' EXIT
 
@@ -237,7 +275,7 @@ lo0_state() { # filtered | skipped | unknown (a failed read is never "filtered")
   out=$(rd_ok -s Interfaces -i lo0 -v) || { echo unknown; return; }
   case $(printf '%s\n' "$out" | head -n 1) in "lo0 (skip)") echo skipped ;; lo0) echo filtered ;; *) echo unknown ;; esac
 }
-latched() { [ -f "$sdir/pf-enforce.latched" ]; }
+latched() { same_boot && [ -f "$sdir/pf-enforce.latched" ]; } # a latch of this boot session only (Update 8A)
 ranges() { # the rules file's <lockstep_private> members (as written there; valid pfctl -k arguments)
   tr '\n' ' ' < "$rfile" | sed 's/\\ / /g' | sed -n 's/.*table[[:space:]]*<lockstep_private>[^{]*{\([^}]*\)}.*/\1/p' | tr ',' '\n' | norm
 }

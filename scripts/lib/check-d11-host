@@ -168,7 +168,7 @@ sudo /sbin/pfctl -s Interfaces -i lo0 -v 2> /dev/null | grep -q '^lo0 (skip)' &&
 [ ! -e "$hstate/capsule/config" ] || result FAIL "setup: $hstate/capsule/config exists already (use a helper state dedicated to D-11)"
 attest > /dev/null && result PASS "V0 the effective attestation of the policy passes before the run" || result FAIL "V0 the effective attestation of the policy passes before the run"
 # V0b the helper's snapshot is pf's own view: its filter rules are exactly what pfctl shows now
-snap_rules=$(awk '/^== main-rules$/ { on = 1; next } /^== / { on = 0 } on' /var/run/lockstep/pf-attestation | grep -v -E '^(nat|rdr|binat|no nat|no rdr)|^(nat|rdr|binat)-anchor')
+snap_rules=$(awk '/^== main-rules$/ { on = 1; next } /^== / { on = 0 } on' /var/db/lockstep/pf-attestation | grep -v -E '^(nat|rdr|binat|no nat|no rdr)|^(nat|rdr|binat)-anchor')
 pf_rules=$(sudo /sbin/pfctl -s rules 2> /dev/null | grep -v -e '^No ALTQ' -e '^ALTQ' -e '^$')
 [ "$snap_rules" = "$pf_rules" ] && result PASS "V0b the root helper's snapshot matches pfctl -s rules" || result FAIL "V0b the root helper's snapshot matches pfctl -s rules"
 
@@ -368,7 +368,7 @@ sudo "$snapshot_tool" "$d11run/s-end" > /dev/null || result FAIL "setup: the D-1
   result FAIL "V16 pf's options changed across D-11 (diff $d11run/s-start $d11run/s-end)"
 result MANUAL "V16 the owner's other VMs reach each other and the host exactly as before (owner's check list)"
 # ---- V10 reboot and helper restart: by hand
-result MANUAL "V10 reboot the Mac, then: sudo grep -e 'applied' /var/log/lockstep-pf-enforce.log | tail -n 3 (the daemon applied the child and lo0 after boot, states killed); sudo /usr/local/libexec/lockstep-pf-enforce --check (exit 0); scripts/capsule/host-boundary-effective --helper-state $hstate --unattended (PASS within 60 s); the V1b main-ruleset comparison against the pre-install snapshot again (InternetSharing's references present: the main ruleset Apple built at boot); and sudo launchctl kickstart -k system/com.lockstep.pf-attest (PASS)"
+result MANUAL "V10 reboot the Mac, then: sudo grep -e 'boot session' -e 'applied' /var/log/lockstep-pf-enforce.log | tail -n 4 (Update 8A: the first run of the new boot session reset /var/db/lockstep's boot-scoped state, then the daemon applied the child and lo0, states killed); sudo cat /var/db/lockstep/pf-enforce.boot equals sysctl -n kern.bootsessionuuid; sudo /usr/local/libexec/lockstep-pf-enforce --check (exit 0); scripts/capsule/host-boundary-effective --helper-state $hstate --unattended (PASS within 60 s); the V1b main-ruleset comparison against the pre-install snapshot again (InternetSharing's references present: the main ruleset Apple built at boot); and sudo launchctl kickstart -k system/com.lockstep.pf-attest (PASS)"
 result MANUAL "V17 at rollback (D6-SEC v4 §F): lockstep-pf-enforce --remove leaves com.apple/100.lockstep listed but EMPTY (no rules, nat, rdr, tables): sudo pfctl -a com.apple/100.lockstep -s rules; -s nat; -s Tables all print nothing"
 
 [ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; helper_pid=""; }

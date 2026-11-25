@@ -5,10 +5,15 @@
 # snapshot, atomically, for scripts/capsule/host-boundary-effective to check. It takes no input from Lockstep.
 #
 #   lockstep-pf-attest [--output FILE] [--pfctl PATH] [--anchor NAME]
-#       (defaults: /var/run/lockstep/pf-attestation, /sbin/pfctl, com.lockstep.capsule)
+#       (defaults: /var/db/lockstep/pf-attestation, /sbin/pfctl, com.lockstep.capsule)
+#   The output directory is lockstep-pf-enforce's state directory (Update 8A: /var/db/lockstep; macOS's /var/run is
+#   root:daemon 0775). It, and every directory above it, must be root's (the helper's own), not group/other-writable
+#   unless sticky, and without an ACL; the snapshot's place must be a regular file or absent. /var/db survives a reboot:
+#   host-boundary-effective refuses a snapshot written before the host's last boot.
 #   --anchor com.apple/100.lockstep   the D6-SEC v4 child placement (Update 7), set only by the root-owned plist
 #
 # Snapshot (lockstep-pf-attestation 1):
+#   boot-session ID            this boot's session (Update 8A; the attestation refuses another boot's)
 #   anchor-name NAME           the anchor this snapshot describes
 #   == info                    pfctl -s info
 #   == main-rules              pfctl -s nat, then pfctl -s rules (the main ruleset: translation, then filtering)
@@ -25,7 +30,7 @@
 set -u
 export LC_ALL=C
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
-out=/var/run/lockstep/pf-attestation
+out=/var/db/lockstep/pf-attestation
 pfctl=/sbin/pfctl
 anchor=com.lockstep.capsule
 while [ $# -gt 0 ]; do
@@ -52,7 +57,30 @@ downer=$(stat -c %u "$dir" 2>/dev/null || stat -f %u "$dir")
 dmode=$(stat -c %a "$dir" 2>/dev/null || stat -f %Lp "$dir")
 [ "$downer" = "$(id -u)" ] || { echo "lockstep-pf-attest: $dir is not owned by uid $(id -u)" >&2; exit 70; }
 case $dmode in *[2367][0-7] | *[2367]) echo "lockstep-pf-attest: $dir is writable by group or others" >&2; exit 70 ;; esac
+has_acl() { # as lockstep-pf-enforce's: macOS ls -lde lists ACL entries on lines of their own ("@" hides "+")
+  local l
+  l=$(ls -lde "$1" 2> /dev/null) || l=$(ls -ld "$1" 2> /dev/null) || return 0
+  [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" -gt 1 ] && return 0
+  case $(printf '%s\n' "$l" | awk 'NR == 1 { print $1 }') in *+) return 0 ;; esac
+  return 1
+}
+! has_acl "$dir" || { echo "lockstep-pf-attest: $dir has an ACL" >&2; exit 70; }
+# Update 8A: every directory above it too (as lockstep-pf-enforce's ancestors_ok): root's or the helper's own, no ACL,
+# not group/other-writable unless sticky; otherwise someone could rename the directory away and put their own in place
+a=$(cd -P "$dir" 2> /dev/null && pwd -P) || exit 70
+while [ "$a" != / ]; do
+  a=$(dirname "$a")
+  ao=$(stat -c %u "$a" 2>/dev/null || stat -f %u "$a")
+  { [ "$ao" = 0 ] || [ "$ao" = "$(id -u)" ]; } || { echo "lockstep-pf-attest: $a (above $dir) is not root's" >&2; exit 70; }
+  ! has_acl "$a" || { echo "lockstep-pf-attest: $a (above $dir) has an ACL" >&2; exit 70; }
+  case $(stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a") in
+    *[2367][0-7] | *[2367]) [ -k "$a" ] || { echo "lockstep-pf-attest: $a (above $dir) is writable by group or others and not sticky" >&2; exit 70; } ;;
+  esac
+done
 [ ! -L "$out" ] || { echo "lockstep-pf-attest: $out is a link" >&2; exit 70; }
+[ ! -e "$out" ] || [ -f "$out" ] || { echo "lockstep-pf-attest: $out exists and is not a regular file" >&2; exit 70; }
+# temporary files of a run that was killed (power loss, SIGKILL) survive a reboot in /var/db: cleared after 5 min
+find "$dir" -maxdepth 1 -type f -name '.pf-attestation*' -mmin +5 -exec rm -f {} + 2> /dev/null
 tmp=$(mktemp "$dir/.pf-attestation.XXXXXX") || exit 70
 marks=$(mktemp "$dir/.pf-attestation-unreadable.XXXXXX") || { rm -f "$tmp"; exit 70; }
 trap 'rm -f "$tmp" "$marks"' EXIT
@@ -131,7 +159,11 @@ again=$(read_pf "rules (again)" -s rules)
 [ "$again" = "$rules" ] || printf '== unreadable rules: the main ruleset changed while it was read\n' >> "$marks"
 # R-U4-6: the first failed read goes right after the header (never lost at the end); the whole snapshot is written
 # in one go, its size checked, and only then moved into place.
-snapshot=$(printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "$written"; head -n 1 "$marks"; printf '%s\n' "$body")
+# Update 8A: the boot session (kern.bootsessionuuid; Linux boot_id), so that the attestation refuses a snapshot of an
+# earlier boot whatever the clock says. An unreadable id is a failed read (the attestation then refuses).
+bsess=$( { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null || cat /proc/sys/kernel/random/boot_id 2> /dev/null; } | head -n 1 | tr -d '[:space:]')
+[ -n "$bsess" ] || { printf '== unreadable boot session: kern.bootsessionuuid\n' >> "$marks"; bsess=unreadable; }
+snapshot=$(printf 'lockstep-pf-attestation 1\nwritten-at %s\nboot-session %s\n' "$written" "$bsess"; head -n 1 "$marks"; printf '%s\n' "$body")
 printf '%s\n' "$snapshot" > "$tmp" || exit 70
 [ "$(wc -c < "$tmp" | tr -d ' ')" = "$((${#snapshot} + 1))" ] || exit 70
 chmod 644 "$tmp" || exit 70

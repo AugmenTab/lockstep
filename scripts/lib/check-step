@@ -64,6 +64,14 @@ case "${1:-}" in
     # stateful stand-in pfctl modelled on the Mac's measured state.
     scripts/lib/check-host-boundary-effective-u7
     scripts/lib/check-pf-enforce
+    # Update 8A: the state directory /var/db/lockstep (trust, boot-scoped snapshots, one path everywhere, Part 1 unchanged).
+    scripts/lib/check-state-dir-u8a
+    # Update 8: the owner's one-command rollback (d6-sec-v4.md §F) against stand-ins.
+    scripts/lib/check-d6-sec-rollback
+    # Update 8: Part 1 (account, tree, runtime release, sudoers, sudo-boundary tests) as one verified command.
+    scripts/lib/check-d6-sec-install-part1
+    # Update 8: Part 2 (child, enforcement, P2, record, daemons, attestation) as one verified command; rollback on stop.
+    scripts/lib/check-d6-sec-install-part2
     scripts/lib/check-pf-attest-helper
     scripts/lib/check-capsule-template
     # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation

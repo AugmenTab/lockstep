@@ -5,10 +5,16 @@
 # policy protects, not only that an anchor with the recorded text exists:
 #
 #   scripts/capsule/host-boundary-effective --helper-state DIR [--snapshot FILE] [--max-age SECONDS] [--now UNIX]
-#                                           [--unattended]
+#                                           [--uptime SECONDS] [--unattended]
 #
-#   snapshot  default /var/run/lockstep/pf-attestation; root-owned, not group/other-writable, a regular file
+#   snapshot  default /var/db/lockstep/pf-attestation (Update 8A; the helper's and lockstep-pf-enforce's state
+#             directory); root-owned, not group/other-writable, a regular file; every directory above it root's,
+#             not group/other-writable unless sticky, without an ACL     -> snapshot-missing, snapshot-untrusted
 #   fresh     written-at no older than --max-age (default 60) seconds        -> snapshot-stale
+#   this boot written-at not before the host's last boot (now - uptime): /var/db survives a reboot, so a snapshot
+#             of the previous boot must not attest this one (Update 8A)  -> snapshot-stale
+#             (--now and --uptime are the fixtures'; by default both are the host's); and a "boot-session" line
+#             (the packaged helper always writes one) must name this boot's session -> snapshot-stale
 #   readable  every section present; nothing the helper could not read      -> policy-unreadable
 #   enabled   "Status: Enabled"                                               -> pf-disabled
 #   reached   the main ruleset loads the anchor; no "pass ... quick" rule
@@ -39,21 +45,27 @@
 set -u
 export LC_ALL=C
 
-hstate="" snapshot=/var/run/lockstep/pf-attestation maxage=60 now="" unattended=no
+hstate="" snapshot=/var/db/lockstep/pf-attestation maxage=60 now="" uptime="" unattended=no
 while [ $# -gt 0 ]; do
   case $1 in
     --helper-state) [ $# -ge 2 ] || exit 64; hstate=$2; shift 2 ;;
     --snapshot) [ $# -ge 2 ] || exit 64; snapshot=$2; shift 2 ;;
     --max-age) [ $# -ge 2 ] || exit 64; maxage=$2; shift 2 ;;
     --now) [ $# -ge 2 ] || exit 64; now=$2; shift 2 ;;
+    --uptime) [ $# -ge 2 ] || exit 64; uptime=$2; shift 2 ;;
     --unattended) unattended=yes; shift ;;
-    *) echo "usage: scripts/capsule/host-boundary-effective --helper-state DIR [--snapshot FILE] [--max-age S] [--now UNIX] [--unattended]" >&2; exit 64 ;;
+    *) echo "usage: scripts/capsule/host-boundary-effective --helper-state DIR [--snapshot FILE] [--max-age S] [--now UNIX] [--uptime S] [--unattended]" >&2; exit 64 ;;
   esac
 done
 [ -n "$hstate" ] || { echo "host-boundary-effective: --helper-state is required" >&2; exit 64; }
 case $maxage in "" | *[!0-9]*) echo "host-boundary-effective: --max-age must be a number" >&2; exit 64 ;; esac
 [ -n "$now" ] || now=$(date +%s)
 case $now in *[!0-9]*) echo "host-boundary-effective: --now must be a number" >&2; exit 64 ;; esac
+if [ -z "$uptime" ]; then # the host's: macOS kern.boottime, Linux /proc/uptime (an empty result is refused below)
+  bt=$(/usr/sbin/sysctl -n kern.boottime 2> /dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
+  if [ -n "$bt" ]; then uptime=$(($(date +%s) - bt)); else uptime=$(sed -n 's/^\([0-9][0-9]*\).*/\1/p' /proc/uptime 2> /dev/null); fi
+fi
+case $uptime in *[!0-9]*) echo "host-boundary-effective: --uptime must be a number" >&2; exit 64 ;; esac
 
 refuse() {
   if [ "$unattended" = yes ]; then
@@ -65,6 +77,17 @@ refuse() {
 }
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 uid_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
+has_acl() { # as lockstep-pf-enforce's: macOS ls -lde lists ACL entries on lines of their own ("@" hides "+")
+  local l
+  l=$(ls -lde "$1" 2> /dev/null) || l=$(ls -ld "$1" 2> /dev/null) || return 0
+  [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" -gt 1 ] && return 0
+  case $(printf '%s\n' "$l" | awk 'NR == 1 { print $1 }') in *+) return 0 ;; esac
+  return 1
+}
+trusted_uid() { # UID: root, or the fixtures' snapshot owner; an empty or non-numeric lookup never matches (review L10)
+  case $1 in "" | *[!0-9]*) return 1 ;; esac
+  [ "$1" = 0 ] || [ "${LOCKSTEP_TEST_SNAPSHOT_OWNER:-x}" = "$1" ]
+}
 digest() {
   if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
   else sha256sum | cut -d ' ' -f 1
@@ -92,12 +115,35 @@ cuid=$(id -u "$cuser" 2>/dev/null)
 # ---- the snapshot: root's, not writable by anyone else, fresh
 { [ -f "$snapshot" ] && [ ! -L "$snapshot" ]; } || refuse snapshot-missing "no attestation snapshot $snapshot (the root helper is not running)"
 owner=$(uid_of "$snapshot")
-[ "$owner" = 0 ] || [ "${LOCKSTEP_TEST_SNAPSHOT_OWNER:-}" = "$owner" ] || refuse snapshot-untrusted "$snapshot is owned by uid $owner, not root"
+trusted_uid "$owner" || refuse snapshot-untrusted "$snapshot is owned by uid $owner, not root"
 case $(mode_of "$snapshot") in *[2367][0-7] | *[2367]) refuse snapshot-untrusted "$snapshot is writable by group or others" ;; esac
+# Update 8A: the directory holding it and every one above it (as the helper and lockstep-pf-enforce require): root's
+# (or the fixtures' snapshot owner), no ACL, not group/other-writable unless sticky; nobody else can swap the file
+[ ! -L "$(dirname "$snapshot")" ] || refuse snapshot-untrusted "$(dirname "$snapshot") (holding the snapshot) is a link"
+d=$(cd -P "$(dirname "$snapshot")" 2> /dev/null && pwd -P) || refuse snapshot-untrusted "$(dirname "$snapshot") cannot be resolved"
+# the directory holding it is writable by nobody else at all, sticky or not (as the helper requires; review Info 12)
+case $(mode_of "$d") in *[2367][0-7] | *[2367]) refuse snapshot-untrusted "$d (holding the snapshot) is writable by group or others" ;; esac
+while :; do
+  o=$(uid_of "$d")
+  trusted_uid "$o" || refuse snapshot-untrusted "$d (holding the snapshot) is owned by uid $o, not root"
+  ! has_acl "$d" || refuse snapshot-untrusted "$d (holding the snapshot) has an ACL"
+  case $(mode_of "$d") in *[2367][0-7] | *[2367]) [ -k "$d" ] || refuse snapshot-untrusted "$d (holding the snapshot) is writable by group or others and not sticky" ;; esac
+  [ "$d" = / ] && break
+  d=$(dirname "$d")
+done
 [ "$(sed -n '1p' "$snapshot")" = "lockstep-pf-attestation 1" ] || refuse snapshot-malformed "$snapshot is not a lockstep-pf-attestation 1 snapshot"
 written=$(sed -n 's/^written-at //p' "$snapshot")
 case $written in "" | *[!0-9]*) refuse snapshot-malformed "no written-at" ;; esac
 [ $((now - written)) -le "$maxage" ] && [ "$written" -le $((now + 5)) ] || refuse snapshot-stale "written $((now - written)) s ago (at most $maxage)"
+[ -n "$uptime" ] || refuse snapshot-stale "the host's uptime cannot be read (a snapshot of an earlier boot cannot be told apart)"
+[ "$written" -ge $((now - uptime)) ] || refuse snapshot-stale "written $((now - uptime - written)) s before the host's last boot (Update 8A: an earlier boot's snapshot attests nothing now)"
+# The helper names its boot session (review L2: the clock rule above cannot see an early-boot clock step back). A
+# snapshot naming another session than this boot's is refused, whatever its clock says.
+sboot=$(sed -n 's/^boot-session //p' "$snapshot" | head -n 1)
+if [ -n "$sboot" ]; then
+  cboot=$( { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null || cat /proc/sys/kernel/random/boot_id 2> /dev/null; } | head -n 1 | tr -d '[:space:]')
+  [ -n "$cboot" ] && [ "$sboot" = "$cboot" ] || refuse snapshot-stale "written in boot session $sboot, not this one (${cboot:-unreadable})"
+fi
 
 section() { # NAME -> the section's lines
   awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$snapshot"

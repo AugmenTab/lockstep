@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8: scripts/capsule/d6-sec-rollback against stand-ins (pfctl with state, launchctl, the snapshot,
+# lockstep-pf-enforce, the installed runtime, limactl, pkill, dscl, dseditgroup, scripts/service) under --test-root.
+# Model-free: nothing is installed, no real pfctl or launchctl write runs. The real lockstep-pf-enforce --remove is
+# check-pf-enforce's F11; P0's options file is made by the real e-u6a-1-options.sh.
+#
+#   scripts/lib/check-d6-sec-rollback
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+rb=$root/scripts/capsule/d6-sec-rollback
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-rb.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+T=$work/root
+F=$work/pf
+child=com.apple/100.lockstep
+
+stand_ins() {
+  mkdir -p "$T/bin"
+  cat > "$T/bin/pfctl" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+printf '%s\n' "$*" >> "$F/calls"
+m() { [ -f "$F/mode-$1" ]; }
+case "$*" in
+  "-s info") echo "Status: $(cat "$F/enabled") for 1 days 00:00:00 Debug: Urgent" ;;
+  "-s Interfaces -i lo0 -v") if grep -qx lo0 "$F/skips"; then echo 'lo0 (skip)'; else echo lo0; fi ;;
+  "-v -s Interfaces") if grep -qx lo0 "$F/skips"; then echo 'lo0 (skip)'; else echo lo0; fi; echo en0
+    [ -f "$F/other-skips" ] && sed 's/$/ (skip)/' "$F/other-skips" ;;
+  "-a com.apple/100.lockstep -s rules") m fail-child-read && exit 1; cat "$F/child-rules" 2> /dev/null ;;
+  "-a com.apple/100.lockstep -s nat") : ;;
+  "-a com.apple/100.lockstep -s Tables") [ -s "$F/child-table" ] && echo lockstep_private ;;
+  "-a com.apple/100.lockstep -F rules") m fail-flush && exit 1; rm -f "$F/child-rules" ;;
+  "-a com.apple/100.lockstep -F Tables") m fail-flush && exit 1; rm -f "$F/child-table" ;;
+  "-n -O -f "*) grep -q '^set skip on lo0$' "$4" ;;
+  "-O -f "*) m options-ignored && exit 0
+    if grep -q '^set skip on lo0$' "$3"; then echo lo0 > "$F/skips"; else : > "$F/skips"; fi
+    sed -n 's/^set timeout \([a-z.]*\) \([0-9]*\)$/\1 \2s/p' "$3" > "$F/timeouts" ;;
+  *) echo "stand-in pfctl: unexpected call: $*" >&2; exit 9 ;;
+esac
+exit 0
+EOF
+  cat > "$T/bin/launchctl" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+echo "$*" >> "$F/launchctl-calls"
+l=${2#system/}
+case $1 in
+  print) [ -f "$F/loaded-$l" ] ;;
+  bootout) [ -f "$F/mode-stuck-$l" ] || rm -f "$F/loaded-$l" ;;
+  disable) [ -f "$F/mode-no-disable" ] || touch "$F/disabled-$l" ;;
+  enable) rm -f "$F/disabled-$l" ;;
+  print-disabled) echo 'disabled services = {'
+    for d in "$F"/disabled-*; do [ -f "$d" ] && echo "	\"${d##*/disabled-}\" => disabled"; done; echo '}' ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/snapshot" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+o=$1; [ ! -e "$o" ] || exit 64; mkdir "$o" || exit 1
+[ -f "$F/mode-snapshot-fails" ] && exit 1
+{
+  echo "== status"; echo "Status: $(cat "$F/enabled") Debug: Urgent"
+  echo "== main filter"; printf '%s\n' 'anchor "com.apple/*" all' 'anchor "com.apple.internet-sharing" all'; cat "$F/extra-main" 2> /dev/null
+  echo "== all anchors, recursively"
+  { echo com.apple; [ -f "$F/listed" ] && echo com.apple/100.lockstep; [ -f "$F/probe" ] && echo com.apple/100.lockstep-probe
+    echo com.apple.internet-sharing; echo com.apple.internet-sharing/network_isolation; } | sort
+  if [ -f "$F/probe" ]; then echo "== rules com.apple/100.lockstep-probe"; cat "$F/probe"; echo "== nat com.apple/100.lockstep-probe"; echo "== tables com.apple/100.lockstep-probe"; fi
+  if [ -f "$F/listed" ]; then
+    echo "== rules com.apple/100.lockstep"; cat "$F/child-rules" 2> /dev/null
+    echo "== nat com.apple/100.lockstep"
+    echo "== tables com.apple/100.lockstep"; cat "$F/child-table" 2> /dev/null
+  fi
+  echo "== rules com.apple.internet-sharing/network_isolation"; cat "$F/sharing"
+  echo "== skipped interfaces"; grep -qx lo0 "$F/skips" && echo 'lo0 (skip)'
+  echo "== timeouts"; cat "$F/timeouts"
+  echo "== limits"; echo "states        hard limit    10000"
+} > "$o/compare.txt"
+awk '{ printf "%-20s %10s\n", $1, $2 }' "$F/timeouts" > "$o/timeouts.txt"
+echo "states        hard limit    10000" > "$o/limits.txt"
+printf 'Status: Enabled for 1 days 00:00:00 Debug: Urgent\n\nHostid:   0x816b9305\n' > "$o/info-v.txt"
+EOF
+  cat > "$T/bin/limactl" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+echo "$*" >> "$F/limactl-calls"
+case $1 in
+  list) for v in "$F"/vm-running-*; do [ -f "$v" ] && echo "lockstep-${v##*/vm-running-} Running"; done; exit 0 ;;
+  stop) [ -f "$F/mode-vm-stuck" ] || rm -f "$F/vm-running-${3#lockstep-}" ;;
+esac
+EOF
+  cat > "$T/bin/pkill" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+echo "$*" >> "$F/pkill-calls"
+[ -f "$F/mode-vm-unkillable" ] || rm -f "$F"/vm-running-*
+EOF
+  # pgrep -u USER: the boundary user's processes are its VMs here
+  cat > "$T/bin/pgrep" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+for v in "$F"/vm-running-*; do [ -f "$v" ] && { echo "999 limactl"; exit 0; }; done
+exit 1
+EOF
+  cat > "$T/bin/service" << 'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "${RB_PF:?}/service-calls"
+EOF
+  cat > "$T/bin/dscl" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+echo "$*" >> "$F/dscl-calls"
+# ". -delete /Users/_lockstep_capsule": the marker F/has/Users goes; ". -read /Users/..." tests it
+case $2 in
+  -delete) rm -f "$F/has${3%/*}" ;;
+  -read) [ -f "$F/has${3%/*}" ] ;;
+esac
+EOF
+  cat > "$T/bin/dseditgroup" << 'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "${RB_PF:?}/dseditgroup-calls"
+EOF
+  chmod +x "$T"/bin/*
+}
+
+# the installed host: Part 1 and Part 2 files, the daemons loaded, the child in force, lo0 filtered, two boundary
+# capsules running; P0 taken before (no child, lo0 skipped)
+installed() {
+  rm -rf "$T" "$F" "$work/out" "$work/P0" "$work/P0-options"; mkdir -p "$F/has"
+  stand_ins
+  export RB_PF=$F TEST_OWNER=tab
+  echo Enabled > "$F/enabled"; echo lo0 > "$F/skips"
+  printf '%s\n' 'tcp.first 120s' 'tcp.established 86400s' 'interval 10s' > "$F/timeouts"
+  printf '%s\n' 'pass quick on bridge100 inet from 192.168.138.0/23 to 192.168.138.0/23 flags any keep state' > "$F/sharing"
+  touch "$F/has/Users" "$F/has/Groups"
+  "$T/bin/snapshot" "$work/P0" > /dev/null
+  : > "$F/skips"; touch "$F/listed"
+  printf '%s\n' 'block return out quick proto tcp from any to (self) user = 401' 'block return out quick proto udp from any to (self) user = 401' > "$F/child-rules"
+  printf '%s\n' '   10.0.0.0/8' '   192.168.0.0/16' > "$F/child-table"
+  touch "$F/loaded-com.lockstep.pf-enforce" "$F/loaded-com.lockstep.pf-attest" "$F/vm-running-d11a" "$F/vm-running-d11b"
+  : > "$F/calls"
+  for f in usr/local/libexec/lockstep-pf-attest etc/lockstep/pf-enforce.conf etc/pf.anchors/com.lockstep.capsule \
+    Library/LaunchDaemons/com.lockstep.pf-enforce.plist Library/LaunchDaemons/com.lockstep.pf-attest.plist \
+    etc/newsyslog.d/lockstep-pf-enforce.conf var/db/lockstep/pf-enforce.status var/log/lockstep-pf-enforce.log \
+    etc/sudoers.d/lockstep-capsule usr/local/libexec/lockstep/release-manifest; do
+    mkdir -p "$T/$(dirname "$f")"; echo x > "$T/$f"
+  done
+  # lockstep-pf-enforce --remove: the child emptied and lo0 re-skipped, through the stand-in pfctl
+  cat > "$T/usr/local/libexec/lockstep-pf-enforce" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+echo "$*" >> "$F/enforce-calls"
+[ "$1" = --remove ] && [ "$2" = --pfctl ] || exit 64
+[ -f "$F/mode-enforce-fails" ] && exit 6
+"$3" -a com.apple/100.lockstep -F rules; "$3" -a com.apple/100.lockstep -F Tables
+[ -f "$F/mode-enforce-lies" ] && exit 0
+t=$(mktemp); printf 'set timeout tcp.first 120\nset timeout tcp.established 86400\nset timeout interval 10\nset skip on lo0\n' > "$t"
+"$3" -O -f "$t"; rm -f "$t"
+EOF
+  chmod +x "$T/usr/local/libexec/lockstep-pf-enforce"
+  mkdir -p "$T/usr/local/libexec/lockstep/scripts"
+  cat > "$T/usr/local/libexec/lockstep/scripts/capsule-runtime" << 'EOF'
+#!/usr/bin/env bash
+F=${RB_PF:?}
+shift 2
+echo "$*" >> "$F/runtime-calls"
+recs=$(dirname "$0")/../../../../../Users/Shared/lockstep/cvm-boundary/capsules/records
+[ -f "$F/mode-runtime-reads-stdin" ] && cat > /dev/null
+case $1 in
+  stop) [ -f "$F/mode-stop-fails" ] && exit 1; rm -f "$F/vm-running-$2" ;;
+  destroy) grep -qx 'disposable yes' "$recs/$2" || exit 65; rm -f "$recs/$2" "$F/vm-running-$2" ;;
+esac
+EOF
+  chmod +x "$T/usr/local/libexec/lockstep/scripts/capsule-runtime"
+  mkdir -p "$T/Users/Shared/lockstep/cvm-boundary/capsules/records" "$T/Users/Shared/lockstep/cvm-boundary/capsules/lima"
+  printf 'capsule d11a\nproject d11-qual\ndisposable yes\n' > "$T/Users/Shared/lockstep/cvm-boundary/capsules/records/d11a"
+  printf 'capsule d11b\nproject d11-qual\ndisposable yes\n' > "$T/Users/Shared/lockstep/cvm-boundary/capsules/records/d11b"
+  echo 'x' > "$T/Users/Shared/lockstep/cvm-boundary/capsules/records/d11a.yaml"
+}
+run() { "$rb" --test-root "$T" --p0 "$work/P0" --out "$work/out" "$@" > "$work/stdout" 2>&1; rc=$?; }
+skipped() { grep -qx lo0 "$F/skips"; }
+child_gone() { [ ! -s "$F/child-rules" ] && [ ! -s "$F/child-table" ]; }
+forbidden() { # any pfctl call outside: reads, child flushes, options loads
+  grep -v -E '^(-s info|-s Interfaces -i lo0 -v|-v -s Interfaces|-a com\.apple/100\.lockstep -s (rules|nat|Tables)|-a com\.apple/100\.lockstep -F (rules|Tables)|(-n )?-O -f .+)$' "$F/calls" | head -n 1
+}
+# R1 the normal rollback: --remove works; R equals P0 but for the empty child listing
+installed; run
+if [ "$rc" = 0 ] && skipped && child_gone && [ ! -f "$F/loaded-com.lockstep.pf-enforce" ] && [ ! -f "$F/loaded-com.lockstep.pf-attest" ]; then
+  record PASS "R1 rollback: daemons out, child emptied, lo0 skipped, exit 0"
+else record FAIL "R1 rollback: rc=$rc $(tail -n 5 "$work/stdout" | tr '\n' ' ')"; fi
+grep -q 'R equals P0' "$work/stdout" && grep -q "allowed: $child still listed" "$work/stdout" && record PASS "R1 R equals P0 but for the empty child listing (D2), which is reported" || record FAIL "R1 comparison: $(cat "$work/stdout")"
+[ "$(sed -n 1p "$F/launchctl-calls")" = "disable system/com.lockstep.pf-attest" ] && grep -qx 'bootout system/com.lockstep.pf-enforce' "$F/launchctl-calls" &&
+  [ "$(grep -n -- '--remove' "$F/enforce-calls" | cut -d: -f1)" = 1 ] && record PASS "R1 both daemons booted out before --remove" || record FAIL "R1 order: $(tr '\n' ';' < "$F/launchctl-calls")"
+grep -qx 'stop d11a d11-qual' "$F/runtime-calls" && grep -qx 'stop d11b d11-qual' "$F/runtime-calls" && [ ! -e "$F/vm-running-d11a" ] && grep -qx stop "$F/service-calls" &&
+  record PASS "R1 the service and both boundary capsules stopped first (the runtime's own stop, with their projects)" || record FAIL "R1 stops: $(cat "$F/runtime-calls" 2> /dev/null)"
+grep -qx -- '-TERM -u _lockstep_capsule' "$F/pkill-calls" && [ "$(grep -c -v -- '-u _lockstep_capsule$' "$F/pkill-calls")" = 0 ] &&
+  record PASS "R1 the boundary user's processes are always swept (pkill -u _lockstep_capsule, never another user)" || record FAIL "R1 pkill: $(cat "$F/pkill-calls" 2> /dev/null)"
+# R18 (review H1) the daemons are DISABLED as well as booted out: a reboot does not load them and re-apply the boundary
+[ -f "$F/disabled-com.lockstep.pf-enforce" ] && [ -f "$F/disabled-com.lockstep.pf-attest" ] && grep -q 'stays out across a reboot' "$work/stdout" &&
+  record PASS "R18 network rollback: both daemons disabled, so a reboot does not bring the boundary back" || record FAIL "R18 not disabled: $(ls "$F" | tr '\n' ' ')"
+[ -z "$(forbidden)" ] && record PASS "R1 pfctl: only reads, child flushes and options loads" || record FAIL "R1 forbidden pfctl call: $(forbidden)"
+[ -f "$T/etc/lockstep/pf-enforce.conf" ] && [ -f "$T/usr/local/libexec/lockstep-pf-enforce" ] && [ -f "$work/out/rollback.log" ] && [ -f "$work/out/R/compare.txt" ] &&
+  record PASS "R1 the network rollback keeps the installed files; the log and R are written" || record FAIL "R1 files"
+
+# R2 --remove fails: the fallback (P0's options file, generated by the real options tool; child flushes)
+installed; touch "$F/mode-enforce-fails"; run
+if [ "$rc" = 0 ] && skipped && child_gone && [ -f "$work/out/P0-options/lo0-reskip.pf" ] && grep -q -- "^-n -O -f $work/out/P0-options/lo0-reskip.pf" "$F/calls" &&
+  grep -q -- "^-O -f $work/out/P0-options/lo0-reskip.pf" "$F/calls"; then
+  record PASS "R2 --remove fails: P0's options file generated, parse-checked, loaded; child flushed; exit 0"
+else record FAIL "R2 fallback: rc=$rc $(tail -n 8 "$work/stdout" | tr '\n' ' ')"; fi
+grep -qx 'tcp.established 86400s' "$F/timeouts" && record PASS "R2 the fallback restates P0's timeouts (not defaults)" || record FAIL "R2 timeouts: $(cat "$F/timeouts")"
+[ -z "$(forbidden)" ] && record PASS "R2 pfctl: only reads, child flushes and options loads" || record FAIL "R2 forbidden pfctl call: $(forbidden)"
+# R3 the enforcement script is missing: the fallback
+installed; rm -f "$T/usr/local/libexec/lockstep-pf-enforce"; run
+[ "$rc" = 0 ] && skipped && child_gone && grep -q 'not installed; using the fallback' "$work/stdout" && record PASS "R3 lockstep-pf-enforce missing: the fallback restores, exit 0" || record FAIL "R3 missing enforce: rc=$rc"
+# R4 --remove says it worked but lo0 is still filtered: verified, the fallback runs
+installed; touch "$F/mode-enforce-lies"; run
+[ "$rc" = 0 ] && skipped && grep -q 'reported success but' "$work/stdout" && record PASS "R4 --remove's success is verified, not trusted: the fallback re-skips lo0" || record FAIL "R4 lying remove: rc=$rc"
+
+# R5 the enforcement daemon cannot be booted out: no pf write at all, exit 1
+installed; touch "$F/mode-stuck-com.lockstep.pf-enforce"; run
+[ "$rc" = 1 ] && ! skipped && [ -z "$(grep -E -- '-F |-O -f' "$F/calls")" ] && [ ! -s "$F/enforce-calls" ] && record PASS "R5 daemon still loaded: pf untouched, exit 1" || record FAIL "R5 stuck daemon: rc=$rc $(cat "$F/calls")"
+# R6 every restore path fails (options ignored, --remove fails): NOT complete, exit 1
+installed; touch "$F/mode-enforce-fails" "$F/mode-options-ignored"; run
+[ "$rc" = 1 ] && grep -q 'NOT complete' "$work/stdout" && record PASS "R6 lo0 still filtered after every path: reported NOT complete, exit 1" || record FAIL "R6 rc=$rc"
+# R7 the child cannot be flushed: exit 1
+installed; touch "$F/mode-enforce-fails" "$F/mode-fail-flush"; run
+[ "$rc" = 1 ] && grep -q 'still has rules' "$work/stdout" && record PASS "R7 the child still holds rules: exit 1" || record FAIL "R7 rc=$rc"
+
+# R8 InternetSharing changed since P0 (D1): allowed, reported, exit 0
+installed; echo 'pass quick on bridge101 inet from 192.168.223.0/24 to 192.168.223.0/24 flags any keep state' >> "$F/sharing"; run
+[ "$rc" = 0 ] && grep -q 'allowed: InternetSharing changed' "$work/stdout" && record PASS "R8 an InternetSharing change since P0 is allowed and reported" || record FAIL "R8 rc=$rc $(tail -n 4 "$work/stdout")"
+# R9 any other difference from P0 (here a rule added to the main ruleset): exit 2, the difference printed
+installed; echo 'pass quick all' > "$F/extra-main"; run
+[ "$rc" = 2 ] && grep -q 'R DIFFERS from P0' "$work/stdout" && grep -q 'pass quick all' "$work/stdout" && record PASS "R9 an unexplained difference from P0: exit 2, printed" || record FAIL "R9 rc=$rc"
+# R10 the snapshot cannot be taken: exit 1
+installed; touch "$F/mode-snapshot-fails"; run
+[ "$rc" = 1 ] && skipped && record PASS "R10 no R snapshot: the comparison is not claimed (exit 1)" || record FAIL "R10 rc=$rc"
+
+# R11 a boundary VM survives the runtime's stop and limactl's: the boundary user's processes are killed
+installed; touch "$F/mode-stop-fails" "$F/mode-vm-stuck"; run
+[ "$rc" = 0 ] && grep -qx -- "-TERM -u _lockstep_capsule" "$F/pkill-calls" && [ ! -e "$F/vm-running-d11a" ] && record PASS "R11 a VM that will not stop: pkill -u _lockstep_capsule only" || record FAIL "R11 rc=$rc $(cat "$F/pkill-calls" 2> /dev/null)"
+installed; touch "$F/mode-stop-fails" "$F/mode-vm-stuck" "$F/mode-vm-unkillable"; run
+[ "$rc" = 1 ] && skipped && grep -q "processes of _lockstep_capsule are still running" "$work/stdout" && record PASS "R11 a VM that survives everything: pf still restored, reported NOT complete (exit 1)" || record FAIL "R11b rc=$rc"
+# R19 (review M1) limactl missing, so no VM is listed: the sweep still stops the running VMs
+installed; touch "$F/mode-stop-fails"; rm -f "$T/bin/limactl"; run
+[ "$rc" = 0 ] && [ ! -e "$F/vm-running-d11a" ] && [ ! -e "$F/vm-running-d11b" ] && record PASS "R19 no VM listing (limactl missing): the boundary user's VMs are still stopped" || record FAIL "R19 rc=$rc"
+# R20 (review L1) a runtime that reads stdin does not swallow the remaining records
+installed; touch "$F/mode-runtime-reads-stdin"; run
+grep -qx 'stop d11a d11-qual' "$F/runtime-calls" && grep -qx 'stop d11b d11-qual' "$F/runtime-calls" && record PASS "R20 a runtime that reads stdin: every capsule still gets its stop" || record FAIL "R20 $(cat "$F/runtime-calls")"
+# R21 (review H1) the daemon cannot be disabled: reported NOT complete (a reboot would re-apply)
+installed; touch "$F/mode-no-disable"; run
+[ "$rc" = 1 ] && grep -q 'could not be disabled' "$work/stdout" && record PASS "R21 a daemon that cannot be disabled: NOT complete (exit 1)" || record FAIL "R21 rc=$rc"
+# R22 (review M2) the fallback does not un-skip another interface, does not drop a loginterface, never reuses an old file
+installed; touch "$F/mode-enforce-fails"; echo utun0 > "$F/other-skips"; run
+[ "$rc" = 1 ] && [ "$(grep -c -- '-O -f' "$F/calls")" = 0 ] && grep -q 'other interfaces are skipped now (utun0)' "$work/stdout" &&
+  record PASS "R22 another interface skipped now: P0's options file is not loaded (exit 1)" || record FAIL "R22 other skip: rc=$rc"
+installed; touch "$F/mode-enforce-fails"; echo 'Interface Stats for en0' >> "$work/P0/info-v.txt"; run
+[ "$rc" = 1 ] && [ "$(grep -c -- '-O -f' "$F/calls")" = 0 ] && record PASS "R22 a loginterface in P0: P0's options file is not loaded (exit 1)" || record FAIL "R22 loginterface: rc=$rc"
+installed; touch "$F/mode-enforce-fails"; mkdir -p "$work/P0-options"; echo 'set skip on lo0' > "$work/P0-options/lo0-reskip.pf"; run
+[ "$rc" = 0 ] && ! grep -q -- "$work/P0-options/" "$F/calls" && grep -qx 'tcp.established 86400s' "$F/timeouts" &&
+  record PASS "R22 an old P0-options file is never used: a fresh one is made from P0" || record FAIL "R22 stale file: rc=$rc"
+# R23 (review L2) P0 listed E-U6A-1's empty probe; a reboot since removed it: allowed
+installed; echo -n > "$F/probe"; rm -rf "$work/P0"; echo lo0 > "$F/skips"; rm -f "$F/listed"; "$T/bin/snapshot" "$work/P0" > /dev/null
+rm -f "$F/probe"; : > "$F/skips"; touch "$F/listed"; run
+[ "$rc" = 0 ] && record PASS "R23 the empty probe in P0, gone in R (a reboot): allowed" || record FAIL "R23 rc=$rc $(tail -n 4 "$work/stdout")"
+installed; echo 'pass quick all' > "$F/probe"; run
+[ "$rc" = 2 ] && record PASS "R23 a probe anchor that is not empty: a difference (exit 2)" || record FAIL "R23b rc=$rc"
+# R24 (review L6) a failed read of the child is not "empty"
+installed; touch "$F/mode-fail-child-read"; run
+[ "$rc" = 1 ] && record PASS "R24 the child cannot be read: not taken as empty (exit 1)" || record FAIL "R24 rc=$rc"
+
+# R12 --uninstall: Part 2's files go; the log and Part 1 stay
+installed; run --uninstall
+if [ "$rc" = 0 ] && [ ! -e "$T/usr/local/libexec/lockstep-pf-enforce" ] && [ ! -e "$T/usr/local/libexec/lockstep-pf-attest" ] && [ ! -e "$T/etc/lockstep" ] &&
+  [ ! -e "$T/etc/pf.anchors/com.lockstep.capsule" ] && [ ! -e "$T/Library/LaunchDaemons/com.lockstep.pf-enforce.plist" ] && [ ! -e "$T/var/db/lockstep" ] &&
+  [ ! -e "$T/etc/newsyslog.d/lockstep-pf-enforce.conf" ] && [ -f "$T/var/log/lockstep-pf-enforce.log" ] && [ -f "$T/etc/sudoers.d/lockstep-capsule" ]; then
+  record PASS "R12 --uninstall: Part 2 removed, the enforcement log and Part 1 kept"
+else record FAIL "R12 rc=$rc $(tail -n 3 "$work/stdout")"; fi
+[ ! -e "$F/disabled-com.lockstep.pf-enforce" ] && record PASS "R12 with the plists gone, the disable override is cleared (a reinstall works)" || record FAIL "R12 override left"
+# R25 (review M3) --uninstall when R differs from P0: nothing is uninstalled, exit 2
+installed; echo 'pass quick all' > "$F/extra-main"; run --uninstall
+[ "$rc" = 2 ] && [ -f "$T/usr/local/libexec/lockstep-pf-enforce" ] && [ -f "$T/etc/lockstep/pf-enforce.conf" ] && grep -q 'uninstall was NOT done' "$work/stdout" &&
+  record PASS "R25 --uninstall with an unexplained difference: nothing removed, exit 2" || record FAIL "R25 rc=$rc"
+# R13 --uninstall-all with boundary capsules and no --destroy: refused before ANY change
+installed; run --uninstall-all
+[ "$rc" = 65 ] && [ ! -s "$F/calls" ] && [ ! -e "$F/launchctl-calls" ] && [ -e "$F/vm-running-d11a" ] && record PASS "R13 --uninstall-all with capsules: refused before any change (exit 65)" || record FAIL "R13 rc=$rc"
+# R14 --uninstall-all --destroy-boundary-capsules: everything goes
+installed; run --uninstall-all --destroy-boundary-capsules
+if [ "$rc" = 0 ] && grep -qx 'destroy d11a d11-qual' "$F/runtime-calls" && [ ! -e "$T/etc/sudoers.d/lockstep-capsule" ] && [ ! -e "$T/usr/local/libexec/lockstep" ] &&
+  [ ! -e "$T/Users/Shared/lockstep" ] && grep -qx -- '-o edit -d tab -t user _lockstep_capsule' "$F/dseditgroup-calls" &&
+  grep -qx '. -delete /Users/_lockstep_capsule' "$F/dscl-calls" && grep -qx '. -delete /Groups/_lockstep_capsule' "$F/dscl-calls"; then
+  record PASS "R14 --uninstall-all --destroy-boundary-capsules: capsules destroyed, then Part 1 removed"
+else record FAIL "R14 rc=$rc $(tail -n 5 "$work/stdout" | tr '\n' ' ')"; fi
+# R15 a capsule not marked disposable: its destroy is refused; Part 1 kept
+installed; printf 'capsule d11b\nproject d11-qual\ndisposable no\n' > "$T/Users/Shared/lockstep/cvm-boundary/capsules/records/d11b"; run --uninstall-all --destroy-boundary-capsules
+[ "$rc" = 1 ] && [ -e "$T/etc/sudoers.d/lockstep-capsule" ] && [ -d "$T/Users/Shared/lockstep" ] && [ ! -s "$F/dscl-calls" ] && record PASS "R15 a non-disposable capsule: destroy refused, Part 1 kept (exit 1)" || record FAIL "R15 rc=$rc"
+
+# R16 usage and preconditions
+installed; "$rb" --test-root "$T" --p0 "$work/nothing" --out "$work/out" > /dev/null 2>&1; rc=$?
+[ "$rc" = 65 ] && [ ! -e "$work/out" ] && record PASS "R16 no P0: refused before any change" || record FAIL "R16 no P0 rc=$rc"
+"$rb" --destroy-boundary-capsules --test-root "$T" > /dev/null 2>&1; [ $? = 64 ] && record PASS "R16 --destroy-boundary-capsules alone: usage" || record FAIL "R16 destroy alone"
+if [ "$(id -u)" != 0 ]; then "$rb" --p0 "$work/P0" > /dev/null 2>&1; [ $? = 65 ] && record PASS "R16 without sudo (no --test-root): refused" || record FAIL "R16 non-root"; fi
+mkdir -p "$work/exists"; "$rb" --test-root "$T" --p0 "$work/P0" --out "$work/exists" > /dev/null 2>&1; [ $? = 65 ] && record PASS "R16 an existing --out: refused" || record FAIL "R16 existing out"
+# (review L4) --test-root is refused under the owner's sudo, and for the real root
+SUDO_USER=tab "$rb" --test-root "$T" --p0 "$work/P0" --out "$work/o2" > /dev/null 2>&1; rc=$?
+"$rb" --test-root / --p0 "$work/P0" --out "$work/o3" > /dev/null 2>&1; rc3=$?
+[ "$rc" = 64 ] && [ "$rc3" = 64 ] && [ ! -e "$work/o2" ] && [ ! -e "$work/o3" ] && record PASS "R16 --test-root under sudo, or naming /: refused (exit 64)" || record FAIL "R16 test-root misuse"
+
+# R17 statically: pfctl only through pf(); no -E, -d, -F all, a main load, or a flush outside the child
+src=$(grep -v '^[[:space:]]*#' "$rb")
+if [ "$(printf '%s\n' "$src" | grep -c '"$pfctl"')" = 1 ] && ! printf '%s\n' "$src" | grep -q -E 'pf [^|;]*-[EdX]([[:space:]]|$)|-F all|pf -f |pf -F|pf -a "\$anchor" -f|/etc/pf\.conf'; then
+  record PASS "R17 pfctl runs only through pf(); no -E/-d, no -F all, no main load, no /etc/pf.conf"
+else record FAIL "R17 static"; fi
+
+echo "check-d6-sec-rollback: $failures failure(s)"
+[ "$failures" = 0 ]

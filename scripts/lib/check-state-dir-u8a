@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8A: the privileged state directory moved from /var/run/lockstep to /var/db/lockstep.
+#
+# Covers:
+# - the attestation producer (scripts/capsule/pf-attest-helper) and consumer (scripts/capsule/host-boundary-effective):
+#   directory trust (the Mac's /private/var/run is root:daemon 0775, not sticky), substituted directories, a
+#   previous boot's snapshot, missing and stale snapshots;
+# - every packaged component using the one approved path;
+# - the Capsule Runtime and sudoers boundary of Part 1, unchanged since 9f17d9d.
+#
+# lockstep-pf-enforce's own state-directory and boot-scoped-state cases are check-pf-enforce's F19-F23. Model-free:
+# no pfctl, nothing installed.
+#
+#   scripts/lib/check-state-dir-u8a
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+hbe=$root/scripts/capsule/host-boundary-effective
+helper=$root/scripts/capsule/pf-attest-helper
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-u8a.XXXXXX")
+chmod 700 "$work"
+trap 'rm -rf "$work"' EXIT
+failures=0 total=0
+record() { printf '%s %s\n' "$1" "$2"; total=$((total + 1)); [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1; else sha256sum | cut -d ' ' -f 1; fi; }
+me=$(id -un) uid=$(id -u) now=1800000000 child=com.apple/100.lockstep
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+approved=/var/db/lockstep
+
+# ---- a passing child-placement snapshot (as check-host-boundary-effective-u7's P1)
+printf '%s\n' "block return out quick proto tcp from any to (self) user = $uid" "block return out quick proto udp from any to (self) user = $uid" \
+  "block return out quick proto tcp from any to <lockstep_private> user = $uid" "block return out quick proto udp from any to <lockstep_private> user = $uid" > "$work/rules"
+mkdir -p "$work/state/capsule"; chmod 700 "$work/state"
+printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$child" "$me" "$(digest < "$work/rules")" > "$work/state/capsule/host-boundary"
+chmod 600 "$work/state/capsule/host-boundary"
+snap() { # FILE WRITTEN-AT
+  mkdir -p "$(dirname "$1")"
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\nanchor-name %s\n' "$2" "$child"
+    printf '== info\nStatus: Enabled for 1 days 00:00:00          Debug: Urgent\n'
+    printf '== main-rules\n'; printf '%s\n' 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all' 'scrub-anchor "com.apple/*" all fragment reassemble' 'anchor "com.apple/*" all'
+    printf '== nat-contents com.apple/*\n'
+    printf '== apple-children\n%s\n' "$child" com.apple/200.AirDrop
+    printf '== anchor-rules\n'; cat "$work/rules"
+    printf '== table lockstep_private\n'; printf '   %s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8
+    printf '== interfaces\nALL\nen0\nlo0\n'
+  } > "$1"
+  chmod 644 "$1"
+}
+att() { o=$("$hbe" --helper-state "$work/state" --snapshot "$1" --now "$now" "${@:2}" --unattended 2>&1); rc=$?; }
+passes() { if [ "$rc" = 0 ] && [ "$o" = 'PASS host-boundary-effective' ]; then record PASS "$1"; else record FAIL "$1: rc=$rc $o"; fi; }
+refused() { # CODE LABEL [TEXT]
+  if [ "$rc" = 1 ] && printf '%s' "$o" | grep -q "^FAIL host-boundary-effective: $1: ${3:-}"; then record PASS "$2 ($1)"; else record FAIL "$2: rc=$rc $o"; fi
+}
+
+# A1 the approved layout: a protected 0755 directory under protected ancestors
+mkdir -m 755 "$work/db"; chmod 755 "$work/db"; snap "$work/db/lockstep/pf-attestation" "$now"; chmod 755 "$work/db/lockstep"
+att "$work/db/lockstep/pf-attestation"; passes "A1 a snapshot in a 0755 directory under protected ancestors (as /var/db/lockstep) passes"
+# A2 the Mac's /private/var/run: the snapshot's parent's parent root:daemon 0775 without the sticky bit
+mkdir -m 775 "$work/run"; chmod 775 "$work/run"; snap "$work/run/lockstep/pf-attestation" "$now"; chmod 755 "$work/run/lockstep"
+att "$work/run/lockstep/pf-attestation"; refused snapshot-untrusted "A2 a snapshot under a group-writable, non-sticky ancestor (macOS /var/run 0775)" '.*writable by group or others and not sticky'
+# A3 the snapshot's own directory group-writable
+chmod 775 "$work/db/lockstep"; att "$work/db/lockstep/pf-attestation"
+refused snapshot-untrusted "A3 a snapshot in a group-writable directory"; chmod 755 "$work/db/lockstep"
+# A4 the directory substituted by a link
+ln -s "$work/db/lockstep" "$work/db/linked"; att "$work/db/linked/pf-attestation"
+refused snapshot-untrusted "A4 a snapshot reached through a linked directory" '.*is a link'
+# A5 a sticky world-writable ancestor (as /tmp) stays accepted
+mkdir "$work/sticky"; chmod 1777 "$work/sticky"; snap "$work/sticky/lockstep/pf-attestation" "$now"; chmod 755 "$work/sticky/lockstep"
+att "$work/sticky/lockstep/pf-attestation"; passes "A5 a sticky world-writable ancestor is accepted (the unchanged rule)"
+# A6..A7 /var/db survives a reboot: a snapshot of the previous boot never attests this one, however recent its clock
+snap "$work/db/lockstep/pf-attestation" $((now - 40)); att "$work/db/lockstep/pf-attestation" --uptime 30
+refused snapshot-stale "A6 a snapshot written 40 s ago, before a boot 30 s ago (fresh by age): refused" '.*before the host.s last boot'
+snap "$work/db/lockstep/pf-attestation" $((now - 20)); att "$work/db/lockstep/pf-attestation" --uptime 30
+passes "A7 a snapshot written 20 s ago, after a boot 30 s ago: passes"
+att "$work/db/lockstep/pf-attestation" --uptime x; [ "$rc" = 64 ] && record PASS "A7 a malformed --uptime is a usage error" || record FAIL "A7 --uptime x: rc=$rc"
+# A8 missing and stale snapshots refuse unattended work
+att "$work/db/lockstep/none"; refused snapshot-missing "A8 no snapshot"
+snap "$work/db/lockstep/pf-attestation" $((now - 120)); att "$work/db/lockstep/pf-attestation"; refused snapshot-stale "A8 a snapshot 120 s old"
+# A9 the host's own uptime is read when no --uptime is given (macOS kern.boottime, Linux /proc/uptime)
+snap "$work/db/lockstep/pf-attestation" "$(date +%s)"
+o=$("$hbe" --helper-state "$work/state" --snapshot "$work/db/lockstep/pf-attestation" --unattended 2>&1); rc=$?
+passes "A9 the host's uptime is read (a snapshot written now passes without --now/--uptime)"
+
+# A10 review L2: a boot-session line (the helper always writes one) must name this boot's session
+cur_boot=$( { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null || cat /proc/sys/kernel/random/boot_id 2> /dev/null; } | head -n 1 | tr -d '[:space:]')
+snap "$work/db/lockstep/pf-attestation" "$now"; sed -i.bak "2a\\
+boot-session 00000000-0000-4000-8000-000000000000
+" "$work/db/lockstep/pf-attestation"; rm -f "$work/db/lockstep/pf-attestation.bak"
+att "$work/db/lockstep/pf-attestation"; refused snapshot-stale "A10 a snapshot naming another boot session (fresh by its clock)" '.*not this one'
+snap "$work/db/lockstep/pf-attestation" "$now"; sed -i.bak "2a\\
+boot-session $cur_boot
+" "$work/db/lockstep/pf-attestation"; rm -f "$work/db/lockstep/pf-attestation.bak"
+att "$work/db/lockstep/pf-attestation"; passes "A10 a snapshot naming this boot session passes"
+# A11 review Info 12: the directory holding the snapshot is writable by nobody else, even if sticky
+mkdir -p "$work/stdir"; chmod 755 "$work/stdir"; snap "$work/stdir/sticky/pf-attestation" "$now"; chmod 1777 "$work/stdir/sticky"
+att "$work/stdir/sticky/pf-attestation"; refused snapshot-untrusted "A11 a snapshot directly in a sticky world-writable directory"
+# A12 review L10: an empty test-owner variable never matches an unreadable owner (the comparison needs a number)
+snap "$work/db/lockstep/pf-attestation" "$now"
+[ "$uid" != 0 ] || chown 65534 "$work/db/lockstep/pf-attestation" # as root (the container): a snapshot not root's either
+o=$(LOCKSTEP_TEST_SNAPSHOT_OWNER="" "$hbe" --helper-state "$work/state" --snapshot "$work/db/lockstep/pf-attestation" --now "$now" --unattended 2>&1); rc=$?
+refused snapshot-untrusted "A12 with an empty LOCKSTEP_TEST_SNAPSHOT_OWNER, a snapshot not root's is refused"
+# A13 review M1: a directory with an ACL, also when it has an extended attribute ("@" hides "+" on macOS)
+acl_on() {
+  if chmod +a "everyone allow add_file,delete_child" "$1" 2> /dev/null; then xattr -w com.lockstep.test 1 "$1" 2> /dev/null; return 0; fi
+  command -v setfacl > /dev/null 2>&1 && setfacl -m u:65534:rwx "$1" 2> /dev/null
+}
+mkdir -m 755 "$work/acl"; chmod 755 "$work/acl"; snap "$work/acl/lockstep/pf-attestation" "$now"; chmod 755 "$work/acl/lockstep"
+if acl_on "$work/acl"; then
+  att "$work/acl/lockstep/pf-attestation"; refused snapshot-untrusted "A13 a snapshot under an ancestor with an ACL (and an extended attribute)" '.*has an ACL'
+else echo "NOT RUN A13 (no chmod +a or setfacl here; the macOS run covers it)"; fi
+# A14 an ancestor owned by a third uid (root only: chown)
+if [ "$uid" = 0 ]; then
+  mkdir -m 755 "$work/third"; snap "$work/third/lockstep/pf-attestation" "$now"; chmod 755 "$work/third/lockstep"; chown 65534 "$work/third"
+  att "$work/third/lockstep/pf-attestation"; refused snapshot-untrusted "A14 a snapshot under an ancestor owned by another uid" '.*owned by uid 65534'
+else echo "NOT RUN A14 (needs root for chown; the check container runs it)"; fi
+
+# ---- the producer: the same directory rules (a stand-in pfctl that prints nothing; the snapshot content is not judged)
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$work/pfctl"; chmod +x "$work/pfctl"
+h() { o=$("$helper" --anchor "$child" --output "$1" --pfctl "$work/pfctl" 2>&1); rc=$?; }
+mkdir -m 755 "$work/hdb"; chmod 755 "$work/hdb"; h "$work/hdb/lockstep/pf-attestation"
+[ "$rc" = 0 ] && [ -f "$work/hdb/lockstep/pf-attestation" ] && [ "$(stat -c %a "$work/hdb/lockstep" 2> /dev/null || stat -f %Lp "$work/hdb/lockstep")" = 755 ] &&
+  record PASS "B1 the helper writes into a new 0755 directory under protected ancestors" || record FAIL "B1 helper protected: rc=$rc $o"
+grep -qx "boot-session $cur_boot" "$work/hdb/lockstep/pf-attestation" && record PASS "B1 the snapshot names this boot session ($cur_boot)" || record FAIL "B1 boot-session line: $(sed -n 3p "$work/hdb/lockstep/pf-attestation")"
+touch -t 202001010000 "$work/hdb/lockstep/.pf-attestation.OLD123"; h "$work/hdb/lockstep/pf-attestation"
+[ "$rc" = 0 ] && [ ! -e "$work/hdb/lockstep/.pf-attestation.OLD123" ] && record PASS "B6 a killed run's temporary file older than 5 min is cleared (review L8)" || record FAIL "B6 stale temp: rc=$rc"
+mkdir -m 755 "$work/hacl"; chmod 755 "$work/hacl"
+if acl_on "$work/hacl"; then
+  h "$work/hacl/lockstep/pf-attestation"
+  [ "$rc" = 70 ] && [ ! -e "$work/hacl/lockstep/pf-attestation" ] && record PASS "B7 the helper refuses an ancestor with an ACL (and an extended attribute), writes nothing" || record FAIL "B7 helper ACL: rc=$rc $o"
+else echo "NOT RUN B7 (no chmod +a or setfacl here; the macOS run covers it)"; fi
+mkdir -m 775 "$work/hrun"; chmod 775 "$work/hrun"; h "$work/hrun/lockstep/pf-attestation"
+[ "$rc" = 70 ] && [ ! -e "$work/hrun/lockstep/pf-attestation" ] && record PASS "B2 the helper refuses a directory under a group-writable, non-sticky ancestor (macOS /var/run), writes nothing" || record FAIL "B2 helper 0775 ancestor: rc=$rc $o"
+mkdir -p "$work/hdb2/lockstep/pf-attestation"; chmod 755 "$work/hdb2" "$work/hdb2/lockstep"; h "$work/hdb2/lockstep/pf-attestation"
+[ "$rc" = 70 ] && [ -d "$work/hdb2/lockstep/pf-attestation" ] && record PASS "B3 a directory in the snapshot's place is refused (never moved into)" || record FAIL "B3 helper dir in place: rc=$rc $o"
+mkdir -m 755 "$work/hreal"; ln -s "$work/hreal" "$work/hlink"; h "$work/hlink/pf-attestation"
+[ "$rc" = 70 ] && [ ! -e "$work/hreal/pf-attestation" ] && record PASS "B4 a linked output directory is refused" || record FAIL "B4 helper linked dir: rc=$rc $o"
+mkdir -m 755 "$work/hstick"; chmod 1777 "$work/hstick"; h "$work/hstick/lockstep/pf-attestation"
+[ "$rc" = 0 ] && record PASS "B5 a sticky world-writable ancestor is accepted by the helper too" || record FAIL "B5 helper sticky: rc=$rc $o"
+
+# ---- one approved path for the enforcement helper, the attestation producer and its consumers (8A §2)
+pe=$(sed -n 's/^mode="" .* sdir=\([^ ]*\)$/\1/p' scripts/capsule/pf-enforce)
+ph=$(sed -n 's/^out=\(.*\)$/\1/p' scripts/capsule/pf-attest-helper)
+pc=$(sed -n 's/^hstate="" snapshot=\([^ ]*\) .*/\1/p' scripts/capsule/host-boundary-effective)
+if [ "$pe" = "$approved" ] && [ "$ph" = "$approved/pf-attestation" ] && [ "$pc" = "$approved/pf-attestation" ]; then
+  record PASS "C1 pf-enforce's state directory, the helper's snapshot and the attestation's default are $approved"
+else record FAIL "C1 paths: enforce=$pe helper=$ph consumer=$pc"; fi
+grep -q "awk '/^== main-rules\$/ { on = 1; next } /^== / { on = 0 } on' $approved/pf-attestation" scripts/lib/check-d11-host &&
+  record PASS "C2 D-11 reads the snapshot at $approved" || record FAIL "C2 D-11's snapshot path"
+grep -q "^run_dir=\$R$approved\$" scripts/capsule/d6-sec-install-part2 && grep -q "rm -rf \"\$R$approved\"" scripts/capsule/d6-sec-rollback &&
+  record PASS "C3 the Part 2 installer and the rollback use $approved" || record FAIL "C3 installer/rollback paths"
+bad=$(grep -l -E '/var/run/lockstep|/var/run"' scripts/capsule/pf-enforce scripts/capsule/pf-attest-helper scripts/capsule/host-boundary-effective \
+  scripts/capsule/d6-sec-rollback scripts/capsule/d6-sec-install-part2 scripts/lib/check-d11-host docs/gates/P6-U7/files/*.plist 2> /dev/null |
+  while read -r f; do grep -v '^[[:space:]]*#' "$f" | grep -q -E '/var/run/lockstep' && echo "$f"; done)
+[ -z "$bad" ] && record PASS "C4 no packaged component uses /var/run/lockstep outside comments" || record FAIL "C4 /var/run/lockstep still used in: $bad"
+! grep -q -E '/var/(run|db)' docs/gates/P6-U7/files/com.lockstep.pf-enforce.plist docs/gates/P6-U7/files/com.lockstep.pf-attest.plist &&
+  record PASS "C5 neither LaunchDaemon passes a state path (each script's fixed default; no caller-chosen output path)" || record FAIL "C5 a plist passes a state path"
+
+# ---- Part 1's boundaries unchanged (8A §4.10): the runtime release's sources, its installer, the shared tree, sudoers
+p1="scripts/capsule-runtime scripts/capsule/guest-exec scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml
+scripts/capsule/install-runtime scripts/capsule/install-boundary-dirs docs/gates/P6-U6A/files/lockstep-capsule.sudoers"
+if command -v git > /dev/null 2>&1 && git rev-parse --verify -q 9f17d9de662362a984c3c4891cfb038041911893 > /dev/null; then
+  # shellcheck disable=SC2086 # a fixed list of repository paths
+  if git diff --quiet 9f17d9de662362a984c3c4891cfb038041911893 -- $p1; then record PASS "D1 the Capsule Runtime, its installer, the shared tree's installer and the sudoers file are 9f17d9d's (Part 1 as installed)"
+  else record FAIL "D1 Part 1's files changed since 9f17d9d: $(git diff --stat 9f17d9de662362a984c3c4891cfb038041911893 -- $p1 | tail -n 1)"; fi
+else record FAIL "D1 git or commit 9f17d9d unavailable (run from a clone with history)"; fi
+
+echo "check-state-dir-u8a: $((total - failures))/$total passed"
+[ "$failures" = 0 ]

@@ -1,0 +1,394 @@
+#!/bin/bash
+# D6-SEC v4 Part 2 (Phase 6 Update 8): d6-sec-v4.md §C Part 2 as one attended command, every step verified. Part 2 is
+# the child com.apple/100.lockstep, the enforcement script and its configuration, the snapshot P2, the owner's
+# host-boundary record, the attestation helper and both LaunchDaemons. The owner runs it with sudo after Part 1
+# (scripts/capsule/d6-sec-install-part1).
+#
+#   sudo scripts/capsule/d6-sec-install-part2 --part1 PART1-EVIDENCE-DIR [--out DIR]
+#
+#   --part1  Part 1's evidence directory (d6-sec-install-part1's --out: part1.log, runtime-release.txt). Part 2
+#            refuses unless the installed Part 1 is exactly what that run recorded (Update 8A §6).
+#
+# Package: docs/gates/P6-U8A/package-manifest.md (Update 8A; the state directory is /var/db/lockstep, shared by
+# lockstep-pf-enforce, the attestation helper and host-boundary-effective).
+#
+# pf is changed only by the runbook's operations:
+# - the child load (pfctl -a com.apple/100.lockstep -f RULES-FILE);
+# - lockstep-pf-enforce --apply, whose options-only lo0 un-skip E-U6A-1 qualified.
+# There is never a main-ruleset load, pfctl -E/-d, a flush, or an /etc/pf.conf write.
+#
+# Before it changes anything it refuses (exit 65) unless all of these hold:
+# - every file it installs or runs has its package-manifest digest and is byte for byte the package commit's;
+# - Part 1 is exactly as recorded (8A §6):
+#   - the account and group, with the recorded id;
+#   - the runtime release, with the recorded digest and every file in its manifest;
+#   - the sudoers drop-in, the package's file, root:wheel 0440;
+#   - the shared tree's owners and modes;
+#   - no boundary process running;
+# - the state directory's ancestors pass lockstep-pf-enforce's trust rule;
+# - no Part 2 file, /etc/lockstep or /var/db/lockstep exists, neither daemon is loaded, and no record exists;
+# - no Lockstep helper, runtime or service and no boundary process is running;
+# - a fresh snapshot P1 equals P0 (InternetSharing's sections aside: VM networks, E-U6A-1 D1): pf enabled, lo0 the
+#   only skipped interface, the child absent or empty;
+# - the host and a representative VM network (the owner's OrbStack container) reach the internet.
+#
+# Then (§C Part 2's lines, in order):
+# 1. the rules file into the child;
+# 2. the digests;
+# 3. the configuration and the enforcement script;
+# 4. --check (exit 3: lo0 skipped), --apply, --check (exit 0);
+# 5. P2, which may differ from P1 only by:
+#    - the child listed, with the 4 recorded rules (each "user = UID") and the 16-entry table;
+#    - "lo0 (skip)" gone;
+# 6. the owner's record;
+# 7. the attestation helper and both plists, bootstrapped;
+# 8. host-boundary-effective --unattended PASS (as the owner), and the network checks again.
+#
+# A STOP CONDITION after pf changed, at any step, runs the rollback at once (scripts/capsule/d6-sec-rollback, the
+# network level, into OUT/rollback) and exits 1. Part 2's files stay for the owner to look at.
+#
+# Exit: 0 installed and verified; 1 stopped (the rollback's result is in the log; if pf was not yet changed, nothing
+# needs undoing); 64 usage; 65 refused before any change.
+set -u
+export LC_ALL=C
+caller_path=${PATH:-/usr/bin:/bin}
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+out="" troot="" p1dir=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --out) [ $# -ge 2 ] || exit 64; out=$2; shift 2 ;;
+    --part1) [ $# -ge 2 ] || exit 64; p1dir=$2; shift 2 ;;
+    --test-root) [ $# -ge 2 ] || exit 64; troot=$2; shift 2 ;; # the model-free check only (scripts/lib/check-d6-sec-install-part2)
+    *) echo "usage: sudo $0 --part1 PART1-EVIDENCE-DIR [--out DIR]" >&2; exit 64 ;;
+  esac
+done
+[ -n "$p1dir" ] || { echo "usage: sudo $0 --part1 PART1-EVIDENCE-DIR [--out DIR] (Part 1's evidence: .local/evals/d6-sec-v4/part1-<time>)" >&2; exit 64; }
+if [ -n "$troot" ]; then
+  [ -z "${SUDO_USER:-}" ] && [ -d "$troot" ] && [ "$(cd "$troot" && pwd -P)" != / ] && [ -x "$troot/bin/pfctl" ] ||
+    { echo "d6-sec-install-part2: --test-root is for scripts/lib/check-d6-sec-install-part2 only" >&2; exit 64; }
+fi
+
+# ---- paths and tools (under --test-root: the same paths below it, stand-in tools and sources from TEST-ROOT/bin)
+R=$troot
+bu=_lockstep_capsule
+anchor=com.apple/100.lockstep
+labels="com.lockstep.pf-enforce com.lockstep.pf-attest"
+rules_dst=$R/etc/pf.anchors/com.lockstep.capsule
+conf_dir=$R/etc/lockstep
+conf_dst=$conf_dir/pf-enforce.conf
+enforce=$R/usr/local/libexec/lockstep-pf-enforce
+attest=$R/usr/local/libexec/lockstep-pf-attest
+newsyslog_dst=$R/etc/newsyslog.d/lockstep-pf-enforce.conf
+ld=$R/Library/LaunchDaemons
+run_dir=$R/var/db/lockstep
+rmanifest=$R/usr/local/libexec/lockstep/release-manifest
+sudoers_dst=$R/etc/sudoers.d/lockstep-capsule
+# repository paths of the package files used, as package-manifest.md names them
+f_rules=docs/gates/P6-U7/files/com.lockstep.capsule
+f_conf=docs/gates/P6-U7/files/pf-enforce.conf.template
+f_penf=docs/gates/P6-U7/files/com.lockstep.pf-enforce.plist
+f_patt=docs/gates/P6-U7/files/com.lockstep.pf-attest.plist
+f_nsl=docs/gates/P6-U7/files/lockstep-pf-enforce.newsyslog.conf
+f_enf=scripts/capsule/pf-enforce
+f_att=scripts/capsule/pf-attest-helper
+f_hbe=scripts/capsule/host-boundary-effective
+f_snap=docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh
+f_opts=docs/gates/P6-U6A/files/e-u6a-1-options.sh
+f_rb=scripts/capsule/d6-sec-rollback
+f_sud=docs/gates/P6-U6A/files/lockstep-capsule.sudoers
+f_man=docs/gates/P6-U8A/package-manifest.md
+pkgfiles="$f_rules $f_conf $f_penf $f_patt $f_nsl $f_enf $f_att $f_hbe $f_snap $f_opts $f_rb $f_sud"
+if [ -n "$troot" ]; then
+  T=$troot/bin
+  src=$T/src # the stand-in package files, at their repository paths
+  pfctl=$T/pfctl launchctl=$T/launchctl git=$T/git ps=$T/ps docker=$T/docker curl=$T/curl install=$T/install
+  snapshot=$src/$f_snap hbe=$src/$f_hbe rollback=$src/$f_rb manifest=$T/package-manifest.md
+  p0=$troot/P0 hstate=$troot/d11-helper rootuid=$(id -u) rootgid=$(id -g) settle=0 retry=0
+  owner=${TEST_OWNER:-tab}
+  dscl=$T/dscl
+  fsuid=$(id -u) fsgid=$(id -g) ouid=$(id -u) # the shared tree's owners as the fixture can make them
+else
+  src=$repo
+  pfctl=/sbin/pfctl launchctl=/bin/launchctl git=/usr/bin/git ps=/bin/ps docker=/usr/local/bin/docker curl=/usr/bin/curl
+  install=/usr/bin/install snapshot=$repo/$f_snap hbe=$repo/$f_hbe rollback=$repo/$f_rb
+  manifest=$repo/$f_man
+  p0=$repo/.local/evals/d6-sec-v4/P0 hstate=$repo/.local/d11-helper rootuid=0 rootgid=0 settle=20 retry=15
+  dscl=/usr/bin/dscl
+  [ "$(id -u)" = 0 ] || { echo "d6-sec-install-part2: run it with sudo" >&2; exit 65; }
+  owner=${SUDO_USER:-}
+  fsuid="" fsgid="" ouid="" # set from the recorded id and the owner below
+fi
+vm_container=personal-site-preview-1
+record=$hstate/capsule/host-boundary
+[ -n "$owner" ] && [ "$owner" != root ] || { echo "d6-sec-install-part2: run it with sudo from the owner's account (SUDO_USER unset)" >&2; exit 65; }
+[[ $owner =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || { echo "d6-sec-install-part2: unexpected owner name $owner" >&2; exit 65; }
+[ -n "$out" ] || out=$repo/.local/evals/d6-sec-v4/part2-$(date -u '+%Y%m%dT%H%M%SZ')
+[ ! -e "$out" ] || { echo "d6-sec-install-part2: $out exists; give a new directory" >&2; exit 65; }
+mkdir -p "$out" || exit 65
+log=$out/part2.log
+[ -n "$troot" ] || trap 'chown -R "$owner" "$out" 2> /dev/null' EXIT # the evidence is the owner's
+
+say() { printf '%s %s\n' "$(date -u '+%H:%M:%SZ')" "$*" | tee -a "$log"; }
+refuse() { say "REFUSED: $* Nothing changed."; exit 65; }
+pf_changed=no
+stop() { # REASON: a stop condition (§C): roll back at once if pf has changed, keep the evidence, report
+  say "STOP: $*"
+  if [ "$pf_changed" = yes ]; then
+    say "pf was changed: running the rollback now (scripts/capsule/d6-sec-rollback, into $out/rollback)"
+    "$rollback" --out "$out/rollback" < /dev/null 2>&1 | tee -a "$log"
+    rrc=${PIPESTATUS[0]}
+    say "rollback exit $rrc (0 restored and verified; 1 NOT complete; 2 restored, R differs from P0). Part 2's files are kept; remove them later with: sudo scripts/capsule/d6-sec-rollback --uninstall"
+  else
+    say "pf was not changed. Files installed so far are kept; remove them with: sudo scripts/capsule/d6-sec-rollback --uninstall"
+  fi
+  say "RESULT: Part 2 NOT installed. Keep $out and report it."
+  exit 1
+}
+# an interrupt is a stop condition too: after pf changed it rolls back (review-part2 M3)
+trap 'trap "" INT TERM HUP; stop "interrupted (signal)"' INT TERM HUP
+as_user() { # USER COMMAND...: root's sudo to USER (no password); directly under --test-root
+  local u=$1; shift
+  if [ -n "$troot" ]; then "$@"; else sudo -n -H -u "$u" -- "$@"; fi
+}
+sha() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" 2> /dev/null | cut -d ' ' -f 1
+  else sha256sum "$1" 2> /dev/null | cut -d ' ' -f 1; fi
+}
+sha_in() { # the digest of stdin
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1; else sha256sum | cut -d ' ' -f 1; fi
+}
+owner_mode() { stat -c '%u:%g:%a' "$1" 2> /dev/null || stat -f '%u:%g:%Lp' "$1" 2> /dev/null; }
+pf() { printf 'pfctl %s\n' "$*" >> "$log"; "$pfctl" "$@" 2>> "$log"; } # stderr (ALTQ notes, parse errors) to the log
+loaded() { "$launchctl" print "system/$1" > /dev/null 2>&1; }
+disabled() { "$launchctl" print-disabled system 2> /dev/null | grep -q -E "\"$1\" => (disabled|true)"; }
+git_o() { as_user "$owner" "$git" -c core.fsmonitor=false -C "$repo" "$@" 2> /dev/null; }
+same_as_pkg() {
+  local a b
+  a=$(git_o rev-parse --verify -q "$pkg:$1") && b=$(git_o hash-object --no-filters -- "$1") && [ -n "$a" ] && [ "$a" = "$b" ]
+}
+lockstep_procs() { "$ps" -ww -A -o args= 2> /dev/null | grep -E '(^|/| )(control-helper|capsule-runtime|lockstep-service)( |$)' | grep -v -E 'grep|d6-sec-install-part' | head -n 3; }
+section() { # FILE HEADER: the body of the snapshot section "== HEADER"
+  awk -v h="== $2" '$0 == h { on = 1; next } /^== / { on = 0 } on' "$1"
+}
+# The snapshot without what Part 2 is expected to change: the child's sections, its line in the anchor list, and
+# the skipped interfaces (checked on their own)
+rest() {
+  awk '/^== / { s = $0; skip = (s ~ / com\.apple\/100\.lockstep$/) || s == "== skipped interfaces"; if (!skip) print; next }
+    skip { next }
+    s == "== all anchors, recursively" && $0 == "com.apple/100.lockstep" { next }
+    { print }' "$1"
+}
+# P1 against P0: also without InternetSharing's sections and anchor lines (D1), and the child or probe listed empty (D2)
+core() {
+  awk '/^== / { s = $0; skip = (index(s, "com.apple.internet-sharing") > 0) || (s ~ / com\.apple\/100\.lockstep(-probe)?$/); if (!skip) print; next }
+    skip { next }
+    s == "== all anchors, recursively" && ($0 ~ /^com\.apple\/100\.lockstep(-probe)?$/ || index($0, "com.apple.internet-sharing") == 1) { next }
+    { print }' "$1"
+}
+child_body() { awk '/^== / { on = ($0 ~ / com\.apple\/100\.lockstep$/); next } on' "$1"; }
+net_ok() { # WHEN: the host and a representative VM network reach the internet (read-only; nothing started or stopped)
+  local c bad=0
+  c=$(as_user "$owner" "$curl" -sS -o /dev/null -w '%{http_code}' -m 10 https://www.apple.com 2>&1) || bad=1
+  case $c in 2?? | 3??) ;; *) bad=1 ;; esac
+  [ "$bad" = 0 ] && say "$1: host reaches https://www.apple.com ($c)" || say "$1: host network check FAILED ($c)"
+  if as_user "$owner" env PATH="$caller_path" "$docker" exec "$vm_container" wget -q --spider -T 10 https://www.apple.com >> "$log" 2>&1; then
+    say "$1: VM network ($vm_container) reaches https://www.apple.com"
+  else
+    say "$1: VM network check FAILED ($vm_container)"; bad=1
+  fi
+  [ "$bad" = 0 ]
+}
+
+say "d6-sec-install-part2: owner=$owner out=$out"
+
+# ---- 0. preconditions (no change)
+for f in $pkgfiles; do
+  want=$(awk -F'`' -v f="$f" '$4 == f { print $2; exit }' "$manifest" 2> /dev/null)
+  [ -n "$want" ] && [ "$(sha "$src/$f")" = "$want" ] || refuse "$f does not have its package-manifest digest."
+done
+pkg=$(git_o log -1 --format=%H -- "$f_man")
+[[ $pkg =~ ^[0-9a-f]{40}$ ]] || refuse "the package commit cannot be read from git."
+for f in "$f_man" $pkgfiles; do
+  same_as_pkg "$f" || refuse "$f is not byte for byte the package commit's (${pkg:0:7})."
+done
+say "package files: manifest digests match; byte for byte the package commit ${pkg:0:7}"
+
+# ---- Part 1 exactly as its run recorded it (Update 8A §6; nothing of it is recreated)
+[ -f "$p1dir/part1.log" ] && [ -f "$p1dir/runtime-release.txt" ] || refuse "$p1dir is not Part 1's evidence (part1.log, runtime-release.txt)."
+grep -q 'RESULT: Part 1 installed and verified' "$p1dir/part1.log" || refuse "$p1dir/part1.log does not record a verified Part 1."
+p1id=$(sed -n '1s/.* id=\([0-9][0-9]*\) .*/\1/p' "$p1dir/part1.log")
+p1rel=$(sed -n 's/^sha256:\([0-9a-f]\{64\}\)$/\1/p' "$p1dir/runtime-release.txt")
+[[ $p1id =~ ^4[0-9][0-9]$ ]] && [ -n "$p1rel" ] || refuse "$p1dir does not name the boundary id and the runtime-release digest."
+ds_attr() { # RECORD ATTR (as d6-sec-install-part1: a long value on the next line; IsHidden as dsAttrTypeNative)
+  "$dscl" . -read "$1" "$2" 2> /dev/null | awk -v k="$2:" '
+    $1 == k || $1 == "dsAttrTypeNative:" k { if (NF > 1) { print substr($0, length($1) + 2); exit } more = 1; next }
+    more { sub(/^ +/, ""); print; exit }'
+}
+[ "$(ds_attr "/Users/$bu" UniqueID)" = "$p1id" ] && [ "$(ds_attr "/Users/$bu" PrimaryGroupID)" = "$p1id" ] &&
+  [ "$(ds_attr "/Groups/$bu" PrimaryGroupID)" = "$p1id" ] && [ "$(ds_attr "/Users/$bu" UserShell)" = /usr/bin/false ] &&
+  [ "$(ds_attr "/Users/$bu" NFSHomeDirectory)" = /Users/Shared/lockstep/cvm-boundary-home ] && [ "$(ds_attr "/Users/$bu" IsHidden)" = 1 ] &&
+  [ "$(ds_attr "/Groups/$bu" GroupMembership)" = "$owner" ] ||
+  refuse "the $bu account or group is not as Part 1 recorded it (id $p1id, shell /usr/bin/false, home, hidden, members $owner alone)."
+uid=$p1id
+[ -n "$fsuid" ] || fsuid=$p1id fsgid=$p1id ouid=$(id -u "$owner")
+[ -f "$rmanifest" ] && [ ! -L "$rmanifest" ] && [ "$(sha "$rmanifest")" = "$p1rel" ] || refuse "the installed runtime release is not Part 1's (runtime-release sha256:$p1rel)."
+grep -qx "execution-user $bu" "$rmanifest" && [ "$(owner_mode "$rmanifest")" = "$rootuid:$rootgid:444" ] || refuse "the release manifest is not root's 0444 for $bu."
+while read -r kind f d; do
+  [ "$kind" = file ] || continue
+  [ "$(sha "$R/usr/local/libexec/lockstep/$f")" = "$d" ] && [ "$(owner_mode "$R/usr/local/libexec/lockstep/$f" | cut -d : -f 1)" = "$rootuid" ] &&
+    case $(owner_mode "$R/usr/local/libexec/lockstep/$f" | cut -d : -f 3) in *[2367][0-7] | *[2367]) false ;; *) true ;; esac ||
+    refuse "the installed release's $f is not the one its manifest names, not root's, or writable by group or others."
+done < "$rmanifest"
+[ -f "$sudoers_dst" ] && [ ! -L "$sudoers_dst" ] && cmp -s "$src/$f_sud" "$sudoers_dst" && [ "$(owner_mode "$sudoers_dst")" = "$rootuid:$rootgid:440" ] ||
+  refuse "$sudoers_dst is not the package's sudoers file, root:wheel 0440."
+sh_=$R/Users/Shared/lockstep
+[ "$(owner_mode "$sh_")" = "$rootuid:$rootgid:755" ] && [ "$(owner_mode "$sh_/cvm-boundary")" = "$fsuid:$fsgid:750" ] &&
+  [ "$(owner_mode "$sh_/cvm-boundary-home")" = "$fsuid:$fsgid:700" ] && [ "$(owner_mode "$sh_/cvm-exchange")" = "$ouid:$fsgid:750" ] &&
+  [ ! -L "$sh_" ] && [ ! -L "$sh_/cvm-boundary" ] && [ ! -L "$sh_/cvm-exchange" ] ||
+  refuse "the shared tree $sh_ is not as Part 1 made it (owners and modes)."
+say "Part 1 as recorded: $bu uid/gid $p1id, runtime release sha256:$p1rel (every file), sudoers drop-in, shared tree"
+if [ -e "$hstate" ]; then
+  [ -d "$hstate" ] && [ ! -L "$hstate" ] && [ "$(owner_mode "$hstate" | cut -d : -f 3)" = 700 ] || refuse "$hstate exists and is not a 0700 directory."
+fi
+for f in "$rules_dst" "$conf_dir" "$enforce" "$attest" "$newsyslog_dst" "$ld/com.lockstep.pf-enforce.plist" "$ld/com.lockstep.pf-attest.plist" "$run_dir" "$record" "$hstate/capsule/config"; do
+  [ ! -e "$f" ] && [ ! -L "$f" ] || refuse "$f exists already (an earlier install? sudo scripts/capsule/d6-sec-rollback --uninstall first)."
+done
+for l in $labels; do loaded "$l" && refuse "$l is loaded."; done
+p=$(lockstep_procs)
+[ -z "$p" ] || refuse "a Lockstep helper, runtime or service is running (./lockstep stop; scripts/service stop): $p"
+"$ps" -A -o uid= 2> /dev/null | awk -v u="$uid" '$1 == u' | grep -q . && refuse "a process of $bu is running."
+# lockstep-pf-enforce's own trust rule for its state directory's ancestors (pf-enforce ancestors_ok): root's, no ACL,
+# not group/other-writable unless sticky. Refused here, before pf changes, rather than at step 4 (review-part2 H1:
+# this Mac's /private/var/run is root:daemon 0775, which the v4 package refused with exit 70; Update 8A moved the
+# state to /var/db/lockstep, whose ancestors are root:wheel 0755).
+anc=$(cd -P "$(dirname "$run_dir")" 2> /dev/null && pwd -P) || refuse "$(dirname "$run_dir") does not exist."
+while :; do
+  o=$(stat -c %u "$anc" 2> /dev/null || stat -f %u "$anc") # GNU first: GNU's stat -f is the file system's status
+  [ "$o" = 0 ] || [ "$o" = "$rootuid" ] || refuse "$anc is not root's: lockstep-pf-enforce would refuse its state directory (exit 70)."
+  al=$(ls -lde "$anc" 2> /dev/null) || al=$(ls -ld "$anc") # macOS: ACL entries on lines of their own ("@" hides "+")
+  { [ "$(printf '%s\n' "$al" | wc -l | tr -d ' ')" -gt 1 ] || case $(printf '%s\n' "$al" | awk 'NR == 1 { print $1 }') in *+) true ;; *) false ;; esac; } &&
+    refuse "$anc has an ACL: lockstep-pf-enforce would refuse its state directory (exit 70)."
+  case $(stat -c %a "$anc" 2> /dev/null || stat -f %Lp "$anc") in
+    *[2367][0-7] | *[2367]) [ -k "$anc" ] || refuse "$anc is $(owner_mode "$anc") (uid:gid:mode), group/other-writable and not sticky: lockstep-pf-enforce refuses its state directory $run_dir under it (exit 70)." ;;
+  esac
+  [ "$anc" = / ] && break
+  anc=$(dirname "$anc")
+done
+[ -f "$p0/compare.txt" ] || refuse "P0 is missing ($p0/compare.txt)."
+"$snapshot" "$out/P1" >> "$log" 2>&1 && [ -f "$out/P1/compare.txt" ] || refuse "the snapshot P1 could not be taken."
+diff <(core "$p0/compare.txt") <(core "$out/P1/compare.txt") > "$out/P1-vs-P0.diff" ||
+  refuse "pf now (P1) differs from P0 beyond InternetSharing ($out/P1-vs-P0.diff)."
+[ -z "$(child_body "$out/P1/compare.txt")" ] || refuse "the child $anchor is not empty now."
+[ "$(section "$out/P1/compare.txt" 'skipped interfaces')" = 'lo0 (skip)' ] || refuse "lo0 is not the only skipped interface."
+section "$out/P1/compare.txt" status | grep -q '^Status: Enabled' || refuse "pf is not enabled."
+say "P1 equals P0 (InternetSharing aside): pf enabled, lo0 the only skipped interface, no child rules"
+net_ok "before" || refuse "the network checks fail before any change."
+for l in $labels; do
+  disabled "$l" && say "$l is disabled (an earlier rollback); it is enabled at step 7"
+done
+say "preconditions hold"
+
+# ---- 1. the rules file, into the child only
+"$install" -o root -g wheel -m 0644 "$src/$f_rules" "$rules_dst" >> "$log" 2>&1 && cmp -s "$src/$f_rules" "$rules_dst" ||
+  stop "the rules file could not be installed."
+pf -n -a "$anchor" -f "$rules_dst" >> "$log" || stop "the rules file does not parse for the child."
+pf_changed=yes # from here a failure rolls back (the load may have partly taken)
+pf -a "$anchor" -f "$rules_dst" >> "$log" || stop "loading the child failed."
+say "child $anchor loaded from $rules_dst"
+
+# ---- 2. the digests, as the runbook takes them
+rules=$(pf -a "$anchor" -s rules | sed -e 's/[[:space:]]*$//' -e '/^$/d')
+table=$(pf -a "$anchor" -t lockstep_private -T show | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' | LC_ALL=C sort)
+printf '%s\n' "$rules" > "$out/child-rules.txt"
+printf '%s\n' "$table" > "$out/child-table.txt"
+[ "$(printf '%s\n' "$rules" | grep -c .)" = 4 ] || stop "the child has $(printf '%s\n' "$rules" | grep -c .) rules, not 4."
+[ "$(printf '%s\n' "$rules" | grep -c "user = $uid\$")" = 4 ] || stop "not every child rule ends \"user = $uid\"."
+[ "$(printf '%s\n' "$table" | grep -c .)" = 16 ] || stop "the child's table has $(printf '%s\n' "$table" | grep -c .) entries, not 16."
+rsha=$(printf '%s\n' "$rules" | sha_in) tsha=$(printf '%s\n' "$table" | sha_in)
+[[ $rsha =~ ^[0-9a-f]{64}$ ]] && [[ $tsha =~ ^[0-9a-f]{64}$ ]] || stop "the digests could not be taken."
+say "rules-sha256 $rsha (4 rules, user = $uid); table-sha256 $tsha (16 entries)"
+
+# ---- 3. the configuration, the enforcement script, newsyslog
+sed -e "s/RULES_SHA256/$rsha/" -e "s/TABLE_SHA256/$tsha/" "$src/$f_conf" > "$out/pf-enforce.conf"
+printf '%s\n' 'lockstep-pf-enforce 1' "anchor $anchor" 'rules-file /etc/pf.anchors/com.lockstep.capsule' "rules-sha256 $rsha" "table-sha256 $tsha" |
+  cmp -s - "$out/pf-enforce.conf" || stop "the generated configuration is not the expected five lines."
+mkdir -m 0755 "$conf_dir" >> "$log" 2>&1 || stop "could not make $conf_dir."
+"$install" -o root -g wheel -m 0644 "$out/pf-enforce.conf" "$conf_dst" >> "$log" 2>&1 &&
+  "$install" -o root -g wheel -m 0755 "$src/$f_enf" "$enforce" >> "$log" 2>&1 &&
+  "$install" -o root -g wheel -m 0644 "$src/$f_nsl" "$newsyslog_dst" >> "$log" 2>&1 || stop "installing the configuration, the script or newsyslog failed."
+cmp -s "$out/pf-enforce.conf" "$conf_dst" && cmp -s "$src/$f_enf" "$enforce" && cmp -s "$src/$f_nsl" "$newsyslog_dst" &&
+  [ "$(owner_mode "$conf_dst")" = "$rootuid:$rootgid:644" ] && [ "$(owner_mode "$enforce")" = "$rootuid:$rootgid:755" ] &&
+  [ "$(owner_mode "$conf_dir")" = "$rootuid:$rootgid:755" ] || stop "the installed configuration or script is not exactly the package's, root's."
+say "installed: $conf_dst, $enforce, $newsyslog_dst"
+
+# ---- 4. --check (lo0 still skipped: exit 3), --apply, --check (exit 0)
+c=$("$enforce" --check 2>&1); crc=$?
+printf 'enforce --check (before apply): exit %s\n%s\n' "$crc" "$c" >> "$log"
+[ "$crc" = 3 ] && printf '%s\n' "$c" | grep -qx "child $anchor: recorded rules and table" && printf '%s\n' "$c" | grep -qx 'lo0: skipped' ||
+  stop "--check before --apply: expected the recorded child, lo0 skipped, exit 3 (got exit $crc: $(printf '%s' "$c" | tr '\n' ' '))."
+a=$("$enforce" --apply 2>&1); arc=$?
+printf 'enforce --apply: exit %s\n%s\n' "$arc" "$a" >> "$log"
+[ "$arc" = 0 ] || stop "--apply exited $arc: $(printf '%s' "$a" | tr '\n' ' ')"
+c=$("$enforce" --check 2>&1); crc=$?
+printf 'enforce --check (after apply): exit %s\n%s\n' "$crc" "$c" >> "$log"
+[ "$crc" = 0 ] && printf '%s\n' "$c" | grep -qx 'lo0: filtered' || stop "--check after --apply: exit $crc: $(printf '%s' "$c" | tr '\n' ' ')"
+say "lockstep-pf-enforce: --check exit 3 (lo0 skipped), --apply exit 0, --check exit 0 (lo0 filtered)"
+
+# ---- 5. P2: only the expected differences from P1 (and P0's diff kept for the record)
+"$snapshot" "$out/P2" >> "$log" 2>&1 && [ -f "$out/P2/compare.txt" ] || stop "the snapshot P2 could not be taken."
+diff "$p0/compare.txt" "$out/P2/compare.txt" > "$out/P2-vs-P0.diff"
+diff "$out/P1/compare.txt" "$out/P2/compare.txt" > "$out/P2-vs-P1.diff"
+diff <(rest "$out/P1/compare.txt") <(rest "$out/P2/compare.txt") > "$out/P2-unexpected.diff" ||
+  stop "P2 differs from P1 beyond the expected lines ($out/P2-unexpected.diff): $(head -n 6 "$out/P2-unexpected.diff" | tr '\n' ' ')"
+[ -z "$(section "$out/P2/compare.txt" 'skipped interfaces')" ] || stop "P2 still lists a skipped interface."
+section "$out/P2/compare.txt" 'all anchors, recursively' | grep -qx "$anchor" || stop "P2 does not list the child."
+[ "$(section "$out/P2/compare.txt" "rules $anchor" | sed -e 's/[[:space:]]*$//' -e '/^$/d')" = "$rules" ] || stop "P2's child rules are not the recorded ones."
+[ -z "$(section "$out/P2/compare.txt" "nat $anchor" | sed '/^[[:space:]]*$/d')" ] || stop "P2's child has translation rules."
+[ "$(section "$out/P2/compare.txt" "tables $anchor" | grep -v '^-- table' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' | LC_ALL=C sort)" = "$table" ] ||
+  stop "P2's child table is not the recorded one."
+say "P2: exactly the expected change (the child with its 4 rules and 16-entry table; lo0 no longer skipped)"
+
+# ---- 6. the owner's record, in the D-11 helper state (mode 0600)
+# both levels 0700 (mkdir -p applies -m to the last one only; control-helper --state requires 0700: review-part2 M2)
+for d in "$hstate" "$hstate/capsule"; do
+  [ -d "$d" ] || as_user "$owner" mkdir -m 700 "$d" || stop "could not make $d."
+  [ "$(owner_mode "$d" | cut -d : -f 3)" = 700 ] || stop "$d is not mode 0700."
+done
+printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$anchor" "$bu" "$rsha" > "$out/host-boundary"
+as_user "$owner" sh -c 'umask 077 && cat > "$1"' sh "$record" < "$out/host-boundary" || stop "could not write $record."
+cmp -s "$out/host-boundary" "$record" && [ "$(owner_mode "$record" | cut -d : -f 3)" = 600 ] || stop "$record is not the record, mode 0600."
+say "record: $record (mode 0600)"
+
+# ---- 7. the attestation helper and both daemons
+"$install" -o root -g wheel -m 0755 "$src/$f_att" "$attest" >> "$log" 2>&1 &&
+  "$install" -o root -g wheel -m 0644 "$src/$f_penf" "$ld/com.lockstep.pf-enforce.plist" >> "$log" 2>&1 &&
+  "$install" -o root -g wheel -m 0644 "$src/$f_patt" "$ld/com.lockstep.pf-attest.plist" >> "$log" 2>&1 || stop "installing the helper or the plists failed."
+cmp -s "$src/$f_att" "$attest" && cmp -s "$src/$f_penf" "$ld/com.lockstep.pf-enforce.plist" && cmp -s "$src/$f_patt" "$ld/com.lockstep.pf-attest.plist" ||
+  stop "the installed helper or plists are not the package's."
+for l in $labels; do
+  if disabled "$l"; then "$launchctl" enable "system/$l" >> "$log" 2>&1; ! disabled "$l" || stop "$l stays disabled."; say "$l enabled again"; fi
+  "$launchctl" bootstrap system "$ld/$l.plist" >> "$log" 2>&1 || stop "launchctl bootstrap $l failed."
+  loaded "$l" || stop "$l is not loaded after bootstrap."
+done
+say "daemons bootstrapped: $labels"
+
+# ---- 8. the attestation, as the owner; the enforcement and the networks again
+sleep "$settle"
+ok=no
+for try in 1 2 3; do
+  r=$(as_user "$owner" "$hbe" --helper-state "$hstate" --unattended 2>&1)
+  printf 'host-boundary-effective (try %s): %s\n' "$try" "$r" >> "$log"
+  if printf '%s\n' "$r" | grep -q '^PASS host-boundary-effective'; then ok=yes; break; fi
+  sleep "$retry"
+done
+[ "$ok" = yes ] || stop "host-boundary-effective --unattended did not pass: $r"
+say "host-boundary-effective --unattended: PASS"
+"$enforce" --check >> "$log" 2>&1 || stop "lockstep-pf-enforce --check no longer passes."
+net_ok "after" || stop "a network check fails after the install."
+
+say "RESULT: Part 2 installed and verified. rules-sha256 $rsha. Evidence: $out (P1, P2, diffs, log)."
+say "next: D-11 (scripts/lib/check-d11-host, d6-sec-v4.md §C), with --release from Part 1's runtime-release.txt"
+exit 0

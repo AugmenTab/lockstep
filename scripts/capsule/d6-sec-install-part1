@@ -1,0 +1,287 @@
+#!/bin/bash
+# D6-SEC v4 Part 1 (Phase 6 Update 8): d6-sec-v4.md §C Part 1 as one attended command, every step verified. Part 1 is
+# the boundary account and group, the owner's membership, the shared tree, the root-owned runtime release, the sudoers
+# rule and the sudo-boundary tests. It writes nothing to pf or launchd (Part 2 does). The owner runs it with sudo.
+#
+#   sudo scripts/capsule/d6-sec-install-part1 --id 401 [--out DIR]
+#   scripts/capsule/d6-sec-install-part1 --session-check          (no sudo, from the session to be tested)
+#
+#   --id N           the boundary user's UniqueID and group's PrimaryGroupID (401-499; free as both; install record)
+#   --out DIR        evidence: part1.log, runtime-release.txt, sudo-l.txt (default .local/evals/d6-sec-v4/part1-<UTC>)
+#   --session-check  the logout replacement (Update 8): does THIS session, already open before the owner joined the
+#                    group, reach the group's 0750 state and exchange? It needs no privilege and changes nothing.
+#                    Exit 0 yes; 3 no (open a fresh login shell in one terminal tab, `sudo login -f OWNER`, and run
+#                    the owner's Lockstep work from there; the GUI session stays as it is).
+#
+# Before it changes anything it refuses (exit 65) unless all of these hold:
+# - the install scripts and the sudoers file have their package-manifest digests, and the manifest, those files and the
+#   runtime's sources are byte for byte the package commit's;
+# - no Lockstep helper, runtime or service is running;
+# - the sudoers file names the owner, parses (visudo on a root 0440 copy), and /etc/sudoers reads /etc/sudoers.d;
+# - P0 exists;
+# - the account is either wholly absent, with the id free as user and group in every directory node and none of Part
+#   1's paths present, or wholly present exactly as wanted with no member but the owner;
+# - an existing /etc/sudoers.d/lockstep-capsule is byte-identical to the package's;
+# - the control: the owner cannot reach root without a password.
+# A rerun accepts what is already exactly in place.
+#
+# Exit: 0 installed and verified; 1 a step failed or did not verify (Part 1 is partly in place; the log names the
+# step; undo it with sudo scripts/capsule/d6-sec-rollback --uninstall-all); 3 (--session-check) no access from
+# this session; 64 usage; 65 refused before any change.
+#
+# The boundary tests run as the owner. They first drop the owner's cached sudo credentials (sudo -k; sudo's tickets are
+# per terminal, and the control below is what decides, review L7), so the owner's next sudo asks for the password.
+# - positive: the one sudoers rule works without a password;
+# - negative: the boundary user cannot be reached by another command or another --state;
+# - control: root cannot be reached without a password (otherwise the negatives would prove nothing).
+set -u
+export LC_ALL=C
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+mode=install id="" out="" troot=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --id) [ $# -ge 2 ] || exit 64; id=$2; shift 2 ;;
+    --out) [ $# -ge 2 ] || exit 64; out=$2; shift 2 ;;
+    --session-check) mode=session; shift ;;
+    --test-root) [ $# -ge 2 ] || exit 64; troot=$2; shift 2 ;; # the model-free check only (scripts/lib/check-d6-sec-install-part1)
+    *) echo "usage: sudo $0 --id N [--out DIR] | $0 --session-check" >&2; exit 64 ;;
+  esac
+done
+if [ -n "$troot" ]; then
+  [ -z "${SUDO_USER:-}" ] && [ -d "$troot" ] && [ "$(cd "$troot" && pwd -P)" != / ] && [ -x "$troot/bin/dscl" ] ||
+    { echo "d6-sec-install-part1: --test-root is for scripts/lib/check-d6-sec-install-part1 only" >&2; exit 64; }
+fi
+
+# ---- paths and tools (under --test-root: the same paths below it, and stand-in tools from TEST-ROOT/bin)
+R=$troot
+bu=_lockstep_capsule
+shared=$R/Users/Shared/lockstep
+bstate=$shared/cvm-boundary
+bhome=/Users/Shared/lockstep/cvm-boundary-home # an attribute value: the real path even under --test-root
+runtime=$R/usr/local/libexec/lockstep/scripts/capsule-runtime
+rmanifest=$R/usr/local/libexec/lockstep/release-manifest
+sudoers_dst=$R/etc/sudoers.d/lockstep-capsule
+runtime_files="scripts/capsule-runtime scripts/capsule/guest-exec scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml"
+if [ -n "$troot" ]; then
+  T=$troot/bin
+  dscl=$T/dscl dseditgroup=$T/dseditgroup sudo=$T/sudo git=$T/git visudo=$T/visudo install=$T/install idtool=$T/id
+  ps=$T/ps dscacheutil=$T/dscacheutil
+  ibd=$T/install-boundary-dirs irt=$T/install-runtime sudoers_src=$T/lockstep-capsule.sudoers manifest=$T/package-manifest.md
+  p0=$troot/P0 rootuid=$(id -u) rootgid=$(id -g)
+  owner=${TEST_OWNER:-tab}
+else
+  dscl=/usr/bin/dscl dseditgroup=/usr/sbin/dseditgroup sudo=/usr/bin/sudo git=/usr/bin/git visudo=/usr/sbin/visudo
+  install=/usr/bin/install idtool=/usr/bin/id ps=/bin/ps dscacheutil=/usr/bin/dscacheutil
+  ibd=$repo/scripts/capsule/install-boundary-dirs irt=$repo/scripts/capsule/install-runtime
+  sudoers_src=$repo/docs/gates/P6-U6A/files/lockstep-capsule.sudoers manifest=$repo/docs/gates/P6-U7/package-manifest.md
+  p0=$repo/.local/evals/d6-sec-v4/P0 rootuid=0 rootgid=0
+  owner=""
+fi
+
+# ---- --session-check: unprivileged, read-only
+if [ "$mode" = session ]; then
+  [ -n "$troot" ] || [ "$(id -u)" != 0 ] || { echo "d6-sec-install-part1: run --session-check without sudo, as the owner" >&2; exit 64; }
+  if "$idtool" -Gn | tr ' ' '\n' | grep -qx "$bu"; then echo "groups of this session: $bu listed"
+  else echo "groups of this session: $bu NOT listed (the session predates the membership; access may still resolve)"; fi
+  # The decisive test is the state (the boundary user's, 0750): only the group lets the owner in. The exchange is the
+  # owner's own directory and install-boundary-dirs --check reads metadata only; both are shown, not decisive (review L8).
+  ok=yes
+  if [ -d "$bstate" ] && [ -r "$bstate" ] && [ -x "$bstate" ] && ls "$bstate" > /dev/null 2>&1; then echo "access: $bstate listable (through the group)"
+  else echo "access: $bstate NOT listable from this session"; ok=no; fi
+  [ -d "$shared/cvm-exchange" ] && [ -w "$shared/cvm-exchange" ] || { echo "access: $shared/cvm-exchange is missing or not writable"; ok=no; }
+  [ -n "$troot" ] || "$ibd" --user "$bu" --owner "$(id -un)" --check || ok=no
+  if [ "$ok" = yes ]; then echo "RESULT: this session reaches the boundary tree; no new login is needed."; exit 0; fi
+  echo "RESULT: this session does not reach the boundary tree. Open a new terminal tab, run: sudo login -f $(id -un)"
+  echo "        and do the owner's Lockstep work (helper, D-11) from that tab. The GUI session is not touched."
+  exit 3
+fi
+
+# ---- install: who and where
+if [ -z "$troot" ]; then
+  [ "$(id -u)" = 0 ] || { echo "d6-sec-install-part1: run it with sudo" >&2; exit 65; }
+  owner=${SUDO_USER:-}
+fi
+[ -n "$owner" ] && [ "$owner" != root ] || { echo "d6-sec-install-part1: run it with sudo from the owner's account (SUDO_USER unset)" >&2; exit 65; }
+[[ $owner =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || { echo "d6-sec-install-part1: unexpected owner name $owner" >&2; exit 65; }
+[[ $id =~ ^4[0-9][0-9]$ ]] && [ "$id" -ge 401 ] || { echo "d6-sec-install-part1: --id must be 401-499" >&2; exit 64; }
+[ -n "$out" ] || out=$repo/.local/evals/d6-sec-v4/part1-$(date -u '+%Y%m%dT%H%M%SZ')
+[ ! -e "$out" ] || { echo "d6-sec-install-part1: $out exists; give a new directory" >&2; exit 65; }
+mkdir -p "$out" || exit 65
+log=$out/part1.log
+[ -n "$troot" ] || trap 'chown -R "$owner" "$out" 2> /dev/null' EXIT # the evidence is the owner's
+
+say() { printf '%s %s\n' "$(date -u '+%H:%M:%SZ')" "$*" | tee -a "$log"; }
+refuse() { say "REFUSED: $* Nothing changed."; exit 65; }
+failed() { say "FAILED: $*"; say "Part 1 is partly in place. Keep $out. Undo: sudo scripts/capsule/d6-sec-rollback --uninstall-all"; exit 1; }
+as_user() { # USER COMMAND...: root's sudo to USER (no password); directly under --test-root
+  local u=$1; shift
+  if [ -n "$troot" ]; then "$@"; else "$sudo" -n -H -u "$u" -- "$@"; fi
+}
+sha() { # (the model-free check also runs in the Linux check container: no shasum there, GNU stat)
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" 2> /dev/null | cut -d ' ' -f 1
+  else sha256sum "$1" 2> /dev/null | cut -d ' ' -f 1; fi
+}
+owner_mode() { stat -c '%u:%g:%a' "$1" 2> /dev/null || stat -f '%u:%g:%Lp' "$1" 2> /dev/null; }
+ds_attr() { # RECORD ATTR: the value on one line. dscl puts a long value on the line after "ATTR:", and names an
+  # attribute without a standard type (IsHidden) "dsAttrTypeNative:ATTR:" (review H1)
+  "$dscl" . -read "$1" "$2" 2> /dev/null | awk -v k="$2:" '
+    $1 == k || $1 == "dsAttrTypeNative:" k { if (NF > 1) { print substr($0, length($1) + 2); exit } more = 1; next }
+    more { sub(/^ +/, ""); print; exit }'
+}
+members() { ds_attr "/Groups/$bu" GroupMembership; }
+# a file in the working tree is byte for byte the package commit's (no clean filter, no fsmonitor, no skip-worktree
+# flag can hide a difference: the raw bytes are hashed; review M5, L9)
+git_o() { as_user "$owner" "$git" -c core.fsmonitor=false -C "$repo" "$@" 2> /dev/null; }
+same_as_pkg() {
+  local a b
+  a=$(git_o rev-parse --verify -q "$pkg:$1") && b=$(git_o hash-object --no-filters -- "$1") && [ -n "$a" ] && [ "$a" = "$b" ]
+}
+lockstep_procs() { "$ps" -ww -A -o args= 2> /dev/null | grep -E '(^|/| )(control-helper|capsule-runtime|lockstep-service)( |$)' | grep -v -E 'grep|d6-sec-install-part1' | head -n 3; }
+no_root_without_password() { # drops the owner's cached ticket (of the terminals sudo -k reaches), then the control
+  as_user "$owner" "$sudo" -k >> "$log" 2>&1
+  ! as_user "$owner" "$sudo" -n -u root -- /usr/bin/true >> "$log" 2>&1
+}
+exists() { "$dscl" . -read "$1" RecordName > /dev/null 2>&1; }
+holders() { # KIND(Users|Groups) ATTR: the records that hold the id
+  "$dscl" . -list "/$1" "$2" 2> /dev/null | awk -v i="$id" '$2 == i { print $1 }' | tr '\n' ' ' | sed 's/ $//'
+}
+account_exact() {
+  [ "$(ds_attr "/Groups/$bu" PrimaryGroupID)" = "$id" ] && [ "$(ds_attr "/Users/$bu" UniqueID)" = "$id" ] &&
+    [ "$(ds_attr "/Users/$bu" PrimaryGroupID)" = "$id" ] && [ "$(ds_attr "/Users/$bu" UserShell)" = /usr/bin/false ] &&
+    [ "$(ds_attr "/Users/$bu" NFSHomeDirectory)" = "$bhome" ] && [ "$(ds_attr "/Users/$bu" IsHidden)" = 1 ] &&
+    [ "$(holders Users UniqueID)" = "$bu" ] && [ "$(holders Groups PrimaryGroupID)" = "$bu" ]
+}
+member() { "$dseditgroup" -o checkmember -m "$owner" "$bu" > /dev/null 2>&1; }
+
+say "d6-sec-install-part1: owner=$owner id=$id out=$out"
+
+# ---- 0. preconditions (no change)
+for pair in "scripts/capsule/install-boundary-dirs $ibd" "scripts/capsule/install-runtime $irt" \
+  "docs/gates/P6-U6A/files/lockstep-capsule.sudoers $sudoers_src"; do
+  rel=${pair%% *} file=${pair#* }
+  want=$(awk -F'`' -v f="$rel" '$4 == f { print $2; exit }' "$manifest" 2> /dev/null)
+  [ -n "$want" ] && [ "$(sha "$file")" = "$want" ] || refuse "$rel does not have its package-manifest digest."
+done
+say "install-boundary-dirs, install-runtime, lockstep-capsule.sudoers: package-manifest digests match"
+pkg=$(git_o log -1 --format=%H -- docs/gates/P6-U7/package-manifest.md)
+[[ $pkg =~ ^[0-9a-f]{40}$ ]] || refuse "the package commit cannot be read from git."
+for f in docs/gates/P6-U7/package-manifest.md scripts/capsule/install-boundary-dirs scripts/capsule/install-runtime \
+  docs/gates/P6-U6A/files/lockstep-capsule.sudoers $runtime_files; do
+  same_as_pkg "$f" || refuse "$f is not byte for byte the package commit's (${pkg:0:7})."
+done
+release=${pkg:0:7}
+say "package commit $pkg; the manifest, the install scripts, the sudoers file and the runtime's sources equal it; release id $release"
+p=$(lockstep_procs)
+[ -z "$p" ] || refuse "a Lockstep helper, runtime or service is running (scripts/service stop first): $p"
+grep -q "^$owner ALL=($bu) NOPASSWD: /usr/local/libexec/lockstep/scripts/capsule-runtime --state /Users/Shared/lockstep/cvm-boundary " "$sudoers_src" ||
+  refuse "the sudoers file's rule is not for $owner."
+grep -q -E '^[#@]includedir /(private/)?etc/sudoers\.d$' "$R/etc/sudoers" 2> /dev/null ||
+  refuse "/etc/sudoers does not read /etc/sudoers.d."
+[ -f "$p0/compare.txt" ] || refuse "P0 is missing ($p0/compare.txt): take Stage 0's snapshot first."
+if [ -e "$sudoers_dst" ] || [ -L "$sudoers_dst" ]; then
+  [ -f "$sudoers_dst" ] && [ ! -L "$sudoers_dst" ] && cmp -s "$sudoers_src" "$sudoers_dst" || refuse "$sudoers_dst exists and is not the package's file."
+fi
+uex=no gex=no
+exists "/Users/$bu" && uex=yes
+exists "/Groups/$bu" && gex=yes
+if [ "$uex" = no ] && [ "$gex" = no ]; then
+  [ -z "$(holders Users UniqueID)" ] || refuse "UniqueID $id is taken by $(holders Users UniqueID)."
+  [ -z "$(holders Groups PrimaryGroupID)" ] || refuse "PrimaryGroupID $id is taken by $(holders Groups PrimaryGroupID)."
+  # every directory node the host resolves, not the local one only (review L10)
+  [ -z "$("$dscacheutil" -q user -a uid "$id" 2> /dev/null)" ] || refuse "uid $id resolves to an account in some directory node."
+  [ -z "$("$dscacheutil" -q group -a gid "$id" 2> /dev/null)" ] || refuse "gid $id resolves to a group in some directory node."
+  # a first install finds none of Part 1's paths: the rollback's --uninstall-all deletes them outright (review M4)
+  for f in "$shared" "$R/usr/local/libexec/lockstep" "$R/usr/local/libexec/lockstep.previous" "$R/usr/local/libexec/lockstep.staging"; do
+    [ ! -e "$f" ] && [ ! -L "$f" ] || refuse "$f exists before the account does (not Part 1's; left as it is)."
+  done
+  account=create
+elif [ "$uex" = yes ] && [ "$gex" = yes ] && account_exact; then
+  m=$(members)
+  [ -z "$m" ] || [ "$m" = "$owner" ] || refuse "$bu's members are '$m', not $owner alone (review L13)."
+  account=present
+else
+  refuse "the $bu account is partly there or not as wanted (user: $uex, group: $gex). Remove it first: sudo scripts/capsule/d6-sec-rollback --uninstall-all"
+fi
+# the drop-in parses before it is live (review M3): a root-owned 0440 copy in the evidence directory, checked, removed
+"$install" -o root -g wheel -m 0440 "$sudoers_src" "$out/sudoers.precheck" >> "$log" 2>&1 &&
+  "$visudo" -cf "$out/sudoers.precheck" >> "$log" 2>&1 || { rm -f "$out/sudoers.precheck"; refuse "visudo -cf rejects the package's sudoers file."; }
+rm -f "$out/sudoers.precheck"
+# the control before anything changes (review M3): without it the boundary tests could not prove anything
+no_root_without_password || refuse "control: $owner reaches root without a password (a cached ticket sudo -k cannot drop, or a NOPASSWD rule); the boundary tests would prove nothing. Report it."
+say "control: $owner cannot reach root without a password"
+say "preconditions hold (account: $account)"
+
+# ---- 1. the account and its group (d6-sec-v4.md §C Part 1, the dscl lines)
+if [ "$account" = create ]; then
+  "$dscl" . -create "/Groups/$bu" PrimaryGroupID "$id" >> "$log" 2>&1 &&
+    "$dscl" . -create "/Users/$bu" >> "$log" 2>&1 &&
+    "$dscl" . -create "/Users/$bu" UniqueID "$id" >> "$log" 2>&1 &&
+    "$dscl" . -create "/Users/$bu" PrimaryGroupID "$id" >> "$log" 2>&1 &&
+    "$dscl" . -create "/Users/$bu" UserShell /usr/bin/false >> "$log" 2>&1 &&
+    "$dscl" . -create "/Users/$bu" NFSHomeDirectory "$bhome" >> "$log" 2>&1 &&
+    "$dscl" . -create "/Users/$bu" IsHidden 1 >> "$log" 2>&1 || failed "a dscl create failed (see the log)."
+fi
+account_exact || failed "the $bu account did not come out as wanted."
+[ "$("$idtool" -u "$bu" 2> /dev/null)" = "$id" ] || failed "id -u $bu does not resolve to $id."
+say "account $bu: uid $id, group $id, shell /usr/bin/false, home $bhome, hidden"
+
+# ---- 2. the owner's membership (the group shares the state and the exchange: 0750)
+if ! member; then "$dseditgroup" -o edit -a "$owner" -t user "$bu" >> "$log" 2>&1 || failed "dseditgroup could not add $owner."; fi
+member || failed "$owner is not a member of $bu."
+m=$(members)
+[ "$m" = "$owner" ] || failed "$bu's members are '$m', not $owner alone."
+say "membership: $bu = $owner (this session may not show it; see --session-check)"
+
+# ---- 3. the shared tree
+"$ibd" --user "$bu" --owner "$owner" >> "$log" 2>&1 || failed "install-boundary-dirs refused or failed."
+as_user "$owner" "$ibd" --user "$bu" --owner "$owner" --check >> "$log" 2>&1 || failed "install-boundary-dirs --check (as $owner) did not pass."
+say "shared tree: made and checked ($shared)"
+
+# ---- 4. the runtime release
+rout=$("$irt" --source "$repo" --release "$release" --user "$bu" 2>&1)
+rc=$?
+printf '%s\n' "$rout" >> "$log"
+[ "$rc" = 0 ] || failed "install-runtime exited $rc."
+digest=$(printf '%s\n' "$rout" | sed -n 's/^runtime-release sha256:\([0-9a-f]\{64\}\)$/\1/p' | tail -n 1)
+[ -n "$digest" ] || failed "install-runtime printed no runtime-release digest."
+[ "$(sha "$rmanifest")" = "$digest" ] || failed "the installed release-manifest's digest is not the printed one."
+grep -qx "release $release" "$rmanifest" && grep -qx "execution-user $bu" "$rmanifest" || failed "the installed manifest does not name release $release for $bu."
+echo "sha256:$digest" > "$out/runtime-release.txt"
+say "runtime release $release installed: runtime-release sha256:$digest"
+
+# ---- 5. the sudoers rule
+if [ ! -e "$sudoers_dst" ]; then
+  "$install" -o root -g wheel -m 0440 "$sudoers_src" "$sudoers_dst" >> "$log" 2>&1 || failed "installing the sudoers file failed."
+fi
+cmp -s "$sudoers_src" "$sudoers_dst" || failed "$sudoers_dst is not the package's file."
+[ "$(owner_mode "$sudoers_dst")" = "$rootuid:$rootgid:440" ] || failed "$sudoers_dst is not root:wheel 0440."
+"$visudo" -cf "$sudoers_dst" >> "$log" 2>&1 || failed "visudo -cf rejects $sudoers_dst."
+"$visudo" -c >> "$log" 2>&1 || failed "visudo -c rejects the whole sudoers configuration."
+say "sudoers: $sudoers_dst root:wheel 0440, parses"
+
+# ---- 6. the sudo-boundary tests, as the owner, with no cached credentials
+no_root_without_password || failed "control: $owner reached root without a password; the negative tests would prove nothing."
+say "control (again): $owner cannot reach root without a password"
+pos=$(as_user "$owner" "$sudo" -n -H -u "$bu" -- "$runtime" --state "$bstate" inspect none-yet d11-qual < /dev/null 2>&1)
+printf 'positive: %s\n' "$pos" >> "$log"
+printf '%s\n' "$pos" | grep -qx 'capsule-runtime 1 inspect refused reason=capsule-unknown' ||
+  failed "positive: the rule did not reach the runtime as $bu (got: $(printf '%s' "$pos" | head -n 2 | tr '\n' ' '))."
+say "positive: sudo -n -u $bu runtime --state cvm-boundary inspect -> capsule-runtime 1 inspect refused reason=capsule-unknown"
+if as_user "$owner" "$sudo" -n -u "$bu" -- /usr/bin/true >> "$log" 2>&1; then failed "negative: $owner runs another command as $bu without a password."; fi
+# sudo itself must refuse: the runtime would refuse another --state on its own too, which would prove nothing (review M2)
+neg=$(as_user "$owner" "$sudo" -n -H -u "$bu" -- "$runtime" --state /tmp inspect none-yet d11-qual < /dev/null 2>&1)
+nrc=$?
+printf 'negative --state: exit %s: %s\n' "$nrc" "$neg" >> "$log"
+if [ "$nrc" = 0 ] || printf '%s\n' "$neg" | grep -q 'capsule-runtime'; then
+  failed "negative: sudo let $owner run the runtime as $bu with another --state (the runtime, not sudo, answered)."
+fi
+say "negative: another command, and another --state, are refused"
+"$sudo" -l -U "$owner" > "$out/sudo-l.txt" 2>&1
+say "the owner's sudo rights: $out/sudo-l.txt"
+
+say "RESULT: Part 1 installed and verified. runtime-release sha256:$digest (D-11 --release; the configuration's runtime-release line)."
+say "next: (no sudo) scripts/capsule/d6-sec-install-part1 --session-check"
+exit 0
