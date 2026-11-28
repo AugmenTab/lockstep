@@ -117,7 +117,7 @@ admission = do
     held <- traverse (const pass) [1 :: Int, 2]
     setEnv "LOCKSTEP_HOST_BOUNDARY_CONFIG" config
     note "passes.txt" ("mismatch " <> T.pack (show held))
-    assertBool ("another configuration did not hold: " <> show held) (L.all ((("host boundary", Left (PassRefused "host-boundary-lost helper-identity-mismatch")) `L.elem`)) held)
+    assertBool ("another configuration did not hold: " <> show held) (L.all (("host boundary", Left (PassRefused "host-boundary-lost helper-identity-mismatch")) `L.elem`) held)
     count sc "lockstep_invocations" >>= (@?= midway)
     acceptedCount sc >>= (@?= 0)
     -- 4 the configured helper again: the task runs on to acceptance, never held
