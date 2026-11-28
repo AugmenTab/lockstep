@@ -543,8 +543,9 @@ if [ "$stage_ok" = yes ]; then
   routed=$(d11_guest_value d11a "ip route get 127.0.0.1") || routed=""
   # (review U8B-H6, re-review 3/4) only a route really leaving eth0 for the gateway, the owner's listener shown live,
   # the packets shown to leave eth0 and the probe's nonce not received make the result mean anything
-  if [ "$v19ctl" != yes ]; then result BLOCKED V19 "the owner's 127.0.0.1:47431 listener did not answer the host"
-  elif ! printf '%s\n' "$routed" | grep -q 'via 192.168.5.2 dev eth0'; then result BLOCKED V19 "guest root's route to 127.0.0.1 via the gateway is not in force (ip route get: $(printf '%s' "$routed" | tr '\n' ' '))"
+  # (re-review N1) a BLOCKED V19 probes no control port at all, through the gateway either
+  if [ "$v19ctl" != yes ]; then result BLOCKED V19 "the owner's 127.0.0.1:47431 listener did not answer the host"; b_port=""
+  elif ! printf '%s\n' "$routed" | grep -q 'via 192.168.5.2 dev eth0'; then result BLOCKED V19 "guest root's route to 127.0.0.1 via the gateway is not in force (ip route get: $(printf '%s' "$routed" | tr '\n' ' '))"; b_port=""
   else
     delivery_probe V19 "guest-root traffic routed to the host's 127.0.0.1:47431 (a live listener in the passed range) is not delivered" d11a 127.0.0.1 47431 "$d11run/v19-received"
     # (review L14) only against B's LIVE listener (its host agent's), shown from the host first
@@ -605,7 +606,15 @@ if [ "$stage_ok" = yes ]; then
   stage "7 policy loss and recovery"
   log_lines() { sudo -n wc -l < /var/log/lockstep-pf-enforce.log 2> /dev/null | tr -d ' '; }
   new_log() { sudo -n tail -n +"$(($1 + 1))" /var/log/lockstep-pf-enforce.log 2> /dev/null; }
-  if ! sudo_stage 7; then
+  # (Update 8C re-review N4) immediately before the fault: no host agent of the boundary user's but D-11's own capsules'
+  foreign_ha=$(ps -ww -A -o uid= -o args= 2> /dev/null | awk -v u="$(id -u "$capsule_user")" '$1 == u && /hostagent/' | grep -v -F -e "/lockstep-d11a/" -e "/lockstep-d11b/" | head -n 1)
+  fault_stop=no
+  if [ -n "$foreign_ha" ]; then
+    fault_stop=yes
+    stopped "another boundary capsule runs (only D-11's disposable capsules may be under the fault): $foreign_ha" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
+      "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
+      "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
+  elif ! sudo_stage 7; then
     stopped "the owner's sudo was not given for the fault stage" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
       "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
       "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
@@ -657,7 +666,13 @@ if [ "$stage_ok" = yes ]; then
     # reachable is INCONCLUSIVE; only a loss that left the service unreachable is a measurement
     elif [ "$(printf '%s' "$est_ran" | tail -n 1)" != started ]; then result BLOCKED V11e "the established-connection probe did not run in the guest"
     elif [ "$o" = open ]; then result INCONCLUSIVE V11e "the service was reachable during the loss (V11m: open), but the guest's long connection delivered nothing"
-    else result MEASURED V11e "no connection to the host's LAN service could be opened during the loss ($o; nothing to survive the restore)"; fi
+    # (re-review N5) only a probe that found the service unreachable makes this a measurement
+    else
+      case $o in
+        refused | unreachable) result MEASURED V11e "no connection to the host's LAN service could be opened during the loss ($o; nothing to survive the restore)" ;;
+        *) result INCONCLUSIVE V11e "the loss-window probe gave '$o' and the long connection delivered nothing: the criterion is not shown" ;;
+      esac
+    fi
     unlisten
     # V12d (Update 8C, R1): recovery: once the policy attests again the same Supervisor check proceeds (nothing cached)
     if [ -n "$helper_pid" ] && [ -n "$back" ]; then
@@ -670,7 +685,8 @@ if [ "$stage_ok" = yes ]; then
     [ -n "$back" ] && result PASS V11 "restored by the daemon: the attestation passes again, $back s after the daemon came back" || result FAIL V11 "restored: $(attest)"
     result MEASURED V11 "loss window: detected $seen s after the flush; protection back $back s after the daemon's return (interval 30 s: the gap with the daemon running is at most ~30 s plus the 15 s snapshot)"
   else result FAIL V11 "the enforcement daemon could not be booted out; V11 not run"; fi
-  if [ "$enforce_out" = yes ]; then result BLOCKED V11b "the daemon is not back from V11; V11b is not started"
+  if [ "$fault_stop" = yes ]; then : # V11b is NOT_RUN above: no fault while another boundary capsule runs
+  elif [ "$enforce_out" = yes ]; then result BLOCKED V11b "the daemon is not back from V11; V11b is not started"
   elif sudo -v && enforce_off; then
     sudo -n "$snapshot_tool" "$d11run/s-v11b" > /dev/null 2>&1 && "$options_tool" "$d11run/s-v11b" "$d11run/opts-v11b" > /dev/null 2>&1 ||
       result FAIL V11b "setup: V11b options from the current state"

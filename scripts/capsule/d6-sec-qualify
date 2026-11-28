@@ -356,6 +356,12 @@ for d in prepare install d11; do
   evidence_verify "$qdir/$d" 2>> "$qdir/resume.log" || { pr_ok=no; rec_set "seal-$d" "FAILED at resume"; }
 done
 final=$(q_final "$prc" "$pr_ok" "$(rec_get post-reboot-verdict)")
+# (re-review N2) a recovery line after the reboot (the smoke test's capsule left behind) is named, never only filed
+recovery=$(grep -rh 'RECOVERY REQUIRED' "$qdir/post-reboot" 2> /dev/null | head -n 2 | tr '\n' ' ')
+if [ -n "$recovery" ]; then
+  final="FAIL (post-reboot recovery required: $recovery)"
+  rec_set next "run the RECOVERY command(s) shown, then start a new qualification"
+fi
 rec_set final "$final"
 rec_set stage final
 rec_set finished-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -377,4 +383,8 @@ if ! evidence_seal "$qdir" > /dev/null 2>&1; then
   exit 1
 fi
 echo "d6-sec-qualify: $qid: $final (matrix: $qdir/final-matrix.tsv; evidence sealed)"
+case $final in
+  PASS) printf '\nNEXT: D6-SEC v4.2 is qualified: record the result for Gate D (docs/gates/P6-U8C/decision-packet.md).\n' ;;
+  *) printf '\nNEXT: %s\n' "${recovery:+run the RECOVERY command(s) above; }the qualification FAILED after the reboot: read $qdir/final-matrix.tsv; a fix needs a new package and a new qualification" ;;
+esac
 case $final in PASS) exit 0 ;; *) exit 1 ;; esac
