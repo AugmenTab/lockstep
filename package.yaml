@@ -232,6 +232,36 @@ tests:
     when:
       - condition: false
         other-modules: Paths_lockstep
+  # Phase 6 Update 8C (F-U8B-3): the Supervisor's positive admission through the real helper in the real capsules;
+  # run by D-11 V21 (scripts/capsule/u8c-admission) on the Mac, so it is not part of scripts/check.
+  lockstep-u8c-admission:
+    main:        Main.hs
+    source-dirs:
+      - test/u8c-admission
+      - test/integration
+    other-modules:
+      - Lockstep.Support.Postgres
+      - Lockstep.Support.Scheduling
+    dependencies:
+      - lockstep
+      - bytestring
+      - directory
+      - orville-postgresql
+      - process
+      - tasty
+      - tasty-hunit
+      - temporary
+      - text
+      - time
+      - unix
+    ghc-options:
+      - -threaded
+      - -rtsopts
+      - -with-rtsopts=-T
+      - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
+    when:
+      - condition: false
+        other-modules: Paths_lockstep
   lockstep-integration:
     main:        Main.hs
     source-dirs: test/integration

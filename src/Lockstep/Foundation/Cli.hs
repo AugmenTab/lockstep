@@ -84,6 +84,8 @@ data Command
     ProposalList Bool
   | -- | C-P6.9: the owner's decision on a proposal and the current version they looked at.
     ProposalDecide ProposalChoice String String
+  | -- | Update 8C (R1): the Supervisor's host-boundary decision, exactly as its engine pass takes it.
+    BoundaryCheck
   deriving (Eq, Show)
 
 -- | @proposal propose@ options (contract C-P6.9 P1).
@@ -237,7 +239,16 @@ parseArgs args =
     "backlog" : rest -> parseBacklogCommand rest
     "plan" : rest -> parsePlanCommand rest
     "proposal" : rest -> parseProposalCommand rest
+    "boundary" : rest -> parseBoundaryCommand rest
     command : _ -> Left (UnknownCommand command)
+
+-- | Update 8C (R1): @boundary check@.
+parseBoundaryCommand :: [String] -> Either CliError Command
+parseBoundaryCommand args =
+  case args of
+    [] -> Left (MissingSubcommand "boundary")
+    "check" : rest -> BoundaryCheck <$ noMoreArguments rest
+    command : _ -> Left (UnknownCommand ("boundary " <> command))
 
 {- | Contract C-P6.9: @proposal propose --scope S --target T --current V
 --proposed V --title T --benefit T --risks T --evidence KEY... [--private]@,
@@ -965,6 +976,7 @@ usage =
     [ "usage: lockstep serve [--port N]"
     , "       lockstep db migrate [--backup FILE | --no-backup]"
     , "       lockstep db status"
+    , "       lockstep boundary check"
     , "       lockstep operator sign-in [--port N]"
     , "       lockstep operator sign-out-all"
     , "       lockstep workspace show"

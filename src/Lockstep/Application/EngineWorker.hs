@@ -34,15 +34,16 @@ import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, readMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, throwIO, try)
 import Control.Monad (unless)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List qualified as L
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes, isJust, listToMaybe)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import System.Environment (lookupEnv)
 import System.Timeout (timeout)
 import Text.Show (Show)
 
-import Lockstep.Effects.HostBoundary (attest)
+import Lockstep.Effects.HostBoundary (attest, attestThroughRunner)
 import Lockstep.Kernel.HostBoundary (Attestation (..), BoundaryDecision (..), BoundaryMode (..), boundaryDecision)
 
 import Lockstep.Application.Cancellation (settleCancellations)
@@ -104,6 +105,14 @@ attestation reads); then the boundary is required and
 @LOCKSTEP_HOST_BOUNDARY_ATTEST@ names the attestation script (absolute). A
 required boundary that cannot be checked holds the work (fail closed). Not
 configured: attended use, nothing is held.
+
+Update 8C (review R1): in the service container (@scripts/service@ sets this
+for a version 2 capsule configuration) @LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner@
+makes @LOCKSTEP_UNATTENDED_HELPER_STATE@ the runner channel's directory and
+asks the host helper ('attestThroughRunner'), bound to
+@LOCKSTEP_HOST_BOUNDARY_CONFIG@ (@sha256:HEX@ of the owner's capsule
+configuration). Any other transport, or none of that digest, is unverified.
+The same decision, every time: nothing is cached between checks.
 -}
 boundaryFromEnvironment :: IO BoundaryDecision
 boundaryFromEnvironment = do
@@ -112,12 +121,20 @@ boundaryFromEnvironment = do
     Nothing -> pure (boundaryDecision BoundaryNotRequired AttestationUnverified)
     Just "" -> pure (boundaryDecision BoundaryNotRequired AttestationUnverified)
     Just dir -> do
-      script <- lookupEnv "LOCKSTEP_HOST_BOUNDARY_ATTEST"
+      transport <- lookupEnv "LOCKSTEP_HOST_BOUNDARY_TRANSPORT"
       attestation <-
-        case script of
-          Just s@('/' : _) -> either (\(_ :: SomeException) -> AttestationUnverified) id <$> try (attest s "/" dir)
-          _ -> pure AttestationUnverified
+        case transport of
+          Just "runner" -> lookupEnv "LOCKSTEP_HOST_BOUNDARY_CONFIG" >>= maybe (pure AttestationUnverified) (attestThroughRunner dir . T.pack)
+          Just "" -> scriptAttestation dir
+          Nothing -> scriptAttestation dir
+          Just _ -> pure AttestationUnverified
       pure (boundaryDecision BoundaryRequired attestation)
+ where
+  scriptAttestation dir = do
+    script <- lookupEnv "LOCKSTEP_HOST_BOUNDARY_ATTEST"
+    case script of
+      Just s@('/' : _) -> either (\(_ :: SomeException) -> AttestationUnverified) id <$> try (attest s "/" dir)
+      _ -> pure AttestationUnverified
 
 {- | A held pass: no hand-over, no start, no step, no clarification or draft;
 only the cancels whose fixes already stopped are settled (database only).
@@ -246,6 +263,8 @@ startEngineWorkerWith :: DatabaseRuntime -> Engine -> IO ProjectFolders -> Int -
 startEngineWorkerWith runtime engine foldersOf interval logLine = do
   stop <- newEmptyMVar
   done <- newEmptyMVar
+  -- Update 8C (review P3): the host-boundary disposition the last pass ended with, logged when it changes.
+  lastBoundary <- newIORef Nothing
   let
     stopping = isJust <$> tryReadMVar stop
     loop = do
@@ -256,11 +275,18 @@ startEngineWorkerWith runtime engine foldersOf interval logLine = do
           Left (e :: SomeException)
             | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
             | otherwise -> quietly (logLine ("engine pass failed: " <> displayException e))
-          Right results ->
+          Right results -> do
             -- A database failure is logged with its diagnosis; refusals are the engine's own record.
             traverse_ (\(what, failure) -> quietly (logLine ("engine pass: " <> T.unpack what <> ": " <> T.unpack (reasonDiagnosis failure)))) [(what, r) | (what, Left (PassDatabase r)) <- results]
-              -- R-P6.3: a question Lockstep could not answer is logged too (the database keeps its code).
-              >> traverse_ (\(what, code) -> quietly (logLine ("engine pass: " <> T.unpack what <> ": " <> T.unpack code))) [(what, c) | (what, Left (PassRefused c)) <- results, L.any (`T.isPrefixOf` what) [T.pack "clarify ", T.pack "dispatch "]]
+            -- R-P6.3: a question Lockstep could not answer is logged too (the database keeps its code).
+            traverse_ (\(what, code) -> quietly (logLine ("engine pass: " <> T.unpack what <> ": " <> T.unpack code))) [(what, c) | (what, Left (PassRefused c)) <- results, L.any (`T.isPrefixOf` what) [T.pack "clarify ", T.pack "dispatch "]]
+            -- A hold at the host boundary (host-boundary-lost CODE), and its end, each logged once.
+            let
+              held = listToMaybe [c |(what, Left (PassRefused c)) <- results, what == T.pack "host boundary"]
+            previous <- readIORef lastBoundary
+            unless (held == previous) $ do
+              writeIORef lastBoundary held
+              quietly (logLine (maybe "engine pass: host boundary: shown again, work proceeds" (\c -> "engine pass: host boundary: held, " <> T.unpack c) held))
         threadDelay (interval * 1000)
         loop
     -- A log that fails is not a reason to stop working; a stop still is.

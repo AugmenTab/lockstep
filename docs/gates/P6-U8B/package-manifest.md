@@ -11,8 +11,8 @@ Regenerate with: scripts/capsule/d6-sec-update8b-prepare --write-manifest (revie
 | `003d0bfc2ea6b4df23622ba5773aceeb2675251d3839d4268d294774f3c87789` | `docs/gates/P6-U7/files/pf-enforce.conf.template` |
 | `b691b33f03f1e401357cab6fd9b90803385def06203f703652fc4fbc310a7ef8` | `scripts/capsule/pf-enforce` |
 | `fc5a0538c2e0df8999fa8e64d2617e6f6988de00d9bba328f049a583209a69fe` | `scripts/capsule/pf-attest-helper` |
-| `be4ea41ddd325b22663196b622d70e2eafbde7f8e00e02180dd2bfa0df71ef45` | `scripts/capsule/host-boundary-effective` |
-| `fac4d9ec6f5c1de24c2f2f813dfceeca3a76a264686b93d959aa052021106578` | `scripts/capsule-runtime` |
+| `046e4d18a1c0f2d4401ca7dd4fe949f6b23af4b742a6a62b8938671fa1f0b89e` | `scripts/capsule/host-boundary-effective` |
+| `f061e11404dfb66d4d458a3fbd46575399719d5a6f593050ea5ecbce9b63d0d6` | `scripts/capsule-runtime` |
 | `ec09fd483df41857c8815cc2d08112f93b61566277708ef7f84b5fb617aed9da` | `scripts/capsule/guest-exec` |
 | `490d20364edf7046be55e4efaa3bd219428198e8d1f7fe47548feff2c7fec516` | `scripts/capsule/lima-capsule.yaml` |
 | `dee4d5d880e330d2ac3a818c002ad156d32b5c65e354d25aba0fd0205ed5a9d0` | `scripts/capsule/lima-capsule-images-v1.yaml` |

@@ -350,20 +350,46 @@ expect "U8B-P1 a boundary capsule's record holds its control port (the range's f
 expect "U8B-P1 its VM configuration pins Lima's ssh.localPort to that port" grep -qx '  localPort: 47400' "$S/capsules/lima/lockstep-bcap1/lima.yaml"
 expect "U8B-P1 the next capsule gets the next free port" grep -qx 'ssh-port 47401' "$S/capsules/records/bver1"
 expect "U8B-P1 with the port substituted the capsule's template stays current" grep -q 'template=current' <<< "$(rtb inspect bcap1 bproj 2>&1)"
-# P2 something else answers on the port before the start: refused, the VM never started
+# P2 something else answers on a capsule's port before its start: refused, the VM is not started (Update 8C: bver1,
+# stopped, whose recorded port someone takes; a NEW capsule's port is chosen free, U8C-P5)
 # (the squatter is a function's background job: it is ended by its name, since $! is the wrapper's pid)
-as_owner python3 -c 'import socket, time
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 47402)); s.listen(4); time.sleep(60)' lockstep-u8b-squat &
-squat=$!
-sleep 0.5
+squat_on() {
+  as_owner python3 -c 'import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(4); time.sleep(60)' "$1" lockstep-u8b-squat &
+  squat=$!
+  sleep 0.5
+}
+unsquat() {
+  pkill -f lockstep-u8b-squat 2> /dev/null
+  kill "$squat" 2> /dev/null
+  wait "$squat" 2> /dev/null
+  for _ in $(seq 1 50); do pgrep -f lockstep-u8b-squat > /dev/null 2>&1 || break; sleep 0.1; done
+}
+squat_on 47401
+out=$(rtb start bver1 bproj 2>&1)
+expect "U8B-P2 a control port someone else already listens on refuses the start (ssh-port-in-use)" grep -q 'start refused reason=ssh-port-in-use' <<< "$out"
+expect "U8B-P2 and no host agent was started for it" not quiet pgrep -f 'hostagent.*lockstep-bver1$'
+unsquat
+# ---- Update 8C (review S8): allocation under a lock, records only, a port something answers on skipped, one holder
+squat_on 47402
 out=$(rtb provision bcap3 bproj small,disposable 2>&1)
-expect "U8B-P2 a control port someone else already listens on refuses the start (ssh-port-in-use)" grep -q 'provision refused reason=ssh-port-in-use' <<< "$out"
-expect "U8B-P2 and no host agent was started for it" not quiet pgrep -f 'hostagent.*lockstep-bcap3$'
-pkill -f lockstep-u8b-squat 2> /dev/null
-kill "$squat" 2> /dev/null
-wait "$squat" 2> /dev/null
-for _ in $(seq 1 50); do pgrep -f lockstep-u8b-squat > /dev/null 2>&1 || break; sleep 0.1; done
+expect "U8C-P5 a new capsule is not given a port something already answers on (47402 skipped: 47403)" grep -qx 'ssh-port 47403' "$S/capsules/records/bcap3"
+unsquat
 rtb destroy bcap3 bproj > /dev/null 2>&1
+expect "U8C-P5 the allocation lock is released" test ! -e "$S/capsules/locks/ssh-ports"
+# a guest's own output in records/ (a run's .run.out) naming a port never holds it
+as_boundary sh -c "printf 'ssh-port 47402\n' > '$S/capsules/records/bcap1.run.out'"
+out=$(rtb provision bcap3 bproj small,disposable 2>&1)
+expect "U8C-P6 a run's output naming a port does not hold it (bcap3 gets 47402)" grep -qx 'ssh-port 47402' "$S/capsules/records/bcap3"
+rtb destroy bcap3 bproj > /dev/null 2>&1
+as_boundary rm -f "$S/capsules/records/bcap1.run.out"
+# two records holding one port (a record planted or copied): the start is refused by the port's owner check
+as_boundary sh -c "printf 'capsule bfake\nproject bproj\nssh-port 47401\nphase ready\n' > '$S/capsules/records/bfake'"
+out=$(rtb start bver1 bproj 2>&1)
+expect "U8C-P7 a port two records hold refuses the start (ssh-port-conflict)" grep -q 'start refused reason=ssh-port-conflict' <<< "$out" ||
+  echo "  (U8C-P7 got: $out)"
+expect "U8C-P7 and no host agent was started for it" not quiet pgrep -f 'hostagent.*lockstep-bver1$'
+as_boundary rm -f "$S/capsules/records/bfake"
 # P3 after the start the port's listener must be the capsule's own host agent (here another holds it)
 touch /var/run/lockstep-fixture-port-taken-47402
 out=$(rtb provision bcap3 bproj small,disposable 2>&1)
@@ -614,6 +640,122 @@ new_run
 send run-write "$run" sh -c 'echo restored > restored.txt'
 await
 expect "U8B-R3 restored, the next run is admitted and runs" test "$(outcome)" = exited -a -f "$dir/tree/restored.txt"
+
+# ---- Update 8C (review R1): the Supervisor's attestation over the runner channel, answered by THIS real helper (version
+# 2, the fixture's real attestation over the root-owned snapshot), then the real Supervisor binary's own check
+# (lockstep boundary check = EngineWorker.boundaryFromEnvironment, the function every engine pass calls) as the
+# service container runs it: the owner's uid, the runner directory at its own path, the variables scripts/service sets.
+attest_req() { # [ISSUED] [EXPECT] [ARGV] [MAC]: an attest-boundary request as the service signs it -> res, aid, challenge, areq
+  local body tmp
+  challenge=$(new_id)
+  aid=$(new_id)
+  body=$(printf 'lockstep-runner-request 1\nid %s\nissued %s\nop attest-boundary\nexpect %s\nargv %s\n' "$aid" "${1:-$(date +%s)}" "${2:-attest-$challenge}" "${3:-none}")
+  areq=$W/attest-$aid.rreq
+  { printf '%s\n' "$body"; printf 'mac %s\n' "${4:-$(printf '%s\n' "$body" | hmac)}"; } > "$areq"
+  tmp=$hs/runner/requests/.$aid
+  cp "$areq" "$tmp"
+  chown 4501:4501 "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$hs/runner/requests/$aid.rreq"
+  res=$hs/runner/results/$aid.res
+}
+afield() { sed -n "s/^field $1 //p" "$res" 2> /dev/null; }
+signed_ok() { [ -f "$res" ] && [ "$(head -n -1 "$res" | hmac)" = "$(sed -n '$s/^mac //p' "$res")" ]; }
+cfg_digest=$(sha "$hs/capsule/config")
+attest_req
+await 200
+expect "U8C-A1 the helper answers the Supervisor's attestation ok, signed with the runner key" test "$(outcome)" = ok -a -n "$(signed_ok && echo y)"
+expect "U8C-A1 the answer repeats the request's challenge" test "$(afield challenge)" = "$challenge"
+expect "U8C-A1 the decision is the per-run gate's: pass" test "$(afield decision)" = pass
+expect "U8C-A1 bound to the configuration this helper serves (config-sha256)" test "$(afield config-sha256)" = "$cfg_digest"
+expect "U8C-A1 and to the policy and release it was configured with" test "$(afield rules-sha256) $(afield runtime-release) $(afield boundary-uid)" = "$(sed -n 's/^host-boundary-rules sha256://p' "$hs/capsule/config") $REL 4499"
+# A2 no command authority: an attestation whose challenge is a prepared run directory, with an argument vector there,
+# starts nothing (no run journal entry, no exchange, the tree untouched)
+new_run
+printf '%s\0' sh -c 'echo attested > attested.txt' > "$dir/argv"
+chown 4501:4501 "$dir/argv"
+attest_req "" "attest-$run"
+await 200
+expect "U8C-A2 an attestation naming a prepared run's directory is answered (decision $(afield decision))" test "$(outcome)" = ok
+expect "U8C-A2 and starts nothing: no run journal entry" not grep -q "start $aid" "$hs/helper/runner-journal"
+expect "U8C-A2 no exchange, nothing in the tree" test ! -e "$X/bproj/$run" -a ! -e "$dir/tree/attested.txt"
+attest_req "" "" "$(sha256sum < "$dir/argv" | cut -d ' ' -f 1)"
+await 200
+expect "U8C-A2 an attestation carrying an argument vector is refused (malformed)" test "$(outcome) $(reasonof)" = "refused malformed"
+attest_req "" "run-$run"
+await 200
+expect "U8C-A2 an attestation naming a run (expect run-...) is refused (bad-expect)" test "$(outcome) $(reasonof)" = "refused bad-expect"
+expect "U8C-A2 still nothing ran" test ! -e "$dir/tree/attested.txt"
+# A3 authentication, freshness, replay
+attest_req "" "" "" "$(printf '%064d' 0)"
+await 200
+expect "U8C-A3 a forged request (wrong MAC) is refused (bad-mac), no decision given" test "$(outcome) $(reasonof) $(afield decision)" = "refused bad-mac "
+attest_req "$(($(date +%s) - 600))"
+await 200
+expect "U8C-A3 a stale request is refused (stale), no decision given" test "$(outcome) $(reasonof) $(afield decision)" = "refused stale "
+attest_req
+await 200
+rm -f "$res"
+cp "$areq" "$hs/runner/requests/.replay"
+chown 4501:4501 "$hs/runner/requests/.replay"
+mv "$hs/runner/requests/.replay" "$hs/runner/requests/$aid.rreq"
+for _ in $(seq 1 100); do grep -q "refused $aid replayed" "$hs/helper/runner-journal" 2> /dev/null && break; sleep 0.1; done
+expect "U8C-A3 a replayed attestation (same id) is consumed and journalled as replayed (review T1)" grep -q "refused $aid replayed" "$hs/helper/runner-journal"
+expect "U8C-A3 and never answered again" test ! -e "$res" -a ! -e "$hs/runner/requests/$aid.rreq"
+# A4 the decision is made afresh: policy lost, the path changed, restored
+anchor_rules=''
+mksnap
+attest_req
+await 200
+expect "U8C-A4 the policy lost: decision fail anchor-absent (no earlier pass reused)" test "$(afield decision)" = "fail anchor-absent"
+anchor_rules=$anchor_rules_keep
+mksnap
+cp -p "$hs/capsule/config" "$W/config.keep"
+printf '\n' >> "$hs/capsule/config"
+attest_req
+await 200
+expect "U8C-A4 the boundary path changed (configuration edited): decision fail capsule-boundary-refused" test "$(afield decision)" = "fail capsule-boundary-refused"
+cp -p "$W/config.keep" "$hs/capsule/config"
+attest_req
+await 200
+expect "U8C-A4 restored: decision pass" test "$(afield decision)" = pass
+# C the Supervisor's own check, the real binary, as the service container runs it
+lsbin=${1:-}
+grep -l -x 'op attest-boundary' "$hs/runner/results/"*.res 2> /dev/null | xargs -r rm -f # the fixture's own answers above
+sup() { as_owner env LOCKSTEP_UNATTENDED_HELPER_STATE="$hs/runner" LOCKSTEP_HOST_BOUNDARY_TRANSPORT="${SUP_TRANSPORT-runner}" ${SUP_CONFIG+LOCKSTEP_HOST_BOUNDARY_CONFIG="$SUP_CONFIG"} "$lsbin" boundary check 2>&1; }
+if [ -z "$lsbin" ] || [ ! -x "$lsbin" ]; then
+  record FAIL "U8C-C the Supervisor binary was not given (scripts/lib/check-step build passes it: check-capsule-boundary BIN)"
+else
+  SUP_CONFIG=sha256:$cfg_digest
+  expect "U8C-C1 the real Supervisor, configured as scripts/service configures it, is admitted (proceed)" test "$(sup)" = "host-boundary proceed"
+  anchor_rules=''
+  mksnap
+  expect "U8C-C2 the policy lost: the Supervisor holds with the typed code (host-boundary-lost anchor-absent)" test "$(sup)" = "host-boundary held host-boundary-lost anchor-absent"
+  anchor_rules=$anchor_rules_keep
+  mksnap
+  expect "U8C-C2 restored: proceed again (nothing cached)" test "$(sup)" = "host-boundary proceed"
+  SUP_CONFIG=sha256:$(printf '%064d' 0)
+  expect "U8C-C3 a helper serving another configuration: held (helper-identity-mismatch)" test "$(sup)" = "host-boundary held host-boundary-lost helper-identity-mismatch"
+  unset SUP_CONFIG
+  expect "U8C-C3 no configuration digest: held (unverified)" test "$(sup)" = "host-boundary held host-boundary-lost unverified"
+  SUP_CONFIG=sha256:$cfg_digest
+  SUP_TRANSPORT=other
+  expect "U8C-C3 an unknown transport: held (unverified), never the script path" test "$(sup)" = "host-boundary held host-boundary-lost unverified"
+  unset SUP_TRANSPORT
+  out=$(as_owner "$lsbin" boundary check 2>&1)
+  expect "U8C-C3 with no unattended configuration it says not-required (never a pass)" test "$out" = "host-boundary not-required"
+  mv "$hs/runner/channel.key" "$W/runner-key.keep"
+  expect "U8C-C4 no runner key: held (unverified)" test "$(sup)" = "host-boundary held host-boundary-lost unverified"
+  mv "$W/runner-key.keep" "$hs/runner/channel.key"
+  stop_helper
+  t0=$(date +%s)
+  expect "U8C-C4 the helper stopped: held (unverified)" test "$(sup)" = "host-boundary held host-boundary-lost unverified"
+  expect "U8C-C4 within the Supervisor's bound (at most 25 s; took $(($(date +%s) - t0)) s)" test $(($(date +%s) - t0)) -le 25
+  expect "U8C-C4 the Supervisor withdrew its unanswered request (no backlog for a restarted helper; review P11)" test -z "$(ls "$hs/runner/requests/" 2> /dev/null | grep '\.rreq$')"
+  start_helper
+  expect "U8C-C4 a replacement helper (same channel): proceed again" test "$(sup)" = "host-boundary proceed"
+  expect "U8C-C4 the Supervisor removed every answer it read (no attestation result left behind)" test -z "$(grep -l -x 'op attest-boundary' "$hs/runner/results/"*.res 2> /dev/null)"
+fi
 
 # B15 the boundary user cannot read the owner's helper state (keys, runs)
 expect "B15 the boundary user cannot read the helper's channel key" not quiet as_boundary cat "$hs/runner/channel.key"

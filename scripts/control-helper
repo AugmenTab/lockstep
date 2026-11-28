@@ -1908,13 +1908,38 @@ handle_runner() { # NAME
   [[ ${lines[3]} =~ $re_op ]] || { refuse "$id" unknown malformed; return; }
   op=${BASH_REMATCH[1]}
   case $op in
-    run-readonly | run-write | run-verify | run-live-readonly | run-live-write | cancel-run) ;;
+    run-readonly | run-write | run-verify | run-live-readonly | run-live-write | cancel-run | attest-boundary) ;;
     *) refuse "$id" unknown unknown-op; return ;;
   esac
-  [[ ${lines[4]} =~ ^expect\ run-([0-9a-f]{32})$ ]] || { refuse "$id" "$op" bad-expect; return; }
+  # Update 8C (R1): an attestation names a challenge (attest-<32 hex>), never a run directory.
+  if [ "$op" = attest-boundary ]; then
+    [[ ${lines[4]} =~ ^expect\ attest-([0-9a-f]{32})$ ]] || { refuse "$id" "$op" bad-expect; return; }
+  else
+    [[ ${lines[4]} =~ ^expect\ run-([0-9a-f]{32})$ ]] || { refuse "$id" "$op" bad-expect; return; }
+  fi
   run=${BASH_REMATCH[1]}
   [[ ${lines[5]} =~ $re_argv ]] || { refuse "$id" "$op" malformed; return; }
   sha=${BASH_REMATCH[1]}
+  # Update 8C (R1): the Supervisor's host-boundary attestation. It carries no argument vector, names no run, starts
+  # nothing and is never "busy": the decision this helper's own per-run gate takes, answered at once, signed. It is
+  # asked every engine pass, so its replay record keeps only what the freshness window still admits (attest-seen).
+  if [ "$op" = attest-boundary ]; then
+    [ "$sha" = none ] || { refuse "$id" "$op" malformed; return; }
+    if grep -q " $id\$" "$helper/attest-seen" 2>/dev/null || grep -qxF "$id" "$helper/runner-seen" 2>/dev/null; then
+      journal "refused $id replayed"
+      log "refused $id: replayed"
+      return
+    fi
+    now=$(date +%s)
+    if [ "$issued" -lt $((now - 120)) ] || [ "$issued" -gt $((now + 10)) ]; then
+      refuse "$id" "$op" stale
+      return
+    fi
+    { awk -v floor=$((now - 300)) '$1 >= floor' "$helper/attest-seen" 2>/dev/null; echo "$issued $id"; } > "$helper/.attest-seen" &&
+      place "$helper/.attest-seen" "$helper/attest-seen"
+    execute_attest "$id" "$run"
+    return
+  fi
   if grep -qxF "$id" "$helper/runner-seen" 2>/dev/null; then
     journal "refused $id replayed"
     log "refused $id: replayed"
@@ -1962,6 +1987,40 @@ handle_runner() { # NAME
   active_id=$id
   active_op=$op
 }
+
+# Update 8C (R1): the answer to attest-boundary: outcome ok, and the fields
+#   challenge <32 hex>     the request's challenge, repeated
+#   decision pass | fail CODE | unverified
+#   config-sha256 HEX|-    the capsule configuration this helper serves (the Supervisor holds it to its own)
+#   rules-sha256 HEX|-, runtime-release HEX|-, boundary-uid N|-
+# Capsule mode off, or unavailable: fail capsule-boundary-unconfigured / fail capsule-mode-unavailable. Version 2:
+# capsule_admission_decision, the same function the per-run gate (capsule_run_admission) uses.
+execute_attest() { # ID CHALLENGE
+  local id=$1 challenge=$2 ipad=$ripad opad=$ropad results=$runner_results journal_file=$helper/runner-journal
+  local started finished decision="fail capsule-boundary-unconfigured" detail="capsule mode is off" d
+  started=$(date +%s)
+  if [ "$capsule_mode" = 2 ]; then
+    decision="fail capsule-mode-unavailable" detail="capsule mode was asked for but is unavailable (see the helper log)"
+  elif [ "$capsule_mode" = 1 ] && [ "${cap_v2:-0}" = 1 ] && declare -F capsule_admission_decision > /dev/null; then
+    d=$(capsule_admission_decision)
+    decision=$(printf '%s\n' "$d" | sed -n '1p')
+    detail=$(printf '%s\n' "$d" | sed -n '3p')
+    case $decision in pass | unverified) ;; "fail "*) [[ $decision =~ ^fail\ [a-z-]{1,64}$ ]] || decision=unverified ;; *) decision=unverified ;; esac
+  elif [ "$capsule_mode" = 1 ]; then
+    decision="fail capsule-boundary-unconfigured" detail="capsule mode is on in attended mode (version 1): no host boundary is configured"
+  fi
+  finished=$(date +%s)
+  write_result "$id" attest-boundary ok - "$started" "$finished" "$(printf '%s' "$detail" | clean_detail)" \
+    "challenge $challenge" "decision $decision" "config-sha256 ${cap_config_digest:--}" "rules-sha256 ${cap_rules:--}" \
+    "runtime-release ${cap_release:--}" "boundary-uid ${cap_uid:--}" || true
+  # Asked every engine pass: recorded when the decision changes (the first answer included), not every time.
+  if [ "$decision" != "$last_attest" ]; then
+    journal "attest $id $decision"
+    log "attest-boundary $id: $decision${detail:+ ($(printf '%s' "$detail" | clean_detail))}"
+    last_attest=$decision
+  fi
+}
+last_attest=""
 
 runner_tick() {
   if [ -n "$active_pid" ] && ! kill -0 "$active_pid" 2>/dev/null; then

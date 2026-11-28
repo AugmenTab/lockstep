@@ -90,27 +90,34 @@ say "package commit: ${committed:-NONE (the manifest is not committed: the insta
 syn=0
 for f in scripts/capsule/d6-sec-update8b-install scripts/capsule/d6-sec-update8b-prepare scripts/capsule/d6-sec-update8b-qualify scripts/capsule/d6-sec-update8b-run \
   scripts/capsule/capsule-control-smoke scripts/lib/check-d11-host scripts/lib/d11-lib.sh scripts/lib/bounded scripts/capsule-runtime scripts/capsule/pf-attest-helper \
-  scripts/capsule/host-boundary-effective scripts/capsule/boundary-lib.sh scripts/capsule/helper-capsule.sh scripts/capsule-preflight; do
+  scripts/capsule/host-boundary-effective scripts/capsule/boundary-lib.sh scripts/capsule/helper-capsule.sh scripts/capsule-preflight \
+  scripts/capsule/d6-sec-qualify scripts/capsule/u8c-admission scripts/lib/evidence-seal.sh scripts/lib/qualification-lib.sh scripts/control-helper scripts/service; do
   bash -n "$f" 2>> "$out/bash-n.log" || { syn=1; echo "bash -n failed: $f" >> "$out/bash-n.log"; }
 done
 [ "$syn" = 0 ] && say "PASS bash -n (every package and harness script parses)" || { say "FAIL bash -n ($out/bash-n.log)"; failed="$failed bash-n"; }
 # ---- the model-free checks that run on this Mac
 for c in check-bounded check-d11-lib check-pf-attest-helper check-host-boundary-effective-u8b check-host-boundary-effective-u7 \
-  check-r5-admission check-d6-sec-update8b-install check-host-boundary check-host-boundary-review; do
+  check-r5-admission check-d6-sec-update8b-install check-host-boundary check-host-boundary-review \
+  check-service-boundary check-evidence-seal check-qualification-lib; do
   step "$c" "scripts/lib/$c"
 done
 if [ "$full" = yes ]; then step full-check scripts/check --integration; else say "NOT_RUN full-check (pass --full: scripts/check --integration, the dev container)"; fi
 # ---- the owner's next command
 {
-  echo "Update 8B: what the owner runs next (one command; it asks for the administrator password once, through sudo):"
+  echo "Update 8C: what the owner runs next, once v4.2 is approved (docs/gates/P6-U8C/operator-procedure.md):"
   echo
-  echo "  scripts/capsule/d6-sec-update8b-run"
+  echo "  scripts/capsule/d6-sec-qualify start     (then, only if it says so: reboot, and scripts/capsule/d6-sec-qualify resume)"
   echo
-  echo "It runs this preparation again, then 'sudo scripts/capsule/d6-sec-update8b-install' (the v4.2 change,"
-  echo "verified, smoke-tested, reverted on any failure), then the attended D-11 qualification, then packs the evidence."
-  echo "To see the installation plan without changing anything: scripts/capsule/d6-sec-update8b-run --plan"
+  echo "It stops Lockstep, builds, runs this preparation, the installation (sudo), the attended D-11 and two questions."
+  echo "sudo asks with its ordinary prompt several times (the installation, D-11's passwordless test, expired timestamps)."
+  echo "To see the plan without running anything: scripts/capsule/d6-sec-qualify start --plan"
 } > "$out/next.txt"
-(cd "$out" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
-if [ -z "$failed" ]; then say "RESULT: preparation passed. $out (SHA256SUMS)"; cat "$out/next.txt"; exit 0; fi
-say "RESULT: preparation FAILED:$failed ($out)"
-exit 1
+# Update 8C (F-U8B-4): the result line is written first, then the evidence is sealed LAST and verified; nothing is
+# written under $out afterwards (the final message goes to the terminal only).
+if [ -z "$failed" ]; then say "RESULT: preparation passed. $out (SHA256SUMS)"; else say "RESULT: preparation FAILED:$failed ($out)"; fi
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$repo/scripts/lib/evidence-seal.sh"
+evidence_seal "$out" || { echo "d6-sec-update8b-prepare: the evidence could not be sealed and verified ($out): not a usable preparation" >&2; exit 1; }
+[ -z "$failed" ] || exit 1
+cat "$out/next.txt"
+exit 0

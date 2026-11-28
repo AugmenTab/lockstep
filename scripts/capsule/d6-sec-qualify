@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8C (F-U8B-2): THE qualification lifecycle of D6-SEC v4.2: one durable qualification record from the
+# first command to the final verdict. It extends the Update 8B tools (prepare, install, qualify, check-d11-host); it
+# replaces none of them. Run as the owner; the ordinary sudo prompt authenticates the privileged step and D-11's pf
+# reads (macOS may ask again when sudo's timestamp has expired between stages; nothing keeps it alive).
+#
+#   scripts/capsule/d6-sec-qualify start [--plan] [--owner-container NAME]
+#       1  refuses unless: not root, a clean committed tree, no unfinished qualification, an owner container running
+#       2  stops Lockstep in the ordinary way (./lockstep stop, scripts/service stop): only because you ran this
+#       3  builds the Supervisor and the admission suite in the dev container (their digests are recorded)
+#       4  d6-sec-update8b-prepare (unprivileged), its evidence verified after it returns
+#       5  sudo d6-sec-update8b-install (the v4.2 change; reverts on failure), unless exactly this package is already
+#          installed (its identity is then verified and recorded instead)
+#       6  the attended D-11 (d6-sec-update8b-qualify: smoke test, positive controls, security scenarios, the product
+#          admission V21, the authorized policy-loss fault V11/V12c/V11e/V12d on the DISPOSABLE D-11 capsules only)
+#       7  ONE owner interaction: the observations only a person can make (V16, V0d)
+#       8  the disposition and the ONE next step (reboot and resume only when everything before the reboot passed)
+#   scripts/capsule/d6-sec-qualify resume [QUALIFICATION-ID]
+#       after the deliberate reboot: refuses unless that record awaits its reboot, the boot session changed, and the
+#       revision, package and installed identity are the recorded ones; then the post-reboot checks (V10: enforcement,
+#       attestation, ruleset, lo0, release, sudoers, a disposable capsule's operability and guest networking), and the
+#       FINAL combined verdict. Without an ID: the one .local/evals/phase-06-u8c/current names (printed by start).
+#   scripts/capsule/d6-sec-qualify status [QUALIFICATION-ID]
+#   scripts/capsule/d6-sec-qualify abandon QUALIFICATION-ID
+#       closes an unfinished (for example interrupted) qualification as ABANDONED, after its state was looked at: it
+#       first shows whether the enforcement is in force (lockstep-pf-enforce --check) and whether D-11 capsules remain
+#
+# An interrupted start (Ctrl-C, a closed terminal) records stage "interrupted": D-11's own trap puts its fault back and
+# removes its capsules; the record then names the check to make before abandoning it. A new start refuses while any
+# qualification is unfinished.
+#
+# The record: .local/evals/phase-06-u8c/<ID>/record (one "key value" per line); every evidence directory below it is
+# sealed (scripts/lib/evidence-seal.sh) and verified after the operation that wrote it returns.
+# Exit: 0 PASS (final) or ready for the reboot (start); 1 FAIL; 2 recovery required; 3 INCOMPLETE; 64 usage; 65 refused.
+set -u
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+cd "$repo" || exit 70
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$repo/scripts/lib/evidence-seal.sh"
+base=$repo/.local/evals/phase-06-u8c
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+plan=no oc="" qid=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --plan) plan=yes; shift ;;
+    --owner-container) [ $# -ge 2 ] || exit 64; oc=$2; shift 2 ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    q-*) qid=$1; shift ;;
+    *) echo "d6-sec-qualify: unknown argument $1 (see --help)" >&2; exit 64 ;;
+  esac
+done
+case $cmd in start | resume | status | abandon) ;; -h | --help | "") sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 64 ;; *) echo "d6-sec-qualify: start, resume, status or abandon" >&2; exit 64 ;; esac
+[ "$(id -u)" != 0 ] || { echo "d6-sec-qualify: run it as the owner (it asks for sudo where needed)" >&2; exit 64; }
+
+refuse() { echo "d6-sec-qualify: REFUSED: $*" >&2; exit 65; }
+gitq() { git -c core.fsmonitor=false "$@"; }
+sha_of() { shasum -a 256 "$1" 2> /dev/null | cut -d ' ' -f 1; }
+boot_session() { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null; }
+# the installed identity: what D-11 qualifies and what the resume must find unchanged
+installed_identity() {
+  printf 'runtime-release-sha256 %s\n' "$(sha_of /usr/local/libexec/lockstep/release-manifest)"
+  printf 'runtime-release-name %s\n' "$(sed -n 's/^release //p' /usr/local/libexec/lockstep/release-manifest 2> /dev/null | head -n 1)"
+  printf 'rules-file-sha256 %s\n' "$(sha_of /etc/pf.anchors/com.lockstep.capsule)"
+  printf 'enforce-conf-sha256 %s\n' "$(sha_of /etc/lockstep/pf-enforce.conf)"
+  printf 'attest-helper-sha256 %s\n' "$(sha_of /usr/local/libexec/lockstep-pf-attest)"
+  printf 'enforce-script-sha256 %s\n' "$(sha_of /usr/local/libexec/lockstep-pf-enforce)"
+}
+# the record (one key per line, rewritten whole, never through a link)
+rec=""
+rec_get() { sed -n "s/^$1 //p" "$rec" 2> /dev/null | tail -n 1; }
+rec_set() {
+  local tmp
+  tmp=$(mktemp "$rec.XXXXXX") || { echo "d6-sec-qualify: RECOVERY: the record $rec cannot be written" >&2; exit 2; }
+  { grep -v "^$1 " "$rec" 2> /dev/null; printf '%s %s\n' "$1" "$2"; } > "$tmp" && mv -f "$tmp" "$rec"
+}
+say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$qdir/lifecycle.log"; }
+# an operation's evidence verifies after the operation returned (F-U8B-4)
+verified() { # NAME DIR
+  if evidence_verify "$2" 2>> "$qdir/lifecycle.log"; then rec_set "seal-$1" verified; return 0; fi
+  rec_set "seal-$1" FAILED
+  return 1
+}
+# the lifecycle's decisions (D-11 disposition, resume admissibility, final verdict): scripts/lib/qualification-lib.sh
+# shellcheck source=scripts/lib/qualification-lib.sh
+. "$repo/scripts/lib/qualification-lib.sh"
+next_step() { printf '\nNEXT: %s\n' "$*"; rec_set next "$*"; }
+bu=_lockstep_capsule
+# (review L2) nothing of the boundary user, no Lockstep helper or service may run when D-11's fault could expose it:
+# only D-11's own disposable capsules are ever under the policy-loss fault
+host_quiet_refusal() {
+  local u
+  u=$(id -u "$bu" 2> /dev/null)
+  if [ -n "$u" ] && ps -A -o uid= 2> /dev/null | awk -v u="$u" '$1 == u' | grep -q .; then
+    echo "a process of $bu is running (one of your boundary capsules?): stop it first; D-11's policy-loss fault must expose only its own disposable capsules"; return
+  fi
+  if [ "$(docker container inspect --format '{{.State.Running}}' lockstep-service 2> /dev/null)" = true ]; then
+    echo "the Lockstep service is still running (scripts/service stop did not stop it)"; return
+  fi
+  if ps -ww -A -o args= 2> /dev/null | grep -v grep | grep -q -E '(^|/)control-helper( |$)'; then
+    echo "a Lockstep control helper is still running (./lockstep stop did not stop it)"; return
+  fi
+}
+# (review L1) exactly THIS package's v4.2 is installed: the rules file, the release name the installer gives it
+# (u8b-<package commit>) and the root helpers, byte for byte against the package
+installed_package_refusal() { # PKG-COMMIT
+  cmp -s /etc/pf.anchors/com.lockstep.capsule docs/gates/P6-U8B/files/com.lockstep.capsule || { echo "the installed rules file is not this package's"; return; }
+  [ "$(sed -n 's/^release //p' /usr/local/libexec/lockstep/release-manifest 2> /dev/null | head -n 1)" = "u8b-${1:0:7}" ] ||
+    { echo "the installed runtime release is not this package's (u8b-${1:0:7})"; return; }
+  [ "$(sha_of /usr/local/libexec/lockstep-pf-attest)" = "$(sha_of scripts/capsule/pf-attest-helper)" ] || { echo "the installed attestation helper is not this package's"; return; }
+  [ "$(sha_of /usr/local/libexec/lockstep-pf-enforce)" = "$(sha_of scripts/capsule/pf-enforce)" ] || { echo "the installed enforcement script is not this package's"; return; }
+}
+d11_binaries_refusal() { # the Supervisor and suite D-11 ran are the ones built and recorded here (review L7)
+  local s b
+  s=$(sed -n 's/^suite-sha256 //p' "$qdir/d11/admission/suite.log" 2> /dev/null | head -n 1)
+  [ "$s" = "$(rec_get admission-suite-sha256)" ] || { echo "V21 ran another admission suite (${s:-none})"; return; }
+  for b in "$qdir"/d11/v12c/check.txt "$qdir"/d11/v12d/check.txt; do
+    [ -f "$b" ] || continue
+    [ "$(sed -n 's/^binary-sha256 //p' "$b" | head -n 1)" = "$(rec_get supervisor-sha256)" ] || { echo "$(basename "$(dirname "$b")") ran another Supervisor binary"; return; }
+  done
+}
+
+# =============================================================================================== status
+if [ "$cmd" = status ]; then
+  [ -n "$qid" ] || qid=$(cat "$base/current" 2> /dev/null)
+  [ -n "$qid" ] && [ -f "$base/$qid/record" ] || { echo "d6-sec-qualify: no qualification record (start one with: scripts/capsule/d6-sec-qualify start)"; exit 3; }
+  cat "$base/$qid/record"
+  exit 0
+fi
+
+# =============================================================================================== abandon
+if [ "$cmd" = abandon ]; then
+  [ -n "$qid" ] && [ -f "$base/$qid/record" ] || refuse "abandon needs the qualification's id (scripts/capsule/d6-sec-qualify status)."
+  rec=$base/$qid/record
+  case $(rec_get stage) in final | abandoned) refuse "$qid is already closed ($(rec_get stage))." ;; esac
+  echo "d6-sec-qualify: $qid was at stage $(rec_get stage). The host as it is now:"
+  if ec=$(sudo -n /usr/local/libexec/lockstep-pf-enforce --check 2>&1); then echo "  enforcement: in force ($ec)"
+  else echo "  enforcement: NOT shown ($ec). Run: sudo /usr/local/libexec/lockstep-pf-enforce --check"; fi
+  # (review L10) processes AND records: a stopped capsule leaves a record that makes the next run's provisioning fail
+  left=$(ps -ww -axo args= | grep -F -e 'lockstep-d11' -e 'lockstep-u8bsmoke' -e 'lockstep-u8cboot' | grep -v grep | head -n 3)
+  [ -z "$left" ] && echo "  no D-11 or smoke capsule process remains" || echo "  REMAINING process: $left"
+  for c in d11a d11b u8bsmoke u8cboot; do
+    [ ! -e "/Users/Shared/lockstep/cvm-boundary/capsules/records/$c" ] ||
+      echo "  REMAINING capsule $c: sudo -n -H -u $bu -- /usr/local/libexec/lockstep/scripts/capsule-runtime --state /Users/Shared/lockstep/cvm-boundary destroy $c <its project>"
+  done
+  rec_set final "ABANDONED (at stage $(rec_get stage))"
+  rec_set stage abandoned
+  echo "d6-sec-qualify: $qid is ABANDONED; a new start is possible."
+  exit 0
+fi
+
+# =============================================================================================== start
+if [ "$cmd" = start ]; then
+  # (review L18) one start at a time
+  mkdir -p "$base" || exit 70
+  mkdir "$base/.lock" 2> /dev/null || refuse "another d6-sec-qualify start holds $base/.lock (remove it only if none runs)."
+  trap 'rmdir "$base/.lock" 2> /dev/null' EXIT
+  if [ -f "$base/current" ]; then
+    cur=$(cat "$base/current")
+    st=$(sed -n 's/^stage //p' "$base/$cur/record" 2> /dev/null | tail -n 1)
+    # (review L4) recovery-required and interrupted runs are unfinished until looked at and abandoned
+    case $st in
+      final | failed | refused | abandoned | "") ;;
+      *) refuse "qualification $cur is unfinished (stage $st): scripts/capsule/d6-sec-qualify status $cur; then abandon it once the host is checked" ;;
+    esac
+  fi
+  [ ! -e /var/db/lockstep-update8b/UNFINISHED ] || refuse "the Update 8B installer left its UNFINISHED marker (an earlier installation did not finish): recover first (see its install.log; sudo scripts/capsule/d6-sec-rollback)."
+  [ -z "$(gitq status --porcelain)" ] || refuse "the working tree is not clean: qualify a committed revision (git status)."
+  rev=$(gitq rev-parse HEAD)
+  man=docs/gates/P6-U8B/package-manifest.md
+  pkg_commit=$(gitq log -1 --format=%H -- "$man")
+  [ -n "$pkg_commit" ] || refuse "the package manifest is not committed."
+  # (review L3) the installer's network check uses personal-site-preview-1; D-11 V18 uses the one named here
+  [ -n "$oc" ] || oc=personal-site-preview-1
+  [ "$(docker container inspect --format '{{.State.Running}}' "$oc" 2> /dev/null)" = true ] ||
+    refuse "the owner container $oc is not running: D-11 V18 reports an owner container's IP, DNS and HTTPS, and without one the verdict is BLOCKED. Start it (or pass --owner-container NAME)."
+  if [ -n "$(installed_package_refusal "$pkg_commit")" ] &&
+    [ "$(docker container inspect --format '{{.State.Running}}' personal-site-preview-1 2> /dev/null)" != true ]; then
+    refuse "the installer's network check needs personal-site-preview-1 running; start it."
+  fi
+  qid=q-$(date -u +%Y%m%dt%H%M%Sz)-$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  qdir=$base/$qid
+  if [ "$plan" = yes ]; then
+    echo "PLAN (nothing is run): qualification $qid of revision $rev (package commit $pkg_commit), owner container $oc"
+    echo "  2 $repo/lockstep stop; $repo/scripts/service stop"
+    echo "  3 docker build --tag lockstep-dev:p1 .; the build step (Supervisor and admission suite)"
+    echo "  4 scripts/capsule/d6-sec-update8b-prepare --out $qdir/prepare"
+    echo "  5 sudo scripts/capsule/d6-sec-update8b-install --out $qdir/install   (or: identity check if v4.2 is installed)"
+    echo "  6 scripts/capsule/d6-sec-update8b-qualify --new-helper-state $qdir/d11-helper --owner-container $oc --out $qdir/d11"
+    echo "  7 the owner's observations (V16, V0d), one prompt"
+    echo "  8 the disposition; reboot and 'scripts/capsule/d6-sec-qualify resume $qid' only if it says so"
+    exit 0
+  fi
+  mkdir -p "$qdir" || exit 70
+  rec=$qdir/record
+  printf 'lockstep-qualification 1\nid %s\n' "$qid" > "$rec"
+  printf '%s\n' "$qid" > "$base/.current.$$" && mv -f "$base/.current.$$" "$base/current"
+  rec_set stage started
+  rec_set revision "$rev"
+  rec_set package-commit "$pkg_commit"
+  rec_set package-manifest-sha256 "$(sha_of "$man")"
+  rec_set boot-session "$(boot_session)"
+  rec_set owner-container "$oc"
+  rec_set started-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # an interruption is recorded, never left as an apparently running qualification
+  trap 'rec_set interrupted-at-stage "$(rec_get stage)"; rec_set stage interrupted; echo; echo "d6-sec-qualify: INTERRUPTED at stage $(rec_get interrupted-at-stage). If D-11 was running it puts its fault back on exit (watch for a RECOVERY line above); if the installer was, read $qdir/install/install.log. Then: scripts/capsule/d6-sec-qualify abandon $qid (it shows the enforcement check and any capsule left)" >&2; exit 130' INT TERM HUP
+  say "qualification $qid: revision $rev, package commit $pkg_commit, boot session $(rec_get boot-session)"
+  # ---- 2 the ordinary Lockstep shutdown, because the owner ran this
+  say "2/8 stopping Lockstep (control pane and helper, then the service)"
+  "$repo/lockstep" stop >> "$qdir/lifecycle.log" 2>&1
+  "$repo/scripts/service" stop >> "$qdir/lifecycle.log" 2>&1
+  why=$(host_quiet_refusal)
+  [ -z "$why" ] || { rec_set stage refused; say "STOP: $why. Nothing was installed."; next_step "stop it, then start again"; exit 65; }
+  # ---- 3 the Supervisor and the admission suite of THIS revision
+  say "3/8 building the Supervisor and the admission suite (dev container)"
+  docker build --quiet --tag lockstep-dev:p1 . > "$qdir/build.log" 2>&1 &&
+    docker run --rm --volume "$repo:/work" --volume lockstep-stack-root:/stack-root --workdir /work --env GIT_CONFIG_COUNT=1 \
+      --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/work lockstep-dev:p1 stack build --test --no-run-tests >> "$qdir/build.log" 2>&1 ||
+    { rec_set stage refused; say "STOP: the build failed ($qdir/build.log). Nothing was installed."; next_step "fix the build, then start again"; exit 1; }
+  # (review L7) the exact build roots of this build, not the first glob match
+  iroot=$(docker run --rm --volume "$repo:/work" --volume lockstep-stack-root:/stack-root --workdir /work lockstep-dev:p1 stack path --local-install-root 2> /dev/null | tail -n 1)
+  droot=$(docker run --rm --volume "$repo:/work" --volume lockstep-stack-root:/stack-root --workdir /work lockstep-dev:p1 stack path --dist-dir 2> /dev/null | tail -n 1)
+  exe=.${iroot#/work}/bin/lockstep
+  suite=./${droot}/build/lockstep-u8c-admission/lockstep-u8c-admission
+  [ -n "$iroot" ] && [ -f "$exe" ] || exe=""
+  [ -n "$droot" ] && [ -f "$suite" ] || suite=""
+  [ -n "$exe" ] && [ -n "$suite" ] || { rec_set stage refused; say "STOP: the built binaries are missing"; exit 1; }
+  rec_set supervisor-sha256 "$(sha_of "$exe")"
+  rec_set admission-suite-sha256 "$(sha_of "$suite")"
+  [ -z "$(gitq status --porcelain)" ] || { rec_set stage refused; say "STOP: the build changed the tracked tree"; exit 1; }
+  # ---- 4 preparation
+  say "4/8 preparation (unprivileged)"
+  "$repo/scripts/capsule/d6-sec-update8b-prepare" --out "$qdir/prepare" > "$qdir/prepare.out" 2>&1
+  prc=$?
+  verified prepare "$qdir/prepare" || { rec_set stage failed; say "STOP: the preparation's evidence does not verify"; next_step "nothing was installed; see $qdir/prepare"; exit 1; }
+  [ "$prc" = 0 ] || { rec_set stage failed; say "STOP: the preparation did not pass ($qdir/prepare/prepare.log). Nothing privileged was run."; next_step "nothing was installed; fix what the preparation names, then start again"; exit 1; }
+  # ---- 5 installation, or the identity of the one already installed
+  if [ -z "$(installed_package_refusal "$pkg_commit")" ]; then
+    say "5/8 exactly this package's v4.2 is already installed (rules, release u8b-${pkg_commit:0:7}, root helpers): recorded, no change"
+    rec_set install "already-installed (this package)"
+  elif cmp -s /etc/pf.anchors/com.lockstep.capsule docs/gates/P6-U8B/files/com.lockstep.capsule || grep -q '^release u8b-' /usr/local/libexec/lockstep/release-manifest 2> /dev/null; then
+    # (review L1) another package's v4.2: the installer only upgrades v4.1, so never qualify what is there under this revision
+    rec_set stage refused
+    say "STOP: a v4.2 from another package is installed ($(installed_package_refusal "$pkg_commit"))."
+    next_step "restore the Update 8 (v4.1) installation this package's installer upgrades from (docs/gates/P6-U8/install-record.md: sudo scripts/capsule/d6-sec-rollback, then Part 1 and Part 2), then start again; no reboot is needed"
+    exit 65
+  else
+    say "5/8 installation of v4.2 (sudo asks for the administrator password)"
+    sudo "$repo/scripts/capsule/d6-sec-update8b-install" --out "$qdir/install"
+    irc=$?
+    rec_set install "exit $irc"
+    # (review L12) the installer's evidence is sealed and verified after it returns
+    if [ -d "$qdir/install" ]; then evidence_seal "$qdir/install" > /dev/null 2>> "$qdir/lifecycle.log" && rec_set seal-install verified || rec_set seal-install FAILED; fi
+    case $irc in
+      0) say "installed and verified ($qdir/install)" ;;
+      1) rec_set stage failed; say "STOP: not installed; the Update 8 installation was restored and verified"; next_step "no reboot is needed; read $qdir/install/install.log"; exit 1 ;;
+      2) rec_set stage recovery-required; say "RECOVERY REQUIRED: the restore did not verify"; next_step "follow the recovery step in $qdir/install/install.log (sudo scripts/capsule/d6-sec-rollback); do not reboot for qualification; then abandon $qid"; exit 2 ;;
+      *) rec_set stage refused; say "STOP: the installer refused before any change (exit $irc)"; next_step "nothing changed; read $qdir/install/install.log"; exit "$irc" ;;
+    esac
+    [ "$(rec_get seal-install)" = verified ] || { rec_set stage failed; say "STOP: the installation's evidence does not verify"; next_step "the installation reported success but its evidence is not intact ($qdir/install); do not reboot for qualification"; exit 1; }
+    why=$(installed_package_refusal "$pkg_commit")
+    [ -z "$why" ] || { rec_set stage failed; say "STOP: after the installation, $why"; next_step "do not reboot for qualification; read $qdir/install/install.log"; exit 1; }
+  fi
+  installed_identity > "$qdir/installed-identity.txt"
+  while IFS=' ' read -r k v; do rec_set "$k" "$v"; done < "$qdir/installed-identity.txt"
+  rec_set stage installed
+  # ---- 6 the attended D-11
+  why=$(host_quiet_refusal)
+  [ -z "$why" ] || { rec_set stage refused; say "STOP before D-11: $why"; next_step "stop it, then start again (v4.2 stays installed; the next start records it)"; exit 65; }
+  say "6/8 the attended D-11 (it asks for sudo again only if the timestamp expired)"
+  "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$qdir/d11-helper" --owner-container "$oc" --out "$qdir/d11"
+  qrc=$?
+  rec_set d11-out "$qdir/d11"
+  rec_set d11-helper-state "$qdir/d11-helper"
+  rec_set d11-exit "$qrc"
+  rec_set d11-verdict "$(grep '^check-d11-host: VERDICT ' "$qdir/d11/verdict.txt" 2> /dev/null | tail -n 1)"
+  # (review L5) recovery first, wherever the line is (a result line carries it too)
+  if grep -q 'RECOVERY REQUIRED' "$qdir/d11/d11.log" "$qdir/d11/results-final.tsv" 2> /dev/null; then
+    rec_set stage recovery-required; say "RECOVERY REQUIRED (D-11): $(grep -h 'RECOVERY REQUIRED' "$qdir/d11/d11.log" "$qdir/d11/results-final.tsv" 2> /dev/null | head -n 2 | tr '\n' ' ')"
+    next_step "run the RECOVERY command(s) above, then sudo /usr/local/libexec/lockstep-pf-enforce --check; do not reboot for qualification; then abandon $qid"; exit 2
+  fi
+  # (review L13) a refusal before D-11 ran
+  case $qrc in 64 | 65) rec_set stage refused; say "STOP: d6-sec-update8b-qualify refused (exit $qrc; see above)"; next_step "nothing ran; fix what it names, then start again"; exit 65 ;; esac
+  verified d11 "$qdir/d11" || { rec_set stage failed; say "STOP: the D-11 evidence does not verify"; next_step "do not reboot for qualification; the D-11 evidence ($qdir/d11) is not intact"; exit 1; }
+  # (review L8, L7) the run used this revision's harness and binaries
+  [ "$(gitq rev-parse HEAD)" = "$rev" ] && [ -z "$(gitq status --porcelain)" ] ||
+    { rec_set stage failed; say "STOP: the checkout changed during D-11"; next_step "the attended run is not bound to $rev; start again"; exit 1; }
+  why=$(d11_binaries_refusal)
+  [ -z "$why" ] || { rec_set stage failed; say "STOP: $why"; next_step "the attended run is not bound to the recorded build; start again"; exit 1; }
+  disp=$(q_d11_disposition "$qdir/d11/results-final.tsv")
+  rec_set d11-disposition "$disp"
+  if [ "$disp" != eligible ]; then
+    rec_set stage failed
+    rec_set final "FAIL (attended D-11: ${disp#fail: })"
+    say "D-11 did not qualify: ${disp#fail: }"
+    next_step "do NOT reboot to continue: this qualification FAILED before the reboot ($qdir/d11/results-final.tsv). The installed v4.2 policy stays as it is; a fix needs a new package (then roll back and start again)."
+    exit 1
+  fi
+  # ---- 7 the owner's observations, one interaction
+  say "7/8 your observations (one question each; answer y or n)"
+  ask() { # KEY QUESTION
+    local a=""
+    if [ -t 0 ] || [ -r /dev/tty ]; then printf '  %s [y/n] ' "$2" > /dev/tty; IFS= read -r a < /dev/tty || a=""; fi
+    case $a in y | Y | yes) rec_set "obligation-$1" observed ;; n | N | no) rec_set "obligation-$1" NOT-OBSERVED ;; *) rec_set "obligation-$1" unanswered ;; esac
+  }
+  ask V16-owner-vms "V16: your other VMs and containers reach each other and this Mac exactly as before (your own check list)?"
+  ask V0d-ssh-auth-sock "V0d: 'sudo -V' (as root) shows SSH_AUTH_SOCK is not kept for the runtime's command (the rule's !env_keep)?"
+  rec_set obligation-V17-rollback "not-applicable (only at a rollback; separately authorized)"
+  [ "$(rec_get obligation-V16-owner-vms)" != NOT-OBSERVED ] || {
+    rec_set stage failed; rec_set final "FAIL (V16: the owner's other VMs or containers do not behave as before)"
+    say "V16: you saw a change in your other VMs or containers"
+    next_step "investigate before anything else: compare with the pre-install snapshot (.local/evals/d6-sec-v4/P0) and $qdir/d11; if v4.2 caused it, roll back (sudo scripts/capsule/d6-sec-rollback). Do not reboot for qualification."; exit 1; }
+  for o in V16-owner-vms V0d-ssh-auth-sock; do
+    [ "$(rec_get "obligation-$o")" = observed ] || {
+      rec_set stage failed; rec_set final "INCOMPLETE (owner observation $o: $(rec_get "obligation-$o"))"
+      say "an owner observation is not confirmed: $o"
+      next_step "this qualification cannot pass without it; check it, then start again (no reboot needed)"; exit 3; }
+  done
+  # ---- 8 ready for the reboot
+  rec_set stage awaiting-reboot
+  say "8/8 everything before the reboot passed: $(rec_get d11-verdict)"
+  next_step "close your work, reboot the Mac deliberately, log in, then run: scripts/capsule/d6-sec-qualify resume $qid"
+  exit 0
+fi
+
+# =============================================================================================== resume
+[ -n "$qid" ] || qid=$(cat "$base/current" 2> /dev/null)
+[ -n "$qid" ] || refuse "no qualification is named and none is current (scripts/capsule/d6-sec-qualify start)."
+qdir=$base/$qid
+rec=$qdir/record
+[ -f "$rec" ] && [ ! -L "$rec" ] || refuse "no record for $qid."
+echo "d6-sec-qualify: resuming qualification $qid"
+now_boot=$(boot_session)
+# (review L11) nothing is written under the qualification until the resume is admitted
+[ "$(rec_get stage)" = awaiting-reboot ] || refuse "$qid is not awaiting its reboot (stage $(rec_get stage); $(rec_get final)). A post-reboot check never turns an earlier failed or incomplete run into a pass."
+ident_tmp=$base/.identity.$$
+installed_identity > "$ident_tmp"
+clean=no
+[ -n "$(gitq status --porcelain)" ] || clean=yes
+why=$(q_resume_refusal "$rec" "$now_boot" "$(gitq rev-parse HEAD)" "$clean" "$(sha_of docs/gates/P6-U8B/package-manifest.md)" "$ident_tmp")
+[ -z "$why" ] || { rm -f "$ident_tmp"; refuse "$qid: $why. ($(rec_get final))"; }
+mv -f "$ident_tmp" "$qdir/installed-identity-post-reboot.txt"
+[ -d "$(rec_get d11-helper-state)" ] || refuse "the D-11 helper state $(rec_get d11-helper-state) is missing."
+rec_set post-reboot-boot-session "$now_boot"
+rec_set stage post-reboot
+"$repo/scripts/capsule/d6-sec-update8b-qualify" --post-reboot --helper-state "$(rec_get d11-helper-state)" --out "$qdir/post-reboot"
+prc=$?
+rec_set post-reboot-exit "$prc"
+rec_set post-reboot-verdict "$(grep '^check-d11-host: VERDICT ' "$qdir/post-reboot/verdict.txt" 2> /dev/null | tail -n 1)"
+pr_ok=yes
+verified post-reboot "$qdir/post-reboot" || pr_ok=no
+# every earlier seal still verifies (nothing was changed since)
+for d in prepare install d11; do
+  [ -d "$qdir/$d" ] || continue
+  evidence_verify "$qdir/$d" 2>> "$qdir/resume.log" || { pr_ok=no; rec_set "seal-$d" "FAILED at resume"; }
+done
+final=$(q_final "$prc" "$pr_ok" "$(rec_get post-reboot-verdict)")
+rec_set final "$final"
+rec_set stage final
+rec_set finished-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# the combined acceptance matrix, from the record and the two result files
+{
+  echo "D6-SEC v4.2 qualification $qid: $final"
+  echo "revision $(rec_get revision), package commit $(rec_get package-commit), runtime $(rec_get runtime-release-name)"
+  echo "boot sessions: $(rec_get boot-session) -> $(rec_get post-reboot-boot-session)"
+  echo
+  printf '%s\t%s\t%s\n' disposition id text
+  cat "$qdir/d11/results-final.tsv" "$qdir/post-reboot/results.tsv" 2> /dev/null
+  awk '/^obligation-/ { k = substr($1, 12); $1 = ""; sub(/^ /, ""); printf "OWNER\t%s\t%s\n", k, $0 }' "$rec"
+} > "$qdir/final-matrix.tsv"
+cp "$rec" "$qdir/record.final"
+if ! evidence_seal "$qdir" > /dev/null 2>&1; then
+  # (review L6) the record never says PASS for evidence that was not sealed
+  rec_set final "FAIL (the final evidence could not be sealed)"
+  echo "d6-sec-qualify: the final evidence could not be sealed: $qid FAILS" >&2
+  exit 1
+fi
+echo "d6-sec-qualify: $qid: $final (matrix: $qdir/final-matrix.tsv; evidence sealed)"
+case $final in PASS) exit 0 ;; *) exit 1 ;; esac

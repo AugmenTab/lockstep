@@ -85,6 +85,10 @@ scripts/capsule/d6-sec-update8b-run
 
 `sudo` asks for the administrator password once. Then:
 
+> **Corrected by Update 8C:** "once" was wrong. The installation prompts once; D-11's `sudo -k` (the passwordless
+> test) and any expired timestamp prompt again (typically 3–6 ordinary prompts in all). The owner's procedure is now
+> `docs/gates/P6-U8C/operator-procedure.md` (`scripts/capsule/d6-sec-qualify`).
+
 1. **Preparation** (unprivileged): the checks, and the package against its manifest.
 2. **Installation**, which first refuses unless the host is exactly the Update 8 installation:
    - pfctl's parse (`-n`, nothing loaded) of the new rules must print exactly the forms the attestation accepts;

@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8C (F-U8B-2): the qualification lifecycle's decisions (scripts/lib/qualification-lib.sh), model-free:
+# when an attended D-11 is eligible for the reboot, when a resume is refused (no reboot, a failed run, another
+# revision, package or installed identity), and that only a clean post-reboot PASS with intact seals makes PASS.
+#
+#   scripts/lib/check-qualification-lib
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+# shellcheck source=scripts/lib/qualification-lib.sh
+. "$root/scripts/lib/qualification-lib.sh"
+w=$root/.local/check-qualification-lib-$$
+[ ! -e "$w" ] || { echo "NOT_RUN: $w exists"; exit 2; }
+trap 'rm -rf "$w"' EXIT
+mkdir -p "$w"
+row() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+good() {
+  row PASS SMOKE "the smoke test passed"
+  row PASS V0 "attests"
+  row PASS V21 "admitted"
+  row MEASURED V11m "measured"
+  row ACCEPTED_RESIDUAL V14 "icmp"
+  row MANUAL V0d "ssh auth sock"
+  row MANUAL V16 "owner's vms"
+  row MANUAL V10 "post-reboot"
+  row MANUAL V17 "rollback"
+}
+good > "$w/good.tsv"
+expect "D1 a run with only settled MANUAL lines, the smoke test and V21 passed: eligible" test "$(q_d11_disposition "$w/good.tsv")" = eligible
+for d in FAIL BLOCKED NOT_RUN INCONCLUSIVE; do
+  { good; row "$d" V3 "x"; } > "$w/$d.tsv"
+  expect "D2 one $d line: not eligible" test "$(q_d11_disposition "$w/$d.tsv" | cut -c 1-5)" = "fail:"
+done
+{ good; row MANUAL V99 "a new manual check"; } > "$w/unknown.tsv"
+expect "D3 an unreconciled MANUAL line: not eligible (never silently optional)" test "$(q_d11_disposition "$w/unknown.tsv" | cut -c 1-35)" = "fail: unreconciled MANUAL lines: V9"
+grep -v -e 'V21' "$w/good.tsv" > "$w/no-v21.tsv"
+expect "D4 no V21 (the product admission): not eligible" test "$(q_d11_disposition "$w/no-v21.tsv")" = "fail: no PASS for V21 (the product admission)"
+grep -v -e 'SMOKE' "$w/good.tsv" > "$w/no-smoke.tsv"
+expect "D4 no smoke PASS: not eligible" test "$(q_d11_disposition "$w/no-smoke.tsv")" = "fail: no PASS for the capsule-control smoke test"
+: > "$w/empty.tsv"
+expect "D5 no results: not eligible" test "$(q_d11_disposition "$w/empty.tsv")" = "fail: no D-11 results"
+
+# resume
+mkrec() { # STAGE
+  printf 'lockstep-qualification 1\nid q-test\nstage %s\nrevision %s\npackage-manifest-sha256 %s\nboot-session %s\nruntime-release-sha256 %s\nrules-file-sha256 %s\n' \
+    "$1" r1 m1 boot-a rel1 rules1 > "$w/record"
+}
+printf 'runtime-release-sha256 rel1\nrules-file-sha256 rules1\n' > "$w/ident"
+refusal() { q_resume_refusal "$w/record" "$@"; }
+mkrec awaiting-reboot
+expect "R1 rebooted, same revision (clean), package and installation: resume admitted" test -z "$(refusal boot-b r1 yes m1 "$w/ident")"
+expect "R2 not rebooted (the same boot session): refused" test -n "$(refusal boot-a r1 yes m1 "$w/ident")"
+expect "R2 the boot session unreadable: refused" test -n "$(refusal "" r1 yes m1 "$w/ident")"
+expect "R3 another revision: refused" test -n "$(refusal boot-b r2 yes m1 "$w/ident")"
+expect "R3 the same revision with a dirty tree: refused" test -n "$(refusal boot-b r1 no m1 "$w/ident")"
+expect "R3 another package manifest: refused" test -n "$(refusal boot-b r1 yes m2 "$w/ident")"
+printf 'runtime-release-sha256 rel2\nrules-file-sha256 rules1\n' > "$w/ident2"
+expect "R4 another installed runtime: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident2")"
+printf 'runtime-release-sha256 rel1\nrules-file-sha256 rules1\nenforce-conf-sha256 e1\n' > "$w/ident3"
+expect "R4 an installed identity the record does not hold: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident3")"
+: > "$w/ident4"
+expect "R4 no installed identity: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident4")"
+for st in started installed failed final post-reboot refused; do
+  mkrec "$st"
+  expect "R5 a record in stage $st never resumes (a post-reboot pass cannot convert it)" test -n "$(refusal boot-b r1 yes m1 "$w/ident")"
+done
+rm -f "$w/record"
+expect "R6 no record: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident")"
+mkrec awaiting-reboot
+ln -s "$w/record" "$w/link"
+expect "R6 a record that is a link: refused" test -n "$(q_resume_refusal "$w/link" boot-b r1 yes m1 "$w/ident")"
+
+# final
+expect "F1 post-reboot exit 0, VERDICT PASS, seals verified: PASS" test "$(q_final 0 yes 'check-d11-host: VERDICT PASS (pass 9, ...)')" = PASS
+expect "F2 a post-reboot INCOMPLETE: FAIL" test "$(q_final 1 yes 'check-d11-host: VERDICT INCOMPLETE (...)' | cut -c 1-4)" = FAIL
+expect "F2 a broken seal: FAIL whatever the verdict" test "$(q_final 0 no 'check-d11-host: VERDICT PASS (...)' | cut -c 1-4)" = FAIL
+expect "F2 no verdict: FAIL" test "$(q_final 0 yes '' | cut -c 1-4)" = FAIL
+# the lifecycle uses these and never selects a run by directory name
+expect "S d6-sec-qualify decides through this library" grep -q 'q_resume_refusal ' "$root/scripts/capsule/d6-sec-qualify"
+expect "S no lexical-latest selection of evidence in the lifecycle or qualify" test -z "$(grep -n -E 'ls -d .*\| *tail -n 1' "$root/scripts/capsule/d6-sec-qualify" "$root/scripts/capsule/d6-sec-update8b-qualify")"
+
+echo "check-qualification-lib: $failures failure(s)"
+[ "$failures" = 0 ]

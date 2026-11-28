@@ -13,6 +13,7 @@ import Lockstep.Application.ProfileDocumentTest qualified as ProfileDocumentTest
 import Lockstep.Application.ReadinessTest qualified as ReadinessTest
 import Lockstep.Effects.ClaudeAdapterTest qualified as ClaudeAdapterTest
 import Lockstep.Effects.ExecutorTest qualified as ExecutorTest
+import Lockstep.Effects.HelperAttestationTest qualified as HelperAttestationTest
 import Lockstep.Effects.ReconcilerTest qualified as ReconcilerTest
 import Lockstep.Effects.ReviewScopeTest qualified as ReviewScopeTest
 import Lockstep.Effects.RoleCrashTest qualified as RoleCrashTest
@@ -180,6 +181,7 @@ main =
       , KernelTransactionTest.tests
       , KernelCandidateTest.tests
       , ClaudeAdapterTest.tests
+      , HelperAttestationTest.tests
       , RoleCrashTest.tests
       , ReproductionRetryTest.tests
       , ReviewScopeTest.tests

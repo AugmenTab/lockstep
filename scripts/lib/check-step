@@ -82,15 +82,21 @@ case "${1:-}" in
     scripts/lib/check-r5-admission
     scripts/lib/check-d6-sec-update8b-install
     scripts/lib/check-capsule-template
-    # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation
-    # (in this container, as root: accounts, a setuid sudo stand-in, the real installer, helper and runtime).
-    scripts/lib/check-capsule-boundary
+    # Update 8C (R1): scripts/service's unattended configuration of the Supervisor (a docker stand-in records it); the
+    # evidence seal (F-U8B-4); the qualification lifecycle's decisions (F-U8B-2).
+    scripts/lib/check-service-boundary
+    scripts/lib/check-evidence-seal
+    scripts/lib/check-qualification-lib
     ;;
 
   build)
     stack build --pedantic --test --no-run-tests
     scripts/lib/check-boundary-fixture
     scripts/lib/check-kernel-boundary
+    # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation
+    # (in this container, as root: accounts, a setuid sudo stand-in, the real installer, helper and runtime).
+    # Update 8C (R1): here, after the build, so that the Supervisor binary just built attests through the real helper.
+    scripts/lib/check-capsule-boundary "$(stack path --local-install-root)/bin/lockstep"
     ;;
 
   unit)

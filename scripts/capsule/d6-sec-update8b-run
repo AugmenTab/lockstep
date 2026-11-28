@@ -2,8 +2,10 @@
 # Update 8B (D4): the owner's ONE command. It runs, in order, and stops at the first step that does not pass:
 #   1. scripts/capsule/d6-sec-update8b-prepare            unprivileged checks and the package against its manifest
 #   2. sudo scripts/capsule/d6-sec-update8b-install       THE privileged step (v4.2), verified, smoke-tested, reverted on
-#                                                         any failure. sudo asks for the administrator password: the
-#                                                         one authentication of the run (nothing keeps it alive)
+#                                                         any failure. sudo asks for the administrator password (D-11
+#                                                         asks again: its sudo -k test and expired timestamps; Update
+#                                                         8C corrected "one authentication"); nothing keeps it alive
+# Update 8C: superseded for the owner by scripts/capsule/d6-sec-qualify (one record from start to final verdict).
 #   3. scripts/capsule/d6-sec-update8b-qualify            the staged D-11, attended; it asks for sudo again only if
 #                                                         the timestamp has expired by a stage that reads pf
 #   4. one evidence index of the three, with SHA256SUMS
@@ -58,15 +60,19 @@ fi
 say "3/4 D-11 (attended)"
 "$repo/scripts/capsule/d6-sec-update8b-qualify" --out "$idx/d11"
 qrc=$?
-say "4/4 evidence"
-(cd "$idx" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
 # (review U8B-H2) D-11's own verdict file and exit status, never the last "VERDICT" text in a log (the smoke test's
 # lines carry one too)
 summary=$(grep '^check-d11-host: VERDICT ' "$idx/d11/verdict.txt" 2> /dev/null | tail -n 1)
 say "D-11: ${summary:-NO VERDICT (check-d11-host did not finish)} (exit $qrc)"
-say "evidence: $idx (SHA256SUMS). Next: the attended reboot, then scripts/capsule/d6-sec-update8b-qualify --post-reboot"
 case $qrc:$summary in
-  0:*"VERDICT PASS "*) exit 0 ;;
-  *:*"VERDICT INCOMPLETE "*) exit 3 ;;
-  *) exit 1 ;;
+  0:*"VERDICT PASS "*) rc=0 ;;
+  *:*"VERDICT INCOMPLETE "*) rc=3 ;;
+  *) rc=1 ;;
 esac
+say "4/4 evidence: $idx (sealed last). Update 8C: the lifecycle (scripts/capsule/d6-sec-qualify) gives the next step"
+# Update 8C (F-U8B-4): every log line above is written; the evidence is sealed LAST and verified, nested manifests
+# included; nothing is written under $idx afterwards.
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$repo/scripts/lib/evidence-seal.sh"
+evidence_seal "$idx" || { echo "d6-sec-update8b-run: the evidence could not be sealed and verified ($idx)" >&2; exit 1; }
+exit "$rc"

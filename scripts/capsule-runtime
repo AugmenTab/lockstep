@@ -415,14 +415,45 @@ lima_supports_host_loopback() {
 # after it, the listener must be this capsule's host agent. Lima pins the guest's host key on first contact
 # (StrictHostKeyChecking=yes after), so a listener swapped in later cannot impersonate the guest.
 ssh_port_lo=47400 ssh_port_hi=47431
-free_ssh_port() { # the lowest port of the range no record holds
+# Update 8C (review S8): only capsule RECORDS hold ports (never another file in records/, such as a run's output, which
+# a guest writes); a port is chosen and recorded under one lock, so two provisions cannot take the same one; a port
+# something already answers on is skipped (its start would be refused); and every start checks that exactly one record
+# holds its port. The range is reserved by convention and these checks only: nothing makes the runtime the only
+# process able to bind it (see docs/gates/P6-U8C/residuals.md).
+port_holders() { # PORT -> the number of capsule records that hold it
+  local f n=0
+  for f in "$caps"/records/*; do
+    [[ ${f##*/} =~ ^[a-z][a-z0-9-]{2,30}[a-z0-9]$ ]] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+    grep -qx "ssh-port $1" "$f" 2> /dev/null && n=$((n + 1))
+  done
+  echo "$n"
+}
+port_answers() { # PORT: something listens on 127.0.0.1:PORT
+  if [ "$(uname -s)" = Darwin ]; then nc -z -G 1 127.0.0.1 "$1" > /dev/null 2>&1
+  else bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" > /dev/null 2>&1
+  fi
+}
+free_ssh_port() { # the lowest port of the range no record holds and nothing answers on (call under ssh_port_lock)
   local p=$ssh_port_lo
   while [ "$p" -le "$ssh_port_hi" ]; do
-    grep -qx "ssh-port $p" "$caps"/records/* 2> /dev/null || { echo "$p"; return 0; }
+    if [ "$(port_holders "$p")" = 0 ] && ! port_answers "$p"; then echo "$p"; return 0; fi
     p=$((p + 1))
   done
   return 1
 }
+ssh_port_lock() { # the allocation lock (a stale one, whose holder is gone, is taken over)
+  local lock=$caps/locks/ssh-ports holder n=0
+  [ -d "$caps/locks" ] || mkdir -m "$dmode" "$caps/locks"
+  until mkdir "$lock" 2> /dev/null; do
+    holder=$(cat "$lock/pid" 2> /dev/null)
+    if [[ $holder =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2> /dev/null; then rm -rf "$lock"; continue; fi
+    n=$((n + 1))
+    [ $n -lt 300 ] || return 1
+    sleep 0.1
+  done
+  echo $$ > "$lock/pid"
+}
+ssh_port_unlock() { [ "$(cat "$caps/locks/ssh-ports/pid" 2> /dev/null)" = $$ ] && rm -rf "$caps/locks/ssh-ports"; return 0; }
 control_port() { # CAPSULE -> its record's port (installed lima capsules only), or nothing
   local p
   p=$(record_get "$1" ssh-port)
@@ -433,6 +464,8 @@ control_port_check() { # CAPSULE before|after
   [ "$installed" = yes ] && [ "$backend" = lima ] || { echo ok; return; }
   local p pid
   p=$(control_port "$1") || { echo ssh-port-unassigned; return; }
+  # (Update 8C, S8) the port is this capsule's alone
+  [ "$(port_holders "$p")" = 1 ] || { echo ssh-port-conflict; return; }
   if [ "$2" = before ]; then
     # (macOS nc bounds the connect with -G; elsewhere, the fixtures' Linux, loopback answers at once)
     if [ "$(uname -s)" = Darwin ]; then nc -z -G 2 127.0.0.1 "$p" > /dev/null 2>&1 && { echo ssh-port-in-use; return; }
@@ -479,8 +512,13 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     fi
   else
     # Update 8B: a boundary capsule's fixed control port (the host boundary passes only this range for its uid)
-    local sp=""
-    if [ "$installed" = yes ] && [ "$backend" = lima ]; then sp=$(free_ssh_port) || refuse provision ssh-ports-exhausted; fi
+    local sp="" locked=no
+    if [ "$installed" = yes ] && [ "$backend" = lima ]; then
+      # (Update 8C, S8) chosen and recorded under the allocation lock
+      ssh_port_lock || unavailable provision ssh-port-lock-busy
+      locked=yes
+      sp=$(free_ssh_port) || { ssh_port_unlock; refuse provision ssh-ports-exhausted; }
+    fi
     tmp=$(mktemp "$caps/records/.$cap.XXXXXX")
     printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\ntemplate %s\n%sphase creating\n' \
       "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" "$template_current" "${sp:+ssh-port $sp
@@ -488,6 +526,10 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     # mktemp makes 0600; an installed release's records are its group's to read (the helper reads the limit).
     [ "$installed" = yes ] && chmod 640 "$tmp"
     mv "$tmp" "$(record_file "$cap")"
+    if [ "$locked" = yes ]; then
+      ssh_port_unlock
+      [ "$(port_holders "$sp")" = 1 ] || { rm -f "$(record_file "$cap")"; refuse provision ssh-port-conflict; }
+    fi
   fi
   if [ "$backend" = fixture ]; then
     if [ "$(vm_status "$cap")" = absent ]; then

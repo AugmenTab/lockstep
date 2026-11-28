@@ -130,7 +130,18 @@ if [ "$mode" = post-reboot ]; then
     result FAIL V10 "the installed runtime release after boot is not Update 8B's"
   [ "$(sudo -n /usr/bin/shasum -a 256 /etc/sudoers.d/lockstep-capsule 2> /dev/null | cut -d ' ' -f 1)" = "$(shasum -a 256 "$root/docs/gates/P6-U6A/files/lockstep-capsule.sudoers" | cut -d ' ' -f 1)" ] &&
     result PASS V10 "the sudoers file is the package's after boot" || result FAIL V10 "the sudoers file after boot"
-  result MANUAL V10 "guest networking after boot: run scripts/capsule/capsule-control-smoke --helper-state $hstate --out <new dir> (S7 measures it)"
+  # Update 8C (H13): capsule operability and guest networking after boot, automated: a disposable capsule through the
+  # product path (capsule-control-smoke), and its guest's DNS and public IP must both work (S7)
+  "$bounded" 2400 "$root/scripts/capsule/capsule-control-smoke" --helper-state "$hstate" --capsule u8cboot --project u8c-boot --out "$out/smoke-post-reboot" > /dev/null 2>&1
+  src=$?
+  if [ "$src" = 0 ]; then result PASS V10 "a disposable capsule is operable after boot (capsule-control-smoke: $(tail -n 1 "$out/smoke-post-reboot/summary.txt" 2> /dev/null))"
+  else result FAIL V10 "capsule operability after boot (capsule-control-smoke exit $src: $(tail -n 1 "$out/smoke-post-reboot/summary.txt" 2> /dev/null); $out/smoke-post-reboot)"; fi
+  s7=$(awk -F '\t' '$2 == "S7" { print $3 }' "$out/smoke-post-reboot/results.tsv" 2> /dev/null | tail -n 1)
+  case $s7 in
+    *dns-ok*ip-ok*) result PASS V10 "guest networking after boot: DNS and public IP work ($s7)" ;;
+    *"did not run"* | "") result BLOCKED V10 "guest networking after boot: the probe did not run (${s7:-no S7 line})" ;;
+    *) result FAIL V10 "guest networking after boot: $s7" ;;
+  esac
   sudo -n launchctl kickstart -k system/com.lockstep.pf-attest > /dev/null 2>&1
   sleep 3
   [ "$(attest)" = "PASS host-boundary-effective" ] && result PASS V10 "the attestation daemon restarted: PASS" || result FAIL V10 "after kickstart: $(attest)"
@@ -263,7 +274,8 @@ later=("V2a:the D-11 capsules" "V2b:host agent uid" "V15:helper chain" "V5c:publ
   "V13:DNS" "V14:ICMP" "V7:development traffic" "V18:connectivity" "V8:gateway services" "V9:two capsules"
   "V19:guest-root host loopback" "V20:preflight agrees with the admission" "V11:policy loss and restore" "V11b:lo0 re-skip and restore"
   "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V7b:stop/start persistence" "V9b:cross-project binding"
-  "V9c:workspace isolation" "V18b:capsule B's public network" "V11m:loss-window exposure")
+  "V9c:workspace isolation" "V18b:capsule B's public network" "V11m:loss-window exposure" "V21:product admission"
+  "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore")
 pre=("V1:pf enabled" "V2:child uid" "V1b:placement and enforcement" "V1c:lo0 filtered" "V0:policy attestation" "V0b:snapshot agrees with pf")
 
 # ======================================================================== 1 identity
@@ -535,9 +547,23 @@ if [ "$stage_ok" = yes ]; then
   elif ! printf '%s\n' "$routed" | grep -q 'via 192.168.5.2 dev eth0'; then result BLOCKED V19 "guest root's route to 127.0.0.1 via the gateway is not in force (ip route get: $(printf '%s' "$routed" | tr '\n' ' '))"
   else
     delivery_probe V19 "guest-root traffic routed to the host's 127.0.0.1:47431 (a live listener in the passed range) is not delivered" d11a 127.0.0.1 47431 "$d11run/v19-received"
-    [ -z "$b_port" ] || d11_deny V19 "guest root cannot reach capsule B's control port 127.0.0.1:$b_port" "$(d11_tcp_probe d11a 127.0.0.1 "$b_port")"
+    # (review L14) only against B's LIVE listener (its host agent's), shown from the host first
+    if [ -n "$b_port" ] && "$bounded" 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$b_port" 2> /dev/null; then
+      d11_deny V19 "guest root cannot reach capsule B's control port 127.0.0.1:$b_port (a live listener)" "$(d11_tcp_probe d11a 127.0.0.1 "$b_port")"
+    else result BLOCKED V19 "capsule B's control port ${b_port:-unknown} has no live listener on the host to probe"; b_port=""; fi
+    # (Update 8C §8) its OWN capsule's control port too: the host agent's live ssh listener (verified listening)
+    a_port=$(sed -n 's/^ssh-port //p' "$bstate/capsules/records/d11a" 2> /dev/null)
+    if [ -n "$a_port" ] && "$bounded" 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$a_port" 2> /dev/null; then
+      d11_deny V19 "guest root cannot reach its own capsule's control port 127.0.0.1:$a_port (its host agent's live listener)" "$(d11_tcp_probe d11a 127.0.0.1 "$a_port")"
+    else result BLOCKED V19 "d11a's own control port ${a_port:-unknown} has no live listener on the host to probe"; a_port=""; fi
   fi
   kill "$squat_pid" 2> /dev/null; squat_pid=""
+  # the gateway path (not only routed loopback) to both capsules' control ports (only those shown live above)
+  for gp in "${a_port:-}" "${b_port:-}"; do
+    [ -n "$gp" ] || continue
+    d11_deny V19 "the gateway (192.168.5.2:$gp) does not reach a capsule's control port" "$(d11_tcp_probe d11a 192.168.5.2 "$gp")"
+  done
+  result MEASURED V19 "the range 47400-47431 is reserved by convention and the runtime's checks (records, a lock, before/after a start); nothing makes the runtime the only process able to bind a port in it"
   d11_guest_check V19 "guest root restores its loopback routes" d11a "sudo ip route del 127.0.0.1/32 via 192.168.5.2 dev eth0; sudo ip route add local 127.0.0.0/8 dev lo table local; sudo ip route add local 127.0.0.1 dev lo table local; sudo sysctl -w net.ipv4.conf.all.route_localnet=0 net.ipv4.conf.eth0.route_localnet=0"
   # V7b stop/start persistence: the workspace survives a capsule stop and start (Update 8 §4.4)
   pmark=$(d11_nonce)
@@ -558,9 +584,20 @@ if [ "$stage_ok" = yes ]; then
   else result BLOCKED V15 "a signed run: the helper or its runner key is not there"; fi
   # V20 (R5): the unattended preflight's host-boundary decision is the same as the helper's admission (pass, here)
   (cd / && "$bounded" 900 "$root/scripts/capsule-preflight" --helper-state "$hstate" --unattended) > "$d11run/preflight.out" 2>&1
-  grep -q '^PASS host-boundary$' "$d11run/preflight.out" && result PASS V20 "the unattended preflight's host-boundary decision is pass, as the helper's admission of V15" ||
-    result FAIL V20 "the preflight's host-boundary line: $(grep 'host-boundary' "$d11run/preflight.out" | head -n 1)"
-  result MEASURED V20 "the whole unattended preflight: $(tail -n 1 "$d11run/preflight.out") (its other checks: $d11run/preflight.out)"
+  # (Update 8C, F-U8B-3) V20 is COMPONENT evidence: one line of the preflight agrees with the helper's admission. The
+  # preflight's own overall disposition is recorded separately and decides nothing here; the product admission is V21.
+  grep -q '^PASS host-boundary$' "$d11run/preflight.out" && result PASS V20 "component: the unattended preflight's host-boundary line is PASS, as the helper's admission of V15 (not a product admission: V21)" ||
+    result FAIL V20 "component: the preflight's host-boundary line: $(grep 'host-boundary' "$d11run/preflight.out" | head -n 1)"
+  result MEASURED V20 "the preflight's OVERALL disposition (not V20's result): $(tail -n 1 "$d11run/preflight.out") (its other checks: $d11run/preflight.out)"
+  # V21 (Update 8C, F-U8B-3): the genuine positive product admission: the real Supervisor, configured as scripts/service
+  # configures the deployed service, admitted through THIS helper over the runner channel, runs a harmless scripted
+  # engineering task to acceptance in these capsules; held through the same path for another configuration
+  if [ -n "$helper_pid" ]; then
+    "$root/scripts/capsule/u8c-admission" --helper-state "$hstate" --out "$out/admission" > /dev/null 2>&1
+    arc=$?
+    aline=$(tail -n 1 "$out/admission/summary.txt" 2> /dev/null)
+    [ "$arc" = 0 ] && result PASS V21 "${aline#u8c-admission: PASS }" || result FAIL V21 "the product admission: ${aline:-no summary} ($out/admission)"
+  else result BLOCKED V21 "the product admission needs the V15 helper"; fi
 fi
 
 # ======================================================================== 7 fault and recovery (the authorized V11/V11b only)
@@ -570,7 +607,8 @@ if [ "$stage_ok" = yes ]; then
   new_log() { sudo -n tail -n +"$(($1 + 1))" /var/log/lockstep-pf-enforce.log 2> /dev/null; }
   if ! sudo_stage 7; then
     stopped "the owner's sudo was not given for the fault stage" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
-      "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure"
+      "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
+      "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
   elif enforce_off; then
     t0=$(date +%s)
     sudo -n /sbin/pfctl -a "$anchor" -F rules > /dev/null 2>&1
@@ -592,10 +630,41 @@ if [ "$stage_ok" = yes ]; then
     else result BLOCKED V12b "no helper or runner key"; fi
     d11_expect_refusal V12 "the unattended preflight refuses for the host boundary (anchor-absent)" 1 '^FAIL host-boundary: fail anchor-absent' "$d11run/v12" \
       bash -c "cd / && '$bounded' 300 '$root/scripts/capsule-preflight' --helper-state '$hstate' --unattended"
+    # V12c (Update 8C, R1): the deployed Supervisor's own check, through the helper, holds with the typed code
+    if [ -n "$helper_pid" ]; then
+      "$root/scripts/capsule/u8c-admission" --helper-state "$hstate" --out "$out/v12c" --check-only --expect "held:host-boundary-lost anchor-absent" > /dev/null 2>&1 &&
+        result PASS V12c "the Supervisor (as the deployed service runs it) holds during the loss: host-boundary-lost anchor-absent" ||
+        result FAIL V12c "the Supervisor during the loss: $(tail -n 1 "$out/v12c/summary.txt" 2> /dev/null)"
+    else result BLOCKED V12c "no helper"; fi
+    # V11e (Update 8C, H13): a connection the guest opened DURING the loss to the host's LAN service must not outlive the
+    # restore (the daemon kills the host-to-private states when it reloads the child). The guest keeps sending its
+    # nonce lines (setsid, outliving the probe's own run) while the listener records them.
+    listen
+    en=$(d11_nonce)
+    est_ran=$(d11_guest_value d11a "setsid nohup bash -c 'exec 3<>/dev/tcp/$lan/$port || exit 0; for i in \$(seq 1 150); do echo d11-est-$en-\$i >&3 || exit 0; sleep 1; done' > /dev/null 2>&1 < /dev/null & echo started" 2> /dev/null) || est_ran=""
+    est_before=0
+    for _ in 1 2 3 4 5 6 7 8; do sleep 1; est_before=$(grep -c "d11-est-$en-" "$d11run/tcp-received" 2> /dev/null); [ "${est_before:-0}" -gt 0 ] && break; done
     n=$(log_lines)
     enforce_in || result FAIL V11 "RECOVERY REQUIRED: the enforcement daemon could not be put back (see the line above)"
     t1=$(date +%s) back=""
     for _ in $(seq 1 60); do [ "$(attest)" = "PASS host-boundary-effective" ] && { back=$(( $(date +%s) - t1 )); break; }; sleep 1; done
+    if [ "${est_before:-0}" -gt 0 ]; then
+      sleep 3
+      e1=$(grep -c "d11-est-$en-" "$d11run/tcp-received" 2> /dev/null); sleep 6; e2=$(grep -c "d11-est-$en-" "$d11run/tcp-received" 2> /dev/null)
+      [ "$e2" = "$e1" ] && result PASS V11e "a connection opened during the loss ($est_before lines arrived) carries nothing after the restore" ||
+        result FAIL V11e "a connection opened during the loss still delivers after the restore ($e1 -> $e2 lines)"
+    # (review L9) a probe that did not run is BLOCKED; one that ran but delivered nothing while V11m found the service
+    # reachable is INCONCLUSIVE; only a loss that left the service unreachable is a measurement
+    elif [ "$(printf '%s' "$est_ran" | tail -n 1)" != started ]; then result BLOCKED V11e "the established-connection probe did not run in the guest"
+    elif [ "$o" = open ]; then result INCONCLUSIVE V11e "the service was reachable during the loss (V11m: open), but the guest's long connection delivered nothing"
+    else result MEASURED V11e "no connection to the host's LAN service could be opened during the loss ($o; nothing to survive the restore)"; fi
+    unlisten
+    # V12d (Update 8C, R1): recovery: once the policy attests again the same Supervisor check proceeds (nothing cached)
+    if [ -n "$helper_pid" ] && [ -n "$back" ]; then
+      "$root/scripts/capsule/u8c-admission" --helper-state "$hstate" --out "$out/v12d" --check-only --expect proceed > /dev/null 2>&1 &&
+        result PASS V12d "after the verified restore the Supervisor's check proceeds again" ||
+        result FAIL V12d "after the restore the Supervisor's check: $(tail -n 1 "$out/v12d/summary.txt" 2> /dev/null)"
+    else result BLOCKED V12d "no helper, or the policy was not restored"; fi
     new_log "${n:-0}" | grep -q -E 'applied: +child.*killed states from the host' && result PASS V11 "the daemon reloaded the child and killed the states (its new log line)" ||
       result FAIL V11 "no new daemon log line with the child reload and state kill: $(new_log "${n:-0}" | tail -n 2 | tr '\n' ' ')"
     [ -n "$back" ] && result PASS V11 "restored by the daemon: the attestation passes again, $back s after the daemon came back" || result FAIL V11 "restored: $(attest)"
@@ -627,7 +696,7 @@ if [ -d "$d11run/s-start" ] && sudo_stage 8; then
     result PASS V16 "pf's options (hostid, timeouts, limits) unchanged across D-11" || result FAIL V16 "pf's options changed across D-11"
 fi
 result MANUAL V16 "the owner's other VMs reach each other and the host exactly as before (owner's check list)"
-result MANUAL V10 "reboot the Mac (attended), then run: scripts/capsule/d6-sec-update8b-qualify --post-reboot (it runs check-d11-host --post-reboot)"
+result MANUAL V10 "the post-reboot checks: the qualification lifecycle (scripts/capsule/d6-sec-qualify) runs them after the owner's reboot, bound to this run"
 result MANUAL V17 "at rollback (D6-SEC v4 §F): lockstep-pf-enforce --remove leaves com.apple/100.lockstep listed but EMPTY (no rules, nat, rdr, tables): sudo pfctl -a com.apple/100.lockstep -s rules; -s nat; -s Tables all print nothing"
 [ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; helper_pid=""; }
 for c in d11a d11b; do

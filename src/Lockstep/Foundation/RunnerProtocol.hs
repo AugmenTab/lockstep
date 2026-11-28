@@ -51,9 +51,15 @@ data RunProfile
   | ProfileLiveWrite
   deriving (Eq, Show)
 
+{- | Phase 6 Update 8C (R1): 'AttestOp' asks the helper for its host-boundary
+admission decision (the same decision its per-run gate takes). It names no
+run, carries no argument vector and starts nothing: its @expect@ line is a
+fresh 32-hex challenge the signed answer must repeat.
+-}
 data RunnerOp
   = RunOp RunProfile
   | CancelOp
+  | AttestOp
   deriving (Eq, Show)
 
 runnerOpName :: RunnerOp -> T.Text
@@ -66,6 +72,7 @@ runnerOpName op =
       RunOp ProfileLiveReadOnly -> "run-live-readonly"
       RunOp ProfileLiveWrite -> "run-live-write"
       CancelOp -> "cancel-run"
+      AttestOp -> "attest-boundary"
 
 data RunnerRequest
   = RunnerRequest
@@ -91,9 +98,17 @@ encodeRunnerRequest key request =
       , line "id" (requestIdText (runnerRequestId request))
       , line "issued" (T.pack (show (runnerIssued request)))
       , line "op" (runnerOpName (runnerOp request))
-      , line "expect" (T.pack "run-" <> runnerRun request)
+      , line "expect" (expectPrefix (runnerOp request) <> runnerRun request)
       , line "argv" (fromMaybe (T.pack "none") (runnerArgvDigest request))
       ]
+
+-- | A run's request names its run directory; an attestation's names its challenge.
+expectPrefix :: RunnerOp -> T.Text
+expectPrefix op =
+  T.pack $
+    case op of
+      AttestOp -> "attest-"
+      _ -> "run-"
 
 line :: String -> T.Text -> BS.ByteString
 line key value =

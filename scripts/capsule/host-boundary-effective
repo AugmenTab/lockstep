@@ -213,6 +213,24 @@ EOF
 tpass='^(no[[:space:]]+)?(nat|rdr|binat)[[:space:]]+pass([[:space:]]|$)'
 hit=$(printf '%s\n' "$main" | grep -E "$tpass" | head -n 1)
 [ -z "$hit" ] || refuse translation-bypass "a translation rule passes without filtering: $hit"
+# Update 8C (review S5): a translation rule that acts on loopback or translates TO it (an address in 127/8, ::1, or
+# lo0's own) changes what the child's filter rules see on lo0: the control-channel passes match the translated packet,
+# so a redirection into 47400-47431 would make another destination look like the control channel. Refused wherever it
+# is (the main ruleset or a translation anchor); the Mac's own translation rules are for its bridges, never lo0.
+# (review A4, A5) a translating rule (not a "no ..." exemption) is refused when it: names lo0 as its interface; names
+# no interface at all (it then applies on lo0 too); or translates to loopback (127/8, ::1, ::ffff:127/104, lo0's own)
+# or to a pool or table (whose members the snapshot does not show). "on ! lo0" without a loopback target is allowed.
+tloop_hit() { # RULES on standard input -> the first refused rule
+  awk '
+    /^[[:space:]]*(nat|rdr|binat)[[:space:]]/ {
+      r = $0
+      if (r ~ /[[:space:]]on[[:space:]]+lo0?([[:space:]]|$)/) { print; exit }
+      if (r !~ /[[:space:]]on[[:space:]]/) { print; exit }
+      if (r ~ /->[[:space:]]*(\(?lo0|127\.|::1([^0-9a-f:]|$)|::ffff:127\.|<|\{)/) { print; exit }
+    }'
+}
+hit=$(printf '%s\n' "$main" | tloop_hit)
+[ -z "$hit" ] || refuse translation-loopback "a translation rule acts on or redirects to loopback, or its target is not shown: $hit"
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   grep -q -x -F "== nat-contents $name" "$snapshot" || refuse anchor-uninspected "the translation anchor \"$name\" is not in the snapshot"
@@ -222,6 +240,8 @@ while IFS= read -r name; do
   fi
   hit=$(printf '%s\n' "$inner" | grep -E "$tpass" | head -n 1)
   [ -z "$hit" ] || refuse translation-bypass "a rule in the translation anchor \"$name\" passes without filtering: $hit"
+  hit=$(printf '%s\n' "$inner" | tloop_hit)
+  [ -z "$hit" ] || refuse translation-loopback "a rule in the translation anchor \"$name\" acts on or redirects to loopback: $hit"
 done << EOF
 $(printf '%s\n' "$main" | sed -n -E 's/^(nat|rdr|binat)-anchor "([^"]*)".*/\2/p' | sort -u)
 EOF

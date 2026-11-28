@@ -97,14 +97,30 @@ capsule_boundary_check() {
 # root helper stopped) refuses the next run (capsule-boundary-refused). Not at the helper's start: the attestation
 # requires this helper's own announcement, which follows the start check.
 capsule_run_admission() {
+  local d why
+  d=$(capsule_admission_decision)
+  case $(printf '%s\n' "$d" | sed -n '2p') in
+    # (review A3) never empty: an empty refusal would admit
+    path) why=$(printf '%s\n' "$d" | sed -n '3p'); echo "${why:-the boundary-user path does not hold}" ;;
+    attestation)
+      case $(printf '%s\n' "$d" | sed -n '1p') in
+        pass) ;;
+        *) echo "the host boundary does not attest ($(printf '%s\n' "$d" | sed -n '1p')): $(printf '%s\n' "$d" | sed -n '3p')" ;;
+      esac ;;
+    *) echo "the admission decision could not be made" ;;
+  esac
+}
+
+# Update 8C (R1): THE admission decision, for the per-run gate above and for the Supervisor's attest-boundary request
+# (control-helper execute_attest). Three lines: the decision (pass, fail CODE, unverified), what decided it (path: the
+# boundary path does not hold, decision fail capsule-boundary-refused; attestation: bl_boundary_attest's decision),
+# and the detail. Made afresh every time: nothing an earlier call found is reused.
+capsule_admission_decision() {
   local why att
   why=$(capsule_boundary_check)
-  [ -z "$why" ] || { echo "$why"; return 0; }
+  if [ -n "$why" ]; then printf 'fail capsule-boundary-refused\npath\n%s\n' "$(printf '%s' "$why" | tr '\n' ' ' | sed 's/^ *//')"; return 0; fi
   att=$(bl_boundary_attest "$state")
-  case $(printf '%s\n' "$att" | sed -n '1p') in
-    pass) ;;
-    *) echo "the host boundary does not attest ($(printf '%s\n' "$att" | sed -n '1p')): $(printf '%s\n' "$att" | sed -n '2p')" ;;
-  esac
+  printf '%s\nattestation\n%s\n' "$(printf '%s\n' "$att" | sed -n '1p')" "$(printf '%s\n' "$att" | sed -n '2p')"
 }
 
 # Version 2 (R-U5-B1/B2): this helper never opens, writes, changes or copies a path the boundary user can write. The
@@ -487,8 +503,14 @@ execute_capsule_run() { # ID OP RUN
     fi
     # Anything else (the VM went away under the program) stays launch-failed: what it did is unknown.
   fi
-  # A VM the runtime stopped (deadline, cancel) is started again for the next run.
-  [ "$(vm_status_of "$target")" = Running ] || caprt start "$target" "$cap_project" >> "$dir/.capsule.log" 2>&1
+  # A VM the runtime stopped (deadline, cancel) is started again for the next run. Version 2 (Update 8C, review P14):
+  # only while the boundary admits (a stopped guest is never restarted under a lost policy; the next run starts it
+  # after its own admission).
+  if [ "$(vm_status_of "$target")" != Running ]; then
+    if [ "$cap_v2" != 1 ] || [ -z "$(capsule_run_admission)" ]; then
+      caprt start "$target" "$cap_project" >> "$dir/.capsule.log" 2>&1
+    else log "$op $id: the stopped capsule $target is left stopped: the boundary does not admit now"; fi
+  fi
   # Version 2: the boundary user can no longer add, rename or replace anything there before it is read.
   if [ "$xd" != "$dir" ]; then
     # Version 2: the program's streams as the runtime exports them (never read here from its files).

@@ -119,6 +119,7 @@ import Lockstep.StabilizationSessionTest qualified as StabilizationSessionTest
 import Lockstep.StaleAuthorityTest qualified as StaleAuthorityTest
 import Lockstep.SummaryReviewTest qualified as SummaryReviewTest
 import Lockstep.SummaryTest qualified as SummaryTest
+import Lockstep.SupervisorAttestationTest qualified as SupervisorAttestationTest
 import Lockstep.TasksBrowserTest qualified as TasksBrowserTest
 import Lockstep.TasksPageTest qualified as TasksPageTest
 import Lockstep.TasksTest qualified as TasksTest
@@ -248,6 +249,7 @@ main =
       , GateDBrowserTest.tests
       , BoundaryHoldTest.tests
       , R5AdmissionTest.tests
+      , SupervisorAttestationTest.tests
       , UpdateThreeReviewTest.tests
       , PhaseGateInvariantTest.invariantGaps
       , PhaseGateWideTest.tests

@@ -56,7 +56,7 @@ import Lockstep.Application.Database
   )
 import Lockstep.Application.Dispatcher (Job (..), findJob, findJobForReceipt, jobStateCode, requestStop, startDispatcher, stopDispatcher)
 import Lockstep.Application.Engine (Engine (..))
-import Lockstep.Application.EngineWorker (EngineWorker, requestEngineStop, startEngineWorker, stopEngineWorkerWithin)
+import Lockstep.Application.EngineWorker (EngineWorker, boundaryFromEnvironment, requestEngineStop, startEngineWorker, stopEngineWorkerWithin)
 import Lockstep.Application.Executor (Executor (..), RunOutcome (..), executeOnce, noExecutorFaults)
 import Lockstep.Application.Ledger
   ( LedgerFailure (..)
@@ -140,6 +140,7 @@ import Lockstep.Foundation.SystemConfig
   )
 import Lockstep.Kernel.Capsule (capsuleNameText)
 import Lockstep.Kernel.Effect (Intent (..), IntentRequest (..), OperationId (..), effectKeyText, intentStateName)
+import Lockstep.Kernel.HostBoundary (BoundaryDecision (..))
 import Lockstep.Kernel.Identity (EngineerId (..), JobId (..), ReceiptId (..), RepositoryId (..), TicketId (..), Uuid, WorkOrderId (..), WorkUnitId (..), identityText, jobIdNumber, parseUuid, uuidText)
 import Lockstep.Kernel.Profile (profileIdText)
 import Lockstep.Kernel.Proposal (Decision (..), ProposalInput (..), Proposer (..), evidenceFromKey, parseScope)
@@ -212,9 +213,29 @@ main = do
       withRequiredDatabase (proposalList private)
     Right (ProposalDecide choice proposal current) ->
       withRequiredDatabase (proposalDecide choice proposal current)
+    Right BoundaryCheck ->
+      -- Update 8C (R1): no database; the engine pass's own check, once.
+      boundaryCheck
     Right command ->
       -- C-P2.8 §5: the ledger commands (every other command is matched above).
       withRequiredDatabase (ledgerCommand command)
+
+{- | Update 8C (R1): the Supervisor's host-boundary decision as its engine pass
+takes it ('boundaryFromEnvironment'), once. Prints @host-boundary proceed@
+(exit 0) or @host-boundary held CODE@ (exit 1); with no unattended
+configuration, @host-boundary not-required@ (exit 3), so that a qualification
+can never take attended use for an admission.
+-}
+boundaryCheck :: IO ()
+boundaryCheck = do
+  required <- fmap (fromMaybe "") (lookupEnv "LOCKSTEP_UNATTENDED_HELPER_STATE")
+  if L.null required
+    then putStrLn "host-boundary not-required" >> exitWith (ExitFailure 3)
+    else do
+      decision <- boundaryFromEnvironment
+      case decision of
+        Proceed -> putStrLn "host-boundary proceed"
+        HoldAtSafeBoundary code -> putStrLn ("host-boundary held " <> T.unpack code) >> exitWith (ExitFailure 1)
 
 {- | C-P1.7 E4: this build has no fault-injection flag, so a fault plan is
 refused before arguments, configuration or the database are read.

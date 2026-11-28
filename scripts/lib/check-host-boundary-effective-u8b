@@ -45,10 +45,13 @@ snap() { # the measured host (S1b) with the child installed, lo0 un-skipped, and
     printf 'lockstep-pf-attestation 1\nwritten-at %s\nanchor-name %s\n' "$now" "$child"
     printf '== info\nStatus: Enabled for 22 days 06:12:09          Debug: Urgent\n'
     printf '== main-rules\n'
+    # (Update 8C S5) the helper writes the main translation rules (pfctl -s nat) at the head
+    [ ! -s "$work/mainx" ] || cat "$work/mainx"
     printf '%s\n' 'nat-anchor "com.apple/*" all' 'nat-anchor "com.apple.internet-sharing" all' 'rdr-anchor "com.apple/*" all' \
       'rdr-anchor "com.apple.internet-sharing" all' 'scrub-anchor "com.apple/*" all fragment reassemble' \
       'scrub-anchor "com.apple.internet-sharing" all fragment reassemble' 'anchor "com.apple/*" all' 'anchor "com.apple.internet-sharing" all'
     printf '== nat-contents com.apple/*\n== nat-contents com.apple.internet-sharing\n'
+    [ ! -s "$work/natx" ] || cat "$work/natx"
     printf '== apple-children\n%s\n' "$child" com.apple/100.lockstep-probe com.apple/200.AirDrop com.apple/250.ApplicationFirewall
     printf '== anchor-rules\n'; cat "$work/arules"
     printf '== table lockstep_private\n'
@@ -107,6 +110,46 @@ reset; snap
 keep_record=yes
 refused anchor-altered "Q7 the recorded rules in another order (the passes after the blocks)"
 keep_record=no
+
+# Update 8C (review S5): translation rules on loopback, or to it, are refused (the passes match the translated packet)
+reset
+: > "$work/mainx"
+: > "$work/natx"
+printf '%s\n' 'nat on bridge100 inet from 192.168.64.0/24 to any -> (en0) round-robin' > "$work/natx"
+passes "Q8 InternetSharing's own NAT for its bridge (not loopback) still attests"
+printf '%s\n' 'rdr on lo0 inet proto tcp from any to 127.0.0.1 port 5432 -> 127.0.0.1 port 47400' > "$work/mainx"
+: > "$work/natx"
+refused translation-loopback "Q8 an rdr on lo0 in the main ruleset"
+printf '%s\n' 'rdr on en0 inet proto tcp from any to 192.168.1.10 port 22 -> 127.0.0.1 port 47401' > "$work/mainx"
+refused translation-loopback "Q8 an rdr from another interface TO 127.0.0.1 (into the control range)"
+printf '%s\n' 'nat on lo0 inet from 127.0.0.1 to any -> 127.0.0.2' > "$work/mainx"
+refused translation-loopback "Q8 a nat on lo0"
+printf '%s\n' 'binat on lo0 inet from 127.0.0.1 to any -> 10.0.0.1' > "$work/mainx"
+refused translation-loopback "Q8 a binat on lo0"
+printf '%s\n' 'rdr on ! lo0 inet proto tcp from any to any port 80 -> 127.0.0.1 port 47400' > "$work/mainx"
+refused translation-loopback "Q8 a negated-interface rdr redirecting to loopback"
+: > "$work/mainx"
+printf '%s\n' 'rdr on bridge100 inet proto tcp from any to any port 53 -> 127.0.0.1 port 47402' > "$work/natx"
+refused translation-loopback "Q8 a rule in a translation anchor redirecting to loopback"
+printf '%s\n' 'rdr on lo0 inet6 proto tcp from any to ::1 port 22 -> ::1 port 47400' > "$work/natx"
+refused translation-loopback "Q8 an IPv6 loopback redirection in a translation anchor"
+: > "$work/natx"
+# (review A4) no interface (applies on lo0 too), a pool or a table target, an IPv4-mapped loopback target
+printf '%s\n' 'rdr inet proto tcp from any to 127.0.0.1 port 47400 -> 192.168.64.5 port 22' > "$work/mainx"
+refused translation-loopback "Q8 an rdr with no interface (it applies on lo0 too)"
+printf '%s\n' 'rdr on en0 inet proto tcp from any to any port 80 -> { 127.0.0.1, 127.0.0.2 } round-robin' > "$work/mainx"
+refused translation-loopback "Q8 an rdr to a pool"
+printf '%s\n' 'rdr on en0 inet proto tcp from any to any port 80 -> <somewhere>' > "$work/mainx"
+refused translation-loopback "Q8 an rdr to a table (its members are not shown)"
+printf '%s\n' 'rdr on en0 inet6 proto tcp from any to any port 80 -> ::ffff:127.0.0.1 port 47400' > "$work/mainx"
+refused translation-loopback "Q8 an rdr to an IPv4-mapped loopback address"
+# (review A5) not refused: every interface but loopback to a non-loopback target; an exemption on lo0
+printf '%s\n' 'nat on ! lo0 inet from 192.168.64.0/24 to any -> (en0)' > "$work/mainx"
+passes "Q8 a nat on every interface but lo0 to the uplink still attests"
+printf '%s\n' 'no rdr on lo0 inet proto tcp from any to any port 22' > "$work/mainx"
+passes "Q8 an exemption (no rdr) on lo0 still attests"
+: > "$work/mainx"
+passes "Q8 removed again: attests"
 
 echo "check-host-boundary-effective-u8b: $failures failure(s)"
 [ "$failures" = 0 ]

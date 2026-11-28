@@ -7,18 +7,23 @@
 # when D-11 needs it (pf reads, the authorized V11/V11b fault); nothing is installed.
 #
 #   scripts/capsule/d6-sec-update8b-qualify [--plan] [--out DIR]
-#   scripts/capsule/d6-sec-update8b-qualify --post-reboot [--out DIR]     after the owner's attended reboot (V10)
+#   scripts/capsule/d6-sec-update8b-qualify --post-reboot --helper-state DIR [--out DIR]   after the reboot (V10)
+#   (Update 8C: the owner runs scripts/capsule/d6-sec-qualify, which calls this with the arguments its record names;
+#   --new-helper-state DIR names the attended run's fresh helper state.)
 #
 # Exit: check-d11-host's (0 only for VERDICT PASS; INCOMPLETE until --post-reboot has passed); 64 usage; 65 refused.
 set -u
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
-plan=no post=no out=""
+plan=no post=no out="" hs_given="" hs_new="" oc_given=""
 while [ $# -gt 0 ]; do
   case $1 in
     --plan) plan=yes; shift ;;
     --post-reboot) post=yes; shift ;;
     --out) [ $# -ge 2 ] || { echo "usage: $0 [--plan|--post-reboot] [--out DIR]" >&2; exit 64; }; out=$2; shift 2 ;;
+    --helper-state) [ $# -ge 2 ] || { echo "usage: $0 --helper-state DIR" >&2; exit 64; }; hs_given=$2; shift 2 ;;
+    --new-helper-state) [ $# -ge 2 ] || { echo "usage: $0 --new-helper-state DIR" >&2; exit 64; }; hs_new=$2; shift 2 ;;
+    --owner-container) [ $# -ge 2 ] || { echo "usage: $0 --owner-container NAME" >&2; exit 64; }; oc_given=$2; shift 2 ;;
     -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "usage: $0 [--plan|--post-reboot] [--out DIR]" >&2; exit 64 ;;
   esac
@@ -41,8 +46,10 @@ att=$(scripts/capsule/host-boundary-effective --helper-state "$repo/.local/u8b-h
 [ "$att" = "PASS host-boundary-effective" ] || [ "$post" = yes ] || refuse "the installed policy does not attest: $att"
 
 if [ "$post" = yes ]; then
-  hs=$(ls -d "$ev"/d11-helper-* 2> /dev/null | tail -n 1)
-  [ -n "$hs" ] || hs=$repo/.local/u8b-helper
+  # Update 8C (F-U8B-2): the run is named, never the lexically latest directory (scripts/capsule/d6-sec-qualify resume
+  # passes the one its qualification record names).
+  [ -n "$hs_given" ] && [ -d "$hs_given" ] || refuse "--post-reboot needs --helper-state DIR, the D-11 run's own (scripts/capsule/d6-sec-qualify resume passes it)."
+  hs=$hs_given
   cmd=(scripts/lib/check-d11-host --post-reboot --helper-state "$hs" --pre-install-snapshot "$p0" --out "$out")
 else
   release=$(shasum -a 256 /usr/local/libexec/lockstep/release-manifest | cut -d ' ' -f 1)
@@ -51,9 +58,11 @@ else
   gw=$(route -n get default 2> /dev/null | awk '$1 == "gateway:" { print $2 }')
   [ -n "$lan" ] && [ -n "$gw" ] || refuse "the current LAN address or gateway cannot be read (en0: ${lan:-none}, gateway: ${gw:-none})."
   oc=""
-  [ "$(docker container inspect --format '{{.State.Running}}' personal-site-preview-1 2> /dev/null)" = true ] && oc=personal-site-preview-1
+  [ "$(docker container inspect --format '{{.State.Running}}' "${oc_given:-personal-site-preview-1}" 2> /dev/null)" = true ] && oc=${oc_given:-personal-site-preview-1}
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   hs=$ev/d11-helper-$stamp cs=$ev/d11-control-$stamp
+  # Update 8C: the lifecycle names the helper state it records (and resumes with after the reboot)
+  if [ -n "$hs_new" ]; then [ ! -e "$hs_new" ] || refuse "$hs_new exists"; hs=$hs_new cs=$hs_new-control; fi
   cmd=(scripts/lib/check-d11-host --attended --release "$release" --exchange /Users/Shared/lockstep/cvm-exchange
     --boundary-state /Users/Shared/lockstep/cvm-boundary --helper-state "$hs" --lan-address "$lan" --gateway "$gw"
     --icmp-policy residual --control-state "$cs" --pre-install-snapshot "$p0" --out "$out")
@@ -70,7 +79,15 @@ if [ "$post" = no ]; then
 fi
 "${cmd[@]}"
 rc=$?
-if [ -d "$out" ]; then (cd "$out" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS); fi
-echo "d6-sec-update8b-qualify: exit $rc; evidence $out (SHA256SUMS); verdict: $(cat "$out/verdict.txt" 2> /dev/null || echo 'none (check-d11-host did not finish)')"
-[ "$post" = yes ] || echo "next (attended): reboot the Mac, then: scripts/capsule/d6-sec-update8b-qualify --post-reboot"
+# Update 8C (F-U8B-4): D-11's log is written through a tee that may still be finishing; it settles first, then the
+# evidence is sealed LAST and verified. A seal that fails is a failed qualification, whatever D-11 said.
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$repo/scripts/lib/evidence-seal.sh"
+sealed=no
+if [ -d "$out" ]; then
+  [ ! -f "$out/d11.log" ] || evidence_settle "$out/d11.log"
+  evidence_seal "$out" && sealed=yes
+fi
+echo "d6-sec-update8b-qualify: exit $rc; evidence $out (SHA256SUMS: $sealed); verdict: $(cat "$out/verdict.txt" 2> /dev/null || echo 'none (check-d11-host did not finish)')"
+if [ "$sealed" != yes ]; then echo "d6-sec-update8b-qualify: the evidence could not be sealed and verified: this run qualifies nothing" >&2; exit 1; fi
 exit $rc
