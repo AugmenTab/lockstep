@@ -154,11 +154,168 @@ Owner disposition Option B (`.local/plans/phase-06_update8a.md`):
 - `ancestors_ok` is not relaxed.
 
 Record and return packet: `docs/gates/P6-U8A/state-relocation.md`. Package: `docs/gates/P6-U8A/package-manifest.md`,
-awaiting the owner's commit and approval.
+committed on the owner's word as `e3f1d21` (manifest digests re-verified just before the commit).
 
 Part 1 was re-verified unchanged (state-relocation.md §6). Part 2's command becomes
 `sudo scripts/capsule/d6-sec-install-part2 --part1 .local/evals/d6-sec-v4/part1-20261125T034619Z`.
 
+### Part 2 — installed and verified (owner, 2026-11-25 15:16Z)
+
+The owner ran `./lockstep stop`, then Part 2.
+
+The first attempt was split over two lines by the terminal, so the script got `--part1` without its folder. It exited
+64 at argument parsing, before any check or change, and printed nothing.
+
+The second attempt (`--part1 .local/evals/d6-sec-v4/part1-20261125T034619Z`) completed with this result:
+
+```
+RESULT: Part 2 installed and verified. rules-sha256 bbbc46f5bef42a29b6376c1dafe80a3da7fa9ce6e5aa00171ae1c5e6eaa5b1ff
+```
+
+Evidence is in `.local/evals/d6-sec-v4/part2-20261125T151621Z/` (part2.log, P1, P2, the diffs, child-rules.txt,
+child-table.txt, pf-enforce.conf, host-boundary).
+
+- **Package:** manifest digests match, and the files match commit `e3f1d21` byte for byte.
+- **Part 1 matches its record:**
+  - uid/gid 401;
+  - runtime release `sha256:7ccdcdb0…` (every file);
+  - sudoers drop-in;
+  - shared tree.
+- **P1 vs P0:** `P1-vs-P0.diff` is empty (InternetSharing aside).
+- **Network before:**
+  - the host reaches https://www.apple.com (200);
+  - the VM network (`personal-site-preview-1`) does too.
+- **Child `com.apple/100.lockstep`:**
+  - rules-sha256 `bbbc46f5…`, 4 rules, all `user = 401`;
+  - table-sha256 `ccf9aef7…`, 16 entries.
+- **pf-enforce:**
+  - `--check` exit 3 (lo0 skipped);
+  - `--apply` exit 0;
+  - `--check` exit 0 (lo0 filtered).
+- **P2:**
+  - `P2-unexpected.diff` is empty;
+  - `P2-vs-P1.diff` is exactly the child's anchor line, its 4 rules and 16-entry table, and `lo0 (skip)` removed (I
+    read it).
+- **Record:** `.local/d11-helper/capsule/host-boundary` (0600) names the anchor, `_lockstep_capsule` and the rules
+  digest above.
+- **Daemons:**
+  - `com.lockstep.pf-enforce` and `com.lockstep.pf-attest` are bootstrapped;
+  - `host-boundary-effective --unattended` gave PASS.
+- **Network after:** both reach the site again.
+
+**Independent re-check (me, unprivileged, ~15:17Z):**
+- `host-boundary-effective --unattended` again gave PASS.
+- `/var/db/lockstep` holds `pf-attestation`, `pf-enforce.boot` and `pf-enforce.status`, all root:wheel 0644, with no
+  ACLs (`ls -le`).
+- The boot session is `4E42D85C-EFA9-4057-A8A5-20749C922A01`.
+
+**Follow-up for the next package revision (not fixed; editing the package changes its digest):**
+- With a flag missing its value (`--part1`, `--out`, `--test-root`), Part 2 exits 64 silently.
+- It should print the usage line, as the other usage errors do.
+
 ## 4. D-11 and policy-loss measurements
 
-(pending)
+### D-11 run 1 — FAILED (42 failures): refusal, returned to the Planner
+
+The owner ran D-11 attended at 2026-11-25 ~15:18Z. It finished at ~17:35Z with `check-d11-host: 42 failure(s)`.
+Evidence:
+- the output, condensed and with the repeated getcwd lines elided: `.local/evals/phase-06-u8/d11-run-1.txt`;
+- the boundary runtime journal.
+
+The first attempt was refused at argument parsing, because I gave `--release` with a `sha256:` prefix. Nothing ran.
+
+**What D-11 did establish (PASS):**
+- **Installation:**
+  - the installed release is the reported one;
+  - the shared tree and the sudoers file are exact;
+  - pf is enabled;
+  - the child's rules match uid 401;
+  - the main ruleset is the pre-install one;
+  - the child is com.apple's first child;
+  - `pf-enforce --check` passes, and lo0 is not skipped;
+  - the policy attestation passes, and the helper snapshot matches `pfctl -s rules`.
+- **The rule acts on lo0:**
+  - V1c: lo0 Block counters rose;
+  - V1b: the child is evaluated, and its block rules matched V3's attempt;
+  - V3u: the boundary guest's UDP to the host's LAN address was blocked, while the host's own datagram arrived;
+  - V3c: an unconfined capsule (the owner's uid) reaches the same service.
+- **Drift:**
+  - V11b: a re-skipped lo0 is detected (`interface-skipped`);
+  - V12: the unattended preflight refuses;
+  - V11: the daemon reloaded the child and killed the states.
+- **Unchanged:**
+  - V16: InternetSharing's controls and pf's options;
+  - V18: the owner's container keeps IP, DNS and HTTPS;
+  - V18: the host keeps DNS and HTTPS.
+
+**The failures fall into five causes.**
+
+1. **The boundary capsules never became usable (finding F-D11-1, design level).** This is about 30 FAILs:
+   provision, snapshot and start, and every guest-side check (V3, V4–V9, V6b, V7, V8, V13, V18 guest).
+   - **What happened:** `provision d11a` and `provision d11b` each ran ~10 minutes, then failed with
+     `vm-start-failed`. The VMs did start: V2b found d11a's host agent running as uid 401. But every guest command
+     failed with `ssh: connect to host 127.0.0.1 port 60809: Operation timed out`.
+   - **Diagnosis:** the policy blocks the boundary user's own control path to its VM. Lima's host agent and
+     `limactl shell` run as uid 401 and reach the guest over TCP to a forwarded port on 127.0.0.1. The child's rules
+     block exactly that:
+     - `block return out quick proto tcp from any to (self) user = 401`;
+     - `… to <lockstep_private> user = 401`, where the table contains 127.0.0.0/8 and ::1.
+
+     While lo0 was skipped (every run before v4), loopback was never filtered, so this path always worked. The v4
+     change that un-skips lo0 (needed to stop the guest reaching host services over loopback) also cuts the runtime's
+     SSH control channel.
+
+     The owner-uid capsule (V3c) works in the same conditions. No stage of E-U6A-1 ran a boundary capsule with lo0
+     un-skipped.
+   - **Confidence:** high, but inferred. Confirming it directly needs privileged reads: pf's block counters for uid
+     401 to 127.0.0.1, or the host agent's log in the 401-only Lima home. I did not do those.
+   - **Not a breach:** the guest-side FAILs are "could not run the probe", not "the probe got through".
+   - **Planner decision needed.** The uid cannot tell guest traffic from control traffic, because Lima's user-mode
+     network and its SSH both live in the uid-401 host agent. Options to evaluate:
+     - (a) move the runtime's guest control off TCP loopback, for example SSH over a Unix socket or vsock, if the
+       installed Lima and its VM type support it, and keep the rules as they are;
+     - (b) a narrow loopback pass for uid 401. This is weaker: the port is dynamic, and anything else listening on
+       that port would be reachable.
+
+     Either one changes the package, so it needs a new review and approval.
+2. **V0c ×4: the harness's `pipefail` (false negatives).** `check-d11-host` sets `-o pipefail` (line 35). The four
+   checks pipe a command that is meant to fail (a refusal) into `grep -q`, so a correct refusal reports FAIL. I re-ran
+   two of them by hand:
+   - the installed runtime answered `capsule-runtime 1 inspect refused reason=capsule-unknown` (exit 65) with no
+     password;
+   - sudo refused the repository's runtime with `sudo: a password is required`.
+
+   Both are the expected outputs.
+3. **V3 control, V18 host IP and V18 host LOOPBACK: macOS has no `timeout` (harness).** These are the host-side checks
+   that call `timeout 5 bash -c …`, and `command -v timeout gtimeout` finds nothing on this Mac. The host checks that
+   use `curl -m` passed.
+4. **V15 and V0 (chain), and V11/V11b "restored" (harness setup):**
+   - the control helper exited at once: `helper/channel.key is missing or invalid`;
+   - D-11 creates `helper/`, but not the channel key the helper requires (`scripts/control-helper:161`);
+   - with no helper, the full attestation reports `runtime-binding-stale`, so V11 and V11b's "attestation passes
+     again" fail even though the pf part was restored (V11's daemon log line passed).
+5. **V11's reason (F-D11-2, `pf-attest-helper`):**
+   - a flushed child was refused, but for `policy-unreadable: … could not read table: No ALTQ support in kernel`
+     rather than the expected `anchor-absent`;
+   - it still fails closed;
+   - the helper's table read takes pfctl's ALTQ notice as an error when the child is empty.
+
+Also observed:
+- the boundary user cannot enter the repository, so every runtime call printed getcwd warnings;
+- the runtime and D-11 should run from `/` (harness or runtime);
+- D-11 took ~2 h 15 min, mostly four ~10-minute provision timeouts and ~30 SSH timeouts of ~75 s each.
+
+**Host state after the run (me, unprivileged, 22:48Z):**
+- no process as uid 401 except macOS's per-user `distnoted` and `lsd`;
+- the journal shows d11a and d11b destroyed;
+- `com.lockstep.pf-enforce` is loaded, with last exit 0;
+- V16 found InternetSharing's controls and pf's options unchanged.
+
+The D-11 helper state now holds `capsule/config` (and the record). A re-run needs a fresh dedicated helper state with
+the record copied in.
+
+**Not done:**
+- V10 (reboot), the §4.7 measurements, R5 and the remaining Update 8 steps all wait on the Planner's decision on
+  F-D11-1;
+- I changed no package file;
+- the policy stays installed and fail-closed; the rollback (`scripts/capsule/d6-sec-rollback`) is the owner's call.
