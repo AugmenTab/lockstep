@@ -282,7 +282,7 @@ startEngineWorkerWith runtime engine foldersOf interval logLine = do
             traverse_ (\(what, code) -> quietly (logLine ("engine pass: " <> T.unpack what <> ": " <> T.unpack code))) [(what, c) | (what, Left (PassRefused c)) <- results, L.any (`T.isPrefixOf` what) [T.pack "clarify ", T.pack "dispatch "]]
             -- A hold at the host boundary (host-boundary-lost CODE), and its end, each logged once.
             let
-              held = listToMaybe [c |(what, Left (PassRefused c)) <- results, what == T.pack "host boundary"]
+              held = listToMaybe [c | (what, Left (PassRefused c)) <- results, what == T.pack "host boundary"]
             previous <- readIORef lastBoundary
             unless (held == previous) $ do
               writeIORef lastBoundary held
