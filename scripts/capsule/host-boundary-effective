@@ -237,8 +237,18 @@ section interfaces | awk '{ print $1 }' | grep -q -x lo0 || refuse interface-unv
 rules=$(section anchor-rules | sed -e 's/[[:space:]]*$//' -e '/^$/d')
 [ -n "$rules" ] || refuse anchor-absent "the anchor $anchor has no rules loaded"
 [ "$(printf '%s\n' "$rules" | digest)" = "$want" ] || refuse anchor-altered "the anchor's rules differ from the recorded ones"
-wrong=$(printf '%s\n' "$rules" | grep -v -E "[[:space:]]user = $cuid\$" | head -n 1)
+# Update 8B: "user = UID" as a whole word (pfctl prints a pass rule's state after it: "... user = 401 no state")
+wrong=$(printf '%s\n' "$rules" | grep -v -E "[[:space:]]user = $cuid([[:space:]]|\$)" | head -n 1)
 [ -z "$wrong" ] || refuse rule-uid-wrong "a rule does not match only uid $cuid: $wrong"
+# Update 8B (D6-SEC v4.2, F-D11-1): the only pass rules allowed in Lockstep's anchor are the boundary user's Lima
+# control channel, exactly: on lo0, TCP, 127.0.0.1 to 127.0.0.1, the reserved control ports (47400-47431) as the
+# destination (the ssh client) or as the source (the host agent's replies: ACK-bearing packets only, flags A/A, so no
+# connection can be opened FROM the range), stateless. Any other pass rule (another port, interface, protocol, address,
+# flags or a general pass) would open the host to this uid and is refused, whatever the record says.
+cp_to="pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $cuid no state"
+cp_from="pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $cuid flags A/A no state"
+broad=$(printf '%s\n' "$rules" | grep -E '^pass([[:space:]]|$)' | grep -v -x -F -e "$cp_to" -e "$cp_from" | head -n 1)
+[ -z "$broad" ] || refuse anchor-pass-too-broad "a pass rule in $anchor is not the narrow control channel: $broad"
 
 # ---- the table holds every required range, and no exception (R-U3-8: a negated entry punches a hole)
 table=$(section 'table lockstep_private' | tr -d ' \t')
@@ -278,6 +288,11 @@ if [ -e "$cfg" ] || [ -L "$cfg" ]; then
   ann=$hstate/runner/capsule-boundary
   { [ -f "$ann" ] && [ ! -L "$ann" ] && grep -qx "config-sha256 $(bl_sha256 "$cfg")" "$ann" && grep -qx "uid $cuid" "$ann"; } ||
     refuse runtime-binding-stale "the helper has not announced boundary-user execution for this configuration (restart it)"
+  # Update 8B (re-review 9): the announcement counts only while the helper that made it runs (its lock names it); a
+  # helper killed without its exit trap (SIGKILL, a crash) leaves the file behind
+  hpid=$(head -n 1 "$hstate/helper/lock/pid" 2> /dev/null | tr -cd '0-9')
+  [ -n "$hpid" ] && ps -ww -o args= -p "$hpid" 2> /dev/null | grep -q 'control-helper' ||
+    refuse runtime-binding-stale "the helper that announced boundary-user execution is not running (restart it)"
 fi
 
 printf 'PASS host-boundary-effective\n'

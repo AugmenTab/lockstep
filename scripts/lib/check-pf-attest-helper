@@ -29,8 +29,13 @@ cat > "$work/pfctl" <<'EOF'
 d=$(dirname "$0")/pf
 printf '%s\n' "$*" >> "$d/calls"
 key=$(printf '%s' "$*" | tr ' /*' '__+')
+# Update 8B (F-D11-2): the Mac's pfctl prints these two notices on stderr on every call, success or failure.
+[ -f "$d/altq" ] && printf 'No ALTQ support in kernel\nALTQ related functions disabled\n' >&2
 [ -f "$d/fail-$key" ] && { echo "pfctl: /dev/pf: Permission denied" >&2; exit 1; }
+# stderr-KEY: extra diagnostics for that call; rc-KEY: its exit status (its stdout, if any, still printed)
+[ -f "$d/stderr-$key" ] && cat "$d/stderr-$key" >&2
 [ -f "$d/$key" ] && cat "$d/$key"
+[ -f "$d/rc-$key" ] && exit "$(cat "$d/rc-$key")"
 exit 0
 EOF
 chmod +x "$work/pfctl"
@@ -131,6 +136,47 @@ attest() { "$hbe" --helper-state "$work/state" --snapshot "$work/out/pf-attestat
 if [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: snapshot-malformed: ' "$work/hbe.out"; then record PASS "H7 a child snapshot against a main-placement record (snapshot-malformed)"; else record FAIL "H7 child snapshot vs main record: $(cat "$work/hbe.out")"; fi
 "$helper" --anchor com.apple/200.AirDrop --output "$work/out/pf-attestation" --pfctl "$work/pfctl" > "$work/h7" 2>&1
 [ $? = 64 ] && record PASS "H7 any other --anchor is refused (exit 64)" || record FAIL "H7 any other --anchor is refused: $(cat "$work/h7")"
+
+# H8 (Update 8B, F-D11-2): pfctl's ALTQ notices on stderr are recognized as benign, exactly those two lines and
+# nothing else; a real failure is reported by its own diagnostic; a table that does not exist (a flushed child) is an
+# absent table, so the attestation names what is wrong (anchor-absent / table-incomplete), not policy-unreadable.
+ctab=-a_com.apple_100.lockstep_-t_lockstep_private_-T_show
+crules=-a_com.apple_100.lockstep_-s_rules
+child_setup; : > "$work/pf/altq"; snap7; attest7
+if [ "$hrc" = 0 ] && [ "$arc" = 0 ] && ! grep -q ALTQ "$work/out/pf-attestation"; then record PASS "H8 ALTQ notices on every call: the snapshot passes and holds no notice"
+else record FAIL "H8 ALTQ notices on every call: $(cat "$work/helper.out" "$work/hbe.out")"; fi
+# the V11 case: the child flushed (no rules), its table gone with them
+child_setup; : > "$work/pf/altq"; pf '-a com.apple/100.lockstep -s rules'; rm -f "$work/pf/$ctab"
+printf 'pfctl: Table does not exist.\n' > "$work/pf/stderr-$ctab"; echo 1 > "$work/pf/rc-$ctab"
+snap7; attest7
+if [ "$hrc" = 0 ] && [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: anchor-absent: ' "$work/hbe.out"; then record PASS "H8 a flushed child with its table gone is anchor-absent (V11), not policy-unreadable"
+else record FAIL "H8 a flushed child with its table gone is anchor-absent: $(cat "$work/hbe.out")"; fi
+child_setup; : > "$work/pf/altq"; rm -f "$work/pf/$ctab"
+printf 'pfctl: Table does not exist.\n' > "$work/pf/stderr-$ctab"; echo 1 > "$work/pf/rc-$ctab"
+snap7; attest7
+if [ "$hrc" = 0 ] && [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: table-incomplete: ' "$work/hbe.out"; then record PASS "H8 rules loaded but the table does not exist: table-incomplete"
+else record FAIL "H8 rules loaded but the table does not exist: $(cat "$work/hbe.out")"; fi
+# a genuine failure behind the notices is reported by its own diagnostic, never by the notice
+child_setup; : > "$work/pf/altq"; : > "$work/pf/fail-$ctab"; snap7; attest7
+if [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: policy-unreadable: .*Permission denied' "$work/hbe.out" && ! grep -q ALTQ "$work/hbe.out"; then
+  record PASS "H8 a real failure after the notices: policy-unreadable naming the real diagnostic"
+else record FAIL "H8 a real failure after the notices: $(cat "$work/hbe.out")"; fi
+# a failed read with nothing but the notices is still a failed read
+child_setup; : > "$work/pf/altq"; echo 1 > "$work/pf/rc-$ctab"; snap7; attest7
+if [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: policy-unreadable: .*exit 1' "$work/hbe.out"; then record PASS "H8 a failed read with only the notices: policy-unreadable (exit status shown)"
+else record FAIL "H8 a failed read with only the notices: $(cat "$work/hbe.out")"; fi
+# an unrecognized diagnostic on a read that exited 0 is not accepted as benign
+child_setup; : > "$work/pf/altq"; printf 'pfctl: something unexpected\n' > "$work/pf/stderr--s_Interfaces_-v"; snap7; attest7
+if [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: policy-unreadable: .*unexpected diagnostic' "$work/hbe.out"; then record PASS "H8 an unrecognized diagnostic on a successful read: policy-unreadable"
+else record FAIL "H8 an unrecognized diagnostic on a successful read: $(cat "$work/hbe.out")"; fi
+# "Table does not exist" is an absent TABLE only for the table read; elsewhere it is a failed read
+child_setup; : > "$work/pf/altq"; printf 'pfctl: Table does not exist.\n' > "$work/pf/stderr-$crules"; echo 1 > "$work/pf/rc-$crules"; snap7; attest7
+if [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: policy-unreadable: ' "$work/hbe.out"; then record PASS "H8 the table message on another read is a failed read (policy-unreadable)"
+else record FAIL "H8 the table message on another read: $(cat "$work/hbe.out")"; fi
+# a notice-like line that is not exactly the notice is not benign
+child_setup; printf 'No ALTQ support in kernel; also something else\n' > "$work/pf/stderr--s_info"; snap7; attest7
+if [ "$arc" = 1 ] && grep -q '^FAIL host-boundary-effective: policy-unreadable: ' "$work/hbe.out"; then record PASS "H8 only the exact notice lines are benign"
+else record FAIL "H8 only the exact notice lines are benign: $(cat "$work/hbe.out")"; fi
 
 # H5 it only reads pf
 if grep -v -E '(^|[[:space:]])-s[[:space:]]|-T show' "$work/pf/calls" | grep -q .; then

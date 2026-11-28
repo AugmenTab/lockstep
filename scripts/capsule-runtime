@@ -169,6 +169,9 @@ if [ "$installed" = yes ]; then
   why=$(verify_release)
   if [ -n "$why" ]; then say "$op" refused "reason=$why"; exit 65; fi
   manifest_at_start=$(r_sha "$manifest")
+  # Update 8B (B5): the caller's directory is the owner's (often a private repository this user cannot enter, so
+  # every tool's getcwd fails); an installed release works from / and takes only absolute paths.
+  cd / || { say "$op" refused "reason=runtime-cannot-enter-root"; exit 65; }
   # The system's tools first; Lima where Homebrew (or /usr/local) installs it. Never the caller's PATH.
   PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin
   export PATH
@@ -331,15 +334,22 @@ template_of() { # CAPSULE
 
 # A version's configuration with these resources: today's template, with that version's base image. Fails for a
 # version this runtime does not know (never a template from anywhere else).
-render_template() { # VERSION CPUS MEMORY-GIB DISK-GIB
+render_template() { # VERSION CPUS MEMORY-GIB DISK-GIB [SSH-PORT]
   # An installed release's template, as its manifest lists it (U5-C): a changed one renders nothing.
   resource_ok scripts/capsule/lima-capsule.yaml || return 1
+  # Update 8B (F-D11-1): the template's ssh.localPort is @SSHPORT@: the record's ssh-port for a boundary capsule (its
+  # fixed control port, 47400-47431), or 0 (Lima chooses) for any capsule without one, which renders byte for byte the
+  # template as it was, so existing capsules stay current (check-capsule-template T6). Nothing else may be added to the
+  # template's lines for this: every rendered line is part of a capsule's "current" comparison. Only digits are ever
+  # substituted.
+  local sp=${5:-0}
+  [[ $sp =~ ^[0-9]{1,5}$ ]] || return 1
   case $1 in
-    v2) sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" "$template" ;;
+    v2) sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" -e "s/@SSHPORT@/$sp/" "$template" ;;
     v1)
       [ -f "$template_images_v1" ] || return 1
       resource_ok scripts/capsule/lima-capsule-images-v1.yaml || return 1
-      sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" "$template" |
+      sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" -e "s/@SSHPORT@/$sp/" "$template" |
         awk -v f="$template_images_v1" '/^images:/ { while ((getline l < f) > 0) print l; skip = 1; next } skip && /^[^ #-]/ { skip = 0 } !skip { print }'
       ;;
     *) return 1 ;;
@@ -352,7 +362,7 @@ render_template() { # VERSION CPUS MEMORY-GIB DISK-GIB
 # new version, so it never makes an existing capsule stale (Update 4, IMG-U3-1).
 template_state() { # CAPSULE
   local want
-  want=$(render_template "$(template_of "$1")" "$(record_get "$1" cpus)" "$(record_get "$1" memory-gib)" "$(record_get "$1" disk-gib)") || { echo unknown; return; }
+  want=$(render_template "$(template_of "$1")" "$(record_get "$1" cpus)" "$(record_get "$1" memory-gib)" "$(record_get "$1" disk-gib)" "$(record_get "$1" ssh-port)") || { echo unknown; return; }
   if [ "$want" = "$(cat "$caps/records/$1.yaml" 2>/dev/null)" ]; then echo current; else echo stale; fi
 }
 
@@ -398,6 +408,45 @@ lima_supports_host_loopback() {
   [ "$major" -gt 2 ] || { [ "$major" = 2 ] && [ "$minor" -ge 3 ]; }
 }
 
+# ---- Update 8B (F-D11-1): the control port of a boundary capsule. Lima 2.3.0 reaches the guest only through ssh to
+# 127.0.0.1:<ssh.localPort>, a listener in the capsule's own host agent; the host boundary (D6-SEC v4.2) lets this uid
+# reach exactly the ports 47400-47431 on 127.0.0.1, nothing else on loopback. Each capsule's port is fixed in its
+# record. Before a start the port must be free (a listener someone else put there would receive this user's ssh);
+# after it, the listener must be this capsule's host agent. Lima pins the guest's host key on first contact
+# (StrictHostKeyChecking=yes after), so a listener swapped in later cannot impersonate the guest.
+ssh_port_lo=47400 ssh_port_hi=47431
+free_ssh_port() { # the lowest port of the range no record holds
+  local p=$ssh_port_lo
+  while [ "$p" -le "$ssh_port_hi" ]; do
+    grep -qx "ssh-port $p" "$caps"/records/* 2> /dev/null || { echo "$p"; return 0; }
+    p=$((p + 1))
+  done
+  return 1
+}
+control_port() { # CAPSULE -> its record's port (installed lima capsules only), or nothing
+  local p
+  p=$(record_get "$1" ssh-port)
+  [[ $p =~ ^[0-9]{5}$ ]] && [ "$p" -ge "$ssh_port_lo" ] && [ "$p" -le "$ssh_port_hi" ] && echo "$p"
+}
+# Prints ok or a reason. before: nothing answers on the port; after: this capsule's host agent listens on it.
+control_port_check() { # CAPSULE before|after
+  [ "$installed" = yes ] && [ "$backend" = lima ] || { echo ok; return; }
+  local p pid
+  p=$(control_port "$1") || { echo ssh-port-unassigned; return; }
+  if [ "$2" = before ]; then
+    # (macOS nc bounds the connect with -G; elsewhere, the fixtures' Linux, loopback answers at once)
+    if [ "$(uname -s)" = Darwin ]; then nc -z -G 2 127.0.0.1 "$p" > /dev/null 2>&1 && { echo ssh-port-in-use; return; }
+    else bash -c "exec 3<>/dev/tcp/127.0.0.1/$p" > /dev/null 2>&1 && { echo ssh-port-in-use; return; }
+    fi
+  else
+    pid=$(head -n 1 "$LIMA_HOME/$(vm_of "$1")/ha.pid" 2> /dev/null | tr -cd '0-9')
+    [ -n "$pid" ] || { echo ssh-port-no-host-agent; return; }
+    # lsof as this user sees this user's processes only: a listener of anyone else's is not found, so refused
+    [ -n "$(lsof -nP -a -p "$pid" -iTCP:"$p" -sTCP:LISTEN -t 2> /dev/null)" ] || { echo ssh-port-not-the-host-agents; return; }
+  fi
+  echo ok
+}
+
 # The guest side of bridged calls, Lockstep's current copy (it runs in the guest, as guest code).
 install_guest_exec() { # CAPSULE
   local vm
@@ -429,9 +478,13 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
       return 0
     fi
   else
+    # Update 8B: a boundary capsule's fixed control port (the host boundary passes only this range for its uid)
+    local sp=""
+    if [ "$installed" = yes ] && [ "$backend" = lima ]; then sp=$(free_ssh_port) || refuse provision ssh-ports-exhausted; fi
     tmp=$(mktemp "$caps/records/.$cap.XXXXXX")
-    printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\ntemplate %s\nphase creating\n' \
-      "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" "$template_current" > "$tmp"
+    printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\ntemplate %s\n%sphase creating\n' \
+      "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" "$template_current" "${sp:+ssh-port $sp
+}" > "$tmp"
     # mktemp makes 0600; an installed release's records are its group's to read (the helper reads the limit).
     [ "$installed" = yes ] && chmod 640 "$tmp"
     mv "$tmp" "$(record_file "$cap")"
@@ -447,7 +500,7 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     docker cp "$guest_exec" "$vm:/opt/lockstep/guest-exec" >/dev/null || failed provision guest-exec-install-failed
   else
     if [ ! -f "$caps/records/$cap.yaml" ]; then
-      render_template "$(template_of "$cap")" "$cpus" "$mem" "$disk" > "$caps/records/$cap.yaml" ||
+      render_template "$(template_of "$cap")" "$cpus" "$mem" "$disk" "$(record_get "$cap" ssh-port)" > "$caps/records/$cap.yaml" ||
         { rm -f "$caps/records/$cap.yaml"; refuse provision template-unknown; }
     fi
     lima_supports_host_loopback || failed provision lima-too-old-for-host-loopback
@@ -468,11 +521,15 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     if [ "$(vm_status "$cap")" != Running ]; then
       # R-U4-8: a start that would make the disk is a new disk too: only from the pinned image.
       disk_made "$cap" || { img=$(image_check "$caps/records/$cap.yaml"); [ "$img" = ok ] || refuse provision "$img"; }
+      cp_why=$(control_port_check "$cap" before)
+      [ "$cp_why" = ok ] || refuse provision "$cp_why"
       if ! limactl start --tty=false "$vm" > "$caps/records/$cap.start.log" 2>&1; then
         grep -qiE 'expected digest|digest mismatch' "$caps/records/$cap.start.log" && failed provision image-digest-mismatch
         failed provision vm-start-failed
       fi
     fi
+    cp_why=$(control_port_check "$cap" after)
+    [ "$cp_why" = ok ] || failed provision "$cp_why"
     install_guest_exec "$cap" || failed provision guest-exec-install-failed
     guest "$cap" sudo install -d -m 0755 -o "$(id -un)" /work || failed provision workspace-failed
     guest "$cap" sudo usermod -aG docker "$(id -un)" || failed provision docker-group-failed
@@ -504,6 +561,8 @@ op_lifecycle() { # OP CAPSULE PROJECT
       if [ "$st" = Running ]; then
         # Running already: still audited (drift since it started is refused, never silently used).
         [ "$backend" = fixture ] || [ "$(audit_vm "$cap")" = ok ] || failed start "audit-$(audit_vm "$cap")"
+        cp_why=$(control_port_check "$cap" after)
+        [ "$cp_why" = ok ] || failed start "$cp_why"
         install_guest_exec "$cap" || failed start guest-exec-install-failed
         say start ok "capsule=$cap" already=yes
         return 0
@@ -514,7 +573,11 @@ op_lifecycle() { # OP CAPSULE PROJECT
         [ "$(audit_vm "$cap")" = ok ] || failed start "audit-$(audit_vm "$cap")"
         # R-U4-8: Lima would make a missing disk from the image at start: only from the pinned one.
         disk_made "$cap" || [ "$(image_check "$caps/records/$cap.yaml")" = ok ] || refuse start "disk-missing-$(image_check "$caps/records/$cap.yaml")"
+        cp_why=$(control_port_check "$cap" before)
+        [ "$cp_why" = ok ] || refuse start "$cp_why"
         limactl start --tty=false "$vm" >> "$caps/records/$cap.start.log" 2>&1 || failed start start-failed
+        cp_why=$(control_port_check "$cap" after)
+        [ "$cp_why" = ok ] || failed start "$cp_why"
       fi
       install_guest_exec "$cap" || failed start guest-exec-install-failed
       say start ok "capsule=$cap" "status=$(vm_status "$cap")"
@@ -555,7 +618,7 @@ op_reconfigure() { # CAPSULE PROJECT
   [ -f "$cfg" ] && [ ! -L "$cfg" ] || failed reconfigure config-missing
   new=$caps/records/.$cap.yaml.new
   # Update 4: today's settings, with the base image of the version the capsule was made from.
-  render_template "$(template_of "$cap")" "$(record_get "$cap" cpus)" "$(record_get "$cap" memory-gib)" "$(record_get "$cap" disk-gib)" > "$new" ||
+  render_template "$(template_of "$cap")" "$(record_get "$cap" cpus)" "$(record_get "$cap" memory-gib)" "$(record_get "$cap" disk-gib)" "$(record_get "$cap" ssh-port)" > "$new" ||
     { rm -f "$new"; refuse reconfigure template-unknown; }
   host_loopback_off "$new" || { rm -f "$new"; failed reconfigure template-without-isolation; }
   # The base image is used only when a disk is made: a template with another image cannot be applied to an
@@ -615,7 +678,11 @@ op_snapshot() { # OP CAPSULE PROJECT NAME
   if [ "$was" = Running ]; then
     # Every start is audited, here too (P5.5 review 3, M2).
     [ "$(audit_vm "$cap")" = ok ] || failed "$o" "audit-$(audit_vm "$cap")"
+    cp_why=$(control_port_check "$cap" before)
+    [ "$cp_why" = ok ] || failed "$o" "$cp_why"
     limactl start --tty=false "$vm" >/dev/null 2>&1 || failed "$o" start-failed
+    cp_why=$(control_port_check "$cap" after)
+    [ "$cp_why" = ok ] || failed "$o" "$cp_why"
   fi
   [ "$copied" = yes ] || failed "$o" copy-failed
   journal "end $o $cap $name ok"

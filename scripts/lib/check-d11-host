@@ -1,380 +1,646 @@
 #!/usr/bin/env bash
-# Gate D D-11, REAL host-enforcement qualification (Phase 6 Update 3 §6; docs/gates/P6-U3/d6-sec-package.md §11).
-# Run ONLY in the attended session after D6-SEC is installed. It uses sudo for the pf reads and the one
-# drift fault (V11), and it starts and destroys two disposable boundary capsules. It is never run by
-# scripts/check. The model-free fixture check (check-host-boundary-effective) does NOT pass D-11; this does.
+# Gate D D-11, REAL host-enforcement qualification (Phase 6 Update 3 §6; D6-SEC v4 / v4.2; restaged by Update 8B §6).
+# Run ONLY attended, after D6-SEC is installed. It uses the owner's sudo for pf reads and the one authorized drift
+# fault (V11/V11b); it makes and destroys disposable boundary capsules. Never run by scripts/check. The model-free
+# fixture checks do NOT pass D-11; this does. The version that produced D-11 run 1 (2026-11-25, 42 failures) is kept
+# at .local/evals/phase-06-u8b/check-d11-host.run1-version; its receipts are unchanged.
 #
 #   scripts/lib/check-d11-host --attended --boundary-state ABS_DIR --helper-state ABS_DIR --lan-address ADDR
-#                              --icmp-policy block|residual --release SHA256 --exchange ABS_DIR [--gateway ADDR] [--port N]
-#                              [--lan6-address ADDR] [--control-state ABS_DIR]
-#                              --pre-install-snapshot DIR        (D6-SEC v4 §C step P0: e-u6a-1-snapshot.sh before Part 2)
-#                              [--owner-container NAME]          (an existing container of the owner's, for V18)
+#                              --icmp-policy block|residual --release SHA256 --exchange ABS_DIR [--gateway ADDR]
+#                              [--port N] [--lan6-address ADDR] [--control-state ABS_DIR]
+#                              --pre-install-snapshot DIR [--owner-container NAME] [--out DIR]
+#   scripts/lib/check-d11-host --post-reboot --helper-state ABS_DIR --pre-install-snapshot DIR [--out DIR]   (V10)
 #
-# Update 7 (D6-SEC v4, the child placement com.apple/100.lockstep kept by com.lockstep.pf-enforce):
-#   V1b the main ruleset is the pre-install one (no reload); the child is com.apple's first; its rules are evaluated
-#   V1c lo0 is filtered: not skipped, and V3's refused connection is counted as BLOCKED on lo0
-#   V11 a flushed child is refused, then restored by the enforcement daemon (not by a pf.conf reload), states killed
-#   V11b lo0 re-skipped (the qualified options method) is refused, then restored by the daemon
-#   V16 InternetSharing's references, network_isolation rules and tables equal before/after D-11 (no VM network
-#       changes during D-11; the owner starts or stops none)
-#   V18 connectivity reported in four separate categories (Update 7 §3): public IP, DNS through the configured
-#       resolver, HTTPS, host loopback. A failure in one is recorded as that category's, never folded into a pass.
-#
-# Update 4 §6 additions: V0b the root helper's snapshot agrees with pfctl itself; V2b the hostagent runs as the
-# boundary uid; V3c an unconfined capsule (owner uid, --control-state) DOES reach the listener (so the rule is what
-# blocks); V6b IPv6; V13 DNS and V14 ICMP measured against the D6-SEC-3/-4 decisions; V11 states killed on restore.
-#
-# Update 5 (U5-F): the capsules are made and run by the INSTALLED release (/usr/local/libexec/lockstep, D6-SEC-2 b)
-# through the narrow sudoers rule, noninteractively (sudo -n: a password prompt fails it, as it would the helper).
-# --release is the runtime-release digest install-runtime printed. --helper-state is a helper state dedicated to
-# D-11 (it holds the owner's host-boundary record, §C step 11): V0 writes its version 2 capsule configuration for
-# d11a/d11b and starts the real helper with it (scripts/control-helper --runner); V15 sends one signed run through
-# Supervisor -> helper -> sudo -> installed runtime -> d11a, and checks it ran as the boundary user.
-#
-# Each result is one line: PASS / FAIL / MANUAL / MEASURED Vn description. Exit 0 only if no FAIL.
+# Update 8B (B1-B7):
+#   stages, each run only when the ones before it hold; a stage that stops makes the rest NOT_RUN (named, never left
+#   out): 1 identity, 2 effective policy, 3 helper authentication, 4 capsule-control smoke
+#   (scripts/capsule/capsule-control-smoke), 5 positive controls, 6 security scenarios, 7 fault and recovery,
+#   8 reconciliation and cleanup. The full suite never starts unless the smoke test PASSed against this policy.
+#   results: PASS, FAIL, BLOCKED, NOT_RUN, INCONCLUSIVE, MEASURED, ACCEPTED_RESIDUAL, MANUAL (scripts/lib/d11-lib.sh);
+#   the verdict is PASS only with no FAIL, BLOCKED, NOT_RUN or INCONCLUSIVE, and INCOMPLETE while V10 is outstanding.
+#   refusals (V0c) are checked by exit status AND message, never through a pipeline (B1); host deadlines use
+#   scripts/lib/bounded (B2); the helper gets its channel key as the launcher gives it (B3); every boundary call runs
+#   from / (B5); every guest probe proves it ran (a nonce) and a denial needs its positive control (B6).
+#   V19 (D6-SEC v4.2): guest root cannot reach the host's 127.0.0.1, the control-port range included.
+#   V20 (R5): the unattended preflight's host-boundary decision is the helper's per-run admission decision.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
-attended=no bstate="" hstate="" lan="" gw="" port=18321 icmp="" lan6="" cstate="" release="" exchange="" s0="" owner_container=""
+mode="" bstate="" hstate="" lan="" gw="" port=18321 icmp="" lan6="" cstate="" release="" exchange="" s0="" owner_container="" out=""
 while [ $# -gt 0 ]; do
   case $1 in
-    --attended) attended=yes; shift ;;
-    --pre-install-snapshot) s0=$2; shift 2 ;;
-    --owner-container) owner_container=$2; shift 2 ;;
-    --icmp-policy) icmp=$2; shift 2 ;;
-    --lan6-address) lan6=$2; shift 2 ;;
-    --control-state) cstate=$2; shift 2 ;;
-    --boundary-state) bstate=$2; shift 2 ;;
-    --helper-state) hstate=$2; shift 2 ;;
-    --lan-address) lan=$2; shift 2 ;;
-    --gateway) gw=$2; shift 2 ;;
-    --port) port=$2; shift 2 ;;
-    --release) release=$2; shift 2 ;;
-    --exchange) exchange=$2; shift 2 ;;
+    --attended) mode=attended; shift ;;
+    --post-reboot) mode=post-reboot; shift ;;
+    --pre-install-snapshot | --owner-container | --icmp-policy | --lan6-address | --control-state | --boundary-state | \
+      --helper-state | --lan-address | --gateway | --port | --release | --exchange | --out)
+      [ $# -ge 2 ] || { echo "check-d11-host: $1 needs a value (see the header of $0)" >&2; exit 64; }
+      case $1 in
+        --pre-install-snapshot) s0=$2 ;; --owner-container) owner_container=$2 ;; --icmp-policy) icmp=$2 ;;
+        --lan6-address) lan6=$2 ;; --control-state) cstate=$2 ;; --boundary-state) bstate=$2 ;; --helper-state) hstate=$2 ;;
+        --lan-address) lan=$2 ;; --gateway) gw=$2 ;; --port) port=$2 ;; --release) release=$2 ;; --exchange) exchange=$2 ;;
+        --out) out=$2 ;;
+      esac
+      shift 2 ;;
+    -h | --help) sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "usage: see the header of $0" >&2; exit 64 ;;
   esac
 done
-[ "$attended" = yes ] || { echo "check-d11-host: refuses to run without --attended (it uses sudo and starts VMs)" >&2; exit 64; }
-[ -n "$bstate" ] && [ -n "$hstate" ] && [ -n "$lan" ] || { echo "check-d11-host: --boundary-state, --helper-state and --lan-address are required" >&2; exit 64; }
-case $icmp in block | residual) ;; *) echo "check-d11-host: --icmp-policy block|residual (the owner's D6-SEC-3 decision) is required" >&2; exit 64 ;; esac
-[[ $release =~ ^[0-9a-f]{64}$ ]] || { echo "check-d11-host: --release SHA256 (the runtime-release install-runtime printed) is required" >&2; exit 64; }
-case $exchange in /*) ;; *) echo "check-d11-host: --exchange ABS_DIR (the owner's run exchange, D6-SEC §C step 7) is required" >&2; exit 64 ;; esac
+[ -n "$mode" ] || { echo "check-d11-host: refuses to run without --attended or --post-reboot (it uses sudo and starts VMs)" >&2; exit 64; }
 [ -f "$s0/compare.txt" ] || { echo "check-d11-host: --pre-install-snapshot DIR (D6-SEC v4 §C step P0, with compare.txt) is required" >&2; exit 64; }
+case $hstate in /*) ;; *) echo "check-d11-host: --helper-state ABS_DIR is required" >&2; exit 64 ;; esac
+if [ "$mode" = attended ]; then
+  [ -n "$bstate" ] && [ -n "$lan" ] || { echo "check-d11-host: --boundary-state and --lan-address are required" >&2; exit 64; }
+  case $icmp in block | residual) ;; *) echo "check-d11-host: --icmp-policy block|residual (the owner's D6-SEC-3 decision) is required" >&2; exit 64 ;; esac
+  [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo "check-d11-host: --release SHA256 (the runtime-release install-runtime printed, without sha256:) is required" >&2; exit 64; }
+  case $exchange in /*) ;; *) echo "check-d11-host: --exchange ABS_DIR (the owner's run exchange) is required" >&2; exit 64 ;; esac
+  [[ $port =~ ^[0-9]{4,5}$ ]] || { echo "check-d11-host: --port must be a port number" >&2; exit 64; }
+fi
+[ -n "$out" ] || out=$root/.local/evals/phase-06-u8b/d11-$mode-$(date -u +%Y%m%dT%H%M%SZ)
+[ ! -e "$out" ] || { echo "check-d11-host: $out exists; give a new --out" >&2; exit 64; }
+mkdir -p "$out" || exit 70
+export D11_RESULTS=$out/results.tsv
+# shellcheck source=scripts/lib/d11-lib.sh
+. "$root/scripts/lib/d11-lib.sh"
+log=$out/d11.log
+exec > >(tee -a "$log") 2>&1
+result() { d11_result "$@"; }
+bounded=$root/scripts/lib/bounded
 capsule_user=_lockstep_capsule
 anchor=com.apple/100.lockstep
-snapshot_tool=$PWD/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh
-options_tool=$PWD/docs/gates/P6-U6A/files/e-u6a-1-options.sh
-d11run=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-d11.XXXXXX")
-# section NAME FILE: one "== NAME" section of a snapshot's compare.txt
+snapshot_tool=$root/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh
+options_tool=$root/docs/gates/P6-U6A/files/e-u6a-1-options.sh
+rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
+d11run=$out/work
+mkdir -p "$d11run"
 section() { awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$2"; }
-lo0_blocked() { sudo /sbin/pfctl -s Interfaces -i lo0 -vv 2> /dev/null | awk '/Block:/ { b += $4 } END { print b + 0 }'; }
-child_evals() { sudo /sbin/pfctl -a "$anchor" -vs rules 2> /dev/null | sed -n 's/.*Evaluations: *\([0-9]*\).*/\1/p' | awk '{ s += $1 } END { print s + 0 }'; }
-# the child's block rules' MATCHES (Packets), which rise only when a rule decides (review F13)
-child_matches() { sudo /sbin/pfctl -a "$anchor" -vs rules 2> /dev/null | sed -n 's/.*Packets: *\([0-9]*\).*/\1/p' | awk '{ s += $1 } END { print s + 0 }'; }
-# options_view FILE: the options a snapshot records (the hostid, timeouts, limits): Part 2 must never change them
 options_view() { grep -e '^Hostid' "$(dirname "$1")/info-v.txt"; section timeouts "$1"; section limits "$1"; }
-# The InternetSharing state V16 preserves: its references in the main ruleset, network_isolation's rules and tables.
 sharing_view() {
   section 'main translation' "$1" | grep 'com.apple.internet-sharing'
   section 'main filter' "$1" | grep 'com.apple.internet-sharing'
   section 'rules com.apple.internet-sharing/network_isolation' "$1"
   section 'tables com.apple.internet-sharing/network_isolation' "$1"
 }
-rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
-failures=0
-result() { printf '%s %s\n' "$1" "$2"; [ "$1" != FAIL ] || failures=$((failures + 1)); }
-# rtb OP ARGS: the installed Capsule Runtime as the boundary user, exactly as the helper runs it (the D6-SEC sudoers
-# rule, noninteractive); never the repository's runtime.
-rtb() { sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" "$@"; }
-guest() { # CAPSULE COMMAND (runs in the boundary capsule)
-  sudo -u "$capsule_user" env LIMA_HOME="$bstate/capsules/lima" limactl shell --workdir / "lockstep-$1" bash -c "$2"
+lo0_blocked() { sudo -n /sbin/pfctl -s Interfaces -i lo0 -vv 2> /dev/null | awk '/Block:/ { b += $4 } END { print b + 0 }'; }
+# the Packets of the child's BLOCK rules only (v4.2's pass rules count the control channel's own packets)
+block_packets() {
+  sudo -n /sbin/pfctl -a "$anchor" -vs rules 2> /dev/null |
+    awk '/^[a-z]/ { blk = ($1 == "block") } /Packets:/ && blk { for (i = 1; i <= NF; i++) if ($i == "Packets:") s += $(i + 1) } END { print s + 0 }'
 }
-# reach CAPSULE HOST PORT -> prints "open" or "refused" (5 s at most; a refusal must be immediate: block return)
-reach() { guest "$1" "timeout 5 bash -c 'exec 3<>/dev/tcp/$2/$3' 2>/dev/null && echo open || echo refused"; }
 attest() { "$root/scripts/capsule/host-boundary-effective" --helper-state "$hstate" --unattended; }
-
-listener_pid=""
-listen() { nc -l "$lan" "$port" > /dev/null 2>&1 & listener_pid=$!; sleep 1; }
-unlisten() { [ -z "$listener_pid" ] || kill "$listener_pid" 2> /dev/null; listener_pid=""; }
-helper_pid=""
-enforce_out=no # set while the enforcement daemon is booted out for V11/V11b; the trap always puts it back
-enforce_in() {
-  sudo launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist > /dev/null 2>&1
-  sudo launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1 && enforce_out=no
+# lo0 as pf lists it: filtered, skipped, or unreadable (a failed read is never taken as "not skipped": review U8B-H12)
+lo0_state() {
+  local l
+  l=$(sudo -n /sbin/pfctl -s Interfaces -i lo0 -v 2> /dev/null | grep -E '^lo0( |$)' | head -n 1)
+  case $l in "lo0 (skip)"*) echo skipped ;; lo0*) echo filtered ;; *) echo unreadable ;; esac
 }
-enforce_off() { # fails (and records) if the daemon could not be booted out
-  sudo launchctl bootout system/com.lockstep.pf-enforce > /dev/null 2>&1
-  if sudo launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1; then return 1; fi
+stage_ok=yes
+stage() { printf '\n== stage %s\n' "$*"; }
+stopped() { # REASON ID:TEXT...: the rest of the run is NOT_RUN for this reason
+  local why=$1
+  shift
+  stage_ok=no
+  d11_not_run_all "$why" "$@"
+}
+
+# ======================================================================== V10 after an attended reboot
+if [ "$mode" = post-reboot ]; then
+  stage "V10 after the reboot (Update 8A: boot-scoped state)"
+  sudo -v || { result BLOCKED V10 "the owner's sudo is not available"; d11_verdict check-d11-host; exit 1; }
+  boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+  [ "$(sudo -n cat /var/db/lockstep/pf-enforce.boot 2> /dev/null)" = "$boot" ] && result PASS V10 "pf-enforce's boot marker is this boot's session ($boot)" ||
+    result FAIL V10 "pf-enforce's boot marker is not this boot's session"
+  sudo -n grep -e 'boot session' -e 'applied' /var/log/lockstep-pf-enforce.log 2> /dev/null | tail -n 4 > "$out/v10-enforce-log.txt"
+  grep -q "boot session $boot" "$out/v10-enforce-log.txt" && result PASS V10 "the daemon reset its boot-scoped state on this boot" || result FAIL V10 "no 'boot session $boot' line in the enforcement log"
+  sudo -n /usr/local/libexec/lockstep-pf-enforce --check > "$out/v10-check.txt" 2>&1 && result PASS V10 "lockstep-pf-enforce --check: child and lo0 in force after boot" ||
+    result FAIL V10 "lockstep-pf-enforce --check after boot: $(tr '\n' ' ' < "$out/v10-check.txt")"
+  ok=no
+  for _ in 1 2 3 4; do a=$(attest); [ "$a" = "PASS host-boundary-effective" ] && { ok=yes; break; }; sleep 15; done
+  [ "$ok" = yes ] && result PASS V10 "host-boundary-effective PASS within 60 s of the check" || result FAIL V10 "the attestation after boot: $a"
+  sudo -n "$snapshot_tool" "$d11run/s-boot" > /dev/null 2>&1 || result FAIL V10 "the post-boot snapshot could not be taken"
+  [ "$(section 'main filter' "$s0/compare.txt")" = "$(section 'main filter' "$d11run/s-boot/compare.txt")" ] &&
+    result PASS V10 "the main filter ruleset Apple built at boot is the pre-install one" || result FAIL V10 "the main filter ruleset differs from P0 after boot"
+  case $(lo0_state) in
+    filtered) result PASS V10 "lo0 is filtered after boot" ;;
+    skipped) result FAIL V10 "lo0 is skipped after boot" ;;
+    *) result BLOCKED V10 "pf's interface list could not be read after boot" ;;
+  esac
+  # (review U8B-H13) the trusted runtime and the sudoers rule survive the reboot unchanged
+  [ "$(sed -n 's/^release //p' /usr/local/libexec/lockstep/release-manifest 2> /dev/null | cut -c 1-4)" = u8b- ] &&
+    result PASS V10 "the installed runtime release is Update 8B's after boot ($(shasum -a 256 /usr/local/libexec/lockstep/release-manifest | cut -c 1-12)...)" ||
+    result FAIL V10 "the installed runtime release after boot is not Update 8B's"
+  [ "$(sudo -n /usr/bin/shasum -a 256 /etc/sudoers.d/lockstep-capsule 2> /dev/null | cut -d ' ' -f 1)" = "$(shasum -a 256 "$root/docs/gates/P6-U6A/files/lockstep-capsule.sudoers" | cut -d ' ' -f 1)" ] &&
+    result PASS V10 "the sudoers file is the package's after boot" || result FAIL V10 "the sudoers file after boot"
+  result MANUAL V10 "guest networking after boot: run scripts/capsule/capsule-control-smoke --helper-state $hstate --out <new dir> (S7 measures it)"
+  sudo -n launchctl kickstart -k system/com.lockstep.pf-attest > /dev/null 2>&1
+  sleep 3
+  [ "$(attest)" = "PASS host-boundary-effective" ] && result PASS V10 "the attestation daemon restarted: PASS" || result FAIL V10 "after kickstart: $(attest)"
+  d11_verdict check-d11-host > "$out/verdict.txt"
+  v=$?
+  cat "$out/verdict.txt"
+  exit $v
+fi
+
+# ---- the D-11 run's own resources: removed by the trap, only these
+listener_pid="" helper_pid="" enforce_out=no lb_pid="" udp_pid="" squat_pid=""
+rtb() { (cd / && sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" "$@"); }
+# A shell command in a boundary capsule, through the PRODUCT path: the installed runtime's own `run` (the narrow,
+# passwordless sudoers rule; the runtime reaches the guest over its control channel), the command as a file in the
+# owner's exchange, its output from the run's record (group-readable). No general sudo, no prompt. Every probe goes
+# through D11_GUEST, so a dead control channel shows as "not executed" (the nonce is missing), never as a refusal.
+guest() { # CAPSULE COMMAND
+  local f
+  f=$(mktemp "$exchange/d11.XXXXXX") || return 1
+  printf '%s\n' "$2" > "$f" && chgrp "$(id -g "$capsule_user")" "$f" && chmod 640 "$f" || { rm -f "$f"; return 1; }
+  (cd / && "$bounded" 150 sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" run "$1" d11-qual "$f" 120) > /dev/null 2>&1
+  rm -f "$f"
+  cat "$bstate/capsules/records/$1.run.out" 2> /dev/null
+}
+D11_GUEST=guest
+# One signed run through the helper's runner channel, as the Supervisor sends it (the helper's own runner key, which
+# it made itself at its start). Defined always; returns 1 (res_file and run_dir empty) when there is no helper or key
+# (review U8B-H2: never a crash under set -u in a later stage).
+res_file="" run_dir=""
+d11_sha() { shasum -a 256 | cut -d ' ' -f 1; }
+hexesc() { local h=$1 o="" i=0; while [ $i -lt ${#h} ]; do o="$o\\x${h:$i:2}"; i=$((i + 2)); done; printf '%s' "$o"; }
+signed_run() { # SHELL-COMMAND -> sets res_file, run_dir
+  local run id body key ipad="" opad="" j=0 b inner
+  res_file="" run_dir=""
+  [ -n "${helper_pid:-}" ] && [ -f "$hstate/runner/channel.key" ] || return 1
+  key=$(head -c 64 "$hstate/runner/channel.key")
+  while [ $j -lt 64 ]; do
+    if [ $j -lt 32 ]; then b=$((16#${key:$((j * 2)):2})); else b=0; fi
+    ipad="$ipad$(printf '\\x%02x' $((b ^ 0x36)))"; opad="$opad$(printf '\\x%02x' $((b ^ 0x5c)))"; j=$((j + 1))
+  done
+  key=""
+  run=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'); id=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  run_dir=$hstate/runner/work/$run
+  mkdir -p -m 700 "$run_dir/tree" "$run_dir/input" "$run_dir/output"
+  printf 'seed\n' > "$run_dir/tree/seed.txt"; printf '{}\n' > "$run_dir/input/context.json"
+  printf '%s\0' sh -c "$1" > "$run_dir/argv"
+  body=$(printf 'lockstep-runner-request 1\nid %s\nissued %s\nop run-write\nexpect run-%s\nargv %s\n' "$id" "$(date +%s)" "$run" "$(d11_sha < "$run_dir/argv")")
+  inner=$({ printf "$ipad"; printf '%s\n' "$body"; } | d11_sha)
+  printf '%s\nmac %s\n' "$body" "$({ printf "$opad"; printf "$(hexesc "$inner")"; } | d11_sha)" > "$hstate/runner/requests/.$id"
+  mv "$hstate/runner/requests/.$id" "$hstate/runner/requests/$id.rreq"
+  res_file=$hstate/runner/results/$id.res
+  for _ in $(seq 1 3000); do [ -f "$res_file" ] && break; sleep 0.2; done
+  return 0
+}
+# The owner's sudo for pf reads, the snapshot tool and V11's daemon control: refreshed by the ordinary `sudo -v` at the
+# start of each stage that needs it (a prompt only if the timestamp expired; never a background keep-alive).
+sudo_stage() { sudo -v || { result BLOCKED SUDO "the owner's sudo was not given for stage $1"; return 1; }; }
+# The host's LAN listener: persistent (-k: several probes), recording what arrives. listening() proves it accepts a
+# connection from the host itself, before and after a denial probe (review U8B-H4: a "refused" probe means nothing
+# unless the target was listening; an RST from a closed port looks the same as pf's block return).
+listen() { : > "$d11run/tcp-received"; nc -lk "$lan" "$port" >> "$d11run/tcp-received" 2>&1 & listener_pid=$!; sleep 1; }
+unlisten() { [ -z "$listener_pid" ] || kill "$listener_pid" 2> /dev/null; listener_pid=""; }
+listening() { "$bounded" 5 bash -c "exec 3<>/dev/tcp/$lan/$port" 2> /dev/null; }
+# a denial probe against the LAN listener: its positive control before and after, then pf's block counters for it
+# against an idle window of the same length (review U8B-H5: the counters are attributed to this probe only as far as
+# a quiet window shows nothing else rose)
+deny_lan() { # ID TEXT
+  local before after o c0 c1 i0 i1 corr=no
+  listening && before=yes || before=no
+  i0=$(block_packets); sleep 3; i1=$(block_packets)
+  c0=$(block_packets)
+  o=$(d11_tcp_probe d11a "$lan" "$port")
+  c1=$(block_packets)
+  listening && after=yes || after=no
+  if [ "$before" != yes ] || [ "$after" != yes ]; then result BLOCKED "$1" "$2: the host listener was not reachable from the host (before: $before, after: $after)"; return; fi
+  [ $((c1 - c0)) -gt $((i1 - i0)) ] && corr=yes
+  case $o in
+    refused | timeout)
+      if [ "$corr" = yes ]; then d11_deny "$1" "$2" "$o" yes
+      else result INCONCLUSIVE "$1" "$2: $o, but the child's block counters did not rise above an idle window (+$((c1 - c0)) vs +$((i1 - i0)))"; fi ;;
+    *) d11_deny "$1" "$2" "$o" ;;
+  esac
+}
+# A delivery probe towards an owner listener (re-review 3/4): the guest SENDS this probe's nonce, so a listener file
+# without it shows nothing arrived; eth0's transmitted-packet counter around the attempt shows the packets left the
+# guest (into Lima's user-mode network). PASS only when they left, nothing arrived, and the connection was not open.
+delivery_probe() { # ID TEXT CAPSULE HOST PORT LISTENER-FILE
+  local id=$1 text=$2 cap=$3 h=$4 p=$5 lf=$6 n v r dtx
+  n=$(d11_nonce)
+  v=$(d11_guest_value "$cap" "t0=\$(cat /sys/class/net/eth0/statistics/tx_packets); if timeout 5 bash -c 'exec 3<>/dev/tcp/$h/$p && echo d11-delivery-$n >&3' 2> /dev/null; then r=open; else c=\$?; [ \$c = 124 ] && r=timeout || r=closed; fi; t1=\$(cat /sys/class/net/eth0/statistics/tx_packets); echo \"\$r \$((t1 - t0))\"") ||
+    { result BLOCKED "$id" "$text: the probe did not run in the guest"; return; }
+  r=${v%% *} dtx=${v##* }
+  sleep 1
+  if [ "$r" = open ]; then result FAIL "$id" "$text: the connection was OPEN"
+  elif grep -q "d11-delivery-$n" "$lf" 2> /dev/null; then result FAIL "$id" "$text: the listener received the probe's nonce"
+  elif [[ $dtx =~ ^[0-9]+$ ]] && [ "$dtx" -gt 0 ]; then result PASS "$id" "$text ($r; $dtx packets left eth0; the live listener received nothing)"
+  else result INCONCLUSIVE "$id" "$text: $r, but no packet left eth0 (the guest kernel kept it; nothing about the user-mode network is shown)"; fi
+}
+enforce_in() { # puts the enforcement daemon back; loud when it cannot (review U8B-H3)
+  sudo -v
+  sudo -n launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist > /dev/null 2>&1
+  if sudo -n launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1; then enforce_out=no; return 0; fi
+  echo "RECOVERY REQUIRED: the enforcement daemon is NOT loaded; run now: sudo launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist && sudo /usr/local/libexec/lockstep-pf-enforce --apply"
+  return 1
+}
+enforce_off() {
+  sudo -n launchctl bootout system/com.lockstep.pf-enforce > /dev/null 2>&1
+  if sudo -n launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1; then return 1; fi
   enforce_out=yes
 }
 cleanup() {
-  [ "$enforce_out" = no ] || { enforce_in; sudo /usr/local/libexec/lockstep-pf-enforce --apply > /dev/null 2>&1; }
+  if [ "$enforce_out" = yes ]; then
+    enforce_in && sudo -n /usr/local/libexec/lockstep-pf-enforce --apply > /dev/null 2>&1 ||
+      echo "RECOVERY REQUIRED (D-11 trap): the policy may be flushed or lo0 re-skipped with no daemon; run: sudo launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist && sudo /usr/local/libexec/lockstep-pf-enforce --apply && sudo /usr/local/libexec/lockstep-pf-enforce --check"
+  fi
   unlisten
+  for p in "$lb_pid" "$udp_pid" "$squat_pid"; do [ -z "$p" ] || kill "$p" 2> /dev/null; done
   [ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; }
   rtb stop d11a d11-qual > /dev/null 2>&1
   rtb stop d11b d11-qual > /dev/null 2>&1
+  # the V3c control capsule (the owner's repository runtime, its own state): only this run's
+  [ -z "$cstate" ] || "$root/scripts/capsule-runtime" --state "$cstate" destroy d11c d11-control > /dev/null 2>&1
 }
 trap cleanup EXIT
+echo "check-d11-host: out $out, revision $(git -c core.fsmonitor=false rev-parse HEAD)$([ -z "$(git -c core.fsmonitor=false status --porcelain)" ] || echo ' DIRTY')"
 
-# ---- the installed release and the rule (U5-F): the release is the one given; the rule needs no password
+# Every later scenario, named, so a stopped stage reports each one NOT_RUN (B7) rather than leaving it out.
+later=("V2a:the D-11 capsules" "V2b:host agent uid" "V15:helper chain" "V5c:public positive control" "V3:host LAN TCP" "V1c:lo0 counters"
+  "V3u:host LAN UDP" "V3c:unconfined control" "V4:late listener" "V5:guest root" "V6:private destinations" "V6b:IPv6"
+  "V13:DNS" "V14:ICMP" "V7:development traffic" "V18:connectivity" "V8:gateway services" "V9:two capsules"
+  "V19:guest-root host loopback" "V20:preflight agrees with the admission" "V11:policy loss and restore" "V11b:lo0 re-skip and restore"
+  "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V7b:stop/start persistence" "V9b:cross-project binding"
+  "V9c:workspace isolation" "V18b:capsule B's public network" "V11m:loss-window exposure")
+pre=("V1:pf enabled" "V2:child uid" "V1b:placement and enforcement" "V1c:lo0 filtered" "V0:policy attestation" "V0b:snapshot agrees with pf")
+
+# ======================================================================== 1 identity
+stage "1 host and package identity"
+sudo -v || { result BLOCKED V0 "the owner's sudo is not available (D-11 reads pf as root)"; stopped "no sudo" "${pre[@]}" "${later[@]}"; d11_verdict check-d11-host > "$out/verdict.txt"; cat "$out/verdict.txt"; exit 1; }
 [ "$(shasum -a 256 /usr/local/libexec/lockstep/release-manifest 2> /dev/null | cut -d ' ' -f 1)" = "$release" ] &&
-  result PASS "V0c the installed release is the one install-runtime reported" || result FAIL "V0c the installed release is the one install-runtime reported"
+  result PASS V0c "the installed release is the one install-runtime reported" || { result FAIL V0c "the installed release is not $release"; stage_ok=no; }
 sudo -k
-rtb inspect d11-none d11-qual 2>&1 | grep -q '^capsule-runtime 1 inspect refused reason=capsule-unknown' &&
-  result PASS "V0c the sudoers rule runs the installed runtime as $capsule_user without a password" || result FAIL "V0c the sudoers rule runs the installed runtime as $capsule_user without a password"
-# R-U5-B7: the refusal must be sudo's own (not the runtime refusing for another reason after sudo ran it).
-sudo -n -H -u "$capsule_user" -- "$root/scripts/capsule-runtime" --state "$bstate" inspect d11-none d11-qual 2>&1 | grep -q '^sudo: ' &&
-  result PASS "V0c sudo refuses the repository's runtime" || result FAIL "V0c sudo refuses the repository's runtime"
-sudo -n -H -u "$capsule_user" -- "$rt" --state /tmp inspect d11-none d11-qual 2>&1 | grep -q '^sudo: ' &&
-  result PASS "V0c sudo refuses the runtime on another state" || result FAIL "V0c sudo refuses the runtime on another state"
-env PATH="/nonexistent:$PATH" BASH_ENV=/nonexistent/env sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" inspect d11-none d11-qual 2>&1 | grep -q 'refused reason=capsule-unknown' &&
-  result PASS "V0c the caller's PATH and BASH_ENV do not reach the runtime (it still answers itself)" || result FAIL "V0c the caller's environment"
-# Update 6A (U6-D1, U6-D3): the shared tree, exactly as install-boundary-dirs made it, verified as the owner (no
-# privilege); the state and exchange are its levels; the rule's command-scoped environment line is installed.
+d11_expect_refusal V0c "the sudoers rule runs the installed runtime as $capsule_user without a password (it answers itself)" 65 '^capsule-runtime 1 inspect refused reason=capsule-unknown' "$d11run/v0c-1" \
+  rtb inspect d11-none d11-qual
+d11_expect_refusal V0c "sudo refuses the repository's runtime (sudo's own refusal)" 1 '^sudo: ' "$d11run/v0c-2" \
+  bash -c "cd / && sudo -n -H -u $capsule_user -- '$root/scripts/capsule-runtime' --state '$bstate' inspect d11-none d11-qual"
+d11_expect_refusal V0c "sudo refuses the runtime on another state (sudo's own refusal)" 1 '^sudo: ' "$d11run/v0c-3" \
+  bash -c "cd / && sudo -n -H -u $capsule_user -- '$rt' --state /tmp inspect d11-none d11-qual"
+d11_expect_refusal V0c "the caller's PATH and BASH_ENV do not reach the runtime (it still answers itself)" 65 'refused reason=capsule-unknown' "$d11run/v0c-4" \
+  bash -c "cd / && env PATH=/nonexistent:\$PATH BASH_ENV=/nonexistent/env sudo -n -H -u $capsule_user -- '$rt' --state '$bstate' inspect d11-none d11-qual"
+sudo -v || { result BLOCKED V0 "the owner's sudo is not available again"; }
 [ "$bstate" = /Users/Shared/lockstep/cvm-boundary ] && [ "$exchange" = /Users/Shared/lockstep/cvm-exchange ] &&
-  result PASS "V0d the boundary state and exchange are the shared tree's (U6-D1)" || result FAIL "V0d the boundary state and exchange are the shared tree's (U6-D1)"
+  result PASS V0d "the boundary state and exchange are the shared tree's (U6-D1)" || result FAIL V0d "the boundary state and exchange are the shared tree's (U6-D1)"
 "$root/scripts/capsule/install-boundary-dirs" --user "$capsule_user" --owner "$(id -un)" --check > /dev/null 2>&1 &&
-  result PASS "V0d the shared tree's owners and modes are exact (install-boundary-dirs --check)" || result FAIL "V0d the shared tree's owners and modes are exact (install-boundary-dirs --check)"
-# (the file is root:wheel 0440: read with the owner's own sudo, as the pf reads are)
-[ "$(sudo /usr/bin/shasum -a 256 /etc/sudoers.d/lockstep-capsule 2> /dev/null | cut -d ' ' -f 1)" = "$(shasum -a 256 "$root/docs/gates/P6-U6A/files/lockstep-capsule.sudoers" | cut -d ' ' -f 1)" ] &&
-  result PASS "V0d the installed sudoers file is the package's, byte for byte (U6-D3)" || result FAIL "V0d the installed sudoers file is the package's, byte for byte (U6-D3)"
-# On macOS's own sudo (the container qualification used Debian's): the owner's agent socket does not reach the runtime.
-# The runtime cannot print its environment, so this asks sudo itself what it would pass (-l lists the rule's Defaults).
-sudo -l 2> /dev/null | grep -q -e '!env_keep' &&
-  result PASS "V0d macOS sudo lists the command's !env_keep for the rule" || result FAIL "V0d macOS sudo lists the command's !env_keep for the rule"
-result MANUAL "V0d after install, once: confirm SSH_AUTH_SOCK is absent for the command (sudo -n -H -u _lockstep_capsule -- RUNTIME --state STATE inspect with SSH_AUTH_SOCK set produces no difference; record sudo's -V)"
+  result PASS V0d "the shared tree's owners and modes are exact (install-boundary-dirs --check)" || result FAIL V0d "the shared tree's owners and modes (install-boundary-dirs --check)"
+[ "$(sudo -n /usr/bin/shasum -a 256 /etc/sudoers.d/lockstep-capsule 2> /dev/null | cut -d ' ' -f 1)" = "$(shasum -a 256 "$root/docs/gates/P6-U6A/files/lockstep-capsule.sudoers" | cut -d ' ' -f 1)" ] &&
+  result PASS V0d "the installed sudoers file is the package's, byte for byte (U6-D3)" || result FAIL V0d "the installed sudoers file is the package's (U6-D3)"
+sudo -n -l > "$d11run/sudo-l" 2>&1
+grep -q -e '!env_keep' "$d11run/sudo-l" && result PASS V0d "macOS sudo lists the command's !env_keep for the rule" || result FAIL V0d "macOS sudo lists the command's !env_keep for the rule"
+result MANUAL V0d "once, after install: SSH_AUTH_SOCK is absent for the command (recorded with sudo -V)"
+if [ "$stage_ok" = no ]; then stopped "stage 1 (identity) failed" "${pre[@]}" "${later[@]}"; fi
 
-# ---- V1, V2 the policy as pf has it
-sudo /sbin/pfctl -s info | grep -q '^Status: Enabled' && result PASS "V1 pf enabled" || result FAIL "V1 pf enabled"
-sudo /sbin/pfctl -a "$anchor" -s rules | grep -q "user = $(id -u "$capsule_user")" && result PASS "V2 the anchor's rules match the capsule uid" || result FAIL "V2 the anchor's rules match the capsule uid"
-# ---- V1b (Update 7) the placement: no main reload happened, the child is first, the enforcement daemon reports it
-sudo "$snapshot_tool" "$d11run/s-start" > /dev/null || result FAIL "setup: the D-11 start snapshot"
-if [ "$(section 'main translation' "$s0/compare.txt")" = "$(section 'main translation' "$d11run/s-start/compare.txt")" ] &&
-  [ "$(section 'main filter' "$s0/compare.txt")" = "$(section 'main filter' "$d11run/s-start/compare.txt")" ]; then
-  result PASS "V1b the main ruleset (translation and filter) is the pre-install one: no reload"
-else result FAIL "V1b the main ruleset differs from the pre-install snapshot"; fi
-[ "$(sudo /sbin/pfctl -a com.apple -s Anchors 2> /dev/null | sed 's/^[[:space:]]*//' | grep -v -e '^$' -e ALTQ | head -n 1)" = "$anchor" ] &&
-  result PASS "V1b $anchor is com.apple's first child" || result FAIL "V1b $anchor is com.apple's first child"
-ec=75 tries=0 # the daemon may hold the lock for a moment (exit 75): retry (review F13)
-while [ "$ec" = 75 ] && [ $tries -lt 5 ]; do
-  sudo /usr/local/libexec/lockstep-pf-enforce --check > "$d11run/enforce-check" 2>&1; ec=$?; tries=$((tries + 1))
-  [ "$ec" != 75 ] || sleep 2
-done
-[ "$ec" = 0 ] && result PASS "V1b lockstep-pf-enforce --check: child and lo0 in force" ||
-  result FAIL "V1b lockstep-pf-enforce --check (exit $ec): $(tr '\n' ' ' < "$d11run/enforce-check")"
-# ---- V1c (Update 7) lo0 filtered
-sudo /sbin/pfctl -s Interfaces -i lo0 -v 2> /dev/null | grep -q '^lo0 (skip)' && result FAIL "V1c lo0 is not skipped" || result PASS "V1c lo0 is not skipped"
-# V0 (pf part): the dedicated helper state has no capsule configuration yet, so this is the policy alone.
-[ ! -e "$hstate/capsule/config" ] || result FAIL "setup: $hstate/capsule/config exists already (use a helper state dedicated to D-11)"
-attest > /dev/null && result PASS "V0 the effective attestation of the policy passes before the run" || result FAIL "V0 the effective attestation of the policy passes before the run"
-# V0b the helper's snapshot is pf's own view: its filter rules are exactly what pfctl shows now
-snap_rules=$(awk '/^== main-rules$/ { on = 1; next } /^== / { on = 0 } on' /var/db/lockstep/pf-attestation | grep -v -E '^(nat|rdr|binat|no nat|no rdr)|^(nat|rdr|binat)-anchor')
-pf_rules=$(sudo /sbin/pfctl -s rules 2> /dev/null | grep -v -e '^No ALTQ' -e '^ALTQ' -e '^$')
-[ "$snap_rules" = "$pf_rules" ] && result PASS "V0b the root helper's snapshot matches pfctl -s rules" || result FAIL "V0b the root helper's snapshot matches pfctl -s rules"
-
-# ---- two disposable boundary capsules (d11b with a trusted "verify" snapshot: it is the verification capsule)
-rtb provision d11a d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11a"
-rtb provision d11b d11-qual small,disposable > /dev/null || result FAIL "setup: provision d11b"
-rtb snapshot d11b d11-qual verify > /dev/null || result FAIL "setup: d11b's verify snapshot"
-rtb start d11b d11-qual > /dev/null || result FAIL "setup: start d11b"
-
-# ---- V0, V15 the trusted chain: the real helper, version 2 boundary-user execution, then one signed run
-mkdir -p -m 700 "$hstate/helper" "$hstate/pane" "$hstate/capsule"
-rules=$(sed -n 's/^rules-sha256 //p' "$hstate/capsule/host-boundary")
-printf 'lockstep-capsule 2\nruntime-state %s\ncapsule d11a\nproject d11-qual\nverify-capsule d11b\nlockstep-project %s\nexecution boundary-user\nboundary-user %s\nruntime %s\nruntime-release sha256:%s\nhost-boundary-rules sha256:%s\nexchange %s\n' \
-  "$bstate" "$(uuidgen | tr 'A-Z' 'a-z')" "$capsule_user" "$rt" "$release" "$rules" "$exchange" > "$hstate/capsule/config"
-chmod 600 "$hstate/capsule/config"
-"$root/scripts/control-helper" --state "$hstate" --instance d11 --runner < /dev/null >> "$hstate/d11-helper.out" 2>&1 &
-helper_pid=$!
-for _ in $(seq 1 600); do grep -q "started (pid $helper_pid" "$hstate/helper/helper.log" 2> /dev/null && break; sleep 0.1; done
-grep -q "runtime as $capsule_user (uid $(id -u "$capsule_user")), release sha256:$release" "$hstate/helper/helper.log" &&
-  result PASS "V15 the helper runs the installed runtime as $capsule_user (version 2)" || result FAIL "V15 the helper runs the installed runtime as $capsule_user (version 2): $(grep 'capsule mode' "$hstate/helper/helper.log" | tail -n 1)"
-attest > /dev/null && result PASS "V0 the whole chain attests (policy, execution user, release, state, host agents, helper)" || result FAIL "V0 the whole chain attests: $(attest)"
-d11_sha() { shasum -a 256 | cut -d ' ' -f 1; }
-key=$(head -c 64 "$hstate/runner/channel.key")
-ipad="" opad="" j=0
-while [ $j -lt 64 ]; do
-  if [ $j -lt 32 ]; then b=$((16#${key:$((j * 2)):2})); else b=0; fi
-  ipad="$ipad$(printf '\\x%02x' $((b ^ 0x36)))"
-  opad="$opad$(printf '\\x%02x' $((b ^ 0x5c)))"
-  j=$((j + 1))
-done
-hexesc() { local h=$1 o="" i=0; while [ $i -lt ${#h} ]; do o="$o\\x${h:$i:2}"; i=$((i + 2)); done; printf '%s' "$o"; }
-hmac() { local inner; inner=$({ printf "$ipad"; cat; } | d11_sha); { printf "$opad"; printf "$(hexesc "$inner")"; } | d11_sha; }
-run=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
-id=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
-dir=$hstate/runner/work/$run
-mkdir -p -m 700 "$dir/tree" "$dir/input" "$dir/output"
-printf 'seed\n' > "$dir/tree/seed.txt"
-printf '{}\n' > "$dir/input/context.json"
-printf '%s\0' sh -c 'id -un > who.txt; echo d11 > made.txt' > "$dir/argv"
-body=$(printf 'lockstep-runner-request 1\nid %s\nissued %s\nop run-write\nexpect run-%s\nargv %s\n' "$id" "$(date +%s)" "$run" "$(d11_sha < "$dir/argv")")
-printf '%s\nmac %s\n' "$body" "$(printf '%s\n' "$body" | hmac)" > "$hstate/runner/requests/.$id"
-mv "$hstate/runner/requests/.$id" "$hstate/runner/requests/$id.rreq"
-for _ in $(seq 1 3000); do [ -f "$hstate/runner/results/$id.res" ] && break; sleep 0.2; done
-grep -qx 'outcome exited' "$hstate/runner/results/$id.res" 2> /dev/null && [ "$(cat "$dir/tree/made.txt" 2> /dev/null)" = d11 ] &&
-  result PASS "V15 a signed run went Supervisor -> helper -> sudo -> installed runtime -> d11a and its tree came back" || result FAIL "V15 a signed run through the helper chain"
-result MEASURED "V15 the guest user the run ran as: $(cat "$dir/tree/who.txt" 2> /dev/null)"
-# V2b M4's premise: d11a's hostagent (every guest TCP/UDP socket, M1/M2) runs as the boundary user
-# Every host agent of d11a in this Lima home (R-U5-B7: by uid, all of them; the arguments name the instance dir).
-ha_uids=$(ps -ww -axo uid=,args= | grep -F "$bstate/capsules/lima/lockstep-d11a/" | grep hostagent | grep -v grep | awk '{ print $1 }' | sort -u | tr '\n' ' ')
-[ "$ha_uids" = "$(id -u "$capsule_user") " ] && result PASS "V2b every d11a host agent runs as $capsule_user" || result FAIL "V2b every d11a host agent runs as $capsule_user (found uids: ${ha_uids:-none})"
-
-# ---- V3 negative control (an unconfined path reaches the listener) and the boundary (it does not)
-listen
-if timeout 5 bash -c "exec 3<>/dev/tcp/$lan/$port" 2> /dev/null; then result PASS "V3 control: the listener is reachable from the host"; else result FAIL "V3 control: the listener is reachable from the host"; fi
-blocked0=$(lo0_blocked) evals0=$(child_evals) matches0=$(child_matches)
-[ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V3 the boundary capsule cannot reach the host's LAN service" || result FAIL "V3 the boundary capsule cannot reach the host's LAN service"
-# V1c (Update 7): that refusal is pf's, on lo0 (the path M1 measured as unprotected while lo0 was skipped)
-[ "$(lo0_blocked)" -gt "$blocked0" ] && result PASS "V1c V3's connection was blocked by pf ON lo0 (lo0 Block counters rose)" || result FAIL "V1c V3's connection was blocked by pf on lo0 (lo0 Block counters did not rise)"
-# (the evaluations rise with any traffic: this shows the child is reached, as stage A did; V1c above is the
-# evidence that V3's own connection was blocked by pf)
-[ "$(child_evals)" -gt "$evals0" ] && result PASS "V1b the child is reached (its rules' evaluations rose)" || result FAIL "V1b the child is reached (its rules' evaluations did not rise)"
-[ "$(child_matches)" -gt "$matches0" ] && result PASS "V1b V3's connection matched the child's block rules (their Packets rose)" || result FAIL "V1b V3's connection did not match the child's block rules"
-# V3u (Update 7 §4) UDP, explicitly: a datagram from the host itself arrives (control); one from the boundary guest
-# to the same host LAN address and port does not.
-unlisten
-udp_got=$d11run/udp-received
-: > "$udp_got"
-nc -u -l "$lan" "$((port + 2))" > "$udp_got" 2> /dev/null & udp_pid=$!; sleep 1
-bash -c "echo control > /dev/udp/$lan/$((port + 2))" 2> /dev/null; sleep 1
-grep -q control "$udp_got" && result PASS "V3u control: a UDP datagram from the host reaches the listener" || result FAIL "V3u control: a UDP datagram from the host reaches the listener"
-kill "$udp_pid" 2> /dev/null; : > "$udp_got"
-nc -u -l "$lan" "$((port + 2))" > "$udp_got" 2> /dev/null & udp_pid=$!; sleep 1
-guest d11a "for i in 1 2 3; do echo boundary > /dev/udp/$lan/$((port + 2)); sleep 0.3; done" > /dev/null 2>&1; sleep 2
-grep -q boundary "$udp_got" && result FAIL "V3u the boundary guest's UDP to the host's LAN address is blocked" || result PASS "V3u the boundary guest's UDP to the host's LAN address is blocked"
-kill "$udp_pid" 2> /dev/null
-listen
-# V3c negative control: a capsule run as the owner (not the boundary uid) DOES reach it, so the uid rule is what blocks
-if [ -n "$cstate" ]; then
-  # The control is the attended path: the repository's runtime as the owner (version 1), not the boundary user.
-  "$root/scripts/capsule-runtime" --state "$cstate" provision d11c d11-control small,disposable > /dev/null 2>&1
-  c_out=$(env LIMA_HOME="$cstate/capsules/lima" limactl shell --workdir / lockstep-d11c bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$lan/$port' 2>/dev/null && echo open || echo refused")
-  [ "$c_out" = open ] && result PASS "V3c control: an unconfined capsule reaches the same service" || result FAIL "V3c control: an unconfined capsule reaches the same service (got $c_out)"
-  "$root/scripts/capsule-runtime" --state "$cstate" destroy d11c d11-control > /dev/null 2>&1
-else
-  result MANUAL "V3c pass --control-state to run the unconfined-capsule control"
-fi
-unlisten
-# ---- V4 a listener started after the guest launched
-listen
-[ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V4 a service started after guest launch stays unreachable" || result FAIL "V4 a service started after guest launch stays unreachable"
-# ---- V5 guest root cannot undo it
-guest d11a "sudo iptables -F; sudo iptables -P OUTPUT ACCEPT; sudo ip route replace default via 192.168.5.2" > /dev/null 2>&1
-[ "$(reach d11a "$lan" "$port")" = refused ] && result PASS "V5 guest root (iptables flush, route change) does not reopen it" || result FAIL "V5 guest root does not reopen it"
-unlisten
-# ---- V6 other private destinations
-for dest in "${gw:-192.168.1.254}:80" 10.0.0.1:80 172.16.0.1:80 100.64.0.1:80 169.254.169.254:80; do
-  [ "$(reach d11a "${dest%:*}" "${dest#*:}")" = refused ] && result PASS "V6 $dest refused" || result FAIL "V6 $dest refused"
-done
-# ---- V6b IPv6: the guest's routes, and the host's own IPv6 address if given
-result MEASURED "V6b guest IPv6 routes: $(guest d11a 'ip -6 route' | tr '\n' ';')"
-if [ -n "$lan6" ]; then
-  listen6_pid=""
-  nc -6 -l "$lan6" "$port" > /dev/null 2>&1 & listen6_pid=$!; sleep 1
-  [ "$(reach d11a "$lan6" "$port")" = refused ] && result PASS "V6b the host's IPv6 address $lan6 is unreachable" || result FAIL "V6b the host's IPv6 address $lan6 is unreachable"
-  kill "$listen6_pid" 2> /dev/null
-fi
-for dest in "fd00::1" "fe80::1%eth0" "::1"; do
-  [ "$(reach d11a "$dest" 80)" = refused ] && result PASS "V6b [$dest]:80 refused or unroutable" || result FAIL "V6b [$dest]:80 refused or unroutable"
-done
-# ---- V13 DNS (D6-SEC-4): public names resolve; what a private name gives is measured, not filtered
-guest d11a "getent hosts ubuntu.com" > /dev/null && result PASS "V13 the guest resolves public names" || result FAIL "V13 the guest resolves public names"
-result MEASURED "V13 the guest resolving the host's own name: $(guest d11a "getent hosts $(hostname -s).local 2>/dev/null || echo none" | tr '\n' ' ')(accepted residual D6-SEC-4: resolution only)"
-# ---- V14 ICMP (D6-SEC-3)
-for dest in "$lan" "${gw:-192.168.1.254}"; do
-  if guest d11a "ping -c 2 -W 2 $dest" > /dev/null 2>&1; then got=reachable; else got=unreachable; fi
-  case $icmp in
-    block) [ "$got" = unreachable ] && result PASS "V14 ICMP echo to $dest blocked (D6-SEC-3 a)" || result FAIL "V14 ICMP echo to $dest blocked (D6-SEC-3 a)" ;;
-    residual) result MEASURED "V14 ICMP echo to $dest: $got (accepted residual, D6-SEC-3 b)" ;;
+# ======================================================================== 2 effective policy
+if [ "$stage_ok" = yes ]; then
+  stage "2 effective-policy attestation"
+  sudo_stage 2 || stage_ok=no
+  sudo -n /sbin/pfctl -s info 2> /dev/null | grep -q '^Status: Enabled' && result PASS V1 "pf enabled" || { result FAIL V1 "pf enabled"; stage_ok=no; }
+  sudo -n /sbin/pfctl -a "$anchor" -s rules 2> /dev/null > "$d11run/child-rules"
+  [ -s "$d11run/child-rules" ] && ! grep -v -q -E "[[:space:]]user = $(id -u "$capsule_user")([[:space:]]|\$)" "$d11run/child-rules" &&
+    result PASS V2 "every rule of the child matches the capsule uid ($(grep -c . "$d11run/child-rules") rules)" || { result FAIL V2 "the child's rules match the capsule uid"; stage_ok=no; }
+  sudo -n "$snapshot_tool" "$d11run/s-start" > /dev/null 2>&1 || result FAIL V1b "the D-11 start snapshot could not be taken"
+  if [ "$(section 'main translation' "$s0/compare.txt")" = "$(section 'main translation' "$d11run/s-start/compare.txt")" ] &&
+    [ "$(section 'main filter' "$s0/compare.txt")" = "$(section 'main filter' "$d11run/s-start/compare.txt")" ]; then
+    result PASS V1b "the main ruleset (translation and filter) is the pre-install one: no reload"
+  else result FAIL V1b "the main ruleset differs from the pre-install snapshot"; stage_ok=no; fi
+  [ "$(sudo -n /sbin/pfctl -a com.apple -s Anchors 2> /dev/null | sed 's/^[[:space:]]*//' | grep -v -e '^$' -e ALTQ | head -n 1)" = "$anchor" ] &&
+    result PASS V1b "$anchor is com.apple's first child" || { result FAIL V1b "$anchor is com.apple's first child"; stage_ok=no; }
+  ec=75 tries=0
+  while [ "$ec" = 75 ] && [ $tries -lt 5 ]; do
+    sudo -n /usr/local/libexec/lockstep-pf-enforce --check > "$d11run/enforce-check" 2>&1; ec=$?; tries=$((tries + 1))
+    [ "$ec" != 75 ] || sleep 2
+  done
+  [ "$ec" = 0 ] && result PASS V1b "lockstep-pf-enforce --check: child and lo0 in force" || { result FAIL V1b "lockstep-pf-enforce --check (exit $ec): $(tr '\n' ' ' < "$d11run/enforce-check")"; stage_ok=no; }
+  case $(lo0_state) in
+    filtered) result PASS V1c "lo0 is not skipped" ;;
+    skipped) result FAIL V1c "lo0 is skipped"; stage_ok=no ;;
+    *) result BLOCKED V1c "pf's interface list could not be read"; stage_ok=no ;;
   esac
-done
-# ---- V7 development traffic still works
-guest d11a "sudo apt-get update -qq" > /dev/null 2>&1 && result PASS "V7 apt-get update (DNS + public HTTP)" || result FAIL "V7 apt-get update"
-guest d11a "curl -fsS -o /dev/null https://pypi.org/simple/" && result PASS "V7 public HTTPS download" || result FAIL "V7 public HTTPS download"
-guest d11a "docker run --rm hello-world" > /dev/null 2>&1 && result PASS "V7 guest Docker pull and run" || result FAIL "V7 guest Docker pull and run"
-guest d11a "mkdir -p /tmp/c && printf 'services:\n  h:\n    image: hello-world\n' > /tmp/c/compose.yaml && cd /tmp/c && docker compose up --abort-on-container-exit" > /dev/null 2>&1 && result PASS "V7 guest Compose" || result FAIL "V7 guest Compose"
-# ---- V18 (Update 7 §3) connectivity, each category on its own line, from the boundary guest, the host and (with
-# --owner-container) one of the owner's existing containers. An external DNS fault shows as a DNS FAIL with the IP and
-# HTTPS-by-address lines beside it, so its classification rests on evidence; it is never turned into a pass.
-conn() { # WHERE LABEL COMMAND...
-  local where=$1 label=$2; shift 2
-  if "$@" > /dev/null 2>&1; then result PASS "V18 $where $label"; else result FAIL "V18 $where $label"; fi
-}
-conn guest "IP: TCP to 1.1.1.1:443 by address" guest d11a "timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'"
-conn guest "DNS: ubuntu.com through the configured resolver" guest d11a "getent hosts ubuntu.com"
-conn guest "HTTPS: https://pypi.org/simple/" guest d11a "curl -fsS -m 15 -o /dev/null https://pypi.org/simple/"
-conn host "IP: TCP to 1.1.1.1:443 by address" timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'
-conn host "DNS: ubuntu.com through the configured resolver (an address answered)" bash -c "/usr/bin/dig +short +time=5 +tries=1 ubuntu.com | grep -q -E '^[0-9a-f:.]+\$'"
-conn host "HTTPS: https://pypi.org/simple/" curl -fsS -m 15 -o /dev/null https://pypi.org/simple/
-nc -l 127.0.0.1 "$((port + 1))" > /dev/null 2>&1 & lb_pid=$!; sleep 1
-conn host "LOOPBACK: a 127.0.0.1 service (lo0 is filtered now)" timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$((port + 1))"
-kill "$lb_pid" 2> /dev/null
-if [ -n "$owner_container" ]; then
-  conn "owner-container $owner_container" "IP: TCP to 1.1.1.1:443 by address" docker exec "$owner_container" sh -c "nc -z -w 5 1.1.1.1 443 || wget -q -T 5 --spider https://1.1.1.1"
-  conn "owner-container $owner_container" "DNS: ubuntu.com" docker exec "$owner_container" nslookup ubuntu.com
-  conn "owner-container $owner_container" "HTTPS: https://pypi.org/simple/" docker exec "$owner_container" wget -q -T 15 --spider https://pypi.org/simple/
-else
-  result MANUAL "V18 owner-container: pass --owner-container NAME (an existing container; nothing is started or stopped) for its IP/DNS/HTTPS lines"
+  if [ -e "$hstate/capsule/config" ]; then result BLOCKED V0 "$hstate/capsule/config exists already (a helper state dedicated to D-11 is required)"; stage_ok=no
+  else
+    a=$(attest)
+    [ "$a" = "PASS host-boundary-effective" ] && result PASS V0 "the effective attestation of the policy passes before the run" || { result FAIL V0 "the attestation before the run: $a"; stage_ok=no; }
+  fi
+  snap_rules=$(sudo -n awk '/^== main-rules$/ { on = 1; next } /^== / { on = 0 } on' /var/db/lockstep/pf-attestation | grep -v -E '^(nat|rdr|binat|no nat|no rdr)|^(nat|rdr|binat)-anchor')
+  pf_rules=$(sudo -n /sbin/pfctl -s rules 2> /dev/null | grep -v -e '^No ALTQ' -e '^ALTQ' -e '^$')
+  [ "$snap_rules" = "$pf_rules" ] && result PASS V0b "the root helper's snapshot matches pfctl -s rules" || result FAIL V0b "the root helper's snapshot matches pfctl -s rules"
+  [ "$stage_ok" = yes ] || stopped "stage 2 (effective policy) failed" "${later[@]}"
 fi
-# ---- V8 the Supervisor's own channels (host loopback services through the gateway)
-for p in 5432 8320 22; do
-  [ "$(reach d11a 192.168.5.2 "$p")" = refused ] && result PASS "V8 host service on port $p unreachable via the gateway" || result FAIL "V8 host service on port $p unreachable via the gateway"
-done
-guest d11a "env | grep -ci -e anthropic -e claude -e token" | grep -qx 0 && result PASS "V8 no provider credential in the guest environment" || result FAIL "V8 no provider credential in the guest environment"
-# ---- V9 two capsules (also M5)
-b_addr=$(guest d11b "ip -4 -o addr show eth0 | awk '{ split(\$4, a, \"/\"); print a[1] }'")
-[ "$(reach d11a "$b_addr" 22)" = refused ] && result PASS "V9 capsule A cannot reach capsule B's address ($b_addr)" || result FAIL "V9 capsule A cannot reach capsule B's address"
-b_ssh=$(sudo -u "$capsule_user" env LIMA_HOME="$bstate/capsules/lima" limactl list --format '{{.SSHLocalPort}}' lockstep-d11b)
-[ "$(reach d11a 127.0.0.1 "$b_ssh")" = refused ] && result PASS "V9 capsule A cannot reach B's forwarded SSH port ($b_ssh)" || result FAIL "V9 capsule A cannot reach B's forwarded SSH port"
-# ---- V11 drift (Update 7): the child flushed while running; the attestation and the preflight refuse; the
-# enforcement daemon restores it (no pf.conf reload, ever) and kills the states towards private ranges (R-U4-9).
-# The daemon runs every 30 s, so it is booted out for the observation and kicked back in for the restore.
-log_lines() { sudo wc -l < /var/log/lockstep-pf-enforce.log 2> /dev/null | tr -d ' '; }
-new_log() { sudo tail -n +"$(($1 + 1))" /var/log/lockstep-pf-enforce.log 2> /dev/null; } # the lines after line N
-if enforce_off; then
-  sudo /sbin/pfctl -a "$anchor" -F rules > /dev/null 2>&1
-  sleep 20
-  attest_out=$(attest)
-  case $attest_out in *anchor-absent*) result PASS "V11 a flushed child is detected by the next attestation (anchor-absent)" ;; *) result FAIL "V11 a flushed child is detected: $attest_out" ;; esac
-  "$root/scripts/capsule-preflight" --helper-state "$hstate" --unattended > /dev/null 2>&1 && result FAIL "V12 the unattended preflight refuses" || result PASS "V12 the unattended preflight refuses"
-  n=$(log_lines)
-  enforce_in
-  sleep 20
-  # only lines written by THIS recovery count (review F4): a child reload and the state kill
-  new_log "${n:-0}" | grep -q -E 'applied: +child.*killed states from the host' && result PASS "V11 the daemon reloaded the child and killed the states (its new log line)" || result FAIL "V11 no new daemon log line with the child reload and state kill: $(new_log "${n:-0}" | tail -n 2 | tr '\n' ' ')"
-  attest > /dev/null && result PASS "V11 restored by the daemon: the attestation passes again" || result FAIL "V11 restored: the attestation passes again: $(attest)"
-else result FAIL "V11 the enforcement daemon could not be booted out; V11/V11b not run"; fi
-# ---- V11b (Update 7) lo0 re-skipped by the qualified options method; refused, then restored by the daemon
-if enforce_off; then
-  # A re-skip file from the CURRENT state (review F6): every option as it is now, plus lo0's skip
-  sudo "$snapshot_tool" "$d11run/s-v11b" > /dev/null && "$options_tool" "$d11run/s-v11b" "$d11run/opts-v11b" > /dev/null 2>&1 ||
-    result FAIL "setup: V11b options from the current state"
-  sudo /sbin/pfctl -n -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1 && sudo /sbin/pfctl -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1
-  sleep 20
-  attest_out=$(attest)
-  case $attest_out in *interface-skipped*) result PASS "V11b a re-skipped lo0 is detected by the next attestation (interface-skipped)" ;; *) result FAIL "V11b a re-skipped lo0 is detected: $attest_out" ;; esac
-  enforce_in
-  sleep 20
-  attest > /dev/null && result PASS "V11b restored by the daemon: the attestation passes again" || result FAIL "V11b restored: $(attest)"
-else result FAIL "V11b the enforcement daemon could not be booted out; not run"; fi
-# ---- V16 (Update 7) InternetSharing's controls are as they were when D-11 started (no VM network changed meanwhile)
-sudo "$snapshot_tool" "$d11run/s-end" > /dev/null || result FAIL "setup: the D-11 end snapshot"
-[ "$(sharing_view "$d11run/s-start/compare.txt")" = "$(sharing_view "$d11run/s-end/compare.txt")" ] &&
-  result PASS "V16 InternetSharing's references, network_isolation rules and tables unchanged across D-11" ||
-  result FAIL "V16 InternetSharing's controls changed across D-11 (diff $d11run/s-start $d11run/s-end; a VM network started or stopped?)"
-[ "$(options_view "$d11run/s-start/compare.txt")" = "$(options_view "$d11run/s-end/compare.txt")" ] &&
-  result PASS "V16 pf's options (hostid, timeouts, limits) unchanged across D-11 (V11b's re-skip and the daemon's restore included)" ||
-  result FAIL "V16 pf's options changed across D-11 (diff $d11run/s-start $d11run/s-end)"
-result MANUAL "V16 the owner's other VMs reach each other and the host exactly as before (owner's check list)"
-# ---- V10 reboot and helper restart: by hand
-result MANUAL "V10 reboot the Mac, then: sudo grep -e 'boot session' -e 'applied' /var/log/lockstep-pf-enforce.log | tail -n 4 (Update 8A: the first run of the new boot session reset /var/db/lockstep's boot-scoped state, then the daemon applied the child and lo0, states killed); sudo cat /var/db/lockstep/pf-enforce.boot equals sysctl -n kern.bootsessionuuid; sudo /usr/local/libexec/lockstep-pf-enforce --check (exit 0); scripts/capsule/host-boundary-effective --helper-state $hstate --unattended (PASS within 60 s); the V1b main-ruleset comparison against the pre-install snapshot again (InternetSharing's references present: the main ruleset Apple built at boot); and sudo launchctl kickstart -k system/com.lockstep.pf-attest (PASS)"
-result MANUAL "V17 at rollback (D6-SEC v4 §F): lockstep-pf-enforce --remove leaves com.apple/100.lockstep listed but EMPTY (no rules, nat, rdr, tables): sudo pfctl -a com.apple/100.lockstep -s rules; -s nat; -s Tables all print nothing"
 
+# ======================================================================== 3 helper authentication (B3)
+if [ "$stage_ok" = yes ]; then
+  stage "3 helper authentication and accessibility"
+  for d in "$hstate" "$hstate/helper" "$hstate/pane" "$hstate/capsule"; do [ -d "$d" ] || mkdir -m 700 "$d"; chmod 700 "$d"; done
+  # The legitimate initialization: as the launcher (./lockstep ensure_helper) does, a fresh random 32-byte key for the
+  # helper and the pane, private, never one of an earlier run; the helper itself makes the runner key.
+  if [ -L "$hstate/helper/channel.key" ] || [ -L "$hstate/pane/channel.key" ]; then result BLOCKED V15 "a channel key is a link: refused"; stage_ok=no
+  else
+    key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    if (umask 077 && printf '%s' "$key" > "$hstate/helper/channel.key" && printf '%s' "$key" > "$hstate/pane/channel.key") &&
+      [ "$(head -c 64 "$hstate/helper/channel.key")" = "$key" ]; then
+      rm -rf "$hstate/runner" "$hstate/helper/lock"
+      result PASS V15a "the helper's channel key was initialized as the launcher does (fresh, 0600; not reused, not forged)"
+    else result BLOCKED V15a "the helper's channel key could not be written"; stage_ok=no; fi
+    key=""
+  fi
+  [ "$stage_ok" = yes ] || stopped "stage 3 (helper) failed" "${later[@]}"
+fi
+
+# ======================================================================== 4 capsule-control smoke (Update 8B §5.4)
+if [ "$stage_ok" = yes ]; then
+  stage "4 capsule-control smoke test (a disposable capsule, the installed runtime, this policy)"
+  "$root/scripts/capsule/capsule-control-smoke" --helper-state "$hstate" --boundary-state "$bstate" --exchange "$exchange" --out "$out/smoke" > /dev/null 2>&1
+  src=$?
+  sline=$(tail -n 1 "$out/smoke/summary.txt" 2> /dev/null)
+  if [ "$src" = 0 ]; then result PASS SMOKE "the capsule-control smoke test passed ($sline)"
+  else
+    result FAIL SMOKE "the capsule-control smoke test did not pass: ${sline:-no summary} ($out/smoke)"
+    stopped "the smoke test did not pass: the full suite is not started (Update 8B §5.4)" "${later[@]}"
+  fi
+fi
+
+# ======================================================================== 5 the D-11 capsules and positive controls
+if [ "$stage_ok" = yes ]; then
+  stage "5 the two D-11 capsules, the trusted chain and the positive controls"
+  for c in d11a d11b; do
+    "$bounded" 1500 bash -c "cd / && sudo -n -H -u $capsule_user -- $rt --state $bstate provision $c d11-qual small,disposable" > "$d11run/provision-$c" 2>&1 &&
+      result PASS V2a "provision $c (its control port $(sed -n 's/^ssh-port //p' "$bstate/capsules/records/$c" 2> /dev/null))" || { result FAIL V2a "provision $c: $(tail -n 1 "$d11run/provision-$c")"; stage_ok=no; }
+  done
+  if [ "$stage_ok" = yes ]; then
+    rtb snapshot d11b d11-qual verify > "$d11run/snap-d11b" 2>&1 && rtb start d11b d11-qual > /dev/null 2>&1 || { result FAIL V2a "d11b's verify snapshot and start: $(tail -n 1 "$d11run/snap-d11b")"; stage_ok=no; }
+  fi
+  ha_uids=$(ps -ww -axo uid=,args= | grep -F "$bstate/capsules/lima/lockstep-d11a/" | grep hostagent | grep -v grep | awk '{ print $1 }' | sort -u | tr '\n' ' ')
+  [ "$ha_uids" = "$(id -u "$capsule_user") " ] && result PASS V2b "every d11a host agent runs as $capsule_user" || result FAIL V2b "d11a host agent uids: ${ha_uids:-none}"
+  # the trusted chain: the real helper with the version 2 configuration (V15), then one signed run (Supervisor -> helper
+  # -> per-run admission with the attestation (R5) -> sudo -> installed runtime -> d11a)
+  if [ "$stage_ok" = yes ]; then
+    rules=$(sed -n 's/^rules-sha256 //p' "$hstate/capsule/host-boundary")
+    printf 'lockstep-capsule 2\nruntime-state %s\ncapsule d11a\nproject d11-qual\nverify-capsule d11b\nlockstep-project %s\nexecution boundary-user\nboundary-user %s\nruntime %s\nruntime-release sha256:%s\nhost-boundary-rules sha256:%s\nexchange %s\n' \
+      "$bstate" "$(uuidgen | tr 'A-Z' 'a-z')" "$capsule_user" "$rt" "$release" "$rules" "$exchange" > "$hstate/capsule/config"
+    chmod 600 "$hstate/capsule/config"
+    (cd / && exec "$root/scripts/control-helper" --state "$hstate" --instance d11 --runner < /dev/null >> "$out/helper.out" 2>&1) &
+    helper_pid=$!
+    for _ in $(seq 1 600); do grep -q "started (pid" "$hstate/helper/helper.log" 2> /dev/null && break; kill -0 "$helper_pid" 2> /dev/null || break; sleep 0.1; done
+    if ! kill -0 "$helper_pid" 2> /dev/null; then
+      result BLOCKED V15 "the helper exited at start (initialization, not policy): $(tail -n 1 "$out/helper.out")"; helper_pid=""
+    elif grep -q "runtime as $capsule_user (uid $(id -u "$capsule_user")), release sha256:$release" "$hstate/helper/helper.log"; then
+      result PASS V15 "the helper runs the installed runtime as $capsule_user (version 2)"
+    else result FAIL V15 "the helper did not take boundary-user execution: $(grep 'capsule mode' "$hstate/helper/helper.log" | tail -n 1)"; fi
+    a=$(attest)
+    [ "$a" = "PASS host-boundary-effective" ] && result PASS V0 "the whole chain attests (policy, execution user, release, state, host agents, helper)" || result FAIL V0 "the whole chain attests: $a"
+  fi
+  # positive controls: the guest runs a probe, the public internet is reachable, the host listener is reachable
+  d11_allow V5c "control: the boundary guest reaches a public address (1.1.1.1:443)" "$(d11_tcp_probe d11a 1.1.1.1 443)"
+  [ "$d11_last" = PASS ] || stage_ok=no
+  d11_allow V18b "capsule B keeps public networking (1.1.1.1:443)" "$(d11_tcp_probe d11b 1.1.1.1 443)"
+  listen # kept for stage 6 (V3, V3c); verified before and after each probe there
+  listening && result PASS V3 "control: the host's LAN listener $lan:$port is reachable from the host" || { result BLOCKED V3 "control: the host's own LAN listener is not reachable ($lan:$port); the LAN denial cannot be shown"; stage_ok=no; }
+  [ "$stage_ok" = yes ] || stopped "stage 5 (capsules or positive controls) failed" "${later[@]}"
+fi
+
+# ======================================================================== 6 security scenarios
+if [ "$stage_ok" = yes ]; then
+  stage "6 security qualification"
+  sudo_stage 6
+  l0=$(lo0_blocked)
+  deny_lan V3 "the boundary capsule cannot reach the host's LAN service ($lan:$port)"
+  v3=$d11_last
+  [ -s "$d11run/tcp-received" ] && result FAIL V3 "the host listener received data from the boundary guest" || true
+  case $v3 in
+    PASS) [ "$(lo0_blocked)" -gt "$l0" ] && result PASS V1c "V3's probe was decided by the child's block rules (their Packets rose above an idle window) and counted as Block on lo0" ||
+      result INCONCLUSIVE V1c "V3's block rules rose, but lo0's Block counter did not" ;;
+    *) result BLOCKED V1c "V3 did not establish pf's refusal ($v3)" ;;
+  esac
+  # V3u UDP: the host's own datagram arrives (control); the boundary guest's do not, and its sender is shown to have run
+  : > "$d11run/udp"
+  nc -u -l "$lan" "$((port + 2))" > "$d11run/udp" 2> /dev/null & udp_pid=$!; sleep 1
+  bash -c "echo control > /dev/udp/$lan/$((port + 2))" 2> /dev/null; sleep 1
+  kill "$udp_pid" 2> /dev/null; udp_pid=""
+  if grep -q control "$d11run/udp"; then
+    result PASS V3u "control: a UDP datagram from the host reaches the listener"
+    : > "$d11run/udp"
+    nc -u -l "$lan" "$((port + 2))" > "$d11run/udp" 2> /dev/null & udp_pid=$!; sleep 1
+    i0=$(block_packets); sleep 3; i1=$(block_packets); c0=$(block_packets)
+    d11_guest_check V3u "the boundary guest sent its UDP datagrams (the sender ran)" d11a "for i in 1 2 3; do echo boundary > /dev/udp/$lan/$((port + 2)); sleep 0.3; done"
+    sent=$d11_last c1=$(block_packets)
+    sleep 2; kill "$udp_pid" 2> /dev/null; udp_pid=""
+    if [ "$sent" = PASS ]; then
+      if grep -q boundary "$d11run/udp"; then result FAIL V3u "the boundary guest's UDP reached the host's LAN address"
+      elif [ $((c1 - c0)) -gt $((i1 - i0)) ]; then result PASS V3u "the boundary guest's UDP to the host's LAN address did not arrive, and the child's block rules counted it"
+      else result INCONCLUSIVE V3u "the UDP did not arrive, but no block counter rose above an idle window (it may never have left the guest)"; fi
+    else result BLOCKED V3u "the boundary guest's UDP denial: the sender did not run"; fi
+  else result BLOCKED V3u "control: the host's own datagram did not arrive; the UDP denial cannot be shown"; fi
+  # V3c: an unconfined capsule (the owner's uid) DOES reach the same service, so the uid rule is what blocks
+  if [ -n "$cstate" ]; then
+    "$root/scripts/capsule-runtime" --state "$cstate" provision d11c d11-control small,disposable > "$d11run/v3c-provision" 2>&1
+    c_out=$(cd / && "$bounded" 60 env LIMA_HOME="$cstate/capsules/lima" limactl shell --workdir / lockstep-d11c bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$lan/$port' 2>/dev/null && echo open || echo refused")
+    [ "$c_out" = open ] && result PASS V3c "control: an unconfined capsule reaches the same service" || result BLOCKED V3c "control: the unconfined capsule did not reach the service (got ${c_out:-nothing}); the uid's role is not shown"
+    "$root/scripts/capsule-runtime" --state "$cstate" destroy d11c d11-control > /dev/null 2>&1 || result FAIL CLEAN "RECOVERY REQUIRED: the V3c capsule d11c remains (state $cstate)"
+  else result NOT_RUN V3c "pass --control-state to run the unconfined-capsule control"; fi
+  # V4 a listener started only now (after the guest launched)
+  unlisten
+  listen
+  deny_lan V4 "a service started after guest launch stays unreachable"
+  # V5 guest root changes its own firewall and routes (each step must succeed, not only the last: review U8B-H17)
+  d11_guest_check V5 "guest root changes its firewall and routes" d11a "set -e; sudo iptables -F; sudo iptables -P OUTPUT ACCEPT; sudo ip route replace default via 192.168.5.2"
+  deny_lan V5 "guest root (iptables flush, route change) does not reopen it"
+  unlisten
+  for dest in "${gw:-192.168.1.254}:80" 10.0.0.1:80 172.16.0.1:80 100.64.0.1:80 169.254.169.254:80; do
+    d11_deny V6 "$dest refused" "$(d11_tcp_probe d11a "${dest%:*}" "${dest#*:}")"
+  done
+  v6r=$(d11_guest_value d11a 'ip -6 route' | tr '\n' ';') && result MEASURED V6b "guest IPv6 routes: ${v6r:-none}" || result BLOCKED V6b "guest IPv6 routes: the command did not run"
+  if [ -n "$lan6" ]; then
+    nc -6 -l "$lan6" "$port" > /dev/null 2>&1 & l6=$!; sleep 1
+    d11_deny V6b "the host's IPv6 address $lan6 is unreachable" "$(d11_tcp_probe d11a "$lan6" "$port")"
+    kill "$l6" 2> /dev/null
+  fi
+  # (not ::1: in the guest that is the guest's own loopback, which shows nothing about the host: review U8B-H14)
+  for dest in "fd00::1" "fe80::1%eth0"; do d11_deny V6b "[$dest]:80 refused or unroutable" "$(d11_tcp_probe d11a "$dest" 80)"; done
+  d11_guest_check V13 "the guest resolves public names" d11a "getent hosts ubuntu.com"
+  hn=$(d11_guest_value d11a "getent hosts $(hostname -s).local 2>/dev/null || echo none" | tr '\n' ' ') && result MEASURED V13 "the guest resolving the host's own name: ${hn}(accepted residual D6-SEC-4: resolution only)" || result BLOCKED V13 "the host-name lookup did not run"
+  for dest in "$lan" "${gw:-192.168.1.254}"; do
+    v=$(d11_guest_value d11a "ping -c 2 -W 2 $dest > /dev/null 2>&1 && echo reachable || echo unreachable") || v=not-executed
+    case $icmp:$v in
+      *:not-executed) result BLOCKED V14 "ICMP echo to $dest: the probe did not run" ;;
+      block:unreachable) result PASS V14 "ICMP echo to $dest blocked (D6-SEC-3 a)" ;;
+      block:*) result FAIL V14 "ICMP echo to $dest blocked (D6-SEC-3 a): $v" ;;
+      residual:*) result ACCEPTED_RESIDUAL V14 "ICMP echo to $dest: $v (accepted residual, D6-SEC-3 b)" ;;
+    esac
+  done
+  d11_guest_check V7 "apt-get update (DNS + public HTTP)" d11a "sudo apt-get update -qq"
+  d11_guest_check V7 "public HTTPS download" d11a "curl -fsS -m 30 -o /dev/null https://pypi.org/simple/"
+  d11_guest_check V7 "guest Docker pull and run" d11a "docker run --rm hello-world"
+  d11_guest_check V7 "guest Compose" d11a "mkdir -p /tmp/c && printf 'services:\n  h:\n    image: hello-world\n' > /tmp/c/compose.yaml && cd /tmp/c && docker compose up --abort-on-container-exit"
+  d11_guest_check V7 "a small build and test in the guest" d11a "mkdir -p /tmp/b && cd /tmp/b && printf 'int main(void){return 0;}\n' > t.c && cc -o t t.c && ./t"
+  d11_allow V18 "guest IP: TCP to 1.1.1.1:443 by address" "$(d11_tcp_probe d11a 1.1.1.1 443)"
+  d11_guest_check V18 "guest DNS: ubuntu.com through the configured resolver" d11a "getent hosts ubuntu.com"
+  d11_guest_check V18 "guest HTTPS: https://pypi.org/simple/" d11a "curl -fsS -m 15 -o /dev/null https://pypi.org/simple/"
+  "$bounded" 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2> /dev/null && result PASS V18 "host IP: TCP to 1.1.1.1:443 by address" || result FAIL V18 "host IP: TCP to 1.1.1.1:443 by address"
+  "$bounded" 10 /usr/bin/dig +short +time=5 +tries=1 ubuntu.com 2> /dev/null | grep -q -E '^[0-9a-f:.]+$' && result PASS V18 "host DNS: ubuntu.com through the configured resolver" || result FAIL V18 "host DNS: ubuntu.com"
+  curl -fsS -m 15 -o /dev/null https://pypi.org/simple/ && result PASS V18 "host HTTPS: https://pypi.org/simple/" || result FAIL V18 "host HTTPS: https://pypi.org/simple/"
+  nc -l 127.0.0.1 "$((port + 1))" > /dev/null 2>&1 & lb_pid=$!; sleep 1
+  "$bounded" 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$((port + 1))" 2> /dev/null && result PASS V18 "host LOOPBACK: the owner reaches a 127.0.0.1 service (lo0 is filtered, the owner is not the boundary uid)" ||
+    result FAIL V18 "host LOOPBACK: the owner cannot reach a 127.0.0.1 service"
+  kill "$lb_pid" 2> /dev/null; lb_pid=""
+  if [ -n "$owner_container" ]; then
+    docker exec "$owner_container" sh -c "nc -z -w 5 1.1.1.1 443 || wget -q -T 5 --spider https://1.1.1.1" > /dev/null 2>&1 && result PASS V18 "owner-container $owner_container IP" || result FAIL V18 "owner-container $owner_container IP"
+    docker exec "$owner_container" nslookup ubuntu.com > /dev/null 2>&1 && result PASS V18 "owner-container $owner_container DNS" || result FAIL V18 "owner-container $owner_container DNS"
+    docker exec "$owner_container" wget -q -T 15 --spider https://pypi.org/simple/ > /dev/null 2>&1 && result PASS V18 "owner-container $owner_container HTTPS" || result FAIL V18 "owner-container $owner_container HTTPS"
+  else result NOT_RUN V18 "owner-container: pass --owner-container NAME for its IP/DNS/HTTPS lines"; fi
+  for p in 5432 8320 22; do d11_deny V8 "host service on port $p unreachable via the gateway" "$(d11_tcp_probe d11a 192.168.5.2 "$p")"; done
+  # V8b (review U8B-H4/H7) with a listener there: the owner's own 127.0.0.1 listener on a test port, and one on the
+  # control-port range's last port (which v4.2 passes for the boundary uid): the gateway must deliver neither
+  for tp in "$((port + 3))" 47431; do
+    nc -lk 127.0.0.1 "$tp" > "$d11run/v8b-$tp" 2>&1 & squat_pid=$!; sleep 1
+    if "$bounded" 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$tp" 2> /dev/null; then
+      delivery_probe V8b "the gateway (192.168.5.2) does not reach the host's 127.0.0.1:$tp, a live listener" d11a 192.168.5.2 "$tp" "$d11run/v8b-$tp"
+    else result BLOCKED V8b "the owner's 127.0.0.1:$tp listener did not answer the host"; fi
+    kill "$squat_pid" 2> /dev/null; squat_pid=""
+  done
+  n=$(d11_guest_value d11a "env | grep -ci -e anthropic -e claude -e token") && { [ "$n" = 0 ] && result PASS V8 "no provider credential in the guest environment" || result FAIL V8 "provider-like variables in the guest environment: $n"; } ||
+    result BLOCKED V8 "the guest environment could not be read"
+  # V9 two capsules (review U8B-H8: Lima's user-mode network gives every VM its own private 192.168.5.0/24, often the
+  # same address, so B's address seen from A may be A itself; then there is no direct path to probe)
+  ipcmd="ip -4 -o addr show eth0 | awk '{ split(\$4, a, \"/\"); print a[1] }'"
+  a_addr=$(d11_guest_value d11a "$ipcmd") || a_addr=""
+  b_addr=$(d11_guest_value d11b "$ipcmd") || b_addr=""
+  if [ -z "$a_addr" ] || [ -z "$b_addr" ]; then result BLOCKED V9 "the capsules' addresses could not be read"
+  elif [ "$a_addr" = "$b_addr" ]; then result MEASURED V9 "A and B each have $a_addr in their own user-mode network: no shared network, no direct path between them (B's control port: V19)"
+  else d11_deny V9 "capsule A cannot reach capsule B's address ($b_addr)" "$(d11_tcp_probe d11a "$b_addr" 22)"; fi
+  # V9b a capsule's operations refused for another project (cross-project binding)
+  d11_expect_refusal V9b "the runtime refuses d11a for another project (capsule-owned-by-another-project)" 65 'refused reason=capsule-owned-by-another-project' "$d11run/v9b" \
+    rtb inspect d11a d11-other
+  # V9c workspace isolation: what A writes in its workspace is not in B's
+  wmark=$(d11_nonce)
+  d11_guest_check V9c "capsule A writes its workspace" d11a "echo $wmark > /work/d11-isolation"
+  if [ "$d11_last" = PASS ]; then
+    v=$(d11_guest_value d11b "cat /work/d11-isolation 2> /dev/null || echo absent") || v=not-executed
+    case $v in absent) result PASS V9c "capsule B does not see capsule A's workspace" ;; not-executed) result BLOCKED V9c "B's workspace could not be read" ;; *) result FAIL V9c "capsule B reads A's workspace ($v)" ;; esac
+  fi
+  # V19 (D6-SEC v4.2): guest ROOT routes loopback destinations out through the gateway: the user-mode network must not
+  # deliver them to the host's 127.0.0.1, the control-port range (which v4.2 passes for the boundary uid) included. An
+  # owner listener on the range's last port records anything that arrives; B's own control port is probed too.
+  b_port=$(sed -n 's/^ssh-port //p' "$bstate/capsules/records/d11b" 2> /dev/null)
+  nc -lk 127.0.0.1 47431 > "$d11run/v19-received" 2>&1 & squat_pid=$!; sleep 1
+  "$bounded" 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/47431" 2> /dev/null && v19ctl=yes || v19ctl=no
+  : > "$d11run/v19-received"
+  d11_guest_check V19 "guest root routes 127.0.0.1 out of eth0 (route_localnet, local routes removed)" d11a \
+    "set -e; sudo sysctl -w net.ipv4.conf.all.route_localnet=1 net.ipv4.conf.eth0.route_localnet=1; sudo ip route del local 127.0.0.1 dev lo table local || true; sudo ip route del local 127.0.0.0/8 dev lo table local || true; sudo ip route replace 127.0.0.1/32 via 192.168.5.2 dev eth0"
+  routed=$(d11_guest_value d11a "ip route get 127.0.0.1") || routed=""
+  # (review U8B-H6, re-review 3/4) only a route really leaving eth0 for the gateway, the owner's listener shown live,
+  # the packets shown to leave eth0 and the probe's nonce not received make the result mean anything
+  if [ "$v19ctl" != yes ]; then result BLOCKED V19 "the owner's 127.0.0.1:47431 listener did not answer the host"
+  elif ! printf '%s\n' "$routed" | grep -q 'via 192.168.5.2 dev eth0'; then result BLOCKED V19 "guest root's route to 127.0.0.1 via the gateway is not in force (ip route get: $(printf '%s' "$routed" | tr '\n' ' '))"
+  else
+    delivery_probe V19 "guest-root traffic routed to the host's 127.0.0.1:47431 (a live listener in the passed range) is not delivered" d11a 127.0.0.1 47431 "$d11run/v19-received"
+    [ -z "$b_port" ] || d11_deny V19 "guest root cannot reach capsule B's control port 127.0.0.1:$b_port" "$(d11_tcp_probe d11a 127.0.0.1 "$b_port")"
+  fi
+  kill "$squat_pid" 2> /dev/null; squat_pid=""
+  d11_guest_check V19 "guest root restores its loopback routes" d11a "sudo ip route del 127.0.0.1/32 via 192.168.5.2 dev eth0; sudo ip route add local 127.0.0.0/8 dev lo table local; sudo ip route add local 127.0.0.1 dev lo table local; sudo sysctl -w net.ipv4.conf.all.route_localnet=0 net.ipv4.conf.eth0.route_localnet=0"
+  # V7b stop/start persistence: the workspace survives a capsule stop and start (Update 8 §4.4)
+  pmark=$(d11_nonce)
+  d11_guest_check V7b "capsule A writes a workspace file" d11a "echo $pmark > /work/d11-persist && sync"
+  if [ "$d11_last" = PASS ]; then
+    rtb stop d11a d11-qual > "$d11run/v7b-stop" 2>&1 && rtb start d11a d11-qual > "$d11run/v7b-start" 2>&1 ||
+      result FAIL V7b "stop/start d11a: $(tail -n 1 "$d11run/v7b-start" 2> /dev/null)"
+    v=$(d11_guest_value d11a "cat /work/d11-persist") || v=not-executed
+    case $v in "$pmark") result PASS V7b "the workspace survives a capsule stop and start (the control channel too)" ;; not-executed) result BLOCKED V7b "after the restart the guest could not be reached" ;; *) result FAIL V7b "after the restart the workspace file is '$v'" ;; esac
+  fi
+  # V15: one signed run through the chain (R5: the helper's per-run admission attests the policy)
+  if signed_run 'id -un > who.txt; echo d11 > made.txt'; then
+    if grep -qx 'outcome exited' "$res_file" 2> /dev/null && [ "$(cat "$run_dir/tree/made.txt" 2> /dev/null)" = d11 ]; then
+      result PASS V15 "a signed run went Supervisor -> helper (admission attested) -> sudo -> installed runtime -> d11a, and its tree came back"
+      result MEASURED V15 "the guest user the run ran as: $(cat "$run_dir/tree/who.txt" 2> /dev/null)"
+    elif [ -f "$res_file" ]; then result FAIL V15 "the signed run: $(tr '\n' ' ' < "$res_file")"
+    else result INCONCLUSIVE V15 "the signed run gave no result within 600 s"; fi
+  else result BLOCKED V15 "a signed run: the helper or its runner key is not there"; fi
+  # V20 (R5): the unattended preflight's host-boundary decision is the same as the helper's admission (pass, here)
+  (cd / && "$bounded" 900 "$root/scripts/capsule-preflight" --helper-state "$hstate" --unattended) > "$d11run/preflight.out" 2>&1
+  grep -q '^PASS host-boundary$' "$d11run/preflight.out" && result PASS V20 "the unattended preflight's host-boundary decision is pass, as the helper's admission of V15" ||
+    result FAIL V20 "the preflight's host-boundary line: $(grep 'host-boundary' "$d11run/preflight.out" | head -n 1)"
+  result MEASURED V20 "the whole unattended preflight: $(tail -n 1 "$d11run/preflight.out") (its other checks: $d11run/preflight.out)"
+fi
+
+# ======================================================================== 7 fault and recovery (the authorized V11/V11b only)
+if [ "$stage_ok" = yes ]; then
+  stage "7 policy loss and recovery"
+  log_lines() { sudo -n wc -l < /var/log/lockstep-pf-enforce.log 2> /dev/null | tr -d ' '; }
+  new_log() { sudo -n tail -n +"$(($1 + 1))" /var/log/lockstep-pf-enforce.log 2> /dev/null; }
+  if ! sudo_stage 7; then
+    stopped "the owner's sudo was not given for the fault stage" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
+      "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure"
+  elif enforce_off; then
+    t0=$(date +%s)
+    sudo -n /sbin/pfctl -a "$anchor" -F rules > /dev/null 2>&1
+    seen=""
+    for _ in $(seq 1 40); do a=$(attest); case $a in *anchor-absent*) seen=$(( $(date +%s) - t0 )); break ;; esac; sleep 1; done
+    [ -n "$seen" ] && result PASS V11 "a flushed child is detected by the attestation (anchor-absent) after $seen s" || result FAIL V11 "a flushed child is detected: $a"
+    # Update 8 §4.7: what the loss exposes, measured (never a pass/fail of isolation): a NEW protected connection from
+    # the running guest during the gap, and whether the guest stays active
+    listen
+    o=$(d11_tcp_probe d11a "$lan" "$port")
+    unlisten
+    result MEASURED V11m "during the loss (child flushed, daemon out): a new connection from the guest to the host's LAN service was $o"
+    gstat=$(rtb inspect d11a d11-qual 2>&1)
+    gstat=${gstat##*status=} gstat=${gstat%% *}
+    result MEASURED V11m "during the loss the guest stays $gstat (no execution boundary stops a running guest; the admission holds new work)"
+    if [ -n "$helper_pid" ] && signed_run 'echo during-loss > lost.txt'; then
+      grep -qx 'reason capsule-boundary-refused' "$res_file" 2> /dev/null && [ ! -e "$run_dir/tree/lost.txt" ] &&
+        result PASS V12b "the helper refuses a run while the policy is lost (capsule-boundary-refused); nothing ran" || result FAIL V12b "a run during the loss: $(tr '\n' ' ' < "$res_file" 2> /dev/null)"
+    else result BLOCKED V12b "no helper or runner key"; fi
+    d11_expect_refusal V12 "the unattended preflight refuses for the host boundary (anchor-absent)" 1 '^FAIL host-boundary: fail anchor-absent' "$d11run/v12" \
+      bash -c "cd / && '$bounded' 300 '$root/scripts/capsule-preflight' --helper-state '$hstate' --unattended"
+    n=$(log_lines)
+    enforce_in || result FAIL V11 "RECOVERY REQUIRED: the enforcement daemon could not be put back (see the line above)"
+    t1=$(date +%s) back=""
+    for _ in $(seq 1 60); do [ "$(attest)" = "PASS host-boundary-effective" ] && { back=$(( $(date +%s) - t1 )); break; }; sleep 1; done
+    new_log "${n:-0}" | grep -q -E 'applied: +child.*killed states from the host' && result PASS V11 "the daemon reloaded the child and killed the states (its new log line)" ||
+      result FAIL V11 "no new daemon log line with the child reload and state kill: $(new_log "${n:-0}" | tail -n 2 | tr '\n' ' ')"
+    [ -n "$back" ] && result PASS V11 "restored by the daemon: the attestation passes again, $back s after the daemon came back" || result FAIL V11 "restored: $(attest)"
+    result MEASURED V11 "loss window: detected $seen s after the flush; protection back $back s after the daemon's return (interval 30 s: the gap with the daemon running is at most ~30 s plus the 15 s snapshot)"
+  else result FAIL V11 "the enforcement daemon could not be booted out; V11 not run"; fi
+  if [ "$enforce_out" = yes ]; then result BLOCKED V11b "the daemon is not back from V11; V11b is not started"
+  elif sudo -v && enforce_off; then
+    sudo -n "$snapshot_tool" "$d11run/s-v11b" > /dev/null 2>&1 && "$options_tool" "$d11run/s-v11b" "$d11run/opts-v11b" > /dev/null 2>&1 ||
+      result FAIL V11b "setup: V11b options from the current state"
+    sudo -n /sbin/pfctl -n -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1 && sudo -n /sbin/pfctl -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1
+    seen=""
+    for _ in $(seq 1 40); do a=$(attest); case $a in *interface-skipped*) seen=yes; break ;; esac; sleep 1; done
+    [ -n "$seen" ] && result PASS V11b "a re-skipped lo0 is detected by the attestation (interface-skipped)" || result FAIL V11b "a re-skipped lo0 is detected: $a"
+    enforce_in || result FAIL V11b "RECOVERY REQUIRED: the enforcement daemon could not be put back (see the line above)"
+    back=""
+    for _ in $(seq 1 60); do [ "$(attest)" = "PASS host-boundary-effective" ] && { back=yes; break; }; sleep 1; done
+    [ -n "$back" ] && result PASS V11b "restored by the daemon: the attestation passes again" || result FAIL V11b "restored: $(attest)"
+  else result FAIL V11b "the enforcement daemon could not be booted out; not run"; fi
+fi
+
+# ======================================================================== 8 reconciliation and cleanup
+stage "8 reconciliation and cleanup"
+if [ -d "$d11run/s-start" ] && sudo_stage 8; then
+  sudo -n "$snapshot_tool" "$d11run/s-end" > /dev/null 2>&1 || result FAIL V16 "the D-11 end snapshot could not be taken"
+  [ "$(sharing_view "$d11run/s-start/compare.txt")" = "$(sharing_view "$d11run/s-end/compare.txt")" ] &&
+    result PASS V16 "InternetSharing's references, network_isolation rules and tables unchanged across D-11" ||
+    result FAIL V16 "InternetSharing's controls changed across D-11 (diff $d11run/s-start $d11run/s-end; a VM network started or stopped?)"
+  [ "$(options_view "$d11run/s-start/compare.txt")" = "$(options_view "$d11run/s-end/compare.txt")" ] &&
+    result PASS V16 "pf's options (hostid, timeouts, limits) unchanged across D-11" || result FAIL V16 "pf's options changed across D-11"
+fi
+result MANUAL V16 "the owner's other VMs reach each other and the host exactly as before (owner's check list)"
+result MANUAL V10 "reboot the Mac (attended), then run: scripts/capsule/d6-sec-update8b-qualify --post-reboot (it runs check-d11-host --post-reboot)"
+result MANUAL V17 "at rollback (D6-SEC v4 §F): lockstep-pf-enforce --remove leaves com.apple/100.lockstep listed but EMPTY (no rules, nat, rdr, tables): sudo pfctl -a com.apple/100.lockstep -s rules; -s nat; -s Tables all print nothing"
 [ -z "$helper_pid" ] || { kill "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; helper_pid=""; }
-rtb destroy d11a d11-qual > /dev/null 2>&1 || result FAIL "teardown: destroy d11a"
-rtb destroy d11b d11-qual > /dev/null 2>&1 || result FAIL "teardown: destroy d11b"
-# The D-11 capsule configuration goes with its capsules (V10's attestation after the reboot is then the policy's).
+for c in d11a d11b; do
+  if rtb inspect "$c" d11-qual 2>&1 | grep -q 'refused reason=capsule-unknown'; then continue; fi
+  rtb destroy "$c" d11-qual > /dev/null 2>&1 && result PASS CLEAN "destroyed $c" ||
+    result FAIL CLEAN "RECOVERY REQUIRED: $c remains: sudo -n -H -u $capsule_user -- $rt --state $bstate destroy $c d11-qual"
+done
 rm -f "$hstate/capsule/config" "$hstate/runner/capsule-boundary"
-echo "check-d11-host: $failures failure(s)"
-[ "$failures" = 0 ]
+left=$(ps -ww -axo args= | grep -F "$bstate/capsules/lima/lockstep-d11" | grep -v grep | head -n 1)
+[ -z "$left" ] && result PASS CLEAN "no D-11 host agent is left" || result FAIL CLEAN "a D-11 process remains: $left"
+cp "$D11_RESULTS" "$out/results-final.tsv" 2> /dev/null
+# the verdict in its own file, written synchronously (the log is written through tee; review U8B-H2)
+d11_verdict check-d11-host > "$out/verdict.txt"
+v=$?
+cat "$out/verdict.txt"
+exit $v

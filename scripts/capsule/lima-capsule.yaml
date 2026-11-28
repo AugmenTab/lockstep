@@ -16,7 +16,7 @@ disk: "@DISK@GiB"
 # No host directory is shared with the guest, read-only or otherwise.
 mounts: []
 ssh:
-  localPort: 0
+  localPort: @SSHPORT@
   forwardAgent: false
   forwardX11: false
   forwardX11Trusted: false

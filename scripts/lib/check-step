@@ -73,6 +73,14 @@ case "${1:-}" in
     # Update 8: Part 2 (child, enforcement, P2, record, daemons, attestation) as one verified command; rollback on stop.
     scripts/lib/check-d6-sec-install-part2
     scripts/lib/check-pf-attest-helper
+    # Update 8B: the portable deadline (B2), the D-11 result vocabulary and probes (B1, B6), the v4.2 attestation of
+    # the control-channel passes (F-D11-1), one admission decision for the preflight, the helper and the Supervisor
+    # (R5), and the consolidated v4.2 installer against stand-ins (D2).
+    scripts/lib/check-bounded
+    scripts/lib/check-d11-lib
+    scripts/lib/check-host-boundary-effective-u8b
+    scripts/lib/check-r5-admission
+    scripts/lib/check-d6-sec-update8b-install
     scripts/lib/check-capsule-template
     # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation
     # (in this container, as root: accounts, a setuid sudo stand-in, the real installer, helper and runtime).

@@ -38,6 +38,62 @@ bl_sha256() {
 # Whether MODE (octal digits) lets group or others write.
 bl_writable_by_others() { case $1 in *[2367][0-7] | *[2367]) return 0 ;; *) return 1 ;; esac; }
 
+# ---- Update 8B (R5): ONE host-boundary admission decision for the preflight and the execution boundary.
+# bl_attestation_decision EXIT OUTPUT -> "pass", "fail CODE" or "unverified": exactly
+# Lockstep.Kernel.HostBoundary.parseAttestation (the Supervisor's), proven equal on the shared case table
+# test/fixtures/host-boundary/attestation-decisions.txt (scripts/lib/check-r5-admission and HostBoundaryTest).
+# The first line mentioning host-boundary-effective decides: PASS (whitespace-trimmed) with exit 0 passes; with exit
+# 1, "FAIL host-boundary-effective: CODE: ..." with CODE of a-z and '-' only fails with that code; anything else (a
+# WARN, another exit, a mangled line, no line) is unverified.
+bl_attestation_decision() {
+  local rc=$1 line code LC_ALL=C # [a-z] as Char.isAsciiLower, whatever the caller's locale (review R5-2f)
+  line=$(printf '%s\n' "$2" | grep -F -m 1 'host-boundary-effective')
+  if [ "$rc" = 0 ] && [ "$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" = "PASS host-boundary-effective" ]; then
+    echo pass
+    return
+  fi
+  if [ "$rc" = 1 ]; then
+    case $line in
+      "FAIL host-boundary-effective: "*)
+        code=${line#FAIL host-boundary-effective: }
+        code=${code%%:*}
+        if [[ $code =~ ^[a-z-]+$ ]]; then echo "fail $code"; return; fi ;;
+    esac
+  fi
+  echo unverified
+}
+# bl_boundary_attest HELPER-STATE -> two lines: the decision (as above), then the attestation's own line. The
+# attestation is run exactly as the Supervisor runs it (Lockstep.Effects.HostBoundary.attest and
+# EngineWorker.boundaryFromEnvironment): the script LOCKSTEP_HOST_BOUNDARY_ATTEST names (absolute; this repository's
+# scripts/capsule/host-boundary-effective when unset), arguments --helper-state DIR --unattended, from /, with only
+# PATH=/usr/bin:/bin:/usr/sbin:/sbin and LC_ALL=C, at most 10 s and 4096 bytes of output. A script that cannot run,
+# runs too long or says too much is unverified, never passed.
+bl_lib_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+bl_boundary_attest() {
+  local script=${LOCKSTEP_HOST_BOUNDARY_ATTEST:-$bl_lib_dir/host-boundary-effective} out rc d so se
+  case $script in /*) ;; *) printf 'unverified\nLOCKSTEP_HOST_BOUNDARY_ATTEST is not an absolute path\n'; return 0 ;; esac
+  [ -f "$script" ] && [ -x "$script" ] || { printf 'unverified\nthe attestation %s cannot be run\n' "$script"; return 0; }
+  # Review R5-2/9: stdout and stderr go to private files (never $(...): a lingering grandchild holding the pipe would
+  # outlast the deadline, and $(...) drops trailing newlines and NUL bytes the Supervisor counts). Each is limited to
+  # 4096 BYTES, as runDirect's limitStdoutBytes/limitStderrBytes; over that, or holding a NUL or any non-ASCII byte
+  # (which Text decoding would read differently), the attestation is unverified.
+  d=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-attest.XXXXXX") || { printf 'unverified\nno temporary directory\n'; return 0; }
+  so=$d/stdout se=$d/stderr
+  (cd / && exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C "$bl_lib_dir/../lib/bounded" 10 "$script" --helper-state "$1" --unattended) > "$so" 2> "$se" < /dev/null
+  rc=$?
+  if [ "$(wc -c < "$so" | tr -d ' ')" -gt 4096 ] || [ "$(wc -c < "$se" | tr -d ' ')" -gt 4096 ]; then
+    rm -rf "$d"; printf 'unverified\nthe attestation printed more than 4096 bytes on a stream\n'; return 0
+  fi
+  # (counted with wc: a NUL cannot be seen through $(...))
+  if [ "$(LC_ALL=C tr -d '\011\012\015\040-\176' < "$so" | wc -c | tr -d ' ')" != 0 ]; then
+    rm -rf "$d"; printf 'unverified\nthe attestation printed a NUL, control or non-ASCII byte\n'; return 0
+  fi
+  out=$(cat "$so")
+  rm -rf "$d"
+  bl_attestation_decision "$rc" "$out"
+  printf '%s\n' "$(printf '%s\n' "$out" | grep -F -m 1 'host-boundary-effective' || echo "no attestation line (exit $rc)")"
+}
+
 # bl_config FILE: reads a version 2 configuration into bl_state, bl_capsule, bl_project, bl_verify, bl_lproject,
 # bl_user, bl_runtime, bl_release, bl_rules. Prints nothing and returns 0, or prints the reason and returns 1.
 bl_config() {

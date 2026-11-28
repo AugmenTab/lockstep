@@ -85,12 +85,28 @@ tmp=$(mktemp "$dir/.pf-attestation.XXXXXX") || exit 70
 marks=$(mktemp "$dir/.pf-attestation-unreadable.XXXXXX") || { rm -f "$tmp"; exit 70; }
 trap 'rm -f "$tmp" "$marks"' EXIT
 
-# read WHAT ARGS... : pfctl's output; a failure is recorded (in a file: reads run in subshells), never silently empty
+# read WHAT ARGS... : pfctl's output; a failure is recorded (in a file: reads run in subshells), never silently empty.
+# Update 8B (F-D11-2): stdout and stderr are kept apart. On stderr exactly two lines are recognized as benign, the
+# notices the Mac's pfctl prints on every call ("No ALTQ support in kernel", "ALTQ related functions disabled"); any
+# other diagnostic is reported. A read that fails is recorded with its exit status and its first real diagnostic (never
+# the notice). A read that succeeds but says something else on stderr is not trusted either. One failure has a
+# meaning of its own: the table read answering "Table does not exist." (the child flushed, or loaded without it) is an
+# absent table, written as an empty table section, so the attestation names it (anchor-absent, table-incomplete).
 read_pf() {
-  local what=$1 res
+  local what=$1 res rc err diag
   shift
-  if ! res=$("$pfctl" "$@" 2>&1); then
-    printf '== unreadable %s: %s\n' "$what" "$(printf '%s\n' "$res" | head -n 1)" >> "$marks"
+  err=$(mktemp "$dir/.pf-attestation-err.XXXXXX") || { printf '== unreadable %s: no temporary file\n' "$what" >> "$marks"; return 1; }
+  res=$("$pfctl" "$@" 2> "$err")
+  rc=$?
+  diag=$(grep -v -x -e 'No ALTQ support in kernel' -e 'ALTQ related functions disabled' -e '' "$err")
+  rm -f "$err"
+  if [ "$rc" != 0 ]; then
+    [ "$what" = table ] && [ "$diag" = "pfctl: Table does not exist." ] && return 0
+    printf '== unreadable %s: exit %s: %s\n' "$what" "$rc" "$(printf '%s\n' "${diag:-no diagnostic}" | head -n 1)" >> "$marks"
+    return 1
+  fi
+  if [ -n "$diag" ]; then
+    printf '== unreadable %s: unexpected diagnostic: %s\n' "$what" "$(printf '%s\n' "$diag" | head -n 1)" >> "$marks"
     return 1
   fi
   printf '%s\n' "$res" | grep -v -e '^No ALTQ support' -e '^ALTQ related functions disabled' -e '^$'

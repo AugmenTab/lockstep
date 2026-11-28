@@ -31,7 +31,7 @@ if [ "$(id -u)" != 0 ] || [ "$(uname -s)" != Linux ] || [ ! -e /.dockerenv ]; th
   echo "NOT_RUN check-capsule-boundary: needs the Linux dev container as root (it creates accounts and a setuid stand-in)"
   exit 2
 fi
-for p in /usr/bin/sudo /usr/local/libexec/lockstep /usr/local/libexec/lockstep.previous /usr/local/bin/limactl /usr/local/bin/rsync /usr/local/bin/docker /usr/bin/cp.lsreal /usr/bin/tar.lsreal /etc/lockstep-sudo-standin /usr/local/lib/lockstep-sudo-standin; do
+for p in /usr/bin/sudo /usr/local/libexec/lockstep /usr/local/libexec/lockstep.previous /usr/local/bin/limactl /usr/local/bin/rsync /usr/local/bin/docker /usr/local/bin/lsof /usr/bin/cp.lsreal /usr/bin/tar.lsreal /etc/lockstep-sudo-standin /usr/local/lib/lockstep-sudo-standin; do
   [ ! -e "$p" ] || { echo "NOT_RUN check-capsule-boundary: $p exists already"; exit 2; }
 done
 for p in /Users/Shared/lockstep; do
@@ -60,7 +60,7 @@ cleanup() {
   sleep 0.2
   [ -e /usr/bin/cp.lsreal ] && mv -f /usr/bin/cp.lsreal /usr/bin/cp
   [ -e /usr/bin/tar.lsreal ] && mv -f /usr/bin/tar.lsreal /usr/bin/tar
-  rm -rf /usr/bin/sudo /usr/local/bin/limactl /usr/local/bin/rsync /usr/local/bin/docker /etc/lockstep-sudo-standin /usr/local/lib/lockstep-sudo-standin \
+  rm -rf /usr/bin/sudo /usr/local/bin/limactl /usr/local/bin/rsync /usr/local/bin/docker /usr/local/bin/lsof /var/run/lockstep-fixture-port-taken-* /etc/lockstep-sudo-standin /usr/local/lib/lockstep-sudo-standin \
     /usr/local/libexec/lockstep /usr/local/libexec/lockstep.previous /usr/local/libexec/lockstep.staging /usr/local/libexec/lockstep.failed \
     /var/log/lockstep-sudo-standin.log /var/log/lockstep-limactl.log
   cp -p "$W/passwd.keep" /etc/passwd
@@ -163,7 +163,11 @@ case ${1:-} in
   start)
     vm=${*: -1}; d=$lh/$vm; echo Running > "$d/status"; [ -f "$d/disk" ] || echo "disk of $vm" > "$d/disk"
     if ! { [ -f "$d/ha.pid" ] && kill -0 "$(cat "$d/ha.pid")" 2> /dev/null; }; then
-      setsid bash -c "exec -a 'limactl hostagent --pidfile $d/ha.pid --socket $d/ha.sock $vm' sleep 100000" < /dev/null > /dev/null 2>&1 &
+      # Update 8B: as Lima's, the host agent "listens" on ssh.localPort (its name carries it, for the lsof stand-in)
+      sp=$(sed -n 's/^  localPort: \([0-9]*\)$/\1/p' "$d/lima.yaml" | head -n 1)
+      # a fixture marker: someone else holds the port, so this host agent is not its listener
+      [ -f "/var/run/lockstep-fixture-port-taken-${sp:-0}" ] && sp=0
+      setsid bash -c "exec -a 'limactl hostagent --pidfile $d/ha.pid --socket $d/ha.sock ssh-port=${sp:-0} $vm' sleep 100000" < /dev/null > /dev/null 2>&1 &
       echo $! > "$d/ha.pid"
     fi
     exit 0 ;;
@@ -229,6 +233,19 @@ chmod 0755 "$W/cp.wrap" "$W/tar.wrap"
 mv /usr/bin/cp /usr/bin/cp.lsreal && mv "$W/cp.wrap" /usr/bin/cp
 mv /usr/bin/tar /usr/bin/tar.lsreal && mv "$W/tar.wrap" /usr/bin/tar
 chown 0:0 /usr/bin/cp /usr/bin/tar
+# Update 8B: lsof stand-in for the runtime's control-port check (lsof -nP -a -p PID -iTCP:PORT -sTCP:LISTEN -t): the
+# pid, if that process is the caller's and is a host agent listening on PORT (the limactl stand-in's ssh-port=PORT)
+cat > /usr/local/bin/lsof << 'EOF'
+#!/bin/bash
+pid="" port=""
+for a in "$@"; do case $a in -iTCP:*) port=${a#-iTCP:} ;; esac; done
+while [ $# -gt 0 ]; do [ "$1" = -p ] && pid=$2; shift; done
+[ -n "$pid" ] && [ -n "$port" ] || exit 1
+[ "$(ps -o uid= -p "$pid" 2> /dev/null | tr -d ' ')" = "$(id -u)" ] || exit 1
+ps -ww -o args= -p "$pid" 2> /dev/null | grep -q -- "hostagent.* ssh-port=$port " && { echo "$pid"; exit 0; }
+exit 1
+EOF
+chmod 0755 /usr/local/bin/lsof
 cat > /usr/local/bin/docker << 'EOF'
 #!/bin/bash
 # Docker stand-in: the helper's run checks want a runner image to exist (it is never used for a capsule run).
@@ -271,8 +288,9 @@ mv "$W/src" "$W/src.gone"
 
 # The owner's checkout: the real helper; TRAPS for the runtime and its resources (any use is recorded and fails).
 co=$W/co
-mkdir -p "$co/scripts/capsule"
+mkdir -p "$co/scripts/capsule" "$co/scripts/lib"
 cp "$src/scripts/control-helper" "$src/scripts/capsule-preflight" "$co/scripts/"
+cp "$src/scripts/lib/bounded" "$co/scripts/lib/" # Update 8B: boundary-lib's bl_boundary_attest bounds the attestation
 cp "$src/scripts/capsule/helper-capsule.sh" "$src/scripts/capsule/boundary-lib.sh" "$src/scripts/capsule/host-boundary" "$src/scripts/capsule/host-boundary-effective" "$src/scripts/capsule/lan-exposure" "$co/scripts/capsule/"
 printf '#!/bin/bash\necho "$(id -u) $*" >> %s/repo-used\necho "capsule-runtime 1 trap refused reason=repo-runtime-used"\nexit 65\n' "$W" > "$co/scripts/capsule-runtime"
 printf '#!/bin/bash\necho "$(id -u) guest-exec" >> %s/repo-used\nexit 70\n' "$W" > "$co/scripts/capsule/guest-exec"
@@ -326,6 +344,34 @@ expect "C1 the state is the group's to read, never to write; closed to others (r
   test "$(stat -c %a "$S/capsules/records/bcap1") $(stat -c %a "$S/capsules") $(stat -c %a "$S/capsules/lima")" = "640 750 700"
 expect "C1 every Lima call ran as the boundary user (uid 4499)" test -z "$(awk '$1 != 4499' /var/log/lockstep-limactl.log)"
 expect "C2 nothing was loaded from the owner's checkout or the removed source" test ! -s "$W/repo-used"
+
+# ---- Update 8B (F-D11-1): each boundary capsule has a fixed control port, Lima's ssh.localPort, from 47400-47431
+expect "U8B-P1 a boundary capsule's record holds its control port (the range's first)" grep -qx 'ssh-port 47400' "$S/capsules/records/bcap1"
+expect "U8B-P1 its VM configuration pins Lima's ssh.localPort to that port" grep -qx '  localPort: 47400' "$S/capsules/lima/lockstep-bcap1/lima.yaml"
+expect "U8B-P1 the next capsule gets the next free port" grep -qx 'ssh-port 47401' "$S/capsules/records/bver1"
+expect "U8B-P1 with the port substituted the capsule's template stays current" grep -q 'template=current' <<< "$(rtb inspect bcap1 bproj 2>&1)"
+# P2 something else answers on the port before the start: refused, the VM never started
+# (the squatter is a function's background job: it is ended by its name, since $! is the wrapper's pid)
+as_owner python3 -c 'import socket, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 47402)); s.listen(4); time.sleep(60)' lockstep-u8b-squat &
+squat=$!
+sleep 0.5
+out=$(rtb provision bcap3 bproj small,disposable 2>&1)
+expect "U8B-P2 a control port someone else already listens on refuses the start (ssh-port-in-use)" grep -q 'provision refused reason=ssh-port-in-use' <<< "$out"
+expect "U8B-P2 and no host agent was started for it" not quiet pgrep -f 'hostagent.*lockstep-bcap3$'
+pkill -f lockstep-u8b-squat 2> /dev/null
+kill "$squat" 2> /dev/null
+wait "$squat" 2> /dev/null
+for _ in $(seq 1 50); do pgrep -f lockstep-u8b-squat > /dev/null 2>&1 || break; sleep 0.1; done
+rtb destroy bcap3 bproj > /dev/null 2>&1
+# P3 after the start the port's listener must be the capsule's own host agent (here another holds it)
+touch /var/run/lockstep-fixture-port-taken-47402
+out=$(rtb provision bcap3 bproj small,disposable 2>&1)
+expect "U8B-P3 a control port whose listener is not the capsule's host agent fails the start (ssh-port-not-the-host-agents)" grep -q 'provision failed reason=ssh-port-not-the-host-agents' <<< "$out" ||
+  echo "  (U8B-P3 got: $out)"
+rm -f /var/run/lockstep-fixture-port-taken-47402
+rtb destroy bcap3 bproj > /dev/null 2>&1
+expect "U8B-P3 a destroyed capsule's port is free again (bcap3 record gone)" test ! -e "$S/capsules/records/bcap3"
 
 # C3-C7, C11, C12 the installed release refuses itself when it is not exactly what was installed
 cpk() { cp -p "$1" "$W/keep"; }
@@ -431,12 +477,37 @@ chmod 600 "$hs/capsule/host-boundary"
 config2
 chown -R 4501:4501 "$hs"
 
+# The root helper's snapshot (D6-SEC-5) as the fixture makes it: root's, 0644, in a root-owned 0755 directory.
+snapdir=$W/run-lockstep
+install -d -o 0 -g 0 -m 0755 "$snapdir"
+anchor_rules='block return out quick proto tcp from any to <lockstep_private> user = 4499'
+mksnap() {
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "$(date +%s)"
+    printf '== info\nStatus: Enabled for 0 days 01:02:03           Debug: Urgent\n'
+    printf '== main-rules\nscrub-anchor "com.apple/*" all fragment reassemble\nanchor "com.lockstep.capsule" all\nanchor "com.apple/*" all\n'
+    printf '== anchor-rules\n%s\n' "$anchor_rules"
+    printf '== table lockstep_private\n'
+    printf '   %s\n' 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 ::1 fc00::/7 fe80::/10
+    printf '== interfaces\nlo0\nen0\n'
+  } > "$snapdir/pf-attestation"
+  chmod 0644 "$snapdir/pf-attestation"
+}
+mksnap
+# Update 8B (R5): the attestation the helper's per-run gate runs (LOCKSTEP_HOST_BOUNDARY_ATTEST): the checkout's REAL
+# host-boundary-effective over that snapshot (it adds only --snapshot); the helper passes --helper-state --unattended
+printf '#!/bin/sh\nexec "%s" "$@" --snapshot "%s"\n' "$co/scripts/capsule/host-boundary-effective" "$snapdir/pf-attestation" > "$W/attest-fixture"
+chmod 0755 "$W/attest-fixture"
+
 log_mark=0
 start_helper() {
   log_mark=0
   [ -f "$hs/helper/helper.log" ] && log_mark=$(wc -l < "$hs/helper/helper.log")
   # setpriv and env replace themselves (exec): $! is the helper's own process.
+  # Update 8B (R5): the helper's per-run gate attests the effective policy; here, the real attestation over the
+  # fixture's root-owned snapshot (a container has no /var/db/lockstep), through the same variable the Supervisor reads
   setpriv --reuid=4501 --regid=4501 --init-groups env -i HOME="$W/ohome" PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C \
+    LOCKSTEP_HOST_BOUNDARY_ATTEST="$W/attest-fixture" \
     "$co/scripts/control-helper" --state "$hs" --instance u5b --runner < /dev/null >> "$W/helper.out" 2>&1 &
   helper_pid=$!
   local i
@@ -519,6 +590,30 @@ await
 expect "B3 a verification run (restored from its snapshot) exits" test "$(outcome)" = exited
 expect "B1-B3 still no Lima call as anyone but the boundary user" test -z "$(awk '$1 != 4499' /var/log/lockstep-limactl.log)"
 expect "B1-B3 nothing from the owner's checkout" test ! -s "$W/repo-used"
+
+# ---- Update 8B (R5) the helper's per-run gate attests the effective policy at EVERY run: B2/B3 passed with it; the
+# helper's earlier admissions (and any preflight) authorize nothing once the policy is lost
+anchor_rules_keep=$anchor_rules
+anchor_rules='' # the child flushed
+mksnap
+new_run
+send run-write "$run" sh -c 'echo after-loss > lost.txt'
+await
+expect "U8B-R1 a policy lost after earlier runs refuses the next run (capsule-boundary-refused)" test "$(outcome) $(reasonof)" = "refused capsule-boundary-refused"
+expect "U8B-R1 the refusal says the host boundary does not attest (anchor-absent)" grep -q 'host boundary does not attest (fail anchor-absent)' <<< "$(since)"
+expect "U8B-R1 nothing ran in the guest" test ! -e "$dir/tree/lost.txt"
+anchor_rules=$anchor_rules_keep
+mksnap
+sed -i "s/^written-at .*/written-at $(($(date +%s) - 300))/" "$snapdir/pf-attestation" # the root helper stopped
+new_run
+send run-readonly "$run" sh -c 'cat seed.txt'
+await
+expect "U8B-R2 a stale snapshot (the root helper stopped) refuses a read-only role run too" test "$(outcome) $(reasonof)" = "refused capsule-boundary-refused"
+mksnap
+new_run
+send run-write "$run" sh -c 'echo restored > restored.txt'
+await
+expect "U8B-R3 restored, the next run is admitted and runs" test "$(outcome)" = exited -a -f "$dir/tree/restored.txt"
 
 # B15 the boundary user cannot read the owner's helper state (keys, runs)
 expect "B15 the boundary user cannot read the helper's channel key" not quiet as_boundary cat "$hs/runner/channel.key"
@@ -667,21 +762,7 @@ await
 expect "B10 a host agent of the capsule under the owner's uid refuses the run (capsule-boundary-refused)" test "$(outcome) $(reasonof)" = "refused capsule-boundary-refused"
 
 # ======================================================================== U5-D the unattended attestation
-snapdir=$W/run-lockstep
-install -d -o 0 -g 0 -m 0755 "$snapdir"
-anchor_rules='block return out quick proto tcp from any to <lockstep_private> user = 4499'
-mksnap() {
-  {
-    printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "$(date +%s)"
-    printf '== info\nStatus: Enabled for 0 days 01:02:03           Debug: Urgent\n'
-    printf '== main-rules\nscrub-anchor "com.apple/*" all fragment reassemble\nanchor "com.lockstep.capsule" all\nanchor "com.apple/*" all\n'
-    printf '== anchor-rules\n%s\n' "$anchor_rules"
-    printf '== table lockstep_private\n'
-    printf '   %s\n' 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 ::1 fc00::/7 fe80::/10
-    printf '== interfaces\nlo0\nen0\n'
-  } > "$snapdir/pf-attestation"
-  chmod 0644 "$snapdir/pf-attestation"
-}
+# (the root helper's fixture snapshot, mksnap, is made before the helper's first start: Update 8B R5)
 mksnap
 attest() { as_owner env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C "$co/scripts/capsule/host-boundary-effective" --helper-state "$hs" --snapshot "$snapdir/pf-attestation" --unattended 2>&1; }
 expect "D1 with a wrong-uid host agent the attestation refuses (runtime-user-wrong)" grep -q '^FAIL host-boundary-effective: runtime-user-wrong:' <<< "$(attest)"
@@ -713,6 +794,11 @@ chmod 0775 "$SH"
 expect "D8 a shared parent others could change refuses the unattended attestation" grep -q '^FAIL host-boundary-effective: ' <<< "$(attest)"
 chmod 0755 "$SH"
 expect "D8 restored, it passes again" grep -qx 'PASS host-boundary-effective' <<< "$(attest)"
+# D9 (Update 8B re-review 9) a helper killed without its exit trap leaves its announcement; it no longer counts
+kill -9 "$helper_pid" 2> /dev/null; wait "$helper_pid" 2> /dev/null; helper_pid=""
+expect "D9 the announcement of a helper killed with SIGKILL is refused (runtime-binding-stale)" grep -q '^FAIL host-boundary-effective: runtime-binding-stale:' <<< "$(attest)"
+start_helper
+expect "D9 the helper started again: it passes again" grep -qx 'PASS host-boundary-effective' <<< "$(attest)"
 
 # B6, B7 the installed release changes or goes while the helper runs: refused, never run as the owner
 cp -p "$L/release-manifest" "$W/manifest.keep"
@@ -788,6 +874,10 @@ chown -R 4501:4501 "$co1"
 S1=$W/cvm1
 install -d -o 4501 -g 4501 -m 0700 "$S1"
 as_owner "$co1/scripts/capsule-runtime" --state "$S1" provision lcap1 lproj small,disposable > /dev/null 2>&1
+# Update 8B: a capsule of the repository's runtime (attended, the owner's own) has no fixed port; Lima chooses (0),
+# exactly as before, so the owner's existing capsules stay current
+expect "U8B-P4 an attended capsule's record has no control port" not grep -q '^ssh-port ' "$S1/capsules/records/lcap1"
+expect "U8B-P4 and its configuration leaves the port to Lima (localPort: 0)" grep -qx '  localPort: 0' "$S1/capsules/lima/lockstep-lcap1/lima.yaml"
 printf 'lockstep-capsule 1\nruntime-state %s\ncapsule lcap1\nproject lproj\n' "$S1" > "$hs/capsule/config"
 chmod 600 "$hs/capsule/config"
 chown 4501:4501 "$hs/capsule/config"

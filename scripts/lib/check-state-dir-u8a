@@ -156,9 +156,19 @@ bad=$(grep -l -E '/var/run/lockstep|/var/run"' scripts/capsule/pf-enforce script
 ! grep -q -E '/var/(run|db)' docs/gates/P6-U7/files/com.lockstep.pf-enforce.plist docs/gates/P6-U7/files/com.lockstep.pf-attest.plist &&
   record PASS "C5 neither LaunchDaemon passes a state path (each script's fixed default; no caller-chosen output path)" || record FAIL "C5 a plist passes a state path"
 
-# ---- Part 1's boundaries unchanged (8A §4.10): the runtime release's sources, its installer, the shared tree, sudoers
-p1="scripts/capsule-runtime scripts/capsule/guest-exec scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml
-scripts/capsule/install-runtime scripts/capsule/install-boundary-dirs docs/gates/P6-U6A/files/lockstep-capsule.sudoers"
+# ---- Part 1's boundaries unchanged (8A §4.10): the runtime release's installer, the shared tree's installer, sudoers.
+# Amended by Update 8B: the release's SOURCES change deliberately (F-D11-1: fixed control ports; the runtime from /) and
+# are installed only as Update 8B's release by its integrity-checked installer, so they are held to the Update 8B package
+# manifest instead of to 9f17d9d.
+p1="scripts/capsule/install-runtime scripts/capsule/install-boundary-dirs docs/gates/P6-U6A/files/lockstep-capsule.sudoers"
+rel_bad=""
+for f in scripts/capsule-runtime scripts/capsule/guest-exec scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml; do
+  want=$(awk -F'`' -v f="$f" '$4 == f { print $2; exit }' docs/gates/P6-U8B/package-manifest.md 2> /dev/null)
+  got=$( (shasum -a 256 "$f" 2> /dev/null || sha256sum "$f") | cut -d ' ' -f 1)
+  [ -n "$want" ] && [ "$want" = "$got" ] || rel_bad="$rel_bad $f"
+done
+[ -z "$rel_bad" ] && record PASS "D1 (8B) the runtime release's sources are exactly the Update 8B package's (docs/gates/P6-U8B/package-manifest.md)" ||
+  record FAIL "D1 (8B) release sources not the Update 8B package's:$rel_bad"
 if command -v git > /dev/null 2>&1 && git rev-parse --verify -q 9f17d9de662362a984c3c4891cfb038041911893 > /dev/null; then
   # shellcheck disable=SC2086 # a fixed list of repository paths
   if git diff --quiet 9f17d9de662362a984c3c4891cfb038041911893 -- $p1; then record PASS "D1 the Capsule Runtime, its installer, the shared tree's installer and the sudoers file are 9f17d9d's (Part 1 as installed)"

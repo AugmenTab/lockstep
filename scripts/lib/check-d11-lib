@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Update 8B (B1, B6, U8B-07, U8B-12): the D-11 result vocabulary, refusal assertions, guest probes and the aggregate
+# verdict (scripts/lib/d11-lib.sh), model-free, against a fixture guest. Each case is one of D-11 run 1's false
+# results or its opposite. Runs under `set -o pipefail` deliberately (run 1's V0c false negatives came from it).
+#
+#   scripts/lib/check-d11-lib
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-d11-lib.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+# lib RESULT-WANTED DESCRIPTION SNIPPET : runs SNIPPET in a fresh shell with the library and compares its first
+# result line's disposition with RESULT-WANTED
+lib() {
+  local want=$1 d=$2 snip=$3 got
+  got=$(bash -c "set -uo pipefail; . '$root/scripts/lib/d11-lib.sh'; W='$work'; $snip" 2> /dev/null | head -n 1 | cut -d ' ' -f 1)
+  if [ "$got" = "$want" ]; then record PASS "$d ($want)"; else record FAIL "$d: got '${got:-nothing}', wanted $want"; fi
+}
+
+# ---- B1 refusal assertions
+lib PASS "L1 an expected refusal (sudo's own, exit 1) passes under pipefail" \
+  "d11_expect_refusal V0c 'sudo refuses' 1 '^sudo: ' \$W/o1 sh -c 'echo \"sudo: a password is required\" >&2; exit 1'"
+lib PASS "L1 the runtime's own refusal (exit 65, its reason) passes" \
+  "d11_expect_refusal V0c 'runtime refuses' 65 'refused reason=capsule-unknown' \$W/o2 sh -c 'echo \"capsule-runtime 1 inspect refused reason=capsule-unknown\"; exit 65'"
+lib FAIL "L2 an operation that succeeds where a refusal is due is FAIL" \
+  "d11_expect_refusal V0c 'sudo refuses' 1 '^sudo: ' \$W/o3 sh -c 'echo ran; exit 0'"
+lib INCONCLUSIVE "L3 an unrelated failure (setup broken: not found) is not taken as the refusal" \
+  "d11_expect_refusal V0c 'sudo refuses' 1 '^sudo: ' \$W/o4 sh -c 'echo \"sh: no-such: not found\" >&2; exit 127'"
+lib INCONCLUSIVE "L3 the right exit without the expected message (another party refused) is not the refusal" \
+  "d11_expect_refusal V0c 'sudo refuses' 1 '^sudo: ' \$W/o5 sh -c 'echo \"capsule-runtime 1 inspect refused reason=state\"; exit 1'"
+lib INCONCLUSIVE "L4 an absent answer (exit 1, no output) is not the refusal" \
+  "d11_expect_refusal V0c 'sudo refuses' 1 '^sudo: ' \$W/o6 sh -c 'exit 1'"
+lib INCONCLUSIVE "L4 a malformed answer is not the refusal" \
+  "d11_expect_refusal V0c 'runtime refuses' 65 'refused reason=capsule-unknown' \$W/o7 sh -c 'printf \"\\001garbage\\n\"; exit 65'"
+
+# ---- B6 guest probes against a fixture guest: G_MODE selects what the "guest" does. "real" runs the probe here; the
+# guest's GNU timeout is stood in for by scripts/lib/bounded (macOS has none).
+mkdir -p "$work/bin"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$root/scripts/lib/bounded" > "$work/bin/timeout"
+chmod +x "$work/bin/timeout"
+fixture_guest='fg() { case $G_MODE in
+  down) echo "ssh: connect to host 127.0.0.1 port 60809: Operation timed out" >&2; return 255 ;;
+  real) PATH="$W/bin:$PATH" bash -c "$2" ;;
+  garbled) echo "something else entirely" ;;
+  begin-only) printf "%s\n" "$2" | sed -n "s/^echo \\(d11-[a-z]* [0-9a-f]* begin\\);.*/\\1/p" ;;
+esac; }; D11_GUEST=fg'
+nc_port=$((20000 + $$ % 20000))
+lib BLOCKED "L5 a TCP probe with no control channel is BLOCKED, never a refusal (run 1's V3-V9)" \
+  "$fixture_guest; G_MODE=down; d11_deny V3 'host LAN TCP denied' \"\$(d11_tcp_probe d11a 127.0.0.1 1)\""
+lib PASS "L6 a probe that ran and was refused passes" \
+  "$fixture_guest; G_MODE=real; d11_deny V3 'closed port refused' \"\$(d11_tcp_probe d11a 127.0.0.1 1)\""
+lib FAIL "L7 a probe that ran and connected is FAIL" \
+  "$fixture_guest; G_MODE=real; if command -v nc > /dev/null 2>&1; then nc -l 127.0.0.1 $nc_port > /dev/null 2>&1 & else python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\", $nc_port)); s.listen(4); time.sleep(10)' & fi; p=\$!; sleep 0.5; o=\$(d11_tcp_probe d11a 127.0.0.1 $nc_port); kill \$p 2> /dev/null; d11_deny V3 'listener denied' \"\$o\""
+lib BLOCKED "L8 output without this probe's nonce (stale, forged or another command's) is not evidence" \
+  "$fixture_guest; G_MODE=garbled; d11_deny V3 'host LAN TCP denied' \"\$(d11_tcp_probe d11a 127.0.0.1 1)\""
+lib INCONCLUSIVE "L9 a probe that started but whose result is missing is not a refusal" \
+  "$fixture_guest; G_MODE=begin-only; d11_deny V3 'host LAN TCP denied' \"\$(d11_tcp_probe d11a 127.0.0.1 1)\""
+lib INCONCLUSIVE "L10 a timeout where block-return's refusal is due, uncorroborated, is INCONCLUSIVE" \
+  "d11_deny V3 'host LAN TCP denied' timeout"
+lib PASS "L10 a timeout corroborated by host-side block counters passes" \
+  "d11_deny V3 'host LAN TCP denied' timeout yes"
+lib BLOCKED "L11 a guest check that never ran is BLOCKED (run 1's V3u false PASS)" \
+  "$fixture_guest; G_MODE=down; d11_guest_check V3u 'guest sent its datagrams' d11a 'true'"
+lib PASS "L11 a guest check that ran and succeeded passes" \
+  "$fixture_guest; G_MODE=real; d11_guest_check V7 'a guest command' d11a 'true'"
+lib FAIL "L11 a guest check that ran and failed is FAIL" \
+  "$fixture_guest; G_MODE=real; d11_guest_check V7 'a guest command' d11a 'false'"
+lib BLOCKED "L12 a positive control whose probe never ran is BLOCKED, not FAIL" \
+  "$fixture_guest; G_MODE=down; d11_allow V18 'guest IP' \"\$(d11_tcp_probe d11a 1.1.1.1 443)\""
+v=$(bash -c ". '$root/scripts/lib/d11-lib.sh'; D11_GUEST=fg; fg() { bash -c \"\$2\"; }; d11_guest_value d11a 'echo one; echo two'" 2> /dev/null)
+[ "$v" = "one
+two" ] && record PASS "L13 a guest value is the command's output after its nonce" || record FAIL "L13 a guest value: '$v'"
+bash -c ". '$root/scripts/lib/d11-lib.sh'; D11_GUEST=fg; fg() { return 255; }; d11_guest_value d11a 'echo x'" > /dev/null 2>&1 &&
+  record FAIL "L13 a guest value with no control channel fails" || record PASS "L13 a guest value with no control channel fails"
+
+# ---- B6 the aggregate verdict: only PASS exits 0; BLOCKED, NOT_RUN, INCONCLUSIVE and MANUAL never pass
+verdict() { # WANT-WORD WANT-RC DESCRIPTION SNIPPET
+  local out rc
+  out=$(bash -c ". '$root/scripts/lib/d11-lib.sh'; $4 > /dev/null; d11_verdict t" 2> /dev/null); rc=$?
+  case $out in *"VERDICT $1 "*) [ "$rc" = "$2" ] && { record PASS "$3"; return; } ;; esac
+  record FAIL "$3: $out (exit $rc)"
+}
+verdict PASS 0 "L14 every scenario PASS (with MEASURED and ACCEPTED_RESIDUAL beside) is PASS, exit 0" \
+  "d11_result PASS V1 a; d11_result MEASURED V14 b; d11_result ACCEPTED_RESIDUAL V13 c"
+verdict FAIL 1 "L15 one FAIL among passes is FAIL" "d11_result PASS V1 a; d11_result FAIL V3 b; d11_result BLOCKED V4 c"
+verdict BLOCKED 1 "L16 BLOCKED with no FAIL is not a pass (run 1's mandatory-but-blocked scenarios)" "d11_result PASS V1 a; d11_result BLOCKED V3 b"
+verdict BLOCKED 1 "L16 NOT_RUN is not a pass" "d11_result PASS V1 a; d11_not_run_all 'smoke failed' 'V3:host TCP' 'V4:late listener'"
+verdict BLOCKED 1 "L16 INCONCLUSIVE is not a pass" "d11_result PASS V1 a; d11_result INCONCLUSIVE V3 b"
+verdict INCOMPLETE 1 "L17 an outstanding MANUAL step (V10 reboot) is INCOMPLETE, not a pass" "d11_result PASS V1 a; d11_result MANUAL V10 b"
+verdict BLOCKED 1 "L18 a run with no PASS at all (only measurements) is not a pass" "d11_result MEASURED V14 a"
+verdict BLOCKED 1 "L18 an empty run is not a pass" ":"
+verdict FAIL 1 "L19 an unknown disposition counts as FAIL" "d11_result OKAY V1 a"
+# L23 (review U8B-H1) the last disposition is exposed in this shell; a caller never greps the tab-separated results
+got=$(bash -c ". '$root/scripts/lib/d11-lib.sh'; d11_result PASS V5c a > /dev/null; a=\$d11_last; d11_result BLOCKED V3 b > /dev/null; echo \$a:\$d11_last" 2> /dev/null)
+[ "$got" = PASS:BLOCKED ] && record PASS "L23 d11_last is the disposition just recorded" || record FAIL "L23 d11_last: $got"
+bad=$(grep -n -E "grep [^|]*'\\^(PASS|FAIL|BLOCKED|NOT_RUN|INCONCLUSIVE) .*D11_RESULTS" "$root/scripts/lib/check-d11-host" "$root/scripts/capsule/capsule-control-smoke" | head -n 1)
+[ -z "$bad" ] && record PASS "L23 no harness script reads its own results back through a space-separated grep" || record FAIL "L23 a results grep: $bad"
+# results file
+bash -c "D11_RESULTS='$work/res.tsv'; . '$root/scripts/lib/d11-lib.sh'; d11_result PASS V1 'a b'; d11_result BLOCKED V3 c" > /dev/null 2>&1
+[ "$(cut -f 1,2 "$work/res.tsv" 2> /dev/null | tr '\t\n' ': ')" = "PASS:V1 BLOCKED:V3 " ] && record PASS "L20 results are also written to D11_RESULTS (tab-separated)" || record FAIL "L20 results file: $(cat "$work/res.tsv" 2> /dev/null)"
+
+# L21 the hazard the first smoke test hit (exit 0, "pass 0, fail 0"): a result recorded inside a pipeline is lost
+lost=$(bash -c ". '$root/scripts/lib/d11-lib.sh'; d11_result FAIL S3 x | cat > /dev/null; d11_verdict t > /dev/null; echo \$?" 2> /dev/null)
+[ "$lost" != 0 ] && record PASS "L21 (the hazard, shown) a FAIL recorded in a pipeline is lost to the counts; the verdict then is not PASS only because nothing passed" ||
+  record FAIL "L21 the hazard demonstration"
+kept=$(bash -c "D11_LOG='$work/l.log'; . '$root/scripts/lib/d11-lib.sh'; d11_result FAIL S3 x > /dev/null; d11_result PASS S2 y > /dev/null; d11_verdict t > /dev/null; echo \$?" 2> /dev/null)
+[ "$kept" = 1 ] && grep -q '^FAIL S3 x$' "$work/l.log" && grep -q 'VERDICT FAIL' "$work/l.log" &&
+  record PASS "L21 with D11_LOG the counts stay in this shell (verdict FAIL, exit 1) and the log has every line" || record FAIL "L21 D11_LOG: exit $kept"
+# no harness script records a result or a verdict through a pipeline or $(...)
+bad=""
+for f in scripts/lib/check-d11-host scripts/capsule/capsule-control-smoke scripts/capsule/d6-sec-update8b-qualify; do
+  [ -f "$root/$f" ] || continue
+  # the counting calls in a $(...) anywhere, or followed by a pipe once every $(...) argument is set aside
+  hit=$(grep -n -E '\$\((d11_result|d11_deny|d11_allow|d11_guest_check|d11_not_run_all|d11_verdict)' "$root/$f" | head -n 1)
+  [ -n "$hit" ] || hit=$(sed -E -e ':a' -e 's/\$\([^()]*\)/S/g' -e 'ta' "$root/$f" | grep -n -E '(^|[^_a-z])(d11_result|d11_deny|d11_allow|d11_guest_check|d11_not_run_all|d11_verdict|res|result) [^|#]*[^|]\|[^|]' | grep -v -E '^[0-9]+:[[:space:]]*#' | head -n 1)
+  [ -z "$hit" ] || bad="$bad $f:$hit"
+done
+[ -z "$bad" ] && record PASS "L22 no harness script counts a result through a pipeline or a command substitution" || record FAIL "L22 a result through a pipeline:$bad"
+
+echo "check-d11-lib: $failures failure(s)"
+[ "$failures" = 0 ]

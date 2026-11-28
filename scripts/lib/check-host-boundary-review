@@ -63,8 +63,11 @@ run
 expect "R2 a capsule user that does not exist on this host is runtime-user-wrong" bash -c "[ $rc = 1 ] && grep -q '^FAIL host-boundary: runtime-user-wrong: ' '$work/out'"
 expect "R2 the attestation compares uids" grep -qF 'id -u "$cuser"' "$hb"
 
-# ---- R3 (R-P6.10b-7): the preflight names an attestation that did not run
-expect "R3 the preflight names an attestation that exited other than 0 or 1" grep -qF 'fail host-boundary "the attestation did not run' "$pf"
+# ---- R3 (R-P6.10b-7; amended by Update 8B R5): an attestation that did not run is never a pass. The preflight now
+# takes the shared decision (bl_boundary_attest), where any exit but 0/1 or an unreadable line is "unverified" and an
+# unattended preflight fails on it (behaviour: scripts/lib/check-r5-admission).
+expect "R3 the preflight takes the shared admission decision (bl_boundary_attest), never a bare exit status" grep -qF 'hb_att=$(bl_boundary_attest "$hstate")' "$pf"
+expect "R3 and fails an unattended preflight on anything but pass" grep -qF 'elif [ "$unattended" = yes ]; then fail host-boundary "$hb_dec: $hb_line"' "$pf"
 
 # ---- R4 (R-P6.10b-1): the preflight checks the uid each capsule's hostagent runs as
 expect "R4 the preflight reads each capsule's hostagent pid" grep -qF 'ha.pid' "$pf"

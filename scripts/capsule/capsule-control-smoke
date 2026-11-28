@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Update 8B §5.4: the capsule-control smoke test, the prerequisite of D-11. Against ONE disposable boundary capsule,
+# through the product path only (the narrow sudoers rule, the INSTALLED Capsule Runtime as the boundary user), it shows
+# that a capsule is not merely started but controllable: an authenticated guest command runs and returns a fresh
+# nonce. No password, no general sudo, nothing outside the boundary user's own state is changed.
+#
+#   scripts/capsule/capsule-control-smoke --helper-state DIR --out DIR [--capsule NAME] [--project NAME]
+#                                         [--boundary-state DIR] [--exchange DIR] [--provision-limit SECONDS]
+#
+#   --helper-state   a helper state holding the owner's host-boundary record (Part 2's); no capsule configuration
+#   --out            a new evidence directory (results.tsv, smoke.log, summary.txt)
+#   --capsule        the disposable capsule (default u8bsmoke); refused if it exists already (recovery first)
+#
+# Stages (each needs the ones before; a failed one stops the rest, which are NOT_RUN):
+#   S0 the installation: the installed release and the noninteractive transition (BLOCKED if absent)
+#   S1 the effective policy attests (host-boundary-effective --unattended): the environment under test is the boundary
+#   S2 the capsule identity is free (no record, no VM): otherwise RECOVERY REQUIRED, nothing is touched
+#   S3 provision (bounded): the VM starts AND the runtime's own guest setup over the control channel completes
+#   S4 inspect: Running, audit ok, template current, a fixed control port recorded
+#   S5 an authenticated guest command (the runtime's run): this run's nonce comes back, as the boundary user
+#   S6 the host agent runs as the boundary user; the control connection is measured (netstat)
+#   S7 guest DNS and public IP, measured (informational; D-11 V13/V18 decide them)
+#   S8 destroy: record and VM gone, no host agent left; otherwise RECOVERY REQUIRED with the exact command
+# Exit 0 only for VERDICT PASS (scripts/lib/d11-lib.sh).
+set -u
+export LC_ALL=C
+here=$(cd "$(dirname "$0")" && pwd -P)
+root=$(dirname "$(dirname "$here")")
+hstate="" out="" cap=u8bsmoke proj=u8b-smoke bstate=/Users/Shared/lockstep/cvm-boundary exchange=/Users/Shared/lockstep/cvm-exchange plimit=1500
+while [ $# -gt 0 ]; do
+  case $1 in
+    --helper-state) [ $# -ge 2 ] || { echo "usage: see $0 --help" >&2; exit 64; }; hstate=$2; shift 2 ;;
+    --out) [ $# -ge 2 ] || { echo "usage: see $0 --help" >&2; exit 64; }; out=$2; shift 2 ;;
+    --capsule) [ $# -ge 2 ] || exit 64; cap=$2; shift 2 ;;
+    --project) [ $# -ge 2 ] || exit 64; proj=$2; shift 2 ;;
+    --boundary-state) [ $# -ge 2 ] || exit 64; bstate=$2; shift 2 ;;
+    --exchange) [ $# -ge 2 ] || exit 64; exchange=$2; shift 2 ;;
+    --provision-limit) [ $# -ge 2 ] || exit 64; plimit=$2; shift 2 ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "capsule-control-smoke: unknown argument $1 (see --help)" >&2; exit 64 ;;
+  esac
+done
+[ -n "$hstate" ] && [ -n "$out" ] || { echo "capsule-control-smoke: --helper-state and --out are required (see --help)" >&2; exit 64; }
+[[ $cap =~ ^[a-z][a-z0-9-]{2,30}[a-z0-9]$ ]] && [[ $proj =~ ^[a-z][a-z0-9-]{1,62}$ ]] || { echo "capsule-control-smoke: invalid --capsule or --project" >&2; exit 64; }
+[[ $plimit =~ ^[0-9]{2,5}$ ]] || { echo "capsule-control-smoke: --provision-limit must be seconds" >&2; exit 64; }
+[ ! -e "$out" ] || { echo "capsule-control-smoke: $out exists; give a new directory" >&2; exit 64; }
+mkdir -p "$out" || exit 70
+export D11_RESULTS=$out/results.tsv
+log=$out/smoke.log
+export D11_LOG=$log
+# shellcheck source=scripts/lib/d11-lib.sh
+. "$root/scripts/lib/d11-lib.sh"
+say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$log"; }
+res() { d11_result "$@"; } # (never in a pipeline: the counts are this shell's; D11_LOG keeps the log)
+bounded=$root/scripts/lib/bounded
+rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
+bu=_lockstep_capsule
+# The runtime as the boundary user, exactly as the helper runs it (B5: from /, never the caller's directory)
+rtb() { (cd / && /usr/bin/sudo -n -H -u "$bu" -- "$rt" --state "$bstate" "$@"); }
+created=no
+finish() {
+  local v
+  d11_verdict capsule-control-smoke > "$out/summary.txt"
+  v=$?
+  cat "$out/summary.txt"
+  exit $v
+}
+stop_rest() { # REASON IDS...
+  local why=$1
+  shift
+  d11_not_run_all "$why" "$@"
+}
+cleanup_on_signal() {
+  say "interrupted"
+  [ "$created" = no ] || say "RECOVERY REQUIRED: the capsule $cap may exist: sudo -n -H -u $bu -- $rt --state $bstate destroy $cap $proj"
+  res INCONCLUSIVE S9 "the smoke test was interrupted"
+  finish
+}
+trap cleanup_on_signal INT TERM HUP
+say "capsule-control-smoke: capsule $cap, project $proj, state $bstate, out $out, revision $(git -C "$root" -c core.fsmonitor=false rev-parse --short HEAD 2> /dev/null)"
+
+all=("S1:effective policy attests" "S2:capsule identity free" "S3:provision" "S4:inspect" "S5:authenticated guest command" "S6:boundary identity" "S7:guest network" "S8:cleanup")
+# ---- S0 the installation and the transition
+if [ ! -f /usr/local/libexec/lockstep/release-manifest ] || [ ! -x "$rt" ]; then
+  res BLOCKED S0 "the installed Capsule Runtime is absent (D6-SEC Part 1 not installed)"
+  stop_rest "S0 blocked" "${all[@]}"; finish
+fi
+release=$(shasum -a 256 /usr/local/libexec/lockstep/release-manifest | cut -d ' ' -f 1)
+say "installed release sha256:$release ($(sed -n 's/^release //p' /usr/local/libexec/lockstep/release-manifest))"
+# (an unknown capsule: the installed runtime itself must answer, through sudo's noninteractive rule)
+rtb inspect u8bnone "$proj" > "$out/s0.out" 2>&1
+s0rc=$?
+if [ "$s0rc" = 65 ] && grep -q '^capsule-runtime 1 inspect refused reason=capsule-unknown' "$out/s0.out"; then
+  res PASS S0 "the noninteractive transition runs the installed runtime as $bu (it answered itself)"
+else
+  res BLOCKED S0 "the noninteractive transition to $bu is not available (exit $s0rc: $(head -n 1 "$out/s0.out"))"
+  stop_rest "S0 blocked" "${all[@]}"; finish
+fi
+# ---- S1 the policy the capsule will run under
+att=$("$bounded" 15 "$root/scripts/capsule/host-boundary-effective" --helper-state "$hstate" --unattended 2>&1)
+printf '%s\n' "$att" > "$out/s1-attestation.txt"
+if [ "$att" = "PASS host-boundary-effective" ]; then res PASS S1 "the effective policy attests (root snapshot, rules $(sed -n 's/^rules-sha256 //p' "$hstate/capsule/host-boundary" | cut -c 1-12)...)"
+else
+  res BLOCKED S1 "the effective policy does not attest, so no capsule is started under it: $att"
+  stop_rest "S1 blocked" "${all[@]:1}"; finish
+fi
+# ---- S2 the identity is free
+ins=$(rtb inspect "$cap" "$proj" 2>&1)
+case $ins in
+  *"refused reason=capsule-unknown"*) res PASS S2 "no capsule $cap exists (a fresh disposable identity)" ;;
+  *)
+    res FAIL S2 "RECOVERY REQUIRED: a capsule $cap already exists ($ins); destroy it first: sudo -n -H -u $bu -- $rt --state $bstate destroy $cap $proj"
+    stop_rest "S2 failed" "S3:provision" "S4:inspect" "S5:authenticated guest command" "S6:boundary identity" "S7:guest network" "S8:cleanup"; finish ;;
+esac
+# ---- S3 provision: start AND the runtime's own guest setup (guest-exec, workspace, Docker) over the control channel
+created=yes
+s=$(date +%s)
+"$bounded" "$plimit" bash -c "cd / && /usr/bin/sudo -n -H -u $bu -- $rt --state $bstate provision $cap $proj small,disposable" > "$out/s3-provision.out" 2>&1
+prc=$?
+e=$(date +%s)
+say "provision: exit $prc after $((e - s)) s: $(tail -n 1 "$out/s3-provision.out")"
+s3ok=no
+if [ "$prc" = 0 ] && grep -q "^capsule-runtime 1 provision ok capsule=$cap " "$out/s3-provision.out"; then
+  s3ok=yes
+  res PASS S3 "provisioned in $((e - s)) s: the VM started and the runtime's guest setup ran over the control channel"
+else
+  why=$(tail -n 1 "$out/s3-provision.out")
+  ha=$(ps -ww -axo uid=,args= | grep -F "$bstate/capsules/lima/lockstep-$cap" | grep hostagent | grep -v grep | awk '{ print $1 }' | sort -u | tr '\n' ' ')
+  case $prc:$why in
+    124:*) res FAIL S3 "provision did not finish within $plimit s (host agent uids: ${ha:-none})" ;;
+    *vm-start-failed* | *guest-exec-install-failed* | *workspace-failed*)
+      res FAIL S3 "the VM ${ha:+started (host agent uid $ha) but }could not be controlled: $why (F-D11-1: the control channel)" ;;
+    *) res FAIL S3 "provision failed: $why" ;;
+  esac
+  stop_rest "S3 failed" "S4:inspect" "S5:authenticated guest command" "S6:boundary identity" "S7:guest network"
+fi
+if [ "$s3ok" = yes ]; then
+  # ---- S4 inspect
+  ins=$(rtb inspect "$cap" "$proj" 2>&1)
+  printf '%s\n' "$ins" > "$out/s4-inspect.out"
+  port=$(sed -n 's/^ssh-port //p' "$bstate/capsules/records/$cap" 2> /dev/null)
+  case $ins in
+    *"inspect ok"*"status=Running"*"audit=ok"*"template=current"*)
+      if [[ ${port:-} =~ ^[0-9]{5}$ ]] && [ "$port" -ge 47400 ] && [ "$port" -le 47431 ]; then res PASS S4 "Running, audit ok, template current, control port $port"
+      else res FAIL S4 "Running and audited, but no fixed control port in the record (${port:-none})"; fi ;;
+    *) res FAIL S4 "inspect: $ins" ;;
+  esac
+  # ---- S5 an authenticated guest command through the runtime (the helper's own path to the guest)
+  nonce=$(d11_nonce)
+  probe=$(mktemp "$exchange/smoke.XXXXXX") || probe=""
+  if [ -n "$probe" ]; then
+    printf 'echo "u8b-smoke %s"\nid -un\nuname -sm\n' "$nonce" > "$probe"
+    chgrp "$(id -g "$bu")" "$probe" && chmod 640 "$probe"
+    "$bounded" 300 bash -c "cd / && /usr/bin/sudo -n -H -u $bu -- $rt --state $bstate run $cap $proj $probe 120" > "$out/s5-run.out" 2>&1
+    rrc=$?
+    rm -f "$probe"
+    cp "$bstate/capsules/records/$cap.run.out" "$out/s5-guest-output.txt" 2> /dev/null
+    if [ "$rrc" = 0 ] && grep -qx "u8b-smoke $nonce" "$out/s5-guest-output.txt" 2> /dev/null; then
+      res PASS S5 "an authenticated guest command ran and returned this run's nonce (guest user $(sed -n '2p' "$out/s5-guest-output.txt"), $(sed -n '3p' "$out/s5-guest-output.txt"))"
+    elif [ "$rrc" = 0 ]; then res FAIL S5 "the run exited 0 but this run's nonce did not come back"
+    else res FAIL S5 "the guest command did not run: exit $rrc: $(tail -n 1 "$out/s5-run.out")"; fi
+  else
+    res BLOCKED S5 "no probe file could be made in the exchange $exchange"
+  fi
+  # ---- S6 the identities on the host, and the control connection as the host sees it
+  ha=$(ps -ww -axo uid=,args= | grep -F "$bstate/capsules/lima/lockstep-$cap" | grep hostagent | grep -v grep | awk '{ print $1 }' | sort -u | tr '\n' ' ')
+  [ "$ha" = "$(id -u "$bu") " ] && res PASS S6 "every host agent of $cap runs as $bu" || res FAIL S6 "host agent uids: ${ha:-none}"
+  netstat -anv -p tcp > "$out/s6-netstat.txt" 2>&1
+  [ -z "${port:-}" ] || res MEASURED S6 "loopback sockets on the control port $port: $(grep -c -F "127.0.0.1.$port" "$out/s6-netstat.txt") (listener and connections; $out/s6-netstat.txt)"
+  # ---- S7 guest network (measured)
+  probe=$(mktemp "$exchange/smoke.XXXXXX") || probe=""
+  if [ -n "$probe" ]; then
+    n7=$(d11_nonce)
+    printf 'echo "u8b-smoke %s"\ngetent hosts ubuntu.com > /dev/null && echo dns-ok || echo dns-failed\ntimeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/443" && echo ip-ok || echo ip-failed\n' "$n7" > "$probe"
+    chgrp "$(id -g "$bu")" "$probe" && chmod 640 "$probe"
+    "$bounded" 120 bash -c "cd / && /usr/bin/sudo -n -H -u $bu -- $rt --state $bstate run $cap $proj $probe 60" > /dev/null 2>&1
+    rm -f "$probe"
+    # (review U8B-H16: only output carrying this probe's nonce is this probe's)
+    if grep -qx "u8b-smoke $n7" "$bstate/capsules/records/$cap.run.out" 2> /dev/null; then
+      res MEASURED S7 "guest network: $(grep -v '^u8b-smoke ' "$bstate/capsules/records/$cap.run.out" | tr '\n' ' ')"
+    else res MEASURED S7 "guest network: the probe did not run"; fi
+  fi
+fi
+# ---- S8 cleanup: only the capsule this run made
+d=$(rtb destroy "$cap" "$proj" 2>&1)
+printf '%s\n' "$d" > "$out/s8-destroy.out"
+sleep 1
+left=$(ps -ww -axo args= | grep -F "$bstate/capsules/lima/lockstep-$cap" | grep -v grep | head -n 1)
+ins=$(rtb inspect "$cap" "$proj" 2>&1)
+if printf '%s\n' "$d" | grep -q "^capsule-runtime 1 destroy ok capsule=$cap" && [ -z "$left" ] && printf '%s\n' "$ins" | grep -q 'refused reason=capsule-unknown'; then
+  created=no
+  res PASS S8 "the disposable capsule is destroyed: no record, no VM, no host agent"
+else
+  res FAIL S8 "RECOVERY REQUIRED: $cap is not fully gone ($d; ${left:+a process remains: $left}); run: sudo -n -H -u $bu -- $rt --state $bstate destroy $cap $proj"
+fi
+finish

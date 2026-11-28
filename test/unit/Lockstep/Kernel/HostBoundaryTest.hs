@@ -9,9 +9,14 @@ module Lockstep.Kernel.HostBoundaryTest
   ( tests
   ) where
 
+import Data.List qualified as L
+import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
 import Flipstone.Prelude
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
+import Text.Read (readMaybe)
+import Text.Show (show)
 
 import Lockstep.Kernel.HostBoundary (Attestation (..), BoundaryDecision (..), BoundaryMode (..), boundaryDecision, parseAttestation)
 
@@ -34,4 +39,29 @@ tests =
         parseAttestation 0 "" @?= AttestationUnverified
         parseAttestation 1 "FAIL host-boundary-effective: Anchor Absent: x\n" @?= AttestationUnverified
         parseAttestation 0 "PASS host-boundary\n" @?= AttestationUnverified
+    , testCase "U8B R5: the shared case table (the preflight's and the helper's decider is held to the same rows)" sharedTable
     ]
+
+{- | Update 8B (R5): every row of test/fixtures/host-boundary/attestation-decisions.txt
+(EXIT|OUTPUT|DECISION) gives its decision here; scripts/lib/check-r5-admission
+holds boundary-lib's bl_attestation_decision to the same rows.
+-}
+sharedTable :: Assertion
+sharedTable = do
+  content <- TIO.readFile "test/fixtures/host-boundary/attestation-decisions.txt"
+  let
+    rows = L.filter (\l -> not (T.null (T.strip l)) && not (T.isPrefixOf "#" l)) (T.lines content)
+  assertBool ("the shared table has only " <> show (L.length rows) <> " rows") (L.length rows >= 20)
+  traverse_ checkRow rows
+ where
+  checkRow row =
+    case T.splitOn "|" row of
+      [exitText, output, want]
+        | Just status <- readMaybe (T.unpack exitText) ->
+            (row, decision (parseAttestation status (T.replace "\\n" "\n" output))) @?= (row, want)
+      _ -> assertFailure ("a malformed row in the shared table: " <> T.unpack row)
+  decision a =
+    case a of
+      AttestationPassed -> "pass"
+      AttestationFailed code -> "fail " <> code
+      AttestationUnverified -> "unverified"

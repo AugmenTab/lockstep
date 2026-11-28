@@ -476,6 +476,7 @@ test-suite lockstep-integration
       Lockstep.ProposalTest
       Lockstep.ProvisionalReviewTest
       Lockstep.ProvisionalTest
+      Lockstep.R5AdmissionTest
       Lockstep.ReconciliationTest
       Lockstep.RemediationFinalReviewTest
       Lockstep.RemediationReviewTest

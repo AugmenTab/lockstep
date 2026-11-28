@@ -102,6 +102,7 @@ import Lockstep.ProposalReviewTest qualified as ProposalReviewTest
 import Lockstep.ProposalTest qualified as ProposalTest
 import Lockstep.ProvisionalReviewTest qualified as ProvisionalReviewTest
 import Lockstep.ProvisionalTest qualified as ProvisionalTest
+import Lockstep.R5AdmissionTest qualified as R5AdmissionTest
 import Lockstep.ReconciliationTest qualified as ReconciliationTest
 import Lockstep.RemediationFinalReviewTest qualified as RemediationFinalReviewTest
 import Lockstep.RemediationReviewTest qualified as RemediationReviewTest
@@ -246,6 +247,7 @@ main =
       , GateDRecoveryTest.tests
       , GateDBrowserTest.tests
       , BoundaryHoldTest.tests
+      , R5AdmissionTest.tests
       , UpdateThreeReviewTest.tests
       , PhaseGateInvariantTest.invariantGaps
       , PhaseGateWideTest.tests

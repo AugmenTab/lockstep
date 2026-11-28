@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Update 8B (R5): one host-boundary evidence scenario for the admission checks (scripts/lib/check-r5-admission, the
+# integration test Lockstep.R5AdmissionTest). Model-free: it writes files under DIR only.
+#
+#   scripts/lib/r5-scenario SCENARIO DIR
+#
+# DIR/hstate             a helper state: the owner's record (capsule/host-boundary, 0600), as Part 2 writes it
+# DIR/pf-attestation     the root helper's snapshot for this scenario (the measured Mac, D6-SEC v4.2 installed)
+# DIR/attest             the attestation the deciders run (LOCKSTEP_HOST_BOUNDARY_ATTEST): the REAL
+#                        scripts/capsule/host-boundary-effective over DIR/pf-attestation (a fixture cannot write
+#                        /var/db/lockstep), with this user as the fixtures' snapshot owner. Its arguments are the
+#                        deciders' own (--helper-state DIR --unattended); it adds only --snapshot, --now, --uptime.
+# The expected decision of each scenario: test/fixtures/host-boundary/r5-scenarios.txt.
+set -u
+scenario=${1:-} dir=${2:-}
+[ -n "$scenario" ] && [ -n "$dir" ] || { echo "usage: scripts/lib/r5-scenario SCENARIO DIR" >&2; exit 64; }
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
+case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
+mkdir -p "$dir/hstate/capsule" || exit 70
+chmod 700 "$dir/hstate" "$dir/hstate/capsule"
+digest() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1; else sha256sum | cut -d ' ' -f 1; fi; }
+me=$(id -un) uid=$(id -u) now=1800000000 child=com.apple/100.lockstep
+
+pass_to="pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state"
+pass_from="pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $uid flags A/A no state"
+rules() {
+  printf '%s\n' "$pass_to" "$pass_from" "block return out quick proto tcp from any to (self) user = $uid" \
+    "block return out quick proto udp from any to (self) user = $uid" "block return out quick proto tcp from any to <lockstep_private> user = $uid" \
+    "block return out quick proto udp from any to <lockstep_private> user = $uid"
+}
+table() { printf '   %s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8; }
+status="Status: Enabled for 22 days 06:12:09          Debug: Urgent" written=$now ifaces="ALL en0 lo0 utun0" unreadable=""
+arules=$(rules) atable=$(table) record_rules=$(rules)
+rm -f "$dir/hstate/capsule/config" "$dir/hstate/capsule/lan-exception"
+case $scenario in
+  valid) ;;
+  missing) ;;
+  stale) written=$((now - 300)) ;;
+  pf-disabled) status="Status: Disabled                              Debug: Urgent" ;;
+  anchor-flushed) arules="" ;;
+  rules-altered) arules=$(rules | sed '3s/block return/pass/') ;;
+  wrong-uid) arules=$(rules | sed "s/user = $uid/user = $((uid + 1))/g"); record_rules=$arules ;; # (not 0: the checks run as root in the dev container)
+  table-incomplete) atable=$(table | grep -v -F '127.0.0.0/8') ;;
+  lo0-skipped) ifaces="ALL en0 lo0 (skip) utun0" ;;
+  pass-too-broad) arules=$(rules | sed "1s/.*/pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 user = $uid no state/"); record_rules=$arules ;;
+  unreadable) unreadable="table: exit 1: pfctl: /dev/pf: Permission denied" ;;
+  record-missing) ;;
+  runtime-v1) printf 'lockstep-capsule 1\nruntime-state %s\ncapsule c1\nproject p1\nverify-capsule v1\n' "$dir/cvm" > "$dir/hstate/capsule/config" ;;
+  lan-exception-no-bypass)
+    arules=""
+    printf 'lockstep-lan-exception 1\n' > "$dir/hstate/capsule/lan-exception"; chmod 600 "$dir/hstate/capsule/lan-exception" ;;
+  unrunnable | loud-stderr | loud-stdout | nul-output) ;;
+  *) echo "r5-scenario: unknown scenario $scenario" >&2; exit 64 ;;
+esac
+if [ "$scenario" = record-missing ]; then rm -f "$dir/hstate/capsule/host-boundary"
+else
+  printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$child" "$me" "$(printf '%s\n' "$record_rules" | digest)" > "$dir/hstate/capsule/host-boundary"
+  chmod 600 "$dir/hstate/capsule/host-boundary"
+fi
+[ ! -f "$dir/hstate/capsule/config" ] || chmod 600 "$dir/hstate/capsule/config"
+rm -f "$dir/pf-attestation"
+if [ "$scenario" != missing ]; then
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\nanchor-name %s\n' "$written" "$child"
+    [ -z "$unreadable" ] || printf '== unreadable %s\n' "$unreadable"
+    printf '== info\n%s\n' "$status"
+    printf '== main-rules\n'
+    printf '%s\n' 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all' 'scrub-anchor "com.apple/*" all fragment reassemble' 'anchor "com.apple/*" all'
+    printf '== nat-contents com.apple/*\n'
+    printf '== apple-children\n%s\n' "$child" com.apple/200.AirDrop com.apple/250.ApplicationFirewall
+    printf '== anchor-rules\n'; [ -z "$arules" ] || printf '%s\n' "$arules"
+    printf '== table lockstep_private\n%s\n' "$atable"
+    printf '== interfaces\n'; printf '%s\n' $ifaces | sed 's/^(skip)$//' | sed '/^$/d'
+  } > "$dir/pf-attestation.tmp"
+  # "lo0 (skip)" is one line in pfctl's listing
+  if [ "$scenario" = lo0-skipped ]; then sed 's/^lo0$/lo0 (skip)/' "$dir/pf-attestation.tmp" > "$dir/pf-attestation"; rm -f "$dir/pf-attestation.tmp"
+  else mv "$dir/pf-attestation.tmp" "$dir/pf-attestation"; fi
+  chmod 644 "$dir/pf-attestation"
+fi
+if [ "$scenario" = unrunnable ]; then
+  printf '#!/bin/sh\necho "attest: crashed" >&2\nexit 2\n' > "$dir/attest"
+elif [ "$scenario" = loud-stderr ]; then # a PASS with more than 4096 bytes on stderr (review R5-2a)
+  printf '#!/bin/sh\necho "PASS host-boundary-effective"\nhead -c 5000 /dev/zero | tr "\\\\000" e >&2\nexit 0\n' > "$dir/attest"
+elif [ "$scenario" = loud-stdout ]; then # a PASS padded past 4096 bytes with newlines, which $(...) would drop (R5-2b)
+  printf '#!/bin/sh\necho "PASS host-boundary-effective"\nhead -c 4100 /dev/zero | tr "\\\\000" "\\\\n"\nexit 0\n' > "$dir/attest"
+elif [ "$scenario" = nul-output ]; then # a PASS line ending in a NUL byte, which bash would drop (R5-2d)
+  printf '#!/bin/sh\nprintf "PASS host-boundary-effective\\\\000\\\\n"\nexit 0\n' > "$dir/attest"
+else
+  printf '#!/bin/sh\nLOCKSTEP_TEST_SNAPSHOT_OWNER=%s exec "%s" "$@" --snapshot "%s" --now %s --uptime 100000\n' \
+    "$uid" "$root/scripts/capsule/host-boundary-effective" "$dir/pf-attestation" "$now" > "$dir/attest"
+fi
+chmod 755 "$dir/attest"
+exit 0

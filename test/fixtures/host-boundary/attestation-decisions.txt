@@ -1,0 +1,30 @@
+# Update 8B (R5): ONE table of host-boundary attestation results and the admission decision they must give, read by
+# BOTH deciders: Lockstep.Kernel.HostBoundary.parseAttestation (the Supervisor; test/unit/.../HostBoundaryTest.hs)
+# and boundary-lib's bl_attestation_decision (the preflight and the helper's per-run gate;
+# scripts/lib/check-r5-admission). A row they disagree on fails both suites' purpose: change the table, never one side.
+#
+# EXIT|OUTPUT|DECISION   (OUTPUT: "\n" separates lines; DECISION: pass | fail CODE | unverified)
+0|PASS host-boundary-effective|pass
+0|PASS host-boundary-effective  |pass
+0|  PASS host-boundary-effective|pass
+0|NOTE something else\nPASS host-boundary-effective|pass
+1|FAIL host-boundary-effective: anchor-absent: the anchor has no rules|fail anchor-absent
+1|FAIL host-boundary-effective: snapshot-stale: written 300 s ago (at most 60)|fail snapshot-stale
+1|FAIL host-boundary-effective: interface-skipped: pf skips lo0 (nothing is filtered there)|fail interface-skipped
+1|FAIL host-boundary-effective: anchor-pass-too-broad: a pass rule in com.apple/100.lockstep is not the narrow control channel|fail anchor-pass-too-broad
+1|FAIL host-boundary-effective: runtime-binding-stale: the helper has not announced boundary-user execution|fail runtime-binding-stale
+1|PASS host-boundary-effective|unverified
+0|FAIL host-boundary-effective: anchor-absent: x|unverified
+2|PASS host-boundary-effective|unverified
+124|PASS host-boundary-effective|unverified
+0|WARN host-boundary-effective: pf-disabled: x (an unattended run would not start)|unverified
+0||unverified
+1||unverified
+1|FAIL host-boundary-effective: Anchor Absent: x|unverified
+1|FAIL host-boundary-effective: anchor-2: x|unverified
+1|FAIL host-boundary-effective: : no code|unverified
+1|  FAIL host-boundary-effective: anchor-absent: x|unverified
+0|PASS host-boundary|unverified
+1|FAIL host-boundary: anchor-absent: the older, unprivileged attestation|unverified
+0|NOTE host-boundary-effective: first mention decides\nPASS host-boundary-effective|unverified
+0|PASS host-boundary-effective extra|unverified

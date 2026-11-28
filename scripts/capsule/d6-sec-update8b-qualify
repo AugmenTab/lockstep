@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Update 8B (D3): the whole D-11 qualification as one attended command, after scripts/capsule/d6-sec-update8b-install.
+# It works out every argument from the host as it is now (never copied from an earlier run), makes a FRESH dedicated
+# helper state for D-11 (the owner's record copied in), runs scripts/lib/check-d11-host (staged: it stops dependent
+# work when a prerequisite fails, and starts the full suite only after the capsule-control smoke test passed), and
+# packs the evidence with SHA256SUMS. It cleans up only what it made. The owner's sudo is asked by the ordinary prompt
+# when D-11 needs it (pf reads, the authorized V11/V11b fault); nothing is installed.
+#
+#   scripts/capsule/d6-sec-update8b-qualify [--plan] [--out DIR]
+#   scripts/capsule/d6-sec-update8b-qualify --post-reboot [--out DIR]     after the owner's attended reboot (V10)
+#
+# Exit: check-d11-host's (0 only for VERDICT PASS; INCOMPLETE until --post-reboot has passed); 64 usage; 65 refused.
+set -u
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+plan=no post=no out=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --plan) plan=yes; shift ;;
+    --post-reboot) post=yes; shift ;;
+    --out) [ $# -ge 2 ] || { echo "usage: $0 [--plan|--post-reboot] [--out DIR]" >&2; exit 64; }; out=$2; shift 2 ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: $0 [--plan|--post-reboot] [--out DIR]" >&2; exit 64 ;;
+  esac
+done
+[ "$(id -u)" != 0 ] || { echo "d6-sec-update8b-qualify: run it as the owner (D-11 asks for sudo itself where it needs it)" >&2; exit 64; }
+cd "$repo" || exit 70
+ev=$repo/.local/evals/phase-06-u8b
+[ -n "$out" ] || out=$ev/qualify-$([ "$post" = yes ] && echo post-reboot- || true)$(date -u +%Y%m%dT%H%M%SZ)
+refuse() { echo "d6-sec-update8b-qualify: refused: $*" >&2; exit 65; }
+
+p0=$repo/.local/evals/d6-sec-v4/P0
+[ -f "$p0/compare.txt" ] || refuse "the pre-install snapshot P0 is missing ($p0)."
+rec_src=$repo/.local/u8b-helper/capsule/host-boundary
+[ -f "$rec_src" ] || refuse "the owner's record $rec_src is missing (written by d6-sec-update8b-install)."
+if cmp -s /etc/pf.anchors/com.lockstep.capsule "$repo/docs/gates/P6-U8B/files/com.lockstep.capsule"; then :; else
+  refuse "the installed rules file is not the v4.2 package's: run scripts/capsule/d6-sec-update8b-install first."
+fi
+att=$(scripts/capsule/host-boundary-effective --helper-state "$repo/.local/u8b-helper" --unattended 2>&1)
+# (after a reboot a failing attestation is V10's result to record, not a reason to skip V10: review U8B-H20)
+[ "$att" = "PASS host-boundary-effective" ] || [ "$post" = yes ] || refuse "the installed policy does not attest: $att"
+
+if [ "$post" = yes ]; then
+  hs=$(ls -d "$ev"/d11-helper-* 2> /dev/null | tail -n 1)
+  [ -n "$hs" ] || hs=$repo/.local/u8b-helper
+  cmd=(scripts/lib/check-d11-host --post-reboot --helper-state "$hs" --pre-install-snapshot "$p0" --out "$out")
+else
+  release=$(shasum -a 256 /usr/local/libexec/lockstep/release-manifest | cut -d ' ' -f 1)
+  grep -q '^release u8b-' /usr/local/libexec/lockstep/release-manifest || refuse "the installed runtime release is not Update 8B's."
+  lan=$(ipconfig getifaddr en0 2> /dev/null)
+  gw=$(route -n get default 2> /dev/null | awk '$1 == "gateway:" { print $2 }')
+  [ -n "$lan" ] && [ -n "$gw" ] || refuse "the current LAN address or gateway cannot be read (en0: ${lan:-none}, gateway: ${gw:-none})."
+  oc=""
+  [ "$(docker container inspect --format '{{.State.Running}}' personal-site-preview-1 2> /dev/null)" = true ] && oc=personal-site-preview-1
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  hs=$ev/d11-helper-$stamp cs=$ev/d11-control-$stamp
+  cmd=(scripts/lib/check-d11-host --attended --release "$release" --exchange /Users/Shared/lockstep/cvm-exchange
+    --boundary-state /Users/Shared/lockstep/cvm-boundary --helper-state "$hs" --lan-address "$lan" --gateway "$gw"
+    --icmp-policy residual --control-state "$cs" --pre-install-snapshot "$p0" --out "$out")
+  [ -z "$oc" ] || cmd+=(--owner-container "$oc")
+fi
+echo "d6-sec-update8b-qualify: the D-11 command:"
+printf '  %q' "${cmd[@]}"; echo
+if [ "$plan" = yes ]; then echo "PLAN only: nothing was run."; exit 0; fi
+if [ "$post" = no ]; then
+  # a fresh helper state dedicated to D-11 (B3), with only the owner's record; an unconfined control state for V3c
+  ( umask 077 && mkdir -p "$hs/capsule" "$cs" ) || refuse "could not make $hs"
+  chmod 700 "$hs" "$hs/capsule" "$cs"
+  cp -p "$rec_src" "$hs/capsule/host-boundary" && chmod 600 "$hs/capsule/host-boundary" || refuse "could not copy the record"
+fi
+"${cmd[@]}"
+rc=$?
+if [ -d "$out" ]; then (cd "$out" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS); fi
+echo "d6-sec-update8b-qualify: exit $rc; evidence $out (SHA256SUMS); verdict: $(cat "$out/verdict.txt" 2> /dev/null || echo 'none (check-d11-host did not finish)')"
+[ "$post" = yes ] || echo "next (attended): reboot the Mac, then: scripts/capsule/d6-sec-update8b-qualify --post-reboot"
+exit $rc

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Update 8B (B2): a portable deadline for one host-side command. macOS has no GNU timeout (D-11 run 1); this needs
+# only bash and the system's kill/pkill. The pattern is the control helper's run_bounded: the command runs in its own
+# process group, and a watchdog ends that whole group at the deadline (TERM, then KILL 2 s later).
+#
+#   scripts/lib/bounded SECONDS COMMAND [ARGS...]
+#
+# Exit status:
+#   the command's own        it finished before the deadline (its output passes through unchanged)
+#   124                      the deadline passed; the command and its process group were ended (TERM, then KILL
+#                            after BOUNDED_GRACE seconds, default 5), and
+#                            "bounded: timed out after N s: COMMAND" is printed on stderr (only then)
+#   125                      usage: no command, or SECONDS not a whole number from 1 to 86400
+#   126 / 127                COMMAND is not executable / not found (nothing was started)
+#   128 + N                  bounded itself got signal N (INT, TERM, HUP): the command's group is ended first
+# A command that exits 124 by itself is told apart by the missing notice. Output written before a timeout is kept.
+set -u
+secs=${1:-}
+case $secs in "" | *[!0-9]* | 0*) echo "usage: scripts/lib/bounded SECONDS COMMAND [ARGS...]" >&2; exit 125 ;; esac
+[ "$secs" -le 86400 ] || { echo "usage: scripts/lib/bounded SECONDS COMMAND [ARGS...] (SECONDS at most 86400)" >&2; exit 125; }
+shift
+[ $# -ge 1 ] || { echo "usage: scripts/lib/bounded SECONDS COMMAND [ARGS...]" >&2; exit 125; }
+case $1 in
+  */*)
+    [ -e "$1" ] || { echo "bounded: $1: not found" >&2; exit 127; }
+    [ -f "$1" ] && [ -x "$1" ] || { echo "bounded: $1: not executable" >&2; exit 126; }
+    ;;
+  *) command -v -- "$1" > /dev/null 2>&1 || { echo "bounded: $1: not found" >&2; exit 127; } ;;
+esac
+# A background process group reading a terminal would be stopped (SIGTTIN): a terminal is never its input.
+[ ! -t 0 ] || exec < /dev/null
+
+timed_out=no
+trap 'timed_out=yes' USR1
+set -m
+"$@" &
+pid=$!
+set +m
+me=$$
+# Liveness by the process table, never kill -0: a command run through sudo is root's, and kill -0 on it fails with
+# EPERM although it runs (review U8B-H10). The grace before KILL lets sudo relay TERM to the command it runs.
+alive() { # running, not merely an unreaped zombie (which would make a finished command look timed out)
+  local s
+  s=$(ps -o stat= -p "$1" 2> /dev/null) || return 1
+  case $s in "" | Z*) return 1 ;; esac
+}
+grace=${BOUNDED_GRACE:-5}
+case $grace in "" | *[!0-9]*) grace=5 ;; esac
+(
+  trap - USR1 INT TERM HUP
+  sleep "$secs"
+  # stopped early (its sleep ended by stop_watchdog) or the command already gone: nothing to do
+  alive "$pid" || exit 0
+  kill -USR1 "$me" 2> /dev/null
+  kill -TERM -- "-$pid" 2> /dev/null
+  sleep "$grace"
+  kill -KILL -- "-$pid" 2> /dev/null
+) < /dev/null > /dev/null 2>&1 &
+wd=$!
+stop_watchdog() {
+  pkill -P "$wd" 2> /dev/null
+  kill "$wd" 2> /dev/null
+  wait "$wd" 2> /dev/null
+}
+cancel() { # SIGNAL-NUMBER
+  trap - INT TERM HUP
+  kill -TERM -- "-$pid" 2> /dev/null
+  sleep 1
+  kill -KILL -- "-$pid" 2> /dev/null
+  stop_watchdog
+  exit $((128 + $1))
+}
+trap 'cancel 2' INT
+trap 'cancel 15' TERM
+trap 'cancel 1' HUP
+
+while :; do
+  wait "$pid"
+  rc=$?
+  # a trapped signal (the watchdog's USR1) interrupts wait while the command still runs: wait again
+  if [ "$rc" -gt 128 ] && alive "$pid"; then continue; fi
+  break
+done
+stop_watchdog
+if [ "$timed_out" = yes ]; then
+  echo "bounded: timed out after $secs s: $1" >&2
+  exit 124
+fi
+exit "$rc"

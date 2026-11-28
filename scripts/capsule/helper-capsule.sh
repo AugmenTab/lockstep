@@ -90,6 +90,23 @@ capsule_boundary_check() {
   [ -z "$why" ] || { echo "$why"; return 0; }
 }
 
+# Update 8B (R5): the execution boundary of an unattended capsule run. Before EVERY run the boundary path must hold
+# (capsule_boundary_check) AND the effective host policy must attest, through the same decision the preflight uses
+# (boundary-lib's bl_boundary_attest: the Supervisor's attestation command, read as parseAttestation reads it). A
+# preflight that passed earlier authorizes nothing here: a policy lost since (a flushed child, lo0 re-skipped, the
+# root helper stopped) refuses the next run (capsule-boundary-refused). Not at the helper's start: the attestation
+# requires this helper's own announcement, which follows the start check.
+capsule_run_admission() {
+  local why att
+  why=$(capsule_boundary_check)
+  [ -z "$why" ] || { echo "$why"; return 0; }
+  att=$(bl_boundary_attest "$state")
+  case $(printf '%s\n' "$att" | sed -n '1p') in
+    pass) ;;
+    *) echo "the host boundary does not attest ($(printf '%s\n' "$att" | sed -n '1p')): $(printf '%s\n' "$att" | sed -n '2p')" ;;
+  esac
+}
+
 # Version 2 (R-U5-B1/B2): this helper never opens, writes, changes or copies a path the boundary user can write. The
 # exchange is this user's (0750, the boundary user's group): each run's directory there is this user's too, filled
 # and closed (0750) before the boundary user can see it; only its .capsule-out (this user's, 2770) takes the
@@ -406,7 +423,7 @@ execute_capsule_run() { # ID OP RUN
   fi
   # Version 2 (E-U4-1): the boundary path must hold at this execution boundary too, or nothing runs.
   local refusal=""
-  [ "$cap_v2" = 1 ] && refusal=$(capsule_boundary_check)
+  [ "$cap_v2" = 1 ] && refusal=$(capsule_run_admission)
   if [ -n "$refusal" ]; then
     finished=$(date +%s)
     log "$op $id: refused, the boundary-user path does not hold: $refusal"
@@ -554,7 +571,7 @@ execute_capsule_live_run() { # ID OP RUN
   # Version 2 (E-U4-1): the boundary path must hold at this execution boundary too, or nothing runs.
   local xd=$dir
   if [ "$cap_v2" = 1 ]; then
-    refusal=$(capsule_boundary_check)
+    refusal=$(capsule_run_admission)
     [ -n "$refusal" ] || xd=$(capsule_exchange "$dir" "$run") || refusal="the run could not be put in the exchange"
     if [ -n "$refusal" ]; then
       finished=$(date +%s)

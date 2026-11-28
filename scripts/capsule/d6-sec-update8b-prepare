@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Update 8B (D1): every UNPRIVILEGED preparation step in one command, noninteractive. It never uses sudo, never
+# changes pf, launchd, an installed file or a capsule. It writes one evidence directory with SHA256SUMS.
+#
+#   scripts/capsule/d6-sec-update8b-prepare [--full] [--write-manifest] [--out DIR]
+#
+#   (default)         repository and installed-state inspection, the package against its manifest, bash -n of every
+#                     package script, and the model-free checks that run on this Mac (see "checks" below)
+#   --full            also scripts/check --integration (the whole model-free regression, in the dev container; ~1 h)
+#   --write-manifest  (the Implementer, before committing a package change) rewrite docs/gates/P6-U8B/package-manifest.md
+#                     from the files as they are; it is then reviewed and committed like any change
+# Exit 0 when every step passed and the package matches its manifest; 1 otherwise (the summary names the step).
+set -u
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+full=no write=no out=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --full) full=yes; shift ;;
+    --write-manifest) write=yes; shift ;;
+    --out) [ $# -ge 2 ] || { echo "usage: $0 [--full] [--write-manifest] [--out DIR]" >&2; exit 64; }; out=$2; shift 2 ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: $0 [--full] [--write-manifest] [--out DIR]" >&2; exit 64 ;;
+  esac
+done
+[ "$(id -u)" != 0 ] || { echo "d6-sec-update8b-prepare: run it as the owner, not root (nothing here needs privilege)" >&2; exit 64; }
+[ -n "$out" ] || out=$repo/.local/evals/phase-06-u8b/prepare-$(date -u +%Y%m%dT%H%M%SZ)
+[ ! -e "$out" ] || { echo "d6-sec-update8b-prepare: $out exists" >&2; exit 64; }
+mkdir -p "$out" || exit 70
+cd "$repo" || exit 70
+log=$out/prepare.log
+failed=""
+say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$log"; }
+step() { # NAME COMMAND...: runs it, output in OUT/NAME.log, PASS/FAIL line
+  local n=$1 rc
+  shift
+  "$@" > "$out/$n.log" 2>&1
+  rc=$?
+  if [ "$rc" = 0 ]; then say "PASS $n"; else say "FAIL $n (exit $rc; $out/$n.log)"; failed="$failed $n"; fi
+}
+man=docs/gates/P6-U8B/package-manifest.md
+pkg="docs/gates/P6-U8B/files/com.lockstep.capsule docs/gates/P6-U7/files/com.lockstep.capsule docs/gates/P6-U7/files/pf-enforce.conf.template
+scripts/capsule/pf-enforce scripts/capsule/pf-attest-helper scripts/capsule/host-boundary-effective scripts/capsule-runtime scripts/capsule/guest-exec
+scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml scripts/capsule/install-runtime scripts/capsule/capsule-control-smoke
+scripts/lib/d11-lib.sh scripts/lib/bounded scripts/capsule/boundary-lib.sh scripts/capsule/d6-sec-update8b-install"
+
+say "d6-sec-update8b-prepare: out $out"
+# ---- repository
+say "branch $(git -c core.fsmonitor=false rev-parse --abbrev-ref HEAD), HEAD $(git -c core.fsmonitor=false rev-parse HEAD)"
+git -c core.fsmonitor=false status --porcelain > "$out/git-status.txt"
+[ -s "$out/git-status.txt" ] && say "working tree: $(grep -c . "$out/git-status.txt") changed paths ($out/git-status.txt)" || say "working tree: clean"
+# ---- installed state (read-only, unprivileged)
+{
+  echo "== runtime release"; shasum -a 256 /usr/local/libexec/lockstep/release-manifest 2>&1; sed -n '1,3p' /usr/local/libexec/lockstep/release-manifest 2>&1
+  echo "== installed rules file vs packages"
+  for f in docs/gates/P6-U7/files/com.lockstep.capsule docs/gates/P6-U8B/files/com.lockstep.capsule; do cmp -s "$f" /etc/pf.anchors/com.lockstep.capsule && echo "installed = $f"; done
+  echo "== enforcement configuration"; cat /etc/lockstep/pf-enforce.conf 2>&1
+  echo "== attestation helper"; shasum -a 256 /usr/local/libexec/lockstep-pf-attest 2>&1
+  echo "== boundary processes"; ps -ww -axo uid=,args= | awk '$1 == 401' | head -n 5
+  echo "== Lockstep helper/runtime/service"; ps -ww -axo args= | grep -E '(^|/| )(control-helper|capsule-runtime|lockstep-service)( |$)' | grep -v grep | head -n 3
+  echo "== attestation (.local/u8b-helper)"; scripts/capsule/host-boundary-effective --helper-state "$repo/.local/u8b-helper" --unattended 2>&1
+  echo "== control-port range listeners"; netstat -anv -p tcp 2> /dev/null | grep LISTEN | grep -E '127\.0\.0\.1\.474(0[0-9]|1[0-9]|2[0-9]|3[01]) ' || echo none
+} > "$out/installed-state.txt" 2>&1
+say "installed state: $out/installed-state.txt ($(grep -A1 '^== attestation' "$out/installed-state.txt" | tail -n 1))"
+# ---- the package and its manifest
+if [ "$write" = yes ]; then
+  {
+    echo "# D6-SEC v4.2 (Update 8B): package manifest"
+    echo
+    # (prose here never puts a path in backquotes: the readers take the first line whose 4th backquote field is a path)
+    echo "The package is the last commit that changed this file (git log -1 -- $man). The Update 8B installer reads the"
+    echo "package commit from there and checks every file below against this table and that commit, byte for byte."
+    echo "Regenerate with: scripts/capsule/d6-sec-update8b-prepare --write-manifest (review the diff before committing)."
+    echo
+    echo "| SHA-256 | File |"
+    echo "|---|---|"
+    for f in $pkg; do printf '| `%s` | `%s` |\n' "$(shasum -a 256 "$f" | cut -d ' ' -f 1)" "$f"; done
+  } > "$man"
+  say "wrote $man"
+fi
+mfail=0
+for f in $pkg; do
+  want=$(awk -F'`' -v f="$f" '$4 == f { print $2; exit }' "$man" 2> /dev/null)
+  [ -n "$want" ] && [ "$(shasum -a 256 "$f" | cut -d ' ' -f 1)" = "$want" ] || { say "FAIL manifest: $f"; mfail=1; }
+done
+[ "$mfail" = 0 ] && say "PASS manifest: every package file has its digest in $man" || failed="$failed manifest"
+committed=$(git -c core.fsmonitor=false log -1 --format=%h -- "$man" 2> /dev/null)
+say "package commit: ${committed:-NONE (the manifest is not committed: the installer refuses until it is)}"
+# ---- static checks
+syn=0
+for f in scripts/capsule/d6-sec-update8b-install scripts/capsule/d6-sec-update8b-prepare scripts/capsule/d6-sec-update8b-qualify scripts/capsule/d6-sec-update8b-run \
+  scripts/capsule/capsule-control-smoke scripts/lib/check-d11-host scripts/lib/d11-lib.sh scripts/lib/bounded scripts/capsule-runtime scripts/capsule/pf-attest-helper \
+  scripts/capsule/host-boundary-effective scripts/capsule/boundary-lib.sh scripts/capsule/helper-capsule.sh scripts/capsule-preflight; do
+  bash -n "$f" 2>> "$out/bash-n.log" || { syn=1; echo "bash -n failed: $f" >> "$out/bash-n.log"; }
+done
+[ "$syn" = 0 ] && say "PASS bash -n (every package and harness script parses)" || { say "FAIL bash -n ($out/bash-n.log)"; failed="$failed bash-n"; }
+# ---- the model-free checks that run on this Mac
+for c in check-bounded check-d11-lib check-pf-attest-helper check-host-boundary-effective-u8b check-host-boundary-effective-u7 \
+  check-r5-admission check-d6-sec-update8b-install check-host-boundary check-host-boundary-review; do
+  step "$c" "scripts/lib/$c"
+done
+if [ "$full" = yes ]; then step full-check scripts/check --integration; else say "NOT_RUN full-check (pass --full: scripts/check --integration, the dev container)"; fi
+# ---- the owner's next command
+{
+  echo "Update 8B: what the owner runs next (one command; it asks for the administrator password once, through sudo):"
+  echo
+  echo "  scripts/capsule/d6-sec-update8b-run"
+  echo
+  echo "It runs this preparation again, then 'sudo scripts/capsule/d6-sec-update8b-install' (the v4.2 change,"
+  echo "verified, smoke-tested, reverted on any failure), then the attended D-11 qualification, then packs the evidence."
+  echo "To see the installation plan without changing anything: scripts/capsule/d6-sec-update8b-run --plan"
+} > "$out/next.txt"
+(cd "$out" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
+if [ -z "$failed" ]; then say "RESULT: preparation passed. $out (SHA256SUMS)"; cat "$out/next.txt"; exit 0; fi
+say "RESULT: preparation FAILED:$failed ($out)"
+exit 1

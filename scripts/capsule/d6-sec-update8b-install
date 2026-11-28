@@ -1,0 +1,384 @@
+#!/bin/bash
+# D6-SEC v4.2 (Phase 6 Update 8B): the ONE privileged step of Update 8B, as one attended command. It moves the
+# installed v4.1 boundary (Update 8, Part 2 of 2026-11-25) to the v4.2 candidate that resolves F-D11-1:
+#
+#   1. the Capsule Runtime release: a fixed control port per boundary capsule (47400-47431), checked before and after
+#      every start; the runtime works from / (install-runtime, which keeps the previous release for --rollback)
+#   2. the child com.apple/100.lockstep: two narrow pass rules for the boundary user's own Lima control channel
+#      (lo0, TCP, 127.0.0.1 -> 127.0.0.1:47400-47431, and ACK-bearing replies from those ports; stateless) before the
+#      unchanged four blocks
+#   3. lockstep-pf-enforce's configuration: the new rules digest (the script itself is unchanged)
+#   4. the attestation helper: F-D11-2 (pfctl's ALTQ notices are benign; a flushed child is anchor-absent)
+#   5. the owner's host-boundary record: the new rules digest
+# and then proves the result: the attestation passes, the enforcement check passes, the networks work, and the
+# capsule-control smoke test passes against a disposable boundary capsule.
+#
+#   sudo scripts/capsule/d6-sec-update8b-install --plan            every check, then what it would do; changes nothing
+#   sudo scripts/capsule/d6-sec-update8b-install [--out DIR] [--helper-state DIR]
+#
+# Package: docs/gates/P6-U8B/package-manifest.md (the last commit that changed it). pf is changed by exactly one
+# operation, the child load (pfctl -a com.apple/100.lockstep -f RULES-FILE). Never a main-ruleset load, pfctl -E/-d, a
+# flush, an options load or an /etc/pf.conf write; nothing of Apple's or InternetSharing's is touched.
+#
+# Integrity (security review U8B-S2, -S3): the whole script is read before it runs (one compound command), so an edit
+# of this file meanwhile changes nothing. Every package file is COPIED ONCE into a root-only stage
+# (/var/db/lockstep-update8b, 0700), and only that copy is verified (manifest digest, and git's blob id equal to the
+# package commit's) and then executed or installed: a file changed in the owner's working tree after the check is
+# never used. Everything root writes (log, parsed rules, configuration, record copy, backups) is written in that
+# root-only directory too; the owner's evidence directory receives a copy, made as the owner, at the end. The trust
+# root remains the owner's account (its repository and git history, from which the package is taken).
+#
+# Before it changes anything it refuses (exit 65) unless:
+#   - every package file has its manifest digest and is byte for byte the package commit's;
+#   - the host is exactly the Update 8 installation: the v4.1 rules file, configuration, attestation helper and
+#     enforcement script installed, the record and the configuration naming the same rules digest, the child holding
+#     exactly those rules, lockstep-pf-enforce --check passing (no latch), the release Part 1 installed, both daemons
+#     loaded, and the attestation passing now;
+#   - no Lockstep helper, runtime or service, no boundary process, nothing listening on 47400-47431, and no
+#     unfinished earlier Update 8B install (its marker);
+#   - pfctl's own parse of the new rules for the child (pfctl -n -v, nothing loaded) prints exactly the table, the
+#     two forms the attestation accepts and the four installed blocks, and nothing else.
+# If anything fails after the first change, it REVERTS to the Update 8 installation it found (the previous release,
+# rules file, child rules, configuration, helper and record; both daemons back) and verifies the attestation passes
+# again: never a fallback to another security design. The full uninstall stays scripts/capsule/d6-sec-rollback.
+#
+# Exit: 0 installed and verified; 1 stopped (reverted and verified: see the log); 2 stopped and the revert did NOT
+# verify (the log states the host's actual state and the next step); 64 usage; 65 refused before any change.
+{
+set -u
+export LC_ALL=C
+caller_path=${PATH:-/usr/bin:/bin}
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+out="" troot="" plan=no hstate_arg=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --plan) plan=yes; shift ;;
+    --out) [ $# -ge 2 ] || { echo "usage: sudo $0 [--plan] [--out DIR] [--helper-state DIR]" >&2; exit 64; }; out=$2; shift 2 ;;
+    --helper-state) [ $# -ge 2 ] || { echo "usage: sudo $0 [--plan] [--out DIR] [--helper-state DIR]" >&2; exit 64; }; hstate_arg=$2; shift 2 ;;
+    --test-root) [ $# -ge 2 ] || exit 64; troot=$2; shift 2 ;; # scripts/lib/check-d6-sec-update8b-install only
+    -h | --help) sed -n '2,/^{$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: sudo $0 [--plan] [--out DIR] [--helper-state DIR]" >&2; exit 64 ;;
+  esac
+done
+if [ -n "$troot" ]; then
+  [ -z "${SUDO_USER:-}" ] && [ -d "$troot" ] && [ "$(cd "$troot" && pwd -P)" != / ] && [ -x "$troot/bin/pfctl" ] ||
+    { echo "d6-sec-update8b-install: --test-root is for scripts/lib/check-d6-sec-update8b-install only" >&2; exit 64; }
+fi
+
+# ---- paths and tools (under --test-root: the same paths below it, stand-in tools from TEST-ROOT/bin)
+R=$troot
+bu=_lockstep_capsule
+anchor=com.apple/100.lockstep
+labels="com.lockstep.pf-enforce com.lockstep.pf-attest"
+rules_dst=$R/etc/pf.anchors/com.lockstep.capsule
+conf_dst=$R/etc/lockstep/pf-enforce.conf
+enforce=$R/usr/local/libexec/lockstep-pf-enforce
+attest=$R/usr/local/libexec/lockstep-pf-attest
+ld=$R/Library/LaunchDaemons
+rmanifest=$R/usr/local/libexec/lockstep/release-manifest
+f_rules_old=docs/gates/P6-U7/files/com.lockstep.capsule
+f_rules=docs/gates/P6-U8B/files/com.lockstep.capsule
+f_conf=docs/gates/P6-U7/files/pf-enforce.conf.template
+f_enf=scripts/capsule/pf-enforce
+f_att=scripts/capsule/pf-attest-helper
+f_hbe=scripts/capsule/host-boundary-effective
+f_rt=scripts/capsule-runtime
+f_ge=scripts/capsule/guest-exec
+f_tpl=scripts/capsule/lima-capsule.yaml
+f_tv1=scripts/capsule/lima-capsule-images-v1.yaml
+f_inst=scripts/capsule/install-runtime
+f_smoke=scripts/capsule/capsule-control-smoke
+f_d11lib=scripts/lib/d11-lib.sh
+f_bounded=scripts/lib/bounded
+f_blib=scripts/capsule/boundary-lib.sh
+f_self=scripts/capsule/d6-sec-update8b-install
+f_man=docs/gates/P6-U8B/package-manifest.md
+pkgfiles="$f_rules $f_rules_old $f_conf $f_enf $f_att $f_hbe $f_rt $f_ge $f_tpl $f_tv1 $f_inst $f_smoke $f_d11lib $f_bounded $f_blib $f_self"
+if [ -n "$troot" ]; then
+  T=$troot/bin origin=$T/src
+  pfctl=$T/pfctl launchctl=$T/launchctl git=$T/git ps=$T/ps netstat=$T/netstat docker=$T/docker curl=$T/curl install=$T/install
+  install_runtime_override=$T/install-runtime smoke_override=$T/smoke manifest_origin=$T/package-manifest.md
+  hstate=${hstate_arg:-$troot/u8b-helper} rootuid=$(id -u) rootgid=$(id -g) settle=0 retry=0 owner=${TEST_OWNER:-tab}
+  old_att_digest=$(cat "$T/old-attest-digest")
+else
+  origin=$repo
+  pfctl=/sbin/pfctl launchctl=/bin/launchctl git=/usr/bin/git ps=/bin/ps netstat=/usr/sbin/netstat docker=/usr/local/bin/docker curl=/usr/bin/curl
+  install=/usr/bin/install install_runtime_override="" smoke_override="" manifest_origin=$repo/$f_man
+  hstate=${hstate_arg:-$repo/.local/u8b-helper} rootuid=0 rootgid=0 settle=20 retry=15
+  [ "$(id -u)" = 0 ] || { echo "d6-sec-update8b-install: run it with sudo (--plan too: pfctl's parse needs /dev/pf)" >&2; exit 65; }
+  owner=${SUDO_USER:-}
+  old_att_digest="" # the installed v4.1 helper's: from the Update 8A package commit, below
+fi
+vm_container=personal-site-preview-1
+record=$hstate/capsule/host-boundary
+[ -n "$owner" ] && [ "$owner" != root ] || { echo "d6-sec-update8b-install: run it with sudo from the owner's account (SUDO_USER unset)" >&2; exit 65; }
+[[ $owner =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || { echo "d6-sec-update8b-install: unexpected owner name $owner" >&2; exit 65; }
+case $hstate in /*) ;; *) echo "d6-sec-update8b-install: --helper-state must be absolute" >&2; exit 64 ;; esac
+stamp=$(date -u '+%Y%m%dT%H%M%SZ')
+[ -n "$out" ] || out=$repo/.local/evals/phase-06-u8b/install-$([ "$plan" = yes ] && echo plan-)$stamp
+case $out in /*) ;; *) echo "d6-sec-update8b-install: --out must be absolute" >&2; exit 64 ;; esac
+[ ! -e "$out" ] && [ ! -L "$out" ] || { echo "d6-sec-update8b-install: $out exists; give a new directory" >&2; exit 65; }
+
+as_user() { local u=$1; shift; if [ -n "$troot" ]; then "$@"; else sudo -n -H -u "$u" -- "$@"; fi; }
+owner_mode() { stat -c '%u:%g:%a' "$1" 2> /dev/null || stat -f '%u:%g:%Lp' "$1" 2> /dev/null; }
+# The root-only working directory: the lock, the phase marker, the stage, this run's files and the backups. Not the
+# daemons' /var/db/lockstep (nothing is added there).
+work_root=$R/var/db/lockstep-update8b
+( umask 077 && mkdir -p "$work_root" ) && [ -d "$work_root" ] && [ ! -L "$work_root" ] && [ -O "$work_root" ] && chmod 0700 "$work_root" ||
+  { echo "d6-sec-update8b-install: cannot make $work_root (a real directory of this user, 0700)" >&2; exit 65; }
+lockd=$work_root/install.lock
+mkdir "$lockd" 2> /dev/null || { echo "d6-sec-update8b-install: another install holds $lockd (if none runs, remove it)" >&2; exit 65; }
+run_dir=$work_root/run-$stamp stage=$work_root/stage-$stamp prev=$work_root/previous-$stamp marker=$work_root/UNFINISHED
+( umask 077 && mkdir "$run_dir" "$stage" ) || { rmdir "$lockd"; echo "d6-sec-update8b-install: cannot make $run_dir" >&2; exit 65; }
+log=$run_dir/install.log
+# the owner's evidence directory: made BY THE OWNER (root never writes there); filled with a copy at the end
+as_user "$owner" mkdir -p "$out" || { rmdir "$lockd"; echo "d6-sec-update8b-install: the owner cannot make $out" >&2; exit 65; }
+publish() { # copies this run's root-only files to the owner's evidence directory, as the owner
+  # (re-review 2: the work directory only traversable, so even an early refusal's log reaches the owner; the backups and
+  # an unverified stage stay 0700)
+  chmod go+x "$work_root" 2> /dev/null
+  chmod -R go+rX "$run_dir" 2> /dev/null
+  as_user "$owner" cp -R "$run_dir/." "$out/" 2> /dev/null
+}
+
+say() { printf '%s %s\n' "$(date -u '+%H:%M:%SZ')" "$*" | tee -a "$log"; }
+release_lock() { rmdir "$lockd" 2> /dev/null; }
+finish() { publish; release_lock; exit "$1"; }
+refuse() { say "REFUSED: $* Nothing changed."; finish 65; }
+# interrupted before the change: nothing to undo (the change phase sets its own, reverting, trap)
+trap 'say "interrupted before any change; nothing changed"; finish 65' INT TERM HUP
+sha() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" 2> /dev/null | cut -d ' ' -f 1; else sha256sum "$1" 2> /dev/null | cut -d ' ' -f 1; fi; }
+sha_in() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1; else sha256sum | cut -d ' ' -f 1; fi; }
+pf() { printf 'pfctl %s\n' "$*" >> "$log"; "$pfctl" "$@" 2>> "$log"; }
+loaded() { "$launchctl" print "system/$1" > /dev/null 2>&1; }
+git_o() { as_user "$owner" "$git" -c core.fsmonitor=false -C "$repo" "$@" 2> /dev/null; }
+lockstep_procs() { "$ps" -ww -A -o args= 2> /dev/null | grep -E '(^|/| )(control-helper|capsule-runtime|lockstep-service)( |$)' | grep -v -E 'grep|d6-sec-update8b' | head -n 3; }
+norm() { sed -e 's/[[:space:]]*$//' -e '/^$/d'; }
+child_rules() { pf -a "$anchor" -s rules | grep -v -e '^No ALTQ' -e '^ALTQ' | norm; }
+child_nat() { pf -a "$anchor" -s nat | grep -v -e '^No ALTQ' -e '^ALTQ' | norm; }
+attests() { # TRIES: the attestation (the STAGED copy), as the owner, passes
+  local t r
+  for t in $(seq 1 "$1"); do
+    r=$(as_user "$owner" "$hbe" --helper-state "$hstate" --unattended 2>&1)
+    printf 'host-boundary-effective (try %s): %s\n' "$t" "$r" >> "$log"
+    [ "$r" = "PASS host-boundary-effective" ] && return 0
+    sleep "$retry"
+  done
+  return 1
+}
+net_ok() { # WHEN
+  local c bad=0
+  c=$(as_user "$owner" "$curl" -sS -o /dev/null -w '%{http_code}' -m 10 https://www.apple.com 2>&1) || bad=1
+  case $c in 2?? | 3??) ;; *) bad=1 ;; esac
+  [ "$bad" = 0 ] && say "$1: host reaches https://www.apple.com ($c)" || say "$1: host network check FAILED ($c)"
+  if as_user "$owner" env PATH="$caller_path" "$docker" exec "$vm_container" wget -q --spider -T 10 https://www.apple.com >> "$log" 2>&1; then
+    say "$1: VM network ($vm_container) reaches https://www.apple.com"
+  else say "$1: VM network check FAILED ($vm_container)"; bad=1; fi
+  [ "$bad" = 0 ]
+}
+state_now() { # the host's actual Lockstep state, for a report
+  local l s=""
+  for l in $labels; do loaded "$l" && s="$s $l=loaded" || s="$s $l=NOT-loaded"; done
+  printf 'child rules-sha256 %s; release sha256:%s;%s' "$(child_rules | sha_in)" "$(sha "$rmanifest")" "$s"
+}
+
+say "d6-sec-update8b-install: owner=$owner out=$out helper-state=$hstate$([ "$plan" = yes ] && echo ' (PLAN: nothing will be changed)')"
+[ ! -e "$marker" ] || refuse "an earlier Update 8B install did not finish ($(cat "$marker" 2> /dev/null)); inspect $work_root, then sudo scripts/capsule/d6-sec-rollback if needed."
+
+# ======================================================================== 0. the package, staged and verified
+cp "$manifest_origin" "$stage/package-manifest.md" 2> /dev/null || refuse "the manifest $manifest_origin cannot be read."
+for f in $pkgfiles; do
+  mkdir -p "$stage/$(dirname "$f")" && cp "$origin/$f" "$stage/$f" 2> /dev/null || refuse "the package file $f cannot be copied."
+  want=$(awk -F'`' -v f="$f" '$4 == f { print $2; exit }' "$stage/package-manifest.md")
+  [ -n "$want" ] && [ "$(sha "$stage/$f")" = "$want" ] || refuse "$f does not have its package-manifest digest."
+done
+chmod -R go-w "$stage"
+if [ -z "$troot" ]; then
+  pkg=$(git_o log -1 --format=%H -- "$f_man")
+  [[ $pkg =~ ^[0-9a-f]{40}$ ]] || refuse "the package commit cannot be read from git (is the manifest committed?)."
+  for f in "$f_man" $pkgfiles; do
+    s=$f; [ "$f" = "$f_man" ] && s=package-manifest.md
+    # (re-review 6: root's git reads no one's configuration: no HOME, no global or system config, from /)
+    a=$(git_o rev-parse --verify -q "$pkg:$f") &&
+      b=$(cd / && env -i PATH=/usr/bin:/bin HOME=/var/empty GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$git" hash-object --no-filters -- "$stage/$s" 2> /dev/null) &&
+      [ -n "$a" ] && [ "$a" = "$b" ] ||
+      refuse "$f is not byte for byte the package commit's (${pkg:0:7})."
+  done
+  u8a=$(git_o log -1 --format=%H -- docs/gates/P6-U8A/package-manifest.md)
+  old_att_digest=$(git_o show "$u8a:$f_att" | sha_in)
+else pkg=testpackage00000000000000000000000000000; fi
+rev=${pkg:0:7}
+src=$stage
+hbe=$stage/$f_hbe
+install_runtime=${install_runtime_override:-$stage/$f_inst}
+smoke=${smoke_override:-$stage/$f_smoke}
+# the staged attestation and smoke test are run as the owner: readable to it, writable by nobody else
+chmod 0755 "$work_root" "$stage" && chmod -R a+rX "$stage" || refuse "the stage cannot be opened for reading."
+say "package: staged in $stage (root's), every file with its manifest digest$([ -z "$troot" ] && echo " and byte for byte the package commit ${pkg:0:7}")"
+
+# ======================================================================== 1. the Update 8 installation, exactly
+[ -f "$rules_dst" ] && cmp -s "$src/$f_rules_old" "$rules_dst" && [ "$(owner_mode "$rules_dst")" = "$rootuid:$rootgid:644" ] || refuse "$rules_dst is not the installed v4.1 rules file (root 0644)."
+[ "$(sha "$enforce")" = "$(sha "$src/$f_enf")" ] && [ "$(owner_mode "$enforce")" = "$rootuid:$rootgid:755" ] || refuse "$enforce is not the package's (unchanged) enforcement script, root 0755."
+[ "$(sha "$attest")" = "$old_att_digest" ] && [ "$(owner_mode "$attest")" = "$rootuid:$rootgid:755" ] || refuse "$attest is not the Update 8A attestation helper, root 0755."
+old_rsha=$(sed -n 's/^rules-sha256 //p' "$conf_dst" 2> /dev/null)
+tsha=$(sed -n 's/^table-sha256 //p' "$conf_dst" 2> /dev/null)
+[[ $old_rsha =~ ^[0-9a-f]{64}$ ]] && [[ $tsha =~ ^[0-9a-f]{64}$ ]] || refuse "$conf_dst does not name the rules and table digests."
+# (re-review 7: read ONCE, as the owner, into the root-only run directory; that copy is checked and backed up)
+[ -f "$record" ] && [ ! -L "$record" ] && as_user "$owner" cat "$record" > "$run_dir/host-boundary.before" 2> /dev/null &&
+  grep -qx "rules-sha256 $old_rsha" "$run_dir/host-boundary.before" && grep -qx "capsule-user $bu" "$run_dir/host-boundary.before" &&
+  grep -qx "anchor $anchor" "$run_dir/host-boundary.before" ||
+  refuse "the owner's record $record does not name the installed policy ($old_rsha); give the helper state that holds it (--helper-state)."
+crules=$(child_rules)
+[ "$(printf '%s\n' "$crules" | sha_in)" = "$old_rsha" ] || refuse "the child does not hold the recorded v4.1 rules now."
+[ -z "$(child_nat)" ] || refuse "the child holds translation rules."
+"$enforce" --check >> "$log" 2>&1 || refuse "lockstep-pf-enforce --check does not pass now (a latch or drift: resolve it first)."
+if [ -n "$troot" ]; then uid=$(cat "$T/uid"); else uid=$(id -u "$bu" 2> /dev/null); fi
+[[ $uid =~ ^[0-9]+$ ]] || refuse "there is no user $bu."
+[ -f "$rmanifest" ] && grep -qx "execution-user $bu" "$rmanifest" || refuse "no installed runtime release for $bu."
+old_release=$(sha "$rmanifest")
+for l in $labels; do loaded "$l" || refuse "$l is not loaded (the Update 8 installation is not running)."; done
+p=$(lockstep_procs)
+[ -z "$p" ] || refuse "a Lockstep helper, runtime or service is running (./lockstep stop; scripts/service stop): $p"
+"$ps" -A -o uid= 2> /dev/null | awk -v u="$uid" '$1 == u' | grep -q . && refuse "a process of $bu is running (a boundary capsule?)."
+busy=$("$netstat" -anv -p tcp 2> /dev/null | awk '/LISTEN/ { print $4 }' | grep -E '\.474(0[0-9]|1[0-9]|2[0-9]|3[01])$' | head -n 3)
+[ -z "$busy" ] || refuse "something listens on the reserved control ports: $busy"
+attests 3 || refuse "the installed policy does not attest now (it must pass before it is changed)."
+# pf's own print of the new rules, without loading: exactly the table, the attestation's two pass forms, the four blocks
+pf -n -v -a "$anchor" -f "$src/$f_rules" > "$run_dir/new-rules-parsed.txt" 2>&1 || refuse "pfctl does not parse $f_rules for the child ($out/new-rules-parsed.txt)."
+parsed=$(grep -E '^(pass|block) ' "$run_dir/new-rules-parsed.txt" | norm)
+other=$(grep -v -E '^(pass|block) |^table <lockstep_private> |^No ALTQ|^ALTQ|^[[:space:]]*$' "$run_dir/new-rules-parsed.txt" | head -n 1)
+want_new=$(printf '%s\n' "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state" \
+  "pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $uid flags A/A no state"; printf '%s\n' "$crules")
+[ "$parsed" = "$want_new" ] && [ -z "$other" ] || refuse "pfctl prints the new rules otherwise than the attestation accepts, or prints more than the table and the rules ($out/new-rules-parsed.txt); the candidate needs review."
+say "preconditions hold: the Update 8 installation (rules $old_rsha, release sha256:$old_release, enforcement check passing), nothing running, the control ports free, pf parses the v4.2 rules to exactly the attested forms"
+
+cat > "$run_dir/plan.txt" << EOF
+Update 8B installation plan (package ${pkg:0:7}; every file from the root-only stage $stage)
+  runtime release   install-runtime --source <stage> --release u8b-$rev --user $bu   (previous kept; --rollback restores it)
+  child rules       $rules_dst <- $f_rules; pfctl -a $anchor -f $rules_dst (the only pf change)
+  enforcement       $conf_dst rules-sha256 <the new digest> (table unchanged: $tsha); lockstep-pf-enforce unchanged
+  attestation       $attest <- $f_att (F-D11-2)
+  record            $record rules-sha256 <the new digest>
+  daemons           both booted out for the change, bootstrapped after it
+  verification      attestation PASS, lockstep-pf-enforce --check, host + $vm_container networks, capsule-control smoke PASS
+  on any failure    revert to: release sha256:$old_release, rules $old_rsha, the 8A attestation helper; verify PASS again
+EOF
+cat "$run_dir/plan.txt" >> "$log"
+if [ "$plan" = yes ]; then say "PLAN only: nothing was changed. Run again without --plan to install. (plan: $out/plan.txt)"; finish 0; fi
+
+# ======================================================================== the change, reverted on any stop
+( umask 077 && mkdir "$prev" ) || refuse "could not make the root-only backup directory $prev."
+cp -p "$rules_dst" "$prev/com.lockstep.capsule" && cp -p "$conf_dst" "$prev/pf-enforce.conf" && cp -p "$attest" "$prev/lockstep-pf-attest" &&
+  cp "$run_dir/host-boundary.before" "$prev/host-boundary" && printf '%s\n' "$crules" > "$prev/child-rules.txt" || refuse "the backups could not be made in $prev."
+say "backups of the Update 8 installation: $prev (root only)"
+changed=no release_changed=no
+revert() { # restores the Update 8 installation found at step 1; returns 0 when it verifies
+  local ok=0
+  trap '' INT TERM HUP
+  say "REVERT: restoring the Update 8 installation"
+  for l in $labels; do "$launchctl" bootout "system/$l" >> "$log" 2>&1; done
+  if [ "$release_changed" = yes ]; then "$install_runtime" --rollback --user "$bu" >> "$log" 2>&1 || { say "REVERT: install-runtime --rollback FAILED"; ok=1; }; fi
+  "$install" -o root -g wheel -m 0644 "$prev/com.lockstep.capsule" "$rules_dst" >> "$log" 2>&1 || ok=1
+  "$install" -o root -g wheel -m 0644 "$prev/pf-enforce.conf" "$conf_dst" >> "$log" 2>&1 || ok=1
+  "$install" -o root -g wheel -m 0755 "$prev/lockstep-pf-attest" "$attest" >> "$log" 2>&1 || ok=1
+  as_user "$owner" sh -c 'umask 077 && cat > "$1"' sh "$record" < "$prev/host-boundary" || ok=1
+  pf -a "$anchor" -f "$rules_dst" >> "$log" || ok=1
+  [ "$(child_rules | sha_in)" = "$old_rsha" ] || { say "REVERT: the child does not hold the v4.1 rules"; ok=1; }
+  for l in $labels; do "$launchctl" bootstrap system "$ld/$l.plist" >> "$log" 2>&1; loaded "$l" || { say "REVERT: $l not loaded"; ok=1; }; done
+  sleep "$settle"
+  "$enforce" --check >> "$log" 2>&1 || { say "REVERT: lockstep-pf-enforce --check fails"; ok=1; }
+  attests 3 || { say "REVERT: the attestation does not pass"; ok=1; }
+  [ "$(sha "$rmanifest")" = "$old_release" ] || { say "REVERT: the installed release is not the previous one"; ok=1; }
+  return $ok
+}
+stop() {
+  say "STOP: $*"
+  if [ "$changed" = yes ]; then
+    if revert; then
+      rm -f "$marker"
+      say "RESULT: NOT installed; reverted to the Update 8 installation and verified (attestation PASS). Keep $out and report it."
+      finish 1
+    fi
+    printf 'revert did not verify at %s: %s\n' "$(date -u '+%FT%TZ')" "$(state_now)" > "$marker"
+    say "RESULT: NOT installed, and the revert did NOT verify. The host now: $(state_now)."
+    say "The pf child still holds Lockstep rules (the blocks stay in force unless the child is empty); see $log."
+    say "next: sudo scripts/capsule/d6-sec-rollback --out $out/rollback   (the full v4 rollback, d6-sec-v4.md §F)"
+    finish 2
+  fi
+  rm -f "$marker"
+  say "RESULT: NOT installed; nothing had changed."; finish 1
+}
+trap 'trap "" INT TERM HUP; stop "interrupted (signal)"' INT TERM HUP
+printf 'changing since %s (backups %s)\n' "$(date -u '+%FT%TZ')" "$prev" > "$marker"
+
+# ---- 1. both daemons out for the change (the enforcement daemon would otherwise see the new child against the old
+# configuration and latch)
+# (re-review 1: "changed" BEFORE the first bootout, so a signal during it reverts and never reports "nothing changed")
+changed=yes
+for l in $labels; do "$launchctl" bootout "system/$l" >> "$log" 2>&1; done
+for l in $labels; do ! loaded "$l" || stop "$l could not be booted out."; done
+say "daemons booted out for the change"
+# ---- 2. the runtime release (from the stage)
+if ! "$install_runtime" --source "$src" --release "u8b-$rev" --user "$bu" > "$run_dir/install-runtime.out" 2>&1; then
+  # install-runtime leaves the previous release in place when it fails; a rollback is due only if it did not
+  [ "$(sha "$rmanifest")" = "$old_release" ] || release_changed=yes
+  stop "install-runtime failed: $(tail -n 1 "$run_dir/install-runtime.out")"
+fi
+release_changed=yes
+new_release=$(sed -n 's/^runtime-release sha256:\([0-9a-f]\{64\}\)$/\1/p' "$run_dir/install-runtime.out")
+[ "$(sha "$rmanifest")" = "$new_release" ] || stop "the installed release manifest is not the one install-runtime printed."
+for f in "$f_rt" "$f_ge" "$f_tpl" "$f_tv1"; do
+  w=$(sed -n "s|^file $f \([0-9a-f]\{64\}\)\$|\1|p" "$rmanifest")
+  want=$(awk -F'`' -v f="$f" '$4 == f { print $2; exit }' "$stage/package-manifest.md")
+  if [ "$f" = "$f_rt" ]; then g=$({ echo '#!/bin/bash'; tail -n +2 "$src/$f"; } | sha_in); else g=$want; fi
+  [ -n "$w" ] && [ "$w" = "$g" ] || stop "the new release's $f is not the package's."
+done
+say "runtime release u8b-$rev installed: runtime-release sha256:$new_release (previous kept)"
+# ---- 3. the child
+"$install" -o root -g wheel -m 0644 "$src/$f_rules" "$rules_dst" >> "$log" 2>&1 && cmp -s "$src/$f_rules" "$rules_dst" || stop "the v4.2 rules file could not be installed."
+pf -a "$anchor" -f "$rules_dst" >> "$log" || stop "loading the child failed."
+nrules=$(child_rules)
+printf '%s\n' "$nrules" > "$run_dir/child-rules.txt"
+[ "$nrules" = "$want_new" ] || stop "the child now holds other rules than pf's parse promised ($out/child-rules.txt)."
+[ -z "$(child_nat)" ] || stop "the child holds translation rules after the load."
+rsha=$(printf '%s\n' "$nrules" | sha_in)
+[ "$(pf -a "$anchor" -t lockstep_private -T show | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' | LC_ALL=C sort | sha_in)" = "$tsha" ] || stop "the child's table is not the recorded one."
+say "child $anchor: 6 rules, rules-sha256 $rsha; no translation; table unchanged ($tsha)"
+# ---- 4. the configuration (written in the root-only run directory, then installed)
+sed -e "s/RULES_SHA256/$rsha/" -e "s/TABLE_SHA256/$tsha/" "$src/$f_conf" > "$run_dir/pf-enforce.conf"
+"$install" -o root -g wheel -m 0644 "$run_dir/pf-enforce.conf" "$conf_dst" >> "$log" 2>&1 && cmp -s "$run_dir/pf-enforce.conf" "$conf_dst" || stop "the configuration could not be installed."
+c=$("$enforce" --check 2>&1); crc=$?
+printf 'enforce --check: exit %s\n%s\n' "$crc" "$c" >> "$log"
+[ "$crc" = 0 ] || stop "lockstep-pf-enforce --check after the change: exit $crc: $(printf '%s' "$c" | tr '\n' ' ')"
+# ---- 5. the attestation helper (from the stage, checked against the manifest), 6. the record
+"$install" -o root -g wheel -m 0755 "$src/$f_att" "$attest" >> "$log" 2>&1 &&
+  [ "$(sha "$attest")" = "$(awk -F'`' -v f="$f_att" '$4 == f { print $2; exit }' "$stage/package-manifest.md")" ] || stop "the attestation helper could not be installed."
+printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$anchor" "$bu" "$rsha" > "$run_dir/host-boundary"
+as_user "$owner" sh -c 'umask 077 && cat > "$1"' sh "$record" < "$run_dir/host-boundary" && cmp -s "$run_dir/host-boundary" "$record" || stop "the record could not be written."
+for l in $labels; do
+  "$launchctl" bootstrap system "$ld/$l.plist" >> "$log" 2>&1 || stop "launchctl bootstrap $l failed."
+  loaded "$l" || stop "$l is not loaded after bootstrap."
+done
+say "configuration, attestation helper and record installed; daemons bootstrapped"
+# ---- 7. verification
+sleep "$settle"
+attests 4 || stop "host-boundary-effective --unattended does not pass under v4.2."
+"$enforce" --check >> "$log" 2>&1 || stop "lockstep-pf-enforce --check no longer passes."
+net_ok "after" || stop "a network check fails after the change."
+say "attestation PASS, enforcement check PASS, networks fine; now the capsule-control smoke test (a disposable boundary capsule)"
+pf -a "$anchor" -vvs rules > "$run_dir/child-counters-before-smoke.txt" 2>&1
+as_user "$owner" "$smoke" --helper-state "$hstate" --out "$out/smoke" > "$run_dir/smoke.out" 2>&1
+src_rc=$?
+pf -a "$anchor" -vvs rules > "$run_dir/child-counters-after-smoke.txt" 2>&1
+[ "$src_rc" = 0 ] || stop "the capsule-control smoke test did not pass: $(tail -n 1 "$run_dir/smoke.out")"
+say "smoke: $(tail -n 1 "$run_dir/smoke.out") (per-rule counters before/after: child-counters-*-smoke.txt)"
+attests 2 || stop "the attestation does not pass after the smoke test."
+
+rm -f "$marker"
+say "RESULT: Update 8B installed and verified. rules-sha256 $rsha; runtime-release sha256:$new_release. Evidence: $out"
+say "next: scripts/capsule/d6-sec-update8b-qualify (D-11), with --release $new_release"
+finish 0
+}

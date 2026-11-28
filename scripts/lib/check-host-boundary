@@ -150,10 +150,11 @@ expect "B13 without --helper-state: usage error (exit 64)" test $? = 64
 "$hb" --helper-state "$st" --everything > "$work/out" 2>&1
 expect "B13 an unknown option: usage error (exit 64)" test $? = 64
 
-# ---- B14 the preflight runs it, unattended when asked, and counts its FAIL
-expect "B14 capsule-preflight runs scripts/capsule/host-boundary" grep -q 'capsule/host-boundary' "$pf"
+# ---- B14 (amended by Update 8B R5) the preflight no longer runs this unprivileged attestation (pfctl cannot be read
+# by the owner on the Mac: R5); it takes the effective one, the Supervisor's, through bl_boundary_attest
+expect "B14 capsule-preflight no longer runs scripts/capsule/host-boundary itself" bash -c '! grep -qF "\"\$here/capsule/host-boundary\" --helper-state" "$1"' sh "$pf"
 expect "B14 capsule-preflight accepts --unattended" grep -qF -- '--unattended) unattended=yes' "$pf"
-expect "B14 and passes it on to the attestation" grep -qF 'unattended_arg=(--unattended)' "$pf"
+expect "B14 and takes the shared effective-policy decision" grep -qF 'bl_boundary_attest "$hstate"' "$pf"
 
 echo "check-host-boundary: $failures failure(s)"
 [ "$failures" = 0 ]
