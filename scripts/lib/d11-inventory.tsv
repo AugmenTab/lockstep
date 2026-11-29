@@ -1,0 +1,75 @@
+# Phase 6 Update 8C amendment (F-U8C-1): the MANDATORY D-11 inventory the qualification decides against
+# (scripts/lib/qualification-lib.sh q_check_results). Derived from the authoritative D-11 specification:
+# docs/gates/P6-U7/d11-plan-v4.md (V0-V18), the Update 8/8B additions in scripts/lib/check-d11-host's header (SMOKE,
+# V2a, V2b, V5c, V7b, V8b, V9b, V9c, V11m, V15a, V18b, V19, V20, CLEAN) and the Update 8C additions
+# (docs/gates/P6-U8C/obligations.md: V21, V12c, V12d, V11e, V10 automated). Each count is the number of lines
+# check-d11-host emits for that criterion on the qualification's own arguments (d6-sec-update8b-qualify: --control-state,
+# --owner-container, --icmp-policy residual, no --lan6-address): every required subcriterion is one line, and the same
+# line twice is refused. The count is exact (maximum = minimum) wherever the harness's output is; V6b allows the one
+# extra line an --lan6-address run adds. scripts/lib/check-qualification-lib checks that this file and the harness
+# name the same scenarios.
+#
+# Columns (tab-separated): phase (attended | post-reboot), id, dispositions that satisfy the row (|-separated),
+# minimum, maximum (- = none), class
+# Classes: mandatory (decides) | owner (an owner observation the lifecycle asks once) | reboot (the post-reboot run
+# settles it) | rollback (only at a separately authorized rollback) | measured (a diagnostic the harness always
+# records; required to be present, never decides) | residual (the owner's accepted residual, within its approved scope).
+# A row whose dispositions list more than one value must be satisfied by ONE of them throughout (no mixed outcome).
+# A disposition not listed for an id, an id not listed for the phase, or any FAIL, BLOCKED, NOT_RUN or INCONCLUSIVE
+# line fails the qualification.
+attended	V0c	PASS	5	5	mandatory
+attended	V0d	PASS	4	4	mandatory
+attended	V0d	MANUAL	1	1	owner
+attended	V1	PASS	1	1	mandatory
+attended	V2	PASS	1	1	mandatory
+attended	V1b	PASS	3	3	mandatory
+attended	V1c	PASS	2	2	mandatory
+attended	V0	PASS	2	2	mandatory
+attended	V0b	PASS	1	1	mandatory
+attended	V15a	PASS	1	1	mandatory
+attended	SMOKE	PASS	1	1	mandatory
+attended	V2a	PASS	2	2	mandatory
+attended	V2b	PASS	1	1	mandatory
+attended	V15	PASS	2	2	mandatory
+attended	V15	MEASURED	1	1	measured
+attended	V5c	PASS	1	1	mandatory
+attended	V18b	PASS	1	1	mandatory
+attended	V3	PASS	2	2	mandatory
+attended	V3u	PASS	3	3	mandatory
+attended	V3c	PASS	1	1	mandatory
+attended	V4	PASS	1	1	mandatory
+attended	V5	PASS	2	2	mandatory
+attended	V6	PASS	5	5	mandatory
+attended	V6b	PASS	2	3	mandatory
+attended	V6b	MEASURED	1	1	measured
+attended	V13	PASS	1	1	mandatory
+attended	V13	MEASURED	1	1	measured
+attended	V14	PASS|ACCEPTED_RESIDUAL	2	2	residual
+attended	V7	PASS	5	5	mandatory
+attended	V18	PASS	10	10	mandatory
+attended	V8	PASS	4	4	mandatory
+attended	V8b	PASS	2	2	mandatory
+attended	V9	PASS|MEASURED	1	1	mandatory
+attended	V9b	PASS	1	1	mandatory
+attended	V9c	PASS	2	2	mandatory
+attended	V19	PASS	7	7	mandatory
+attended	V19	MEASURED	1	1	measured
+attended	V7b	PASS	2	2	mandatory
+attended	V20	PASS	1	1	mandatory
+attended	V20	MEASURED	1	1	measured
+attended	V21	PASS	1	1	mandatory
+attended	V11	PASS	3	3	mandatory
+attended	V11	MEASURED	1	1	measured
+attended	V11m	MEASURED	2	2	measured
+attended	V12b	PASS	1	1	mandatory
+attended	V12	PASS	1	1	mandatory
+attended	V12c	PASS	1	1	mandatory
+attended	V11e	PASS|MEASURED	1	1	mandatory
+attended	V12d	PASS	1	1	mandatory
+attended	V11b	PASS	2	2	mandatory
+attended	V16	PASS	2	2	mandatory
+attended	V16	MANUAL	1	1	owner
+attended	V10	MANUAL	1	1	reboot
+attended	V17	MANUAL	1	1	rollback
+attended	CLEAN	PASS	3	3	mandatory
+post-reboot	V10	PASS	11	11	mandatory

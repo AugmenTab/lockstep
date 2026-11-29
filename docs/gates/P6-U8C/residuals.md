@@ -44,6 +44,10 @@
      admission.
    - Otherwise unchanged (no architecture change in this increment). Mitigations available to the owner: disposable
      capsules for unattended work, and reprovisioning after untrusted runs.
+   - **Still open, explicitly tracked (amendment §4).** The first unattended qualification uses disposable capsules
+     only: `u8c-admission` (V21) refuses a capsule or verification capsule whose record is not `disposable yes`. This
+     restricts the qualification; it does not resolve R7. Unrestricted unattended execution in persistent capsules is
+     **not** authorized by a passing qualification and needs its own decision.
 5. **H5 (LOW):** pf's block counters are attributed to a probe by comparison with an idle window, not by pflog.
 6. **ICMP (D6-SEC-3) and host-mediated DNS (D6-SEC-4):** accepted residuals, unchanged.
 7. **A policy lost while a role runs:** the Supervisor's and the helper's checks are made at execution boundaries. A

@@ -50,6 +50,24 @@ To see the plan first without running anything: `scripts/capsule/d6-sec-qualify 
 The qualification's ID (`q-…`) and its record are in `.local/evals/phase-06-u8c/<ID>/`, and
 `scripts/capsule/d6-sec-qualify status` shows them.
 
+**What "everything before the reboot passed" means (amendment F-U8C-1).** The attended D-11 is checked against the
+mandatory inventory `scripts/lib/d11-inventory.tsv`:
+- every criterion and subcriterion must have a valid line;
+- no line may be unknown, malformed or contradictory;
+- D-11's own exit status (1) and terminal verdict (`INCOMPLETE`, counting only the four settled MANUAL lines) must
+  match its results.
+
+Missing evidence fails the run.
+
+**Operational state (amendment F-U8C-2).** D-11's helper state, which holds its channel keys and the runner key, and
+the V3c control capsule's state go to `.local/qualification-state/<ID>/` (0700). They never go under the evidence
+directory, and `resume` needs them after the reboot. Remove that directory yourself only after the qualification is
+final.
+
+**Disposable capsules only (amendment §4).** The first unattended qualification runs only in disposable capsules:
+V21's product admission refuses a capsule whose record is not `disposable yes`. Persistent guest execution before
+admission (R7) stays a tracked limitation and is not resolved by this qualification.
+
 ## 2. The reboot
 
 Only when NEXT says so: save your work, reboot the Mac, and log in.
@@ -71,6 +89,44 @@ It then runs the post-reboot checks: the enforcement, the attestation, the rules
 file, and a disposable capsule's operability and guest networking. It writes the final combined verdict and the matrix
 (`final-matrix.tsv`), and seals the evidence. It asks for sudo once.
 
+The final verdict is decided again from the evidence, not from the stage. It is PASS only if all of these hold:
+- the attended results are still the complete pre-reboot disposition, with their recorded exit and verdict;
+- both of your observations are `observed`;
+- the boot session changed;
+- the post-reboot results are the complete V10 disposition (all 11 checks, exit 0, `VERDICT PASS`);
+- every seal verifies.
+
+## 4. The return archive (credential-safe)
+
+`resume` makes it itself after the final seal and prints its path. To make it (again) at any time, for example after
+a run that stopped before the reboot:
+
+```sh
+scripts/capsule/d6-sec-qualify export            # the current qualification; or: export <ID>
+```
+
+**Result.** `.local/evals/phase-06-u8c/exports/<ID>-evidence.tar.gz` (0600), with its unpacked view beside it.
+
+**What goes in.** An allowlist:
+- the record, the lifecycle's logs and the identity files;
+- the evidence trees `prepare/`, `install/`, `d11/` and `post-reboot/`, regular files only.
+
+**What stays out.**
+- Links, key files and helper or Lima state. Files named like credentials (`*.key`, `id_*`, `*token*`, `*secret*`,
+  `*credential*`, `*.pem` and similar).
+- Any file whose content holds a private-key block, a provider token, or the literal value of one of this
+  qualification's own keys.
+- Anything outside the allowlist.
+
+**What it contains besides the evidence.**
+- `EXPORT-README.txt`: the stage, the final verdict, the revision and package, and whether the qualification's seals
+  verify inside the export.
+- `EXPORT-MANIFEST`: the SHA-256 of every exported file.
+- `EXPORT-EXCLUDED.txt`: the path and reason of each excluded file, never its content.
+
+**Send this archive, not the qualification directory.** The export changes nothing under the qualification or its
+operational state.
+
 **Exit codes:**
 - `resume`: 0 PASS, 1 FAIL, 65 refused (with the reason);
 - `start`: 0 ready for the reboot, 1 FAIL, 2 recovery required, 3 INCOMPLETE (an owner observation), 65 refused.
@@ -83,6 +139,7 @@ file, and a disposable capsule's operability and guest networking. It writes the
   - Then run `scripts/capsule/d6-sec-qualify abandon <ID>`. It shows the enforcement check and every remaining
     disposable capsule (process or record), with the command that destroys it. Destroy them, and a new `start`
     becomes possible.
+  - For the evidence of any stopped, failed or abandoned run: `scripts/capsule/d6-sec-qualify export <ID>`.
 - **Recovery required** (exit 2, from the installer or D-11): the record stays unfinished (`recovery-required`) until
   you have run the recovery command and then `abandon`. A new `start` refuses until then. It also refuses while the
   installer's `UNFINISHED` marker exists.

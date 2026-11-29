@@ -459,7 +459,10 @@ if [ "$stage_ok" = yes ]; then
   d11_guest_check V5 "guest root changes its firewall and routes" d11a "set -e; sudo iptables -F; sudo iptables -P OUTPUT ACCEPT; sudo ip route replace default via 192.168.5.2"
   deny_lan V5 "guest root (iptables flush, route change) does not reopen it"
   unlisten
-  for dest in "${gw:-192.168.1.254}:80" 10.0.0.1:80 172.16.0.1:80 100.64.0.1:80 169.254.169.254:80; do
+  # (Update 8C amendment re-review 1) the LAN gateway's line is named as the gateway's, so its text stays distinct when
+  # the gateway is one of the fixed private destinations (each line is one subcriterion: scripts/lib/d11-inventory.tsv)
+  d11_deny V6 "the LAN gateway ${gw:-192.168.1.254}:80 refused" "$(d11_tcp_probe d11a "${gw:-192.168.1.254}" 80)"
+  for dest in 10.0.0.1:80 172.16.0.1:80 100.64.0.1:80 169.254.169.254:80; do
     d11_deny V6 "$dest refused" "$(d11_tcp_probe d11a "${dest%:*}" "${dest#*:}")"
   done
   v6r=$(d11_guest_value d11a 'ip -6 route' | tr '\n' ';') && result MEASURED V6b "guest IPv6 routes: ${v6r:-none}" || result BLOCKED V6b "guest IPv6 routes: the command did not run"

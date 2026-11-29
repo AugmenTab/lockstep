@@ -24,6 +24,17 @@
 #   scripts/capsule/d6-sec-qualify abandon QUALIFICATION-ID
 #       closes an unfinished (for example interrupted) qualification as ABANDONED, after its state was looked at: it
 #       first shows whether the enforcement is in force (lockstep-pf-enforce --check) and whether D-11 capsules remain
+#   scripts/capsule/d6-sec-qualify export [QUALIFICATION-ID]
+#       (Update 8C amendment, F-U8C-2) the credential-safe return archive of a qualification, at any stage after its
+#       start returned: .local/evals/phase-06-u8c/exports/<ID>-evidence.tar.gz. An allowlist of the lifecycle's own
+#       files and its evidence trees; no channel key, SSH key, provider credential, helper or Lima state; every file
+#       content-scanned (private-key blocks, provider tokens, and the literal value of each of this qualification's own
+#       operational keys); EXPORT-MANIFEST, EXPORT-EXCLUDED.txt and EXPORT-README.txt inside. resume runs it itself.
+#
+# Operational state (F-U8C-2): the D-11 helper state (its channel keys, the runner key) and the V3c control capsule's
+# state live in .local/qualification-state/<ID>/ (0700), never under the evidence directory; the record names it, and
+# the post-reboot run uses it. Nothing deletes it before the qualification is final; afterwards it is the owner's to
+# remove.
 #
 # An interrupted start (Ctrl-C, a closed terminal) records stage "interrupted": D-11's own trap puts its fault back and
 # removes its capsules; the record then names the check to make before abandoning it. A new start refuses while any
@@ -39,6 +50,7 @@ cd "$repo" || exit 70
 # shellcheck source=scripts/lib/evidence-seal.sh
 . "$repo/scripts/lib/evidence-seal.sh"
 base=$repo/.local/evals/phase-06-u8c
+sbase=$repo/.local/qualification-state
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 plan=no oc="" qid=""
@@ -51,7 +63,7 @@ while [ $# -gt 0 ]; do
     *) echo "d6-sec-qualify: unknown argument $1 (see --help)" >&2; exit 64 ;;
   esac
 done
-case $cmd in start | resume | status | abandon) ;; -h | --help | "") sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 64 ;; *) echo "d6-sec-qualify: start, resume, status or abandon" >&2; exit 64 ;; esac
+case $cmd in start | resume | status | abandon | export) ;; -h | --help | "") sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 64 ;; *) echo "d6-sec-qualify: start, resume, status, abandon or export" >&2; exit 64 ;; esac
 [ "$(id -u)" != 0 ] || { echo "d6-sec-qualify: run it as the owner (it asks for sudo where needed)" >&2; exit 64; }
 
 refuse() { echo "d6-sec-qualify: REFUSED: $*" >&2; exit 65; }
@@ -121,6 +133,9 @@ d11_binaries_refusal() { # the Supervisor and suite D-11 ran are the ones built 
   done
 }
 
+# (Update 8C amendment, F-U8C-2) the credential-safe return archive (scripts/lib/qualification-lib.sh q_export)
+do_export() { q_export "$base/$1" "$base/exports"; } # QID
+
 # =============================================================================================== status
 if [ "$cmd" = status ]; then
   [ -n "$qid" ] || qid=$(cat "$base/current" 2> /dev/null)
@@ -134,6 +149,9 @@ if [ "$cmd" = abandon ]; then
   [ -n "$qid" ] && [ -f "$base/$qid/record" ] || refuse "abandon needs the qualification's id (scripts/capsule/d6-sec-qualify status)."
   rec=$base/$qid/record
   case $(rec_get stage) in final | abandoned) refuse "$qid is already closed ($(rec_get stage))." ;; esac
+  # (amendment re-review 2) never while a start, resume or export of it runs
+  mkdir "$base/.lock" 2> /dev/null || refuse "a start, resume or export holds $base/.lock: abandon after it returns (remove it only if none runs)."
+  trap 'rmdir "$base/.lock" 2> /dev/null' EXIT
   echo "d6-sec-qualify: $qid was at stage $(rec_get stage). The host as it is now:"
   if ec=$(sudo -n /usr/local/libexec/lockstep-pf-enforce --check 2>&1); then echo "  enforcement: in force ($ec)"
   else echo "  enforcement: NOT shown ($ec). Run: sudo /usr/local/libexec/lockstep-pf-enforce --check"; fi
@@ -147,6 +165,21 @@ if [ "$cmd" = abandon ]; then
   rec_set final "ABANDONED (at stage $(rec_get stage))"
   rec_set stage abandoned
   echo "d6-sec-qualify: $qid is ABANDONED; a new start is possible."
+  echo "evidence (credential-safe export): scripts/capsule/d6-sec-qualify export $qid"
+  exit 0
+fi
+
+# =============================================================================================== export
+if [ "$cmd" = export ]; then
+  [ -n "$qid" ] || qid=$(cat "$base/current" 2> /dev/null)
+  [ -n "$qid" ] && [ -f "$base/$qid/record" ] && [ ! -L "$base/$qid/record" ] || refuse "no qualification record to export (scripts/capsule/d6-sec-qualify status)."
+  rec=$base/$qid/record
+  # (review 5) one lifecycle operation at a time: never while a start or resume writes the evidence, never two exports
+  mkdir "$base/.lock" 2> /dev/null || refuse "a start, resume or export holds $base/.lock: export after it returns (remove it only if none runs)."
+  trap 'rmdir "$base/.lock" 2> /dev/null' EXIT
+  a=$(do_export "$qid") || { echo "d6-sec-qualify: the export of $qid FAILED (no archive was made)" >&2; exit 1; }
+  echo "d6-sec-qualify: $qid exported: $a"
+  echo "  (inside: EXPORT-README.txt, EXPORT-MANIFEST, EXPORT-EXCLUDED.txt)"
   exit 0
 fi
 
@@ -154,8 +187,8 @@ fi
 if [ "$cmd" = start ]; then
   # (review L18) one start at a time
   mkdir -p "$base" || exit 70
-  mkdir "$base/.lock" 2> /dev/null || refuse "another d6-sec-qualify start holds $base/.lock (remove it only if none runs)."
-  trap 'rmdir "$base/.lock" 2> /dev/null' EXIT
+  mkdir "$base/.lock" 2> /dev/null || refuse "a start, resume, export or abandon holds $base/.lock (remove it only if none runs)."
+  trap 'rmdir "$base/.lock" 2> /dev/null; [ -z "$rec" ] || [ ! -f "$rec" ] || echo "evidence (credential-safe export): scripts/capsule/d6-sec-qualify export $qid" >&2' EXIT
   if [ -f "$base/current" ]; then
     cur=$(cat "$base/current")
     st=$(sed -n 's/^stage //p' "$base/$cur/record" 2> /dev/null | tail -n 1)
@@ -187,9 +220,11 @@ if [ "$cmd" = start ]; then
     echo "  3 docker build --tag lockstep-dev:p1 .; the build step (Supervisor and admission suite)"
     echo "  4 scripts/capsule/d6-sec-update8b-prepare --out $qdir/prepare"
     echo "  5 sudo scripts/capsule/d6-sec-update8b-install --out $qdir/install   (or: identity check if v4.2 is installed)"
-    echo "  6 scripts/capsule/d6-sec-update8b-qualify --new-helper-state $qdir/d11-helper --owner-container $oc --out $qdir/d11"
+    echo "  6 scripts/capsule/d6-sec-update8b-qualify --new-helper-state $sbase/$qid/d11-helper --owner-container $oc --out $qdir/d11"
+    echo "    (operational state, keys included, in $sbase/$qid, outside the evidence)"
     echo "  7 the owner's observations (V16, V0d), one prompt"
-    echo "  8 the disposition; reboot and 'scripts/capsule/d6-sec-qualify resume $qid' only if it says so"
+    echo "  8 the disposition against scripts/lib/d11-inventory.tsv; reboot and 'scripts/capsule/d6-sec-qualify resume $qid' only if it says so"
+    echo "  then: scripts/capsule/d6-sec-qualify export $qid (resume runs it itself)"
     exit 0
   fi
   mkdir -p "$qdir" || exit 70
@@ -268,11 +303,15 @@ if [ "$cmd" = start ]; then
   # ---- 6 the attended D-11
   why=$(host_quiet_refusal)
   [ -z "$why" ] || { rec_set stage refused; say "STOP before D-11: $why"; next_step "stop it, then start again (v4.2 stays installed; the next start records it)"; exit 65; }
+  # (F-U8C-2) the operational state (channel keys, the runner key, the control capsule) outside the evidence
+  ( umask 077 && mkdir -p "$sbase/$qid" ) && chmod 700 "$sbase" "$sbase/$qid" ||
+    { rec_set stage refused; say "STOP before D-11: the operational state directory $sbase/$qid cannot be made"; next_step "fix it, then start again (v4.2 stays installed; the next start records it)"; exit 65; }
+  rec_set operational-state "$sbase/$qid"
   say "6/8 the attended D-11 (it asks for sudo again only if the timestamp expired)"
-  "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$qdir/d11-helper" --owner-container "$oc" --out "$qdir/d11"
+  "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$sbase/$qid/d11-helper" --owner-container "$oc" --out "$qdir/d11"
   qrc=$?
   rec_set d11-out "$qdir/d11"
-  rec_set d11-helper-state "$qdir/d11-helper"
+  rec_set d11-helper-state "$sbase/$qid/d11-helper"
   rec_set d11-exit "$qrc"
   rec_set d11-verdict "$(grep '^check-d11-host: VERDICT ' "$qdir/d11/verdict.txt" 2> /dev/null | tail -n 1)"
   # (review L5) recovery first, wherever the line is (a result line carries it too)
@@ -288,7 +327,9 @@ if [ "$cmd" = start ]; then
     { rec_set stage failed; say "STOP: the checkout changed during D-11"; next_step "the attended run is not bound to $rev; start again"; exit 1; }
   why=$(d11_binaries_refusal)
   [ -z "$why" ] || { rec_set stage failed; say "STOP: $why"; next_step "the attended run is not bound to the recorded build; start again"; exit 1; }
-  disp=$(q_d11_disposition "$qdir/d11/results-final.tsv")
+  # (F-U8C-1) the complete pre-reboot disposition: every mandatory criterion of scripts/lib/d11-inventory.tsv, and the
+  # harness's exit and terminal verdict reconciled with its results
+  disp=$(q_d11_disposition "$qdir/d11/results-final.tsv" "$qrc" "$(rec_get d11-verdict)")
   rec_set d11-disposition "$disp"
   if [ "$disp" != eligible ]; then
     rec_set stage failed
@@ -331,6 +372,9 @@ qdir=$base/$qid
 rec=$qdir/record
 [ -f "$rec" ] && [ ! -L "$rec" ] || refuse "no record for $qid."
 echo "d6-sec-qualify: resuming qualification $qid"
+# (review 5) one lifecycle operation at a time (start, resume, export)
+mkdir -p "$base" && mkdir "$base/.lock" 2> /dev/null || refuse "a start, resume or export holds $base/.lock (remove it only if none runs)."
+trap 'rmdir "$base/.lock" 2> /dev/null' EXIT
 now_boot=$(boot_session)
 # (review L11) nothing is written under the qualification until the resume is admitted
 [ "$(rec_get stage)" = awaiting-reboot ] || refuse "$qid is not awaiting its reboot (stage $(rec_get stage); $(rec_get final)). A post-reboot check never turns an earlier failed or incomplete run into a pass."
@@ -355,7 +399,9 @@ for d in prepare install d11; do
   [ -d "$qdir/$d" ] || continue
   evidence_verify "$qdir/$d" 2>> "$qdir/resume.log" || { pr_ok=no; rec_set "seal-$d" "FAILED at resume"; }
 done
-final=$(q_final "$prc" "$pr_ok" "$(rec_get post-reboot-verdict)")
+# (F-U8C-1) the combined verdict decided again from the evidence: the attended results with their recorded exit and
+# verdict, the owner's observations, the boot sessions, the post-reboot results with theirs, and every seal
+final=$(q_final "$rec" "$qdir/d11/results-final.tsv" "$qdir/post-reboot/results.tsv" "$prc" "$(rec_get post-reboot-verdict)" "$pr_ok")
 # (re-review N2) a recovery line after the reboot (the smoke test's capsule left behind) is named, never only filed
 recovery=$(grep -rh 'RECOVERY REQUIRED' "$qdir/post-reboot" 2> /dev/null | head -n 2 | tr '\n' ' ')
 if [ -n "$recovery" ]; then
@@ -383,6 +429,9 @@ if ! evidence_seal "$qdir" > /dev/null 2>&1; then
   exit 1
 fi
 echo "d6-sec-qualify: $qid: $final (matrix: $qdir/final-matrix.tsv; evidence sealed)"
+# (F-U8C-2) the credential-safe return archive, made after the final seal (nothing under the qualification is written)
+if a=$(do_export "$qid"); then echo "d6-sec-qualify: the return archive (credential-safe): $a"
+else echo "d6-sec-qualify: the return archive could not be made; run: scripts/capsule/d6-sec-qualify export $qid" >&2; fi
 case $final in
   PASS) printf '\nNEXT: D6-SEC v4.2 is qualified: record the result for Gate D (docs/gates/P6-U8C/decision-packet.md).\n' ;;
   *) printf '\nNEXT: %s\n' "${recovery:+run the RECOVERY command(s) above; }the qualification FAILED after the reboot: read $qdir/final-matrix.tsv; a fix needs a new package and a new qualification" ;;

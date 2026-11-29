@@ -43,6 +43,15 @@ runner=$hs/runner
 digest=$(shasum -a 256 "$config" | cut -d ' ' -f 1)
 capsule=$(sed -n '3s/^capsule //p' "$config")
 echo "u8c-admission: helper state $hs, configuration sha256:$digest, capsule $capsule, revision $(git -C "$repo" -c core.fsmonitor=false rev-parse HEAD)" > "$summary"
+# (Update 8C amendment §4) the first unattended product execution runs only in DISPOSABLE capsules: persistent guest
+# execution before admission (R7) is a tracked limitation, so a persistent capsule is refused here, never admitted
+if [ "$check" = no ]; then
+  bst=$(sed -n '2s/^runtime-state //p' "$config")
+  for c in "$capsule" "$(sed -n '5s/^verify-capsule //p' "$config")"; do
+    [ -n "$c" ] && [ "$(sed -n 's/^disposable //p' "$bst/capsules/records/$c" 2> /dev/null | tail -n 1)" = yes ] ||
+      finish "FAIL the capsule ${c:-none} is not a disposable capsule (its record $bst/capsules/records/${c:-none}): the first unattended qualification runs only in disposable capsules (R7)"
+  done
+fi
 env_args=(--user "$(id -u):$(id -g)" --volume "$repo:/work:ro" --volume "$runner:$runner" --workdir /work
   --env "LOCKSTEP_UNATTENDED_HELPER_STATE=$runner" --env LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner
   --env "LOCKSTEP_HOST_BOUNDARY_CONFIG=sha256:$digest")

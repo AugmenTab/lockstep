@@ -55,16 +55,31 @@ sealed. It is PASS only if every row holds:
 | 2 | The Supervisor and the admission suite were built from that revision (the exact `stack path` roots), and V21, V12c and V12d ran those binaries (the digests they printed equal the recorded ones), with the checkout unchanged until D-11 returned | record: `supervisor-sha256`, `admission-suite-sha256` |
 | 3 | The preparation passed, and its evidence verifies after return | `seal-prepare verified` |
 | 4 | The installation completed (its evidence sealed and verified), or **this package's** v4.2 was already installed: the rules file, the release `u8b-<package commit>`, and the attestation and enforcement scripts, byte for byte. A v4.2 from another package is refused. No boundary-user process, service or helper runs before D-11. | `install`, `seal-install`, `runtime-*`, `rules-file-sha256`, `enforce-*`, `attest-helper-sha256` |
-| 5 | The attended D-11 has no FAIL, BLOCKED, NOT_RUN or INCONCLUSIVE line, only the MANUAL lines of §2, SMOKE PASS and V21 PASS | `d11-disposition eligible` |
+| 5 | (amended, F-U8C-1) The attended D-11 is the **complete** pre-reboot disposition against the mandatory inventory `scripts/lib/d11-inventory.tsv`: every criterion and subcriterion has its lines (presence, not only absence of failure), every line is well formed with a known disposition its criterion allows, no FAIL/BLOCKED/NOT_RUN/INCONCLUSIVE, no unknown scenario, no contradiction (one outcome per criterion, at most its maximum), V11e MEASURED only beside a V11m that found the service unreachable, the only MANUAL lines are V0d, V16, V10 and V17, and the harness's exit status (1) and terminal verdict line (INCOMPLETE, with these results' counts) match | `d11-disposition eligible` |
 | 6 | Its evidence verifies after return | `seal-d11 verified` |
 | 7 | The owner observed V16 and V0d | `obligation-* observed` |
 | 8 | An actual reboot happened: the boot session differs from the one recorded at the start | `boot-session` → `post-reboot-boot-session` |
 | 9 | After the reboot, the revision, the package and **every installed identity line** are unchanged | `q_resume_refusal` |
-| 10 | The post-reboot run passes (VERDICT PASS, exit 0); it carries no MANUAL line any more | `post-reboot-verdict` |
+| 10 | (amended) The post-reboot run is the complete V10 disposition (the inventory's 11 V10 PASS lines, nothing else, exit 0, VERDICT PASS with these counts) | `post-reboot-verdict` |
 | 11 | Every seal still verifies at the end; the final directory is sealed | `seal-post-reboot`, final seal |
 
 A failed or incomplete attended run never reaches the reboot: `resume` refuses any record whose stage is not
-`awaiting-reboot` (R5). A post-reboot PASS therefore cannot turn an earlier failure into a pass.
+`awaiting-reboot` (R5). (Amended, F-U8C-1) The final verdict (`q_final`) does not rely on that stage alone. It
+decides rows 5, 7, 8, 10 and 11 again from the sealed evidence itself, so a post-reboot PASS cannot complete
+incomplete attended evidence even if the record had been advanced.
+
+**How the inventory was derived.** Each row is a criterion of the D-11 specification: the v4 plan, the 8/8B header
+of `check-d11-host`, and §2 above. Its minimum is the number of lines `check-d11-host` emits for that criterion on the
+lifecycle's own arguments (`--control-state`, `--owner-container`, `--icmp-policy residual`). Each line is one
+subcriterion; for example V19 has 7 (the route, the listener delivery, B's port, the own port, both gateway paths, the
+restore) and V18 has 10. `check-qualification-lib` I1 checks that the inventory and the harness name the same
+scenarios.
+
+The counts are exact (maximum = minimum) wherever the harness's output is fixed. V6b alone allows one more line,
+which a `--lan6-address` run adds. The same line twice is refused, so a copy cannot stand in for a missing
+subcriterion. The diagnostics the harness always records (V15, V6b, V13, V19, V20 and V11 MEASURED, and V11m) must be
+present exactly once each, or twice for V11m; they decide nothing. The inventory's phase and class columns are
+validated, so a misspelling makes the qualification fail rather than silently drop a row.
 
 ## 4. What is still MANUAL by nature
 

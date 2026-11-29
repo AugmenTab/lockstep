@@ -48,3 +48,61 @@ were made too early. No receipt was rewritten.
 - E4: a file that cannot be hashed fails the seal and leaves no verifying manifest; a non-directory is refused.
 - E5: a directory with an empty file seals and verifies.
 - S holds every operator script to sealing only through `evidence_seal`, with no log write after its final seal.
+
+## 4. Credential-safe export (amendment F-U8C-2)
+
+**The defect.** The lifecycle created D-11's helper state, including the runner, helper and pane channel keys, inside
+the qualification's evidence directory. The V3c control capsule's state, with Lima's SSH key, sat beside it. The final
+seal covered both, so shipping the qualification directory would have shipped the keys.
+
+**Separation.**
+- The helper state and the control capsule's state are now in `.local/qualification-state/<ID>/` (0700). The record
+  names it as `operational-state` and `d11-helper-state`.
+- `resume` uses it after the reboot. Nothing deletes it before the qualification is final.
+
+**Export.** `scripts/capsule/d6-sec-qualify export [ID]`, which `resume` also runs after the final seal, calls
+`q_export` in `scripts/lib/qualification-lib.sh` and produces `.local/evals/phase-06-u8c/exports/<ID>-evidence.tar.gz`.
+The steps:
+1. **Allowlist** (`q_export_select`): only the lifecycle's own top-level files and the trees `prepare/`, `install/`,
+   `d11/` and `post-reboot/`. Within them, only regular files, at most 20 MB each. Excluded:
+   - links and special files; each file is checked again at the copy, and copied without following a link;
+   - names with a tab or another control character, which could otherwise split the selection's line format
+     (review 1);
+   - paths through `helper/`, `pane/`, `runner/`, `capsule/`, `lima/`, `_config/`, `d11-helper*/` or `*-control/`;
+   - names of key or credential files;
+   - the owner's host data that the results already summarise: the host's socket table (`*netstat*`) and `sudo -l`
+     (review 4). The pf snapshots stay in, because they are the security state the qualification is about.
+2. **Content scan** (`q_export_scan`) of every copied file, against:
+   - private-key blocks;
+   - provider tokens and key assignments;
+   - each line of 16 characters or more of every key file under the operational state and the qualification directory,
+     as a literal string. These lines are written to a private file beside the keys, never put on a command line, and
+     removed afterwards.
+
+   A file that matches is removed from the export and named.
+3. **The export's own files:** `EXPORT-README.txt`, `EXPORT-MANIFEST` and `EXPORT-EXCLUDED.txt` (paths and reasons
+   only). These are scanned again too.
+4. **The archive** must list exactly the staged files. It is 0600.
+
+The export is refused, and no archive is made, when anything remains.
+
+`export`, `resume` and `start` take the same lock (`.local/evals/phase-06-u8c/.lock`), so an export never reads
+evidence that is still being written (review 5). The export still works after the owner has removed the operational
+state of a final qualification (review 2).
+
+**Regression.** `check-qualification-lib` E1–E8 build a qualification as the lifecycle leaves it and plant
+representative credentials:
+- a channel key in the evidence, and one under an old-layout `d11-helper/`;
+- an `id_ed25519` file and an `auth-token` file;
+- an RSA private-key block;
+- an `ANTHROPIC_API_KEY=sk-ant-…` line;
+- the runner key's literal value inside a helper log, and the pane key inside an output file;
+- a symbolic link to the runner key;
+- a stray directory and an unrelated file.
+
+The test unpacks the archive and asserts:
+- none of the planted files is in it, and each is named as excluded;
+- no key value, private-key block or token appears anywhere in it;
+- the genuine evidence is present and unchanged, and `EXPORT-MANIFEST` verifies;
+- the operational state and the sealed evidence are untouched, and the pattern file is gone;
+- a second export selects the same files.
