@@ -87,6 +87,9 @@ case "${1:-}" in
     scripts/lib/check-service-boundary
     scripts/lib/check-evidence-seal
     scripts/lib/check-qualification-lib
+    # Update 9: the noninteractive, non-rebooting qualification (its lifecycle part runs as the owner on the Mac,
+    # through d6-sec-update8b-prepare; as root here only the library and structure parts run).
+    scripts/lib/check-qualify-noninteractive
     ;;
 
   build)

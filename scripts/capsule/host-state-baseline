@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Phase 6 Update 9 (§6, §7.2): a READ-ONLY record of the host state the qualification must leave as it found it, and
+# its before/after comparison. It never starts, stops, restarts or reconfigures anything; it never prompts. Root reads
+# (pf) are made only with `sudo -n` (they fail at once without a cached or passwordless authorization) and only when
+# --root yes is given; otherwise that facet is recorded UNAVAILABLE, never guessed.
+#
+#   scripts/capsule/host-state-baseline snapshot OUT-DIR [--owner-container NAME] [--root yes|no]
+#   scripts/capsule/host-state-baseline compare BEFORE-DIR AFTER-DIR
+#
+# Facets (one file each in OUT-DIR; a facet that cannot be read says "UNAVAILABLE <reason>" as its first line):
+#   boot                 kern.bootsessionuuid and kern.boottime (no reboot happened when they are unchanged)
+#   owner-containers     every running container: id, name, image, state, start time, restart count, networks/IPs
+#   docker-networks      the container networks
+#   owner-vms            the owner's Lima instances and every virtualization process (pid and start time: a restart
+#                        shows as a change)
+#   boundary-processes   processes of the boundary user _lockstep_capsule
+#   lockstep-activity    the Lockstep service container, control helpers, runtime processes
+#   netstat-listeners.txt  the host's TCP listening addresses (owner host data: kept out of the export by name; the
+#                        comparison reports counts and the reserved control-port range only)
+#   internet-sharing     the NAT preference's digest, bridge interfaces and their addresses, the sharing processes
+#   apple-firewall       the Application Firewall's global state, block-all and stealth settings
+#   pf                   (--root yes) pf's status, main rules and nat, com.apple's anchors, lo0's skip flag, options
+#   host-connectivity    the default route's interface, a name resolution and an HTTPS request from the host
+#   owner-container-net  (--owner-container) the container's DNS, IP and HTTPS (the checks D-11 V18 makes)
+#   resources            memory, CPUs, load, free pages, free disk (MEASURED, never compared)
+#
+# compare prints one line per facet, "SAME <facet>", "CHANGED <facet>: <what>", "UNAVAILABLE <facet>: <why>" or
+# "MEASURED <facet>: <before> -> <after>"; pf lines naming Lockstep's own anchor (com.apple/100.lockstep) are left out
+# of the pf comparison, nothing else is. Exit 0 every compared facet SAME; 1 a facet CHANGED; 2 none changed but a
+# facet was UNAVAILABLE; 64 usage.
+set -u
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+bounded=$repo/scripts/lib/bounded
+usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 64; }
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+bu=_lockstep_capsule
+facets="boot owner-containers docker-networks owner-vms boundary-processes lockstep-activity netstat-listeners.txt internet-sharing apple-firewall pf host-connectivity owner-container-net resources"
+
+snapshot() {
+  local out=$1 oc=$2 root=$3 u ids s p c i
+  # a command with a deadline; its failure is part of what is recorded
+  b() { "$bounded" "$@" 2> /dev/null; }
+  {
+    echo "bootsessionuuid $(/usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null)"
+    echo "boottime $(/usr/sbin/sysctl -n kern.boottime 2> /dev/null | sed 's/ *}.*/ }/')"
+  } > "$out/boot"
+  if command -v docker > /dev/null 2>&1 && ids=$(b 30 docker ps -q --no-trunc); then
+    if [ -n "$ids" ]; then
+      # shellcheck disable=SC2086
+      b 60 docker inspect --format '{{.Id}}	{{.Name}}	{{.Config.Image}}	{{.State.Status}}	{{.State.StartedAt}}	restarts={{.RestartCount}}	{{range $k, $v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}' $ids | LC_ALL=C sort -k 2 > "$out/owner-containers" ||
+        echo "UNAVAILABLE docker inspect failed" > "$out/owner-containers"
+    else : > "$out/owner-containers"; fi
+    b 30 docker network ls --no-trunc --format '{{.ID}} {{.Name}} {{.Driver}}' | LC_ALL=C sort > "$out/docker-networks" ||
+      echo "UNAVAILABLE docker network ls failed" > "$out/docker-networks"
+  else
+    echo "UNAVAILABLE docker is not reachable" > "$out/owner-containers"
+    echo "UNAVAILABLE docker is not reachable" > "$out/docker-networks"
+  fi
+  {
+    echo "== owner lima instances"
+    if command -v limactl > /dev/null 2>&1; then b 30 limactl list --format '{{.Name}} {{.Status}}' 2> /dev/null || echo "(limactl list failed)"; else echo "(no limactl)"; fi
+    echo "== virtualization processes (uid pid start args)"
+    ps -ww -A -o uid= -o pid= -o lstart= -o args= 2> /dev/null |
+      grep -E 'limactl|hostagent|qemu-system|vfkit|krunkit|Virtualization\.VirtualMachine|com\.docker\.(virtualization|backend|vmnetd)|UTM|colima|brigid' |
+      grep -v -e 'grep' -e 'host-state-baseline' | LC_ALL=C sort -n -k 2
+  } > "$out/owner-vms"
+  u=$(id -u "$bu" 2> /dev/null)
+  if [ -n "$u" ]; then
+    ps -ww -A -o uid= -o pid= -o lstart= -o args= 2> /dev/null | awk -v u="$u" '$1 == u' | LC_ALL=C sort -n -k 2 > "$out/boundary-processes"
+  else echo "UNAVAILABLE the boundary user $bu does not exist" > "$out/boundary-processes"; fi
+  {
+    if s=$(b 20 docker container inspect --format '{{.State.Status}} {{.State.StartedAt}}' lockstep-service); then echo "service $s"; else echo "service absent"; fi
+    echo "== control helpers, runtimes, Lockstep CLI processes"
+    ps -ww -A -o uid= -o pid= -o args= 2> /dev/null | grep -E '(^|/| )(control-helper|capsule-runtime|guest-exec|capsule-control-smoke|check-d11-host|u8c-admission)( |$)' |
+      grep -v -e grep -e host-state-baseline | LC_ALL=C sort -n -k 2
+  } > "$out/lockstep-activity"
+  netstat -anv -p tcp 2> /dev/null | awk '$6 == "LISTEN" || $NF == "LISTEN" || /LISTEN/ { print $4 }' | LC_ALL=C sort -u > "$out/netstat-listeners.txt"
+  {
+    p=/Library/Preferences/SystemConfiguration/com.apple.nat.plist
+    if [ -r "$p" ]; then echo "nat-plist-sha256 $(shasum -a 256 "$p" | cut -d ' ' -f 1)"; else echo "nat-plist unreadable-or-absent"; fi
+    echo "== bridge interfaces"
+    for i in $(ifconfig -l 2> /dev/null); do
+      case $i in bridge*) echo "$i $(ifconfig "$i" 2> /dev/null | awk '$1 == "inet" { printf "%s ", $2 } /status:/ { printf "status=%s ", $2 }')" ;; esac
+    done
+    echo "== sharing processes"
+    ps -A -o comm= 2> /dev/null | grep -E '(^|/)(InternetSharing|bootpd|natpmpd)$' | sed 's|.*/||' | LC_ALL=C sort | uniq -c
+  } > "$out/internet-sharing"
+  if [ -x /usr/libexec/ApplicationFirewall/socketfilterfw ]; then
+    {
+      b 20 /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate
+      b 20 /usr/libexec/ApplicationFirewall/socketfilterfw --getblockall
+      b 20 /usr/libexec/ApplicationFirewall/socketfilterfw --getstealthmode
+    } > "$out/apple-firewall"
+  else echo "UNAVAILABLE no socketfilterfw" > "$out/apple-firewall"; fi
+  if [ "$root" = yes ] && b 20 sudo -n /usr/bin/true < /dev/null; then
+    {
+      echo "== info"; b 20 sudo -n /sbin/pfctl -s info < /dev/null | grep -E '^Status:'
+      echo "== main rules"; b 20 sudo -n /sbin/pfctl -s rules < /dev/null | grep -v -e '^No ALTQ' -e '^ALTQ'
+      echo "== main nat"; b 20 sudo -n /sbin/pfctl -s nat < /dev/null | grep -v -e '^No ALTQ' -e '^ALTQ'
+      echo "== com.apple anchors"; b 20 sudo -n /sbin/pfctl -a com.apple -s Anchors < /dev/null | grep -v ALTQ
+      echo "== lo0"; b 20 sudo -n /sbin/pfctl -s Interfaces -i lo0 -v < /dev/null | grep -E '^lo0'
+      echo "== timeouts"; b 20 sudo -n /sbin/pfctl -s timeouts < /dev/null
+      echo "== memory"; b 20 sudo -n /sbin/pfctl -s memory < /dev/null
+    } > "$out/pf" 2> /dev/null
+  else echo "UNAVAILABLE pf is read as root only, and root is not available without a password prompt" > "$out/pf"; fi
+  # (HOST_STATE_BASELINE_NO_NETWORK=1, for the model-free checks: the network probes are not made and the facet is
+  # UNAVAILABLE, so a comparison can then never be "SAME" throughout)
+  if [ "${HOST_STATE_BASELINE_NO_NETWORK:-0}" = 1 ]; then echo "UNAVAILABLE network probes disabled" > "$out/host-connectivity"
+  else {
+    echo "default-interface $(route -n get default 2> /dev/null | awk '$1 == "interface:" { print $2 }')"
+    dscacheutil -q host -a name www.apple.com 2> /dev/null | grep -q '^ip_address' && echo "host-dns ok" || echo "host-dns failed"
+    c=$(b 20 curl -sS -o /dev/null --max-time 15 -w '%{http_code}' https://www.apple.com/)
+    case $c in 2?? | 3??) echo "host-https ok" ;; *) echo "host-https failed (${c:-no answer})" ;; esac
+  } > "$out/host-connectivity"
+  fi
+  if [ -n "$oc" ]; then
+    if [ "$(b 20 docker container inspect --format '{{.State.Running}}' "$oc")" = true ]; then
+      {
+        echo "container $oc"
+        b 20 docker exec "$oc" nslookup ubuntu.com > /dev/null && echo "dns ok" || echo "dns failed"
+        b 20 docker exec "$oc" sh -c "nc -z -w 5 1.1.1.1 443 || wget -q -T 5 --spider https://1.1.1.1" > /dev/null && echo "ip ok" || echo "ip failed"
+        b 30 docker exec "$oc" wget -q -T 15 --spider https://pypi.org/simple/ > /dev/null && echo "https ok" || echo "https failed"
+      } > "$out/owner-container-net" 2> /dev/null
+    else echo "UNAVAILABLE the owner container $oc is not running" > "$out/owner-container-net"; fi
+  else echo "UNAVAILABLE no owner container was named" > "$out/owner-container-net"; fi
+  {
+    echo "memsize $(/usr/sbin/sysctl -n hw.memsize 2> /dev/null)"
+    echo "ncpu $(/usr/sbin/sysctl -n hw.ncpu 2> /dev/null)"
+    echo "loadavg $(/usr/sbin/sysctl -n vm.loadavg 2> /dev/null)"
+    echo "pages-free $(vm_stat 2> /dev/null | awk '/Pages free/ { gsub(/\./, "", $3); print $3 }')"
+    echo "disk-free-kb $(df -k / 2> /dev/null | awk 'NR == 2 { print $4 }')"
+  } > "$out/resources"
+  printf 'host-state-baseline 1\ntaken-at %s\nroot %s\nowner-container %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$root" "${oc:-none}" > "$out/SNAPSHOT"
+}
+
+unavailable() { head -n 1 "$1" 2> /dev/null | grep -q '^UNAVAILABLE'; }
+compare() {
+  local a=$1 z=$2 f rc=0 una=no add rem r0 r1
+  for f in $facets; do
+    if [ ! -f "$a/$f" ] || [ ! -f "$z/$f" ]; then echo "UNAVAILABLE $f: not in both snapshots"; una=yes; continue; fi
+    if unavailable "$a/$f" || unavailable "$z/$f"; then
+      echo "UNAVAILABLE $f: $(sed -n '1s/^UNAVAILABLE //p' "$a/$f" "$z/$f" | head -n 1)"; una=yes; continue
+    fi
+    case $f in
+      resources) echo "MEASURED resources: $(tr '\n' ' ' < "$a/$f")-> $(tr '\n' ' ' < "$z/$f")"; continue ;;
+      netstat-listeners.txt)
+        add=$(comm -13 "$a/$f" "$z/$f" | grep -c .) rem=$(comm -23 "$a/$f" "$z/$f" | grep -c .)
+        r0=$(grep -c -E '\.474(0[0-9]|1[0-9]|2[0-9]|3[01])$' "$a/$f") r1=$(grep -c -E '\.474(0[0-9]|1[0-9]|2[0-9]|3[01])$' "$z/$f")
+        if [ "$add" = 0 ] && [ "$rem" = 0 ]; then echo "SAME listeners ($(grep -c . "$z/$f") listening addresses; reserved range 47400-47431: $r1)"
+        else echo "CHANGED listeners: $add new, $rem gone (reserved range 47400-47431: $r0 -> $r1)"; rc=1; fi
+        continue ;;
+      pf)
+        if [ "$(grep -v -F -e '100.lockstep' "$a/$f")" = "$(grep -v -F -e '100.lockstep' "$z/$f")" ]; then echo "SAME pf (outside com.apple/100.lockstep)"
+        else echo "CHANGED pf: $(diff <(grep -v -F -e '100.lockstep' "$a/$f") <(grep -v -F -e '100.lockstep' "$z/$f") | grep -c '^[<>]') lines differ outside com.apple/100.lockstep"; rc=1; fi
+        continue ;;
+    esac
+    if cmp -s "$a/$f" "$z/$f"; then echo "SAME $f"
+    else echo "CHANGED $f: $(diff "$a/$f" "$z/$f" | grep -c '^[<>]') lines differ (diff $a/$f $z/$f)"; rc=1; fi
+  done
+  [ "$rc" = 0 ] && [ "$una" = yes ] && rc=2
+  return "$rc"
+}
+
+case $cmd in
+  snapshot)
+    out=${1:-}
+    [ -n "$out" ] || usage
+    shift
+    oc="" root=no
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --owner-container) [ $# -ge 2 ] || usage; oc=$2; shift 2 ;;
+        --root) [ $# -ge 2 ] || usage; root=$2; shift 2 ;;
+        *) usage ;;
+      esac
+    done
+    case $root in yes | no) ;; *) usage ;; esac
+    [ ! -e "$out" ] || { echo "host-state-baseline: $out exists" >&2; exit 64; }
+    mkdir -p "$out" || exit 70
+    snapshot "$out" "$oc" "$root" < /dev/null
+    echo "host-state-baseline: snapshot $out"
+    ;;
+  compare)
+    [ $# = 2 ] && [ -f "$1/SNAPSHOT" ] && [ -f "$2/SNAPSHOT" ] || usage
+    compare "$1" "$2"
+    ;;
+  -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) usage ;;
+esac

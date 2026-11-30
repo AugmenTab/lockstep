@@ -140,13 +140,148 @@ q_final() {
   echo PASS
 }
 
+# ---- (Phase 6 Update 9) the noninteractive, non-rebooting qualification (d6-sec-qualify start --noninteractive)
+# None of these decides the final verdict: q_final above stays the only PASS, and it still needs the owner's
+# observations, a proven reboot and the complete post-reboot run. These decide what a noninteractive run may do, and
+# how far it got.
+
+# q_sudo_summary SUDO-L-FILE RUNTIME -> lines "key value" from `sudo -n -l` as the owner (it never prompts):
+#   root-nopasswd yes|no      the owner may run ANY command as root with NOPASSWD (an authorization that cannot lapse;
+#                             a cached timestamp is not one)
+#   boundary-rule yes|no      the narrow passwordless rule for the installed runtime as _lockstep_capsule is listed
+#   runtime-defaults TEXT     the command-specific Defaults sudo applies to the runtime (one line), or "none"
+q_sudo_summary() {
+  local f=$1 rt=$2
+  awk -v rt="$rt" '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*$/ { next }
+    /^Runas and Command-specific defaults/ { sec = "cmd"; next }
+    /may run the following commands/ { sec = "run"; next }
+    /^Matching Defaults entries/ { sec = "def"; next }
+    sec == "cmd" { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 ~ /^Defaults/) { n++; d[n] = $0 } else if (n) d[n] = d[n] " " $0; next }
+    sec == "run" { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 ~ /^\(/) { m++; e[m] = $0 } else if (m) e[m] = e[m] " " $0; next }
+    END {
+      rootnp = "no"; brule = "no"; rd = "none"
+      for (i = 1; i <= m; i++) {
+        t = e[i]; gsub(/[[:space:]]+/, " ", t)
+        if (t ~ /^\((root|ALL|ALL ?: ?ALL|root ?: ?[A-Za-z]+)\) NOPASSWD: ALL$/) rootnp = "yes"
+        if (t ~ /^\(_lockstep_capsule\) NOPASSWD: / && index(t, rt " --state /Users/Shared/lockstep/cvm-boundary") > 0) brule = "yes"
+      }
+      for (i = 1; i <= n; i++) { t = d[i]; gsub(/[[:space:]]+/, " ", t); if (index(t, "Defaults!" rt " ") == 1) rd = t }
+      print "root-nopasswd " rootnp; print "boundary-rule " brule; print "runtime-defaults " rd
+    }' "$f" 2> /dev/null
+}
+
+# q_v0d_auto SUDO-SUMMARY -> "PASS <why>" or "FAIL <why>": the automated part of V0d from sudo's own listing. SSH_AUTH_SOCK
+# reaches a command only through env_keep (the owner's defaults keep it); the runtime's command-specific Defaults must
+# reset the environment and clear env_keep entirely (env_reset, !env_keep) and forbid setenv. The owner's observation
+# (sudo -V as root) stays a separate, pending obligation: this never records it.
+q_v0d_auto() {
+  local d
+  d=$(sed -n 's/^runtime-defaults //p' "$1" 2> /dev/null)
+  [ -n "$d" ] && [ "$d" != none ] || { echo "FAIL sudo lists no command-specific Defaults for the runtime"; return; }
+  case " $d," in *" env_reset,"*) ;; *) echo "FAIL the runtime's Defaults lack env_reset ($d)"; return ;; esac
+  case " $d," in *" !env_keep,"*) ;; *) echo "FAIL the runtime's Defaults do not clear env_keep ($d)"; return ;; esac
+  case " $d," in *" !setenv,"*) ;; *) echo "FAIL the runtime's Defaults allow setenv ($d)"; return ;; esac
+  echo "PASS sudo applies '$d' to the runtime: the environment is reset and env_keep (which keeps SSH_AUTH_SOCK for the owner's other commands) is cleared for it"
+}
+
+# q_boundary_workloads PS-FILE -> the boundary user's processes that are NOT the macOS per-user agents launchd starts
+# for any account that has run a process: exactly /usr/sbin/distnoted agent, /usr/libexec/lsd and /usr/sbin/cfprefsd
+# agent (the three observed on this Mac for _lockstep_capsule, Update 9 baseline). Printed one per line;
+# nothing when only such agents (or nothing) run. PS-FILE is `ps -o uid= -o pid= -o lstart= -o args=` output ("-":
+# standard input). The lifecycle's refusal (host_quiet_refusal, F-U9-1) and the noninteractive baseline use it; an
+# agent is matched by its exact executable and arguments, so anything else, a capsule's host agent included, remains.
+q_boundary_workloads() {
+  awk '{ a = ""; for (i = 8; i <= NF; i++) a = a (a == "" ? "" : " ") $i
+         if (a ~ /^\/usr\/sbin\/(distnoted|cfprefsd) agent$/ || a == "/usr/libexec/lsd") next
+         print }' "$1" 2> /dev/null
+}
+
+# q_same_boot_check RESULTS -> "ok" or "fail: REASON": the same-boot verification (scripts/capsule/d6-sec-same-boot)
+# passed: exactly its 11 V10S lines, all PASS, none twice. It never stands in for the post-reboot V10 rows.
+q_same_boot_check() {
+  local f=$1
+  [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || { echo "fail: no same-boot results"; return; }
+  awk -F '\t' '
+    NF != 3 || $2 != "V10S" { bad++; next }
+    $1 != "PASS" { neg = neg " " $1 }
+    { if ($3 in seen) dup++; seen[$3] = 1; n++ }
+    END {
+      if (bad) { print "fail: " bad " lines that are not V10S results"; exit }
+      if (neg != "") { print "fail:" neg; exit }
+      if (dup) { print "fail: a line twice"; exit }
+      if (n != 11) { print "fail: " n " of 11 lines"; exit }
+      print "ok"
+    }' "$f"
+}
+
+# q_scenario_matrix ATTENDED-RESULTS POST-RESULTS SAME-BOOT-RESULTS D11-STATE -> the complete scenario matrix
+# (tab-separated: phase, id, class, required, status, detail), one row per inventory row and nothing left out (Update 9
+# §10): every mandatory scenario stays visible whatever ran. status is the count of matching result lines when the
+# harness ran (e.g. "PASS 5/5"), and otherwise: DEFERRED_OWNER_OBSERVATION (owner rows), DEFERRED_ACTUAL_REBOOT
+# (reboot rows and the post-reboot V10), NOT_APPLICABLE (rollback), or the D11-STATE given (e.g. "BLOCKED: <why>").
+# The same-boot V10S lines are shown beside the post-reboot V10 row, labelled; they never fill it.
+q_scenario_matrix() {
+  local att=$1 post=$2 sb=$3 st=$4
+  printf 'phase\tid\tclass\trequired\tstatus\tdetail\n'
+  awk -F '\t' -v att="$att" -v post="$post" -v sb="$sb" -v st="$st" '
+    FILENAME == att { c["attended" SUBSEP $2 SUBSEP $1]++; ran["attended"] = 1; neg["attended" SUBSEP $2] = neg["attended" SUBSEP $2] ($1 ~ /^(FAIL|BLOCKED|NOT_RUN|INCONCLUSIVE)$/ ? " " $1 : ""); next }
+    FILENAME == post { c["post-reboot" SUBSEP $2 SUBSEP $1]++; ran["post-reboot"] = 1; next }
+    FILENAME == sb { sbn++; if ($1 == "PASS") sbp++; next }
+    !/^#/ && NF == 6 { rows[++n] = $0 }
+    END {
+      for (i = 1; i <= n; i++) {
+        split(rows[i], f, "\t"); ph = f[1]; id = f[2]; ds = f[3]; mn = f[4]; cl = f[6]
+        req = mn (f[5] == "-" ? "+" : (f[5] == mn ? "" : "-" f[5]))
+        k = split(ds, d, "|"); got = 0; s = ""
+        for (j = 1; j <= k; j++) { v = c[ph SUBSEP id SUBSEP d[j]] + 0; got += v; if (v) s = s (s == "" ? "" : "+") d[j] }
+        if (cl == "owner") { status = "DEFERRED_OWNER_OBSERVATION"; det = "the owner'"'"'s observation (d6-sec-qualify observe)" }
+        else if (cl == "rollback") { status = "NOT_APPLICABLE"; det = "only at a separately authorized rollback" }
+        else if (cl == "reboot" || ph == "post-reboot") {
+          status = "DEFERRED_ACTUAL_REBOOT"; det = "after an actual reboot: d6-sec-qualify resume"
+          if (ph == "post-reboot" && (ph in ran)) { status = (got >= mn ? "PASS" : "INCOMPLETE") " " got "/" mn; det = "post-reboot run" }
+          if (ph == "post-reboot" && sbn) det = det "; same-boot V10S (does not satisfy it): " sbp + 0 " of " sbn " PASS"
+        }
+        else if (ph in ran) {
+          if (got >= mn) { status = (s == "" ? ds : s) " " got "/" req; det = "" } else { status = "MISSING " got "/" req; det = "" }
+          if (neg[ph SUBSEP id] != "") det = "also:" neg[ph SUBSEP id]
+        }
+        else { status = st; det = "" }
+        printf "%s\t%s\t%s\t%s\t%s\t%s\n", ph, id, cl, req, status, det
+      }
+    }' "${att:-/dev/null}" "${post:-/dev/null}" "${sb:-/dev/null}" "$q_inventory"
+}
+
+# q_interim RECORD -> the lifecycle disposition of a noninteractive run (never a final verdict):
+#   "ALL AVAILABLE AUTOMATED CHECKS PASSED — FINAL QUALIFICATION PENDING" only when the attended D-11 is the complete
+#     pre-reboot disposition (d11-disposition eligible, its seal verified), the same-boot verification passed, the
+#     automated V16 comparison found no change, and nothing is blocked; the owner's observations and the reboot are
+#     then all that remain
+#   "BLOCKED (...)", "FAILED (...)" or "RECOVERY_REQUIRED (...)" otherwise, from the record
+q_interim() {
+  local rec=$1 b
+  case $(q_get "$rec" stage) in recovery-required) echo "RECOVERY_REQUIRED ($(q_get "$rec" final))"; return ;; esac
+  b=$(sed -n 's/^blocked-\([^ ]*\) .*/\1/p' "$rec" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')
+  case $(q_get "$rec" d11-disposition) in fail:*) echo "FAILED (attended D-11: $(q_get "$rec" d11-disposition | sed 's/^fail: //'))"; return ;; esac
+  [ -z "$(q_get "$rec" failed)" ] || { echo "FAILED ($(q_get "$rec" failed))"; return; }
+  [ -z "$b" ] || { echo "BLOCKED (stages: $b)"; return; }
+  [ "$(q_get "$rec" d11-disposition)" = eligible ] && [ "$(q_get "$rec" seal-d11)" = verified ] || { echo "BLOCKED (the attended D-11 is not the complete pre-reboot disposition)"; return; }
+  [ "$(q_get "$rec" same-boot)" = ok ] || { echo "BLOCKED (same-boot verification: $(q_get "$rec" same-boot))"; return; }
+  [ "$(q_get "$rec" v16-automated)" = same ] || { echo "BLOCKED (automated V16: $(q_get "$rec" v16-automated))"; return; }
+  echo "ALL AVAILABLE AUTOMATED CHECKS PASSED — FINAL QUALIFICATION PENDING"
+}
+
 # ---- (Update 8C amendment, F-U8C-2) the credential-safe evidence export
 # q_export_select QDIR -> one line per file under QDIR, sorted: "include<TAB>PATH" or "exclude<TAB>PATH<TAB>REASON".
 # An ALLOWLIST: only the lifecycle's own files at the top and the evidence trees prepare/, install/, d11/ and
 # post-reboot/; within them only regular files whose name and path are not those of authentication material or
 # operational state, at most 20 MB each. Everything else (a link, a key, a helper or Lima state, a stray directory)
 # is excluded and named. The content scan (q_export_scan) runs after.
-q_export_top='record record.final final-matrix.tsv lifecycle.log resume.log build.log prepare.out installed-identity.txt installed-identity-post-reboot.txt SHA256SUMS'
+q_export_top='record record.final final-matrix.tsv lifecycle.log resume.log build.log prepare.out installed-identity.txt installed-identity-post-reboot.txt SHA256SUMS scenario-matrix.tsv blocked.txt summary.txt observe.log'
+# (Update 9) the noninteractive run's trees: the host baseline and final state, the privilege preflight, the automated
+# observations and the same-boot verification
+q_export_trees='prepare install d11 post-reboot baseline host-final privilege observations same-boot'
 q_export_select() {
   local d=$1 rel base t ok sz
   (cd "$d" && find . ! -type d -print) | LC_ALL=C sort | while IFS= read -r rel; do
@@ -158,7 +293,7 @@ q_export_select() {
     if [ -L "$d/$rel" ] || [ ! -f "$d/$rel" ]; then printf 'exclude\t%s\t%s\n' "$rel" "not a regular file"; continue; fi
     # (review 4) the owner's host data that the qualification's results already summarise: the host's socket table,
     # the owner's sudo rules
-    case $base in *netstat* | sudo-l) printf 'exclude\t%s\t%s\n' "$rel" "owner host data (summarised in the results)"; continue ;; esac
+    case $base in *netstat* | sudo-l | sudo-V*) printf 'exclude\t%s\t%s\n' "$rel" "owner host data (summarised in the results)"; continue ;; esac
     case /$rel/ in
       */helper/* | */pane/* | */runner/* | */capsule/* | */lima/* | */_config/* | */.lima/* | */d11-helper*/* | */*-control/*)
         printf 'exclude\t%s\t%s\n' "$rel" "operational state"; continue ;;
@@ -169,7 +304,7 @@ q_export_select() {
     esac
     ok=no
     case $rel in
-      */*) t=${rel%%/*}; case $t in prepare | install | d11 | post-reboot) ok=yes ;; esac ;;
+      */*) t=${rel%%/*}; case " $q_export_trees " in *" $t "*) ok=yes ;; esac ;;
       *) for t in $q_export_top; do [ "$rel" = "$t" ] && ok=yes; done ;;
     esac
     [ "$ok" = yes ] || { printf 'exclude\t%s\t%s\n' "$rel" "not on the export allowlist"; continue; }

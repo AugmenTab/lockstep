@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# Phase 6 Update 9 (§11): the noninteractive, non-rebooting qualification, model-free.
+#   L  the library decisions (scripts/lib/qualification-lib.sh): sudo's listing (root without a prompt, a restoration
+#      authorization that cannot lapse, the runtime's Defaults), the automated V0d, the boundary user's workloads vs
+#      launchd's per-user agents (F-U9-1), the same-boot check, the interim disposition, the complete scenario matrix,
+#      and that a noninteractive record never resumes or passes without the owner's observations and an actual reboot
+#   N  the lifecycle itself (scripts/capsule/d6-sec-qualify start --noninteractive --no-reboot) in a FIXTURE repository
+#      with stand-ins for sudo, docker, the preparation, the installer and D-11: closed standard input and no
+#      controlling terminal, no prompt and no sudo without -n, missing root, a lapsed authorization before the
+#      mutation, active Lockstep work preserved, a failed preparation, an interruption, deferred owner observations,
+#      every inventory row in the scenario matrix, and the automatic credential-safe export. The lifecycle refuses
+#      root, so N runs only as a normal user (on the Mac: scripts/capsule/d6-sec-update8b-prepare runs it).
+#   S  structure: check-d11-host's noninteractive mode (no sudo -v / sudo -k outside it, the fault gate before the
+#      fault), the noninteractive branch never touches /dev/tty, the same-boot tool emits V10S only
+#
+#   scripts/lib/check-qualify-noninteractive
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+says() { case $1 in *"$2"*) return 0 ;; *) return 1 ;; esac; }
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$root/scripts/lib/evidence-seal.sh"
+# shellcheck source=scripts/lib/qualification-lib.sh
+. "$root/scripts/lib/qualification-lib.sh"
+w=$root/.local/check-qualify-ni-$$
+[ ! -e "$w" ] || { echo "NOT_RUN: $w exists"; exit 2; }
+trap '[ "${CHECK_KEEP:-0}" = 1 ] && echo "kept: $w" || rm -rf "$w"' EXIT
+mkdir -p "$w"
+rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
+inv=$root/scripts/lib/d11-inventory.tsv
+
+# ======================================================================== L library
+# this Mac's own `sudo -n -l` shape (Update 9 baseline), with the owner's lines kept generic
+cat > "$w/sudo-l.mac" << 'EOF'
+Matching Defaults entries for owner on host:
+    env_reset, env_keep+=BLOCKSIZE, env_keep+="COLORFGBG COLORTERM",
+    env_keep+=SSH_AUTH_SOCK, env_keep+=TZ, env_keep+="EDITOR VISUAL", env_keep+="HOME MAIL",
+    lecture_file=/etc/sudo_lecture, !log_allowed
+
+Runas and Command-specific defaults for owner:
+    Defaults!/usr/local/libexec/lockstep/scripts/capsule-runtime env_reset,
+    !env_keep, !setenv, secure_path=/usr/bin\:/bin\:/usr/sbin\:/sbin
+
+User owner may run the following commands on host:
+    (ALL) ALL
+    (_lockstep_capsule) NOPASSWD:
+        /usr/local/libexec/lockstep/scripts/capsule-runtime --state
+        /Users/Shared/lockstep/cvm-boundary *
+EOF
+q_sudo_summary "$w/sudo-l.mac" "$rt" > "$w/sum.mac"
+expect "L1 the Mac's listing: no root without a password" grep -qx 'root-nopasswd no' "$w/sum.mac"
+expect "L1 the Mac's listing: the narrow boundary rule is listed (wrapped lines joined)" grep -qx 'boundary-rule yes' "$w/sum.mac"
+expect "L1 the Mac's listing: the runtime's Defaults, one line" grep -qxF 'runtime-defaults Defaults!/usr/local/libexec/lockstep/scripts/capsule-runtime env_reset, !env_keep, !setenv, secure_path=/usr/bin\:/bin\:/usr/sbin\:/sbin' "$w/sum.mac"
+sed 's/^    (ALL) ALL$/    (ALL) NOPASSWD: ALL/' "$w/sudo-l.mac" > "$w/sudo-l.np"
+expect "L2 (ALL) NOPASSWD: ALL is an authorization that cannot lapse" test "$(q_sudo_summary "$w/sudo-l.np" "$rt" | sed -n 's/^root-nopasswd //p')" = yes
+sed 's|^    (ALL) ALL$|    (root) NOPASSWD: /sbin/pfctl|' "$w/sudo-l.mac" > "$w/sudo-l.pf"
+expect "L2 a NOPASSWD rule for one root command is not (the restoration needs more)" test "$(q_sudo_summary "$w/sudo-l.pf" "$rt" | sed -n 's/^root-nopasswd //p')" = no
+printf 'sudo: a password is required\n' > "$w/sudo-l.none"
+expect "L2 sudo -n -l refused: nothing is assumed" test "$(q_sudo_summary "$w/sudo-l.none" "$rt" | tr '\n' ' ')" = "root-nopasswd no boundary-rule no runtime-defaults none "
+sed 's|/Users/Shared/lockstep/cvm-boundary \*|/tmp *|' "$w/sudo-l.mac" > "$w/sudo-l.other"
+expect "L2 a boundary rule on another state is not the narrow rule" test "$(q_sudo_summary "$w/sudo-l.other" "$rt" | sed -n 's/^boundary-rule //p')" = no
+expect "L3 V0d automated: PASS on the Mac's listing" says "$(q_v0d_auto "$w/sum.mac")" "PASS sudo applies"
+sed 's/!env_keep, //' "$w/sum.mac" > "$w/sum.keep"
+expect "L3 V0d automated: FAIL when the runtime's Defaults do not clear env_keep" says "$(q_v0d_auto "$w/sum.keep")" "FAIL the runtime's Defaults do not clear env_keep"
+sed 's/ env_reset,//' "$w/sum.mac" > "$w/sum.noreset"
+expect "L3 V0d automated: FAIL without env_reset" says "$(q_v0d_auto "$w/sum.noreset")" "FAIL"
+sed 's/ !setenv,//' "$w/sum.mac" > "$w/sum.setenv"
+expect "L3 V0d automated: FAIL when setenv is allowed" says "$(q_v0d_auto "$w/sum.setenv")" "FAIL"
+q_sudo_summary "$w/sudo-l.none" "$rt" > "$w/sum.none"
+expect "L3 V0d automated: FAIL with no listing" says "$(q_v0d_auto "$w/sum.none")" "FAIL sudo lists no command-specific Defaults"
+cat > "$w/ps.agents" << 'EOF'
+  401 23862 Wed Nov 25 09:19:58 2026     /usr/sbin/distnoted agent
+  401 23864 Wed Nov 25 09:19:58 2026     /usr/libexec/lsd
+  401 51984 Sat Nov 28 18:46:43 2026     /usr/sbin/cfprefsd agent
+EOF
+expect "L4 (F-U9-1) launchd's per-user agents only: no boundary workload" test -z "$(q_boundary_workloads "$w/ps.agents")"
+{ cat "$w/ps.agents"; echo "  401 7 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /Users/Shared/lockstep/cvm-boundary/capsules/lima/lockstep-x/ha.pid lockstep-x"; } > "$w/ps.ha"
+expect "L4 a capsule's host agent is a workload" says "$(q_boundary_workloads "$w/ps.ha")" "limactl hostagent"
+{ echo "  401 8 Wed Nov 25 09:20:00 2026     /usr/sbin/distnoted agent --extra"; echo "  401 9 Wed Nov 25 09:20:00 2026     /tmp/lsd"; echo "  401 10 Wed Nov 25 09:20:00 2026     /usr/libexec/lsd x"; } > "$w/ps.fake"
+expect "L4 a look-alike (other arguments, other path) is a workload" test "$(q_boundary_workloads "$w/ps.fake" | grep -c .)" = 3
+expect "L4 standard input works too (the lifecycle's refusal reads ps through it)" says "$(q_boundary_workloads - < "$w/ps.ha")" "hostagent"
+expect "L4 the lifecycle's refusal decides through it" grep -q 'q_boundary_workloads - | head -n 1' "$root/scripts/capsule/d6-sec-qualify"
+# same-boot
+sb() { local i; for i in $(seq 1 "$1"); do printf '%s\tV10S\tsame-boot (not the reboot requirement): check %s\n' "${2:-PASS}" "$i"; done; }
+sb 11 > "$w/sb.ok"
+expect "L5 same-boot: its 11 V10S PASS lines: ok" test "$(q_same_boot_check "$w/sb.ok")" = ok
+sb 10 > "$w/sb.10"
+expect "L5 same-boot: 10 of 11: fail" says "$(q_same_boot_check "$w/sb.10")" "fail: 10 of 11"
+{ sb 10; printf 'FAIL\tV10S\tx\n'; } > "$w/sb.f"
+expect "L5 same-boot: a FAIL line: fail" says "$(q_same_boot_check "$w/sb.f")" "fail: FAIL"
+{ sb 10; printf 'BLOCKED\tV10S\tneeds root\n'; } > "$w/sb.b"
+expect "L5 same-boot: a BLOCKED line: fail" says "$(q_same_boot_check "$w/sb.b")" "fail: BLOCKED"
+sed 's/\tV10S\t/\tV10\t/' "$w/sb.ok" > "$w/sb.v10"
+expect "L5 same-boot: V10 lines (the post-reboot id) are refused here" says "$(q_same_boot_check "$w/sb.v10")" "fail: 11 lines that are not V10S"
+{ sb 10; sb 1; } > "$w/sb.dup"
+expect "L5 same-boot: a line twice: fail" says "$(q_same_boot_check "$w/sb.dup")" "fail: a line twice"
+expect "L5 same-boot: no results: fail" says "$(q_same_boot_check "$w/none.tsv")" "fail: no same-boot results"
+# interim disposition
+irec() { { printf 'lockstep-qualification 1\nid q-ni\nstage started\nboot-session boot-a\nd11-disposition eligible\nseal-d11 verified\nsame-boot ok\nv16-automated same\n'; while [ $# -gt 1 ]; do printf '%s %s\n' "$1" "$2"; shift 2; done; } > "$w/irec"; }
+irec
+expect "L6 everything available passed: the intermediate disposition" test "$(q_interim "$w/irec")" = "ALL AVAILABLE AUTOMATED CHECKS PASSED — FINAL QUALIFICATION PENDING"
+irec blocked-install "root is not available"
+expect "L6 a blocked stage: BLOCKED, never the intermediate disposition" says "$(q_interim "$w/irec")" "BLOCKED (stages: install)"
+irec v16-automated "changed (x)"
+expect "L6 the automated V16 found a change: not the intermediate disposition" says "$(q_interim "$w/irec")" "BLOCKED (automated V16"
+irec v16-automated "no change where readable; unavailable: pf"
+expect "L6 an unreadable facet (pf without root): not the intermediate disposition" says "$(q_interim "$w/irec")" "BLOCKED (automated V16"
+irec same-boot "fail: 10 of 11 lines"
+expect "L6 the same-boot verification failed: not the intermediate disposition" says "$(q_interim "$w/irec")" "BLOCKED (same-boot"
+irec seal-d11 FAILED
+expect "L6 the D-11 seal does not verify: not the intermediate disposition" says "$(q_interim "$w/irec")" "BLOCKED (the attended D-11"
+irec d11-disposition "fail: missing mandatory evidence: V19"
+expect "L6 an attended disposition that fails: FAILED" says "$(q_interim "$w/irec")" "FAILED (attended D-11: missing mandatory evidence: V19)"
+irec failed "the preparation did not pass"
+expect "L6 a failed stage: FAILED" says "$(q_interim "$w/irec")" "FAILED (the preparation did not pass)"
+irec stage recovery-required final x
+expect "L6 recovery required: RECOVERY_REQUIRED" says "$(q_interim "$w/irec")" "RECOVERY_REQUIRED"
+printf 'lockstep-qualification 1\nid q-ni\nstage started\nblocked-install x\nblocked-d11 y\n' > "$w/irec2"
+expect "L6 nothing ran: BLOCKED, naming each stage" says "$(q_interim "$w/irec2")" "BLOCKED (stages: d11 install)"
+# never a resume or PASS without the owner and a reboot
+printf 'lockstep-qualification 1\nid q-ni\nstage pending-owner\nrevision r1\npackage-manifest-sha256 m1\nboot-session boot-a\nruntime-release-sha256 rel1\n' > "$w/prec"
+printf 'runtime-release-sha256 rel1\n' > "$w/pident"
+expect "L7 a pending-owner record never resumes, even after a reboot" says "$(q_resume_refusal "$w/prec" boot-b r1 yes m1 "$w/pident")" "not awaiting its reboot"
+sed 's/^stage pending-owner$/stage awaiting-reboot/' "$w/prec" > "$w/arec"
+expect "L7 after the owner's observe (awaiting-reboot) and an actual reboot: resume admitted" test -z "$(q_resume_refusal "$w/arec" boot-b r1 yes m1 "$w/pident")"
+expect "L7 awaiting-reboot without a boot-session change: refused" says "$(q_resume_refusal "$w/arec" boot-a r1 yes m1 "$w/pident")" "has not been rebooted"
+# q_final over a record whose observations are still deferred (complete attended results otherwise)
+good() {
+  awk -F '\t' '$1 == "attended" && $4 > 0 { split($3, ds, "|"); d = ds[1]; if ($2 == "V14") d = "ACCEPTED_RESIDUAL"
+    for (i = 1; i <= $4; i++) { t = "criterion " $2 " line " i; if ($2 == "V11m" && i == 1) t = "during the loss: a new connection was refused"; printf "%s\t%s\t%s\n", d, $2, t } }' "$inv"
+}
+mkdir -p "$w/att" && good > "$w/att/results-final.tsv"
+vl=$(awk -F '\t' '{ c[$1]++ } END { printf "check-d11-host: VERDICT INCOMPLETE (pass %d, fail %d, blocked %d, not-run %d, inconclusive %d, measured %d, accepted-residual %d, manual %d)\n", c["PASS"], c["FAIL"], c["BLOCKED"], c["NOT_RUN"], c["INCONCLUSIVE"], c["MEASURED"], c["ACCEPTED_RESIDUAL"], c["MANUAL"] }' "$w/att/results-final.tsv")
+printf '%s\n' "$vl" > "$w/att/verdict.txt"
+expect "L7 (precondition) the fixture's attended results are eligible" test "$(q_d11_disposition "$w/att/results-final.tsv" 1 "$vl")" = eligible
+awk -F '\t' '$1 == "post-reboot" { for (i = 1; i <= $4; i++) printf "PASS\tV10\tcheck %d\n", i }' "$inv" > "$w/post.tsv"
+pvl="check-d11-host: VERDICT PASS (pass 11, fail 0, blocked 0, not-run 0, inconclusive 0, measured 0, accepted-residual 0, manual 0)"
+{ printf 'lockstep-qualification 1\nid q-ni\nstage post-reboot\nboot-session boot-a\npost-reboot-boot-session boot-b\nd11-exit 1\nd11-verdict %s\nd11-disposition eligible\n' "$vl"
+  printf 'obligation-V16-owner-vms DEFERRED-owner-observation (automated: same)\nobligation-V0d-ssh-auth-sock DEFERRED-owner-observation (automated: PASS)\nsame-boot ok\n'; } > "$w/frec"
+expect "L7 deferred owner observations never PASS, whatever else holds" says "$(q_final "$w/frec" "$w/att/results-final.tsv" "$w/post.tsv" 0 "$pvl" yes)" "FAIL (owner observation V16-owner-vms: DEFERRED-owner-observation"
+sed -e 's/^obligation-V16-owner-vms .*/obligation-V16-owner-vms observed/' -e 's/^obligation-V0d-ssh-auth-sock .*/obligation-V0d-ssh-auth-sock observed/' -e '/^post-reboot-boot-session /d' "$w/frec" > "$w/frec2"
+expect "L7 a same-boot pass never stands in for the reboot (no post-reboot boot session): FAIL" says "$(q_final "$w/frec2" "$w/att/results-final.tsv" "$w/post.tsv" 0 "$pvl" yes)" "FAIL (no proven reboot"
+sed 's/\tV10\t/\tV10S\t/' "$w/post.tsv" > "$w/post-sb.tsv"
+printf 'post-reboot-boot-session boot-b\n' >> "$w/frec2"
+expect "L7 same-boot V10S lines as the post-reboot results: FAIL" says "$(q_final "$w/frec2" "$w/att/results-final.tsv" "$w/post-sb.tsv" 0 "$pvl" yes)" "FAIL (post-reboot"
+expect "L7 (control) observed, rebooted, complete: PASS" test "$(q_final "$w/frec2" "$w/att/results-final.tsv" "$w/post.tsv" 0 "$pvl" yes)" = PASS
+# the scenario matrix: every inventory row, whatever ran
+nrows=$(awk -F '\t' '!/^#/ && NF == 6' "$inv" | grep -c .)
+q_scenario_matrix "" "" "" "BLOCKED: root is not available" > "$w/m.blocked"
+expect "L8 nothing ran: one matrix row per inventory row ($nrows), plus the header" test "$(grep -c . "$w/m.blocked")" = "$((nrows + 1))"
+expect "L8 nothing ran: every mandatory/measured/residual attended row is BLOCKED with the reason" test -z "$(awk -F '\t' 'NR > 1 && $1 == "attended" && $3 ~ /^(mandatory|measured|residual)$/ && $5 != "BLOCKED: root is not available"' "$w/m.blocked")"
+expect "L8 owner rows: DEFERRED_OWNER_OBSERVATION (V16, V0d)" test "$(awk -F '\t' '$5 == "DEFERRED_OWNER_OBSERVATION" { print $2 }' "$w/m.blocked" | LC_ALL=C sort | tr '\n' ' ')" = "V0d V16 "
+expect "L8 reboot rows: DEFERRED_ACTUAL_REBOOT (attended V10 and post-reboot V10)" test "$(awk -F '\t' '$5 == "DEFERRED_ACTUAL_REBOOT" { print $1 ":" $2 }' "$w/m.blocked" | tr '\n' ' ')" = "attended:V10 post-reboot:V10 "
+expect "L8 V17: NOT_APPLICABLE" test "$(awk -F '\t' '$2 == "V17" { print $5 }' "$w/m.blocked")" = NOT_APPLICABLE
+q_scenario_matrix "$w/att/results-final.tsv" "" "$w/sb.ok" "NOT_RUN" > "$w/m.good"
+expect "L8 complete attended results: every mandatory row satisfied" test -z "$(awk -F '\t' 'NR > 1 && $1 == "attended" && $3 == "mandatory" && $5 ~ /^(MISSING|NOT_RUN)/' "$w/m.good")"
+expect "L8 the same-boot lines are shown beside the post-reboot V10 row, which stays deferred" test "$(awk -F '\t' '$1 == "post-reboot" { print $5 "|" $6 }' "$w/m.good")" = "DEFERRED_ACTUAL_REBOOT|after an actual reboot: d6-sec-qualify resume; same-boot V10S (does not satisfy it): 11 of 11 PASS"
+awk -F '\t' '$2 != "V19"' "$w/att/results-final.tsv" > "$w/att-no19.tsv"
+expect "L8 a criterion that is missing from the results stays visible as MISSING" test "$(awk -F '\t' '$1 == "attended" && $2 == "V19" { print $5 }' <(q_scenario_matrix "$w/att-no19.tsv" "" "" NOT_RUN) | cut -d ' ' -f 1 | tr '\n' ' ')" = "MISSING MISSING "
+# the export allowlist (the noninteractive run's trees in; sudo's listings and the socket table out)
+mkdir -p "$w/q/baseline" "$w/q/privilege" "$w/q/observations" "$w/q/same-boot" "$w/q/host-final" "$w/q/stray"
+for f in record scenario-matrix.tsv summary.txt blocked.txt baseline/boot baseline/netstat-listeners.txt privilege/sudo-l privilege/privilege.txt observations/v0d.txt observations/sudo-V-root same-boot/results.tsv host-final/boot stray/x; do echo x > "$w/q/$f"; done
+q_export_select "$w/q" > "$w/sel"
+for f in record scenario-matrix.tsv summary.txt blocked.txt baseline/boot privilege/privilege.txt observations/v0d.txt same-boot/results.tsv host-final/boot; do
+  expect "L9 exported: $f" grep -qx "include	$f" "$w/sel"
+done
+for f in baseline/netstat-listeners.txt privilege/sudo-l observations/sudo-V-root stray/x; do
+  expect "L9 not exported: $f" grep -q "^exclude	$f	" "$w/sel"
+done
+
+# ======================================================================== S structure
+h=$root/scripts/lib/check-d11-host
+expect "S1 check-d11-host: 'sudo -v' only inside sudo_auth (attended), never on a noninteractive path" test "$(grep -n -E 'sudo -v( |;|$)' "$h" | grep -v -e '^[0-9]*:#' -e 'sudo_auth() {' | grep -c .)" = 0
+expect "S1 check-d11-host: the global 'sudo -k' is skipped in the noninteractive mode" grep -q '^\[ "\$d11_ni" = 1 \] || sudo -k$' "$h"
+expect "S1 check-d11-host: the V0c refusals ignore cached credentials per command (d11_k) in the noninteractive mode" test "$(grep -c -F -e 'sudo -n $d11_k -H -u' -e 'sudo -n ${d11_k:+"$d11_k"} -H' "$h")" = 4
+fg=$(grep -n 'D11_RECOVERY_AUTH:-}" != persistent' "$h" | head -n 1 | cut -d : -f 1)
+f7=$(grep -n 'elif ! sudo_stage 7; then' "$h" | head -n 1 | cut -d : -f 1)
+ff=$(grep -n 'sudo -n /sbin/pfctl -a "$anchor" -F rules' "$h" | head -n 1 | cut -d : -f 1)
+expect "S2 the fault gate comes before the stage-7 authentication and before the flush" test -n "$fg" -a -n "$f7" -a -n "$ff" -a "${fg:-0}" -lt "${f7:-0}" -a "${f7:-0}" -lt "${ff:-0}"
+expect "S2 the gate names every fault scenario NOT_RUN (V11 V11b V12 V12b V11m V12c V12d V11e)" test "$(sed -n "${fg:-1},$((${fg:-1} + 5))p" "$h" | grep -o -E '"V1[12][a-z]*:' | tr -d '":' | LC_ALL=C sort | tr '\n' ' ')" = "V11 V11b V11e V11m V12 V12b V12c V12d "
+expect "S2 the lifecycle passes the restoration authorization from sudo's listing only" grep -q 'D11_RECOVERY_AUTH=$recov "$bnd" 21600' "$root/scripts/capsule/d6-sec-qualify"
+nb=$(awk '/= start --noninteractive --no-reboot$/ { on = 1 } on && /# \(review L3\)/ { exit } on' "$root/scripts/capsule/d6-sec-qualify")
+expect "S3 the noninteractive branch exists" test "$(printf '%s\n' "$nb" | grep -c .)" -gt 100
+expect "S3 the noninteractive branch never opens /dev/tty and never reads input" test -z "$(printf '%s\n' "$nb" | grep -E '/dev/tty|read -r a|\[ -t 0 \]')"
+expect "S3 it closes standard input first and forbids an askpass helper" test "$(printf '%s\n' "$nb" | grep -c -E '^ *exec < /dev/null$|^ *unset SUDO_ASKPASS$')" = 2
+expect "S3 it never writes an observation as observed" test -z "$(printf '%s\n' "$nb" | grep -E 'obligation-[A-Za-z0-9-]+ observed')"
+expect "S3 it never touches the post-reboot path or the boot identity" test -z "$(printf '%s\n' "$nb" | grep -E -e '--post-reboot|post-reboot-boot-session|rec_set boot-session "\$now|stage awaiting-reboot')"
+sbt=$root/scripts/capsule/d6-sec-same-boot
+expect "S4 the same-boot tool emits V10S only" test "$(grep -c 'd11_result "$1" V10S' "$sbt")" = 1 -a -z "$(grep -n -E 'd11_result [A-Z_"$]+ V10 ' "$sbt")"
+expect "S4 the same-boot tool uses sudo -n only" test -z "$(grep -n -E '(^|[^-])sudo ' "$sbt" | grep -v -e 'sudo -n' -e '^[0-9]*:#')"
+
+# ======================================================================== N the lifecycle in a fixture repository
+if [ "$(id -u)" = 0 ]; then
+  echo "SKIP N (the lifecycle refuses root; run as the owner: scripts/capsule/d6-sec-update8b-prepare runs it on the Mac)"
+else
+  fx=$w/repo bin=$w/bin lg=$w/log
+  mkdir -p "$fx/scripts/capsule" "$fx/scripts/lib" "$fx/docs/gates/P6-U8B/files" "$bin" "$lg"
+  for f in scripts/capsule/d6-sec-qualify scripts/capsule/host-state-baseline scripts/lib/qualification-lib.sh scripts/lib/evidence-seal.sh scripts/lib/d11-inventory.tsv scripts/lib/bounded; do cp -p "$root/$f" "$fx/$f"; done
+  echo "fixture package manifest" > "$fx/docs/gates/P6-U8B/package-manifest.md"
+  echo "fixture rules (never the installed file)" > "$fx/docs/gates/P6-U8B/files/com.lockstep.capsule"
+  printf '.local/\n.stack-work/\n' > "$fx/.gitignore"
+  stub() { cat > "$1"; chmod +x "$1"; } # PATH < BODY
+  stub "$fx/lockstep" << 'EOF'
+#!/usr/bin/env bash
+echo "lockstep $*" >> "$FX_LOG/lockstep.calls"
+EOF
+  mkdir -p "$fx/scripts"
+  stub "$fx/scripts/service" << 'EOF'
+#!/usr/bin/env bash
+echo "service $*" >> "$FX_LOG/service.calls"
+EOF
+  stub "$fx/scripts/capsule/d6-sec-update8b-prepare" << 'EOF'
+#!/usr/bin/env bash
+out=$2
+mkdir -p "$out"
+{ [ -t 0 ] && echo stdin-tty || echo stdin-not-tty; (exec 3< /dev/tty) 2> /dev/null && echo ctty || echo no-ctty; } > "$FX_LOG/prepare.env"
+echo prepare > "$out/prepare.log"
+: > "$FX_LOG/prepare.started"
+sleep "${FX_PREP_SLEEP:-0}"
+. "$(dirname "$0")/../lib/evidence-seal.sh"
+evidence_seal "$out" > /dev/null
+exit "${FX_PREP_RC:-0}"
+EOF
+  for s in d6-sec-update8b-install d6-sec-update8b-qualify d6-sec-same-boot; do
+    stub "$fx/scripts/capsule/$s" << EOF
+#!/usr/bin/env bash
+echo "$s \$* (uid \$(id -u))" >> "\$FX_LOG/$s.calls"
+exit 0
+EOF
+  done
+  stub "$bin/sudo" << 'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FX_LOG/sudo.calls"
+args=("$@") i=0 user=root list=no n=no
+# sudo's own options only (a command's arguments, e.g. pfctl's -v, are not sudo's)
+while [ $i -lt ${#args[@]} ]; do
+  case ${args[$i]} in
+    -n) n=yes ;; -k | -H) ;; -l) list=yes ;; -u) i=$((i + 1)); user=${args[$i]} ;; --) i=$((i + 1)); break ;;
+    -v | -S | -A) echo "PROMPTING $*" >> "$FX_LOG/sudo.prompting" ;; -*) ;; *) break ;;
+  esac
+  i=$((i + 1))
+done
+[ "$n" = yes ] || { echo "PROMPTING $*" >> "$FX_LOG/sudo.prompting"; exit 1; }
+cmd=("${args[@]:$i}")
+if [ "$user" = _lockstep_capsule ]; then echo "capsule-runtime 1 inspect refused reason=capsule-unknown"; exit 65; fi
+# (as on the Mac: the owner's own listing needs no password)
+if [ "$list" = yes ]; then sed "s/^    (ALL) ALL$/    (ALL) ${FX_SUDO_LIST:-ALL}/" "$FX_SUDO_L"; exit 0; fi
+case ${FX_SUDO:-none} in
+  none) echo "sudo: a password is required" >&2; exit 1 ;;
+  lapse) c=$(cat "$FX_LOG/lapse" 2> /dev/null || echo 0); echo $((c + 1)) > "$FX_LOG/lapse"
+         [ "$c" -lt 1 ] || { echo "sudo: a password is required" >&2; exit 1; } ;;
+esac
+case ${cmd[0]:-} in /usr/bin/true) exit 0 ;; */d6-sec-update8b-install) exec "${cmd[@]}" ;; *) echo "fixture-root: ${cmd[*]}"; exit 0 ;; esac
+EOF
+  stub "$bin/docker" << 'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >> "$FX_LOG/docker.calls"
+last=${*: -1}
+case $1 in
+  container)
+    case $last in
+      fixture-owner) case $* in *Running*) echo true ;; *) echo "running 2026-11-01T00:00:00Z" ;; esac ;;
+      lockstep-service) [ "${FX_SERVICE:-absent}" = running ] || exit 1; case $* in *Running*) echo true ;; *) echo "running 2026-11-01T00:00:00Z" ;; esac ;;
+      *) exit 1 ;;
+    esac ;;
+  ps) case $* in *-q*) echo fixture-id ;; *) printf 'lockstep-postgres\nfixture-owner\n' ;; esac ;;
+  inspect) printf 'fixture-id\t/fixture-owner\timg\trunning\t2026-11-01T00:00:00Z\trestarts=0\tnet=10.0.0.2 \n' ;;
+  network) echo "n1 bridge bridge" ;;
+  exec) exit 0 ;;
+  build) exit 0 ;;
+  run) case $* in *local-install-root*) echo /work/.stack-work/install ;; *dist-dir*) echo .stack-work/dist ;; *) exit 0 ;; esac ;;
+  *) exit 0 ;;
+esac
+EOF
+  mkdir -p "$fx/.stack-work/install/bin" "$fx/.stack-work/dist/build/lockstep-u8c-admission"
+  echo exe > "$fx/.stack-work/install/bin/lockstep"
+  echo suite > "$fx/.stack-work/dist/build/lockstep-u8c-admission/lockstep-u8c-admission"
+  g() { git -C "$fx" -c core.fsmonitor=false -c user.name=fixture -c user.email=fixture@invalid -c commit.gpgsign=false "$@"; }
+  g init -q && g add -A && g commit -q -m fixture || record FAIL "N fixture repository"
+  detached() { # no controlling terminal, standard input closed
+    if command -v setsid > /dev/null 2>&1; then setsid "$@" < /dev/null
+    elif [ -x /usr/bin/perl ]; then /usr/bin/perl -e 'use POSIX qw(setsid); setsid(); exec @ARGV or exit 127' "$@" < /dev/null
+    else "$@" < /dev/null; fi
+  }
+  base=$fx/.local/evals/phase-06-u8c
+  run_ni() { # NAME [ENV=VALUE...]: one noninteractive start; its exit in $w/NAME.rc, output in $w/NAME.out
+    local n=$1
+    shift
+    rm -f "$lg"/*.calls "$lg/sudo.prompting" "$lg/lapse" "$lg/prepare.env" "$lg/prepare.started"
+    detached env PATH="$bin:$PATH" FX_LOG="$lg" FX_SUDO_L="$w/sudo-l.mac" HOST_STATE_BASELINE_NO_NETWORK=1 "$@" \
+      "$root/scripts/lib/bounded" 300 "$fx/scripts/capsule/d6-sec-qualify" start --noninteractive --no-reboot > "$w/$n.out" 2>&1
+    echo $? > "$w/$n.rc"
+    cur=$(cat "$base/current" 2> /dev/null)
+    rq=$base/$cur/record
+  }
+  rg() { sed -n "s/^$1 //p" "$rq" 2> /dev/null | tail -n 1; }
+  never() { [ ! -s "$lg/$1.calls" ]; }
+  no_prompt() { [ ! -e "$lg/sudo.prompting" ] && [ -z "$(grep -v -E '^-n( |$)' "$lg/sudo.calls" 2> /dev/null)" ]; }
+  # usage
+  env PATH="$bin:$PATH" FX_LOG="$lg" "$fx/scripts/capsule/d6-sec-qualify" start --noninteractive > /dev/null 2>&1 < /dev/null
+  expect "N0 --noninteractive without --no-reboot: usage (64)" test $? = 64
+  env PATH="$bin:$PATH" FX_LOG="$lg" "$fx/scripts/capsule/d6-sec-qualify" resume --noninteractive --no-reboot > /dev/null 2>&1 < /dev/null
+  expect "N0 the noninteractive mode with resume: usage (64)" test $? = 64
+
+  # N1 no root without a prompt (this Mac's situation)
+  run_ni n1 FX_SUDO=none
+  expect "N1 no root: exit 4 (BLOCKED), within the bound" test "$(cat "$w/n1.rc")" = 4
+  expect "N1 ran with standard input closed and no controlling terminal" test "$(tr '\n' ' ' < "$lg/prepare.env" 2> /dev/null)" = "stdin-not-tty no-ctty "
+  expect "N1 no prompt: every sudo call had -n, none -v/-S/-A" no_prompt
+  expect "N1 stage blocked, the disposition BLOCKED" test "$(rg stage)" = blocked -a "$(rg lifecycle-disposition | cut -c 1-7)" = BLOCKED
+  expect "N1 the installation BLOCKED for root (the password is never asked)" says "$(rg blocked-install)" "root is not available without a password prompt"
+  expect "N1 D-11 and the same-boot V10 BLOCKED" test -n "$(rg blocked-d11)" -a -n "$(rg blocked-same-boot)"
+  expect "N1 the installer, D-11 and the same-boot tool never ran" sh -c "[ ! -s '$lg/d6-sec-update8b-install.calls' ] && [ ! -s '$lg/d6-sec-update8b-qualify.calls' ] && [ ! -s '$lg/d6-sec-same-boot.calls' ]"
+  expect "N1 Lockstep was not stopped (nothing privileged could run)" sh -c "[ ! -s '$lg/lockstep.calls' ] && [ ! -s '$lg/service.calls' ]"
+  expect "N1 the build and the preparation ran (independent stages)" test -n "$(rg supervisor-sha256)" -a -f "$base/$cur/prepare/SHA256SUMS"
+  expect "N1 the owner container was selected automatically, not Lockstep's" test "$(rg owner-container)" = fixture-owner
+  expect "N1 the observations are DEFERRED, never observed" test "$(rg obligation-V16-owner-vms | cut -c 1-26)" = "DEFERRED-owner-observation" -a "$(rg obligation-V0d-ssh-auth-sock | cut -c 1-26)" = "DEFERRED-owner-observation"
+  expect "N1 V10 stays pending the actual reboot" says "$(rg obligation-V10-reboot)" "DEFERRED-actual-reboot"
+  expect "N1 the automated V0d evidence: sudo's listing PASS, the boundary fixture PASS" says "$(cat "$base/$cur/observations/v0d.txt" 2> /dev/null)" "method 1 (sudo -n -l as the owner, deterministic): PASS"
+  expect "N1 the boundary fixture ran through sudo -n -k with a fixture SSH_AUTH_SOCK" grep -q -- '-n -k -H -u _lockstep_capsule -- /usr/local/libexec/lockstep/scripts/capsule-runtime --state /Users/Shared/lockstep/cvm-boundary inspect d11-none d11-qual' "$lg/sudo.calls"
+  expect "N1 the baseline and the final host state were taken and sealed" test "$(rg seal-baseline)" = verified -a "$(rg seal-host-final)" = verified
+  expect "N1 no reboot: recorded from the boot facet" says "$(rg reboot-occurred)" "no (the boot session"
+  m=$base/$cur/scenario-matrix.tsv
+  expect "N1 the scenario matrix has every inventory row ($nrows)" test "$(grep -c . "$m" 2> /dev/null)" = "$((nrows + 1))"
+  expect "N1 every mandatory attended row is BLOCKED with D-11's reason" test -z "$(awk -F '\t' 'NR > 1 && $1 == "attended" && $3 == "mandatory" && $5 !~ /^BLOCKED: /' "$m")"
+  arc=$base/exports/$cur-evidence.tar.gz
+  expect "N1 the credential-safe archive was made automatically (0600)" test -f "$arc" -a "$(stat -c %a "$arc" 2> /dev/null || stat -f %Lp "$arc")" = 600
+  expect "N1 the archive excludes sudo's own listing" sh -c "! tar -tzf '$arc' | grep -q 'privilege/sudo-l$' && grep -q '^privilege/sudo-l	' '$base/exports/$cur-evidence/EXPORT-EXCLUDED.txt'"
+  expect "N1 the archive holds the matrix, the summary, the observations and both host states" sh -c "tar -tzf '$arc' | grep -c -E '/(scenario-matrix.tsv|summary.txt|observations/v0d.txt|observations/v16.txt|baseline/boot|host-final/boot)$' | grep -qx 6"
+  expect "N1 the summary names the next owner action and no reboot" sh -c "grep -q '^NEXT: the blocked stages need the owner' '$base/$cur/summary.txt' && grep -q '^no reboot: no' '$base/$cur/summary.txt'"
+  env PATH="$bin:$PATH" FX_LOG="$lg" "$fx/scripts/capsule/d6-sec-qualify" resume "$cur" > /dev/null 2>&1 < /dev/null
+  expect "N1 resume of the blocked record: refused (65)" test $? = 65
+  env PATH="$bin:$PATH" FX_LOG="$lg" "$fx/scripts/capsule/d6-sec-qualify" observe "$cur" > /dev/null 2>&1 < /dev/null
+  expect "N1 observe of a blocked record: refused (65)" test $? = 65
+  # N2 root, but the Lockstep service runs: preserved, the privileged stages deferred
+  run_ni n2 FX_SUDO=root FX_SERVICE=running
+  expect "N2 an active Lockstep service: exit 4, nothing stopped" test "$(cat "$w/n2.rc")" = 4 -a ! -s "$lg/lockstep.calls" -a ! -s "$lg/service.calls"
+  expect "N2 the installation deferred (the service is preserved)" says "$(rg blocked-install)" "deferred: the Lockstep service is running"
+  expect "N2 the installer never ran" never d6-sec-update8b-install
+  expect "N2 no prompt" no_prompt
+  # N3 the authorization lapses before the mutation
+  run_ni n3 FX_SUDO=lapse
+  expect "N3 a lapsed authorization: the installation BLOCKED before any change, the installer never ran" sh -c "[ '$(cat "$w/n3.rc")' = 4 ] && [ ! -s '$lg/d6-sec-update8b-install.calls' ]"
+  expect "N3 no prompt" no_prompt
+  # N4 root without a prompt: the installer runs through sudo -n only (it is a stand-in; the host's real installed
+  # files then do not match the fixture package, so the identity check fails the run: never a pass)
+  run_ni n4 FX_SUDO=root
+  if [ -s "$lg/d6-sec-update8b-install.calls" ]; then
+    expect "N4 the installer ran as sudo -n only" grep -q -E -- '^-n .*/d6-sec-update8b-install --out ' "$lg/sudo.calls"
+    expect "N4 an installation whose identity does not verify: FAILED (exit 1), D-11 not run" test "$(cat "$w/n4.rc")" = 1 -a ! -s "$lg/d6-sec-update8b-qualify.calls"
+  else
+    expect "N4 (this host holds another package's v4.2) the installation BLOCKED, never run" says "$(rg blocked-install)" "another package"
+  fi
+  expect "N4 no prompt" no_prompt
+  # N5 a failed preparation
+  run_ni n5 FX_SUDO=root FX_PREP_RC=1
+  expect "N5 a failed preparation: FAILED (exit 1), the installer never ran, the archive made" test "$(cat "$w/n5.rc")" = 1 -a ! -s "$lg/d6-sec-update8b-install.calls" -a -f "$base/exports/$cur-evidence.tar.gz"
+  expect "N5 the record says why" says "$(rg lifecycle-disposition)" "FAILED (the preparation did not pass"
+  # N6 an interruption, then the next start refuses until it is abandoned
+  rm -f "$lg/prepare.started"
+  env PATH="$bin:$PATH" FX_LOG="$lg" FX_SUDO=none FX_SUDO_L="$w/sudo-l.mac" FX_PREP_SLEEP=4 HOST_STATE_BASELINE_NO_NETWORK=1 \
+    "$fx/scripts/capsule/d6-sec-qualify" start --noninteractive --no-reboot > "$w/n6.out" 2>&1 < /dev/null &
+  pid=$!
+  for _ in $(seq 1 600); do [ -e "$lg/prepare.started" ] && break; sleep 0.1; done
+  kill -TERM "$pid" 2> /dev/null
+  wait "$pid"
+  rc6=$?
+  cur=$(cat "$base/current" 2> /dev/null) rq=$base/$cur/record
+  expect "N6 interrupted: exit 130, stage interrupted (at the preparation)" test "$rc6" = 130 -a "$(rg stage)" = interrupted
+  run_ni n6b FX_SUDO=none
+  expect "N6 a new start refuses while the interrupted one is unfinished (65)" test "$(cat "$w/n6b.rc")" = 65
+  env PATH="$bin:$PATH" FX_LOG="$lg" "$fx/scripts/capsule/d6-sec-qualify" abandon "$cur" > /dev/null 2>&1 < /dev/null
+  expect "N6 abandon closes it" test "$(sed -n 's/^stage //p' "$base/$cur/record" | tail -n 1)" = abandoned
+  run_ni n6c FX_SUDO=none
+  expect "N6 then a new start runs again" test "$(cat "$w/n6c.rc")" = 4
+  # N7 observe: never without the owner's terminal, never across a reboot, and only for pending-owner
+  q7=q-fixture-pending
+  mkdir -p "$base/$q7/d11" && echo ok > "$base/$q7/d11/x" && evidence_seal "$base/$q7/d11" > /dev/null
+  printf 'lockstep-qualification 1\nid %s\nstage pending-owner\nboot-session %s\n' "$q7" "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null)" > "$base/$q7/record"
+  env PATH="$bin:$PATH" FX_LOG="$lg" bash -c 'exec "$0" observe q-fixture-pending' "$fx/scripts/capsule/d6-sec-qualify" > "$w/n7.out" 2>&1 < /dev/null
+  expect "N7 observe without a terminal: refused (65), nothing recorded" test $? = 65 -a -z "$(grep '^obligation-' "$base/$q7/record")"
+  printf 'lockstep-qualification 1\nid %s\nstage pending-owner\nboot-session another-boot\n' "$q7" > "$base/$q7/record"
+  env PATH="$bin:$PATH" FX_LOG="$lg" "$fx/scripts/capsule/d6-sec-qualify" observe "$q7" > "$w/n7b.out" 2>&1 < /dev/null
+  expect "N7 observe after a reboot: refused (the observations belong to the run's boot session)" says "$(cat "$w/n7b.out")" "was rebooted"
+fi
+
+echo
+[ "$failures" = 0 ] && echo "check-qualify-noninteractive: PASS" || echo "check-qualify-noninteractive: FAIL ($failures)"
+[ "$failures" = 0 ]

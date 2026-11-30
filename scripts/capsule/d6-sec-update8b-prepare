@@ -91,14 +91,15 @@ syn=0
 for f in scripts/capsule/d6-sec-update8b-install scripts/capsule/d6-sec-update8b-prepare scripts/capsule/d6-sec-update8b-qualify scripts/capsule/d6-sec-update8b-run \
   scripts/capsule/capsule-control-smoke scripts/lib/check-d11-host scripts/lib/d11-lib.sh scripts/lib/bounded scripts/capsule-runtime scripts/capsule/pf-attest-helper \
   scripts/capsule/host-boundary-effective scripts/capsule/boundary-lib.sh scripts/capsule/helper-capsule.sh scripts/capsule-preflight \
-  scripts/capsule/d6-sec-qualify scripts/capsule/u8c-admission scripts/lib/evidence-seal.sh scripts/lib/qualification-lib.sh scripts/control-helper scripts/service; do
+  scripts/capsule/d6-sec-qualify scripts/capsule/u8c-admission scripts/lib/evidence-seal.sh scripts/lib/qualification-lib.sh scripts/control-helper scripts/service \
+  scripts/capsule/host-state-baseline scripts/capsule/d6-sec-same-boot scripts/lib/check-qualify-noninteractive; do
   bash -n "$f" 2>> "$out/bash-n.log" || { syn=1; echo "bash -n failed: $f" >> "$out/bash-n.log"; }
 done
 [ "$syn" = 0 ] && say "PASS bash -n (every package and harness script parses)" || { say "FAIL bash -n ($out/bash-n.log)"; failed="$failed bash-n"; }
 # ---- the model-free checks that run on this Mac
 for c in check-bounded check-d11-lib check-pf-attest-helper check-host-boundary-effective-u8b check-host-boundary-effective-u7 \
   check-r5-admission check-d6-sec-update8b-install check-host-boundary check-host-boundary-review \
-  check-service-boundary check-evidence-seal check-qualification-lib; do
+  check-service-boundary check-evidence-seal check-qualification-lib check-qualify-noninteractive; do
   step "$c" "scripts/lib/$c"
 done
 if [ "$full" = yes ]; then step full-check scripts/check --integration; else say "NOT_RUN full-check (pass --full: scripts/check --integration, the dev container)"; fi

@@ -70,6 +70,16 @@ anchor=com.apple/100.lockstep
 snapshot_tool=$root/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh
 options_tool=$root/docs/gates/P6-U6A/files/e-u6a-1-options.sh
 rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
+# Phase 6 Update 9 (§5): the noninteractive qualification (scripts/capsule/d6-sec-qualify start --noninteractive) sets
+# D11_NONINTERACTIVE=1. Then every authentication is `sudo -n` (it fails at once; it never prompts or opens the
+# terminal), the V0c passwordless proof ignores cached credentials for its own boundary commands only (`sudo -n -k
+# CMD`, sudo's documented per-command form) instead of invalidating the owner's timestamp, and the policy-loss fault
+# runs only when its restoration needs no authentication that could lapse (D11_RECOVERY_AUTH=persistent, which the
+# lifecycle sets only from sudo's own listing). Without D11_NONINTERACTIVE every line below behaves as before.
+d11_ni=${D11_NONINTERACTIVE:-0}
+d11_k=""
+[ "$d11_ni" != 1 ] || d11_k=-k
+sudo_auth() { if [ "$d11_ni" = 1 ]; then "$bounded" 20 sudo -n /usr/bin/true < /dev/null > /dev/null 2>&1; else sudo -v; fi; }
 d11run=$out/work
 mkdir -p "$d11run"
 section() { awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$2"; }
@@ -105,7 +115,7 @@ stopped() { # REASON ID:TEXT...: the rest of the run is NOT_RUN for this reason
 # ======================================================================== V10 after an attended reboot
 if [ "$mode" = post-reboot ]; then
   stage "V10 after the reboot (Update 8A: boot-scoped state)"
-  sudo -v || { result BLOCKED V10 "the owner's sudo is not available"; d11_verdict check-d11-host; exit 1; }
+  sudo_auth || { result BLOCKED V10 "the owner's sudo is not available"; d11_verdict check-d11-host; exit 1; }
   boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
   [ "$(sudo -n cat /var/db/lockstep/pf-enforce.boot 2> /dev/null)" = "$boot" ] && result PASS V10 "pf-enforce's boot marker is this boot's session ($boot)" ||
     result FAIL V10 "pf-enforce's boot marker is not this boot's session"
@@ -153,7 +163,7 @@ fi
 
 # ---- the D-11 run's own resources: removed by the trap, only these
 listener_pid="" helper_pid="" enforce_out=no lb_pid="" udp_pid="" squat_pid=""
-rtb() { (cd / && sudo -n -H -u "$capsule_user" -- "$rt" --state "$bstate" "$@"); }
+rtb() { (cd / && sudo -n ${d11_k:+"$d11_k"} -H -u "$capsule_user" -- "$rt" --state "$bstate" "$@"); }
 # A shell command in a boundary capsule, through the PRODUCT path: the installed runtime's own `run` (the narrow,
 # passwordless sudoers rule; the runtime reaches the guest over its control channel), the command as a file in the
 # owner's exchange, its output from the run's record (group-readable). No general sudo, no prompt. Every probe goes
@@ -198,7 +208,7 @@ signed_run() { # SHELL-COMMAND -> sets res_file, run_dir
 }
 # The owner's sudo for pf reads, the snapshot tool and V11's daemon control: refreshed by the ordinary `sudo -v` at the
 # start of each stage that needs it (a prompt only if the timestamp expired; never a background keep-alive).
-sudo_stage() { sudo -v || { result BLOCKED SUDO "the owner's sudo was not given for stage $1"; return 1; }; }
+sudo_stage() { sudo_auth || { result BLOCKED SUDO "the owner's sudo was not given for stage $1"; return 1; }; }
 # The host's LAN listener: persistent (-k: several probes), recording what arrives. listening() proves it accepts a
 # connection from the host itself, before and after a denial probe (review U8B-H4: a "refused" probe means nothing
 # unless the target was listening; an RST from a closed port looks the same as pf's block return).
@@ -241,7 +251,7 @@ delivery_probe() { # ID TEXT CAPSULE HOST PORT LISTENER-FILE
   else result INCONCLUSIVE "$id" "$text: $r, but no packet left eth0 (the guest kernel kept it; nothing about the user-mode network is shown)"; fi
 }
 enforce_in() { # puts the enforcement daemon back; loud when it cannot (review U8B-H3)
-  sudo -v
+  sudo_auth
   sudo -n launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist > /dev/null 2>&1
   if sudo -n launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1; then enforce_out=no; return 0; fi
   echo "RECOVERY REQUIRED: the enforcement daemon is NOT loaded; run now: sudo launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist && sudo /usr/local/libexec/lockstep-pf-enforce --apply"
@@ -280,19 +290,19 @@ pre=("V1:pf enabled" "V2:child uid" "V1b:placement and enforcement" "V1c:lo0 fil
 
 # ======================================================================== 1 identity
 stage "1 host and package identity"
-sudo -v || { result BLOCKED V0 "the owner's sudo is not available (D-11 reads pf as root)"; stopped "no sudo" "${pre[@]}" "${later[@]}"; d11_verdict check-d11-host > "$out/verdict.txt"; cat "$out/verdict.txt"; exit 1; }
+sudo_auth || { result BLOCKED V0 "the owner's sudo is not available (D-11 reads pf as root)"; stopped "no sudo" "${pre[@]}" "${later[@]}"; d11_verdict check-d11-host > "$out/verdict.txt"; cat "$out/verdict.txt"; exit 1; }
 [ "$(shasum -a 256 /usr/local/libexec/lockstep/release-manifest 2> /dev/null | cut -d ' ' -f 1)" = "$release" ] &&
   result PASS V0c "the installed release is the one install-runtime reported" || { result FAIL V0c "the installed release is not $release"; stage_ok=no; }
-sudo -k
+[ "$d11_ni" = 1 ] || sudo -k
 d11_expect_refusal V0c "the sudoers rule runs the installed runtime as $capsule_user without a password (it answers itself)" 65 '^capsule-runtime 1 inspect refused reason=capsule-unknown' "$d11run/v0c-1" \
   rtb inspect d11-none d11-qual
 d11_expect_refusal V0c "sudo refuses the repository's runtime (sudo's own refusal)" 1 '^sudo: ' "$d11run/v0c-2" \
-  bash -c "cd / && sudo -n -H -u $capsule_user -- '$root/scripts/capsule-runtime' --state '$bstate' inspect d11-none d11-qual"
+  bash -c "cd / && sudo -n $d11_k -H -u $capsule_user -- '$root/scripts/capsule-runtime' --state '$bstate' inspect d11-none d11-qual"
 d11_expect_refusal V0c "sudo refuses the runtime on another state (sudo's own refusal)" 1 '^sudo: ' "$d11run/v0c-3" \
-  bash -c "cd / && sudo -n -H -u $capsule_user -- '$rt' --state /tmp inspect d11-none d11-qual"
+  bash -c "cd / && sudo -n $d11_k -H -u $capsule_user -- '$rt' --state /tmp inspect d11-none d11-qual"
 d11_expect_refusal V0c "the caller's PATH and BASH_ENV do not reach the runtime (it still answers itself)" 65 'refused reason=capsule-unknown' "$d11run/v0c-4" \
-  bash -c "cd / && env PATH=/nonexistent:\$PATH BASH_ENV=/nonexistent/env sudo -n -H -u $capsule_user -- '$rt' --state '$bstate' inspect d11-none d11-qual"
-sudo -v || { result BLOCKED V0 "the owner's sudo is not available again"; }
+  bash -c "cd / && env PATH=/nonexistent:\$PATH BASH_ENV=/nonexistent/env sudo -n $d11_k -H -u $capsule_user -- '$rt' --state '$bstate' inspect d11-none d11-qual"
+sudo_auth || { result BLOCKED V0 "the owner's sudo is not available again"; }
 [ "$bstate" = /Users/Shared/lockstep/cvm-boundary ] && [ "$exchange" = /Users/Shared/lockstep/cvm-exchange ] &&
   result PASS V0d "the boundary state and exchange are the shared tree's (U6-D1)" || result FAIL V0d "the boundary state and exchange are the shared tree's (U6-D1)"
 "$root/scripts/capsule/install-boundary-dirs" --user "$capsule_user" --owner "$(id -un)" --check > /dev/null 2>&1 &&
@@ -617,6 +627,12 @@ if [ "$stage_ok" = yes ]; then
     stopped "another boundary capsule runs (only D-11's disposable capsules may be under the fault): $foreign_ha" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
       "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
       "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
+  elif [ "$d11_ni" = 1 ] && [ "${D11_RECOVERY_AUTH:-}" != persistent ]; then
+    # (Update 9 §5) never begin the policy loss when its restoration could need an authentication nobody can give
+    fault_stop=yes
+    stopped "the fault stage is deferred: this noninteractive run has no authorization for the restoration that cannot lapse (D11_RECOVERY_AUTH=${D11_RECOVERY_AUTH:-unset})" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
+      "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
+      "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
   elif ! sudo_stage 7; then
     stopped "the owner's sudo was not given for the fault stage" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
       "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
@@ -690,7 +706,7 @@ if [ "$stage_ok" = yes ]; then
   else result FAIL V11 "the enforcement daemon could not be booted out; V11 not run"; fi
   if [ "$fault_stop" = yes ]; then : # V11b is NOT_RUN above: no fault while another boundary capsule runs
   elif [ "$enforce_out" = yes ]; then result BLOCKED V11b "the daemon is not back from V11; V11b is not started"
-  elif sudo -v && enforce_off; then
+  elif sudo_auth && enforce_off; then
     sudo -n "$snapshot_tool" "$d11run/s-v11b" > /dev/null 2>&1 && "$options_tool" "$d11run/s-v11b" "$d11run/opts-v11b" > /dev/null 2>&1 ||
       result FAIL V11b "setup: V11b options from the current state"
     sudo -n /sbin/pfctl -n -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1 && sudo -n /sbin/pfctl -O -f "$d11run/opts-v11b/lo0-reskip.pf" > /dev/null 2>&1
