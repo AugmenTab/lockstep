@@ -209,7 +209,8 @@ if [ "$cmd" = observe ]; then
   [ "$(boot_session)" = "$(rec_get boot-session)" ] || refuse "the Mac was rebooted after $qid's automated checks: the observations belong to that boot session; start a new qualification."
   [ -t 0 ] && [ -r /dev/tty ] || refuse "observe asks the owner at a terminal; it is never answered automatically."
   mkdir "$base/.lock" 2> /dev/null || refuse "a start, resume or export holds $base/.lock (remove it only if none runs)."
-  trap 'rmdir "$base/.lock" 2> /dev/null' EXIT
+  # (review L5) the archive is made again after the record changed, so the exported copy is never stale
+  trap 'a=$(do_export "$qid" 2> /dev/null) && echo "d6-sec-qualify: exported again (credential-safe): $a"; rmdir "$base/.lock" 2> /dev/null' EXIT
   installed_identity > "$base/.identity.$$"
   while IFS=' ' read -r k v; do
     [ "$(rec_get "$k")" = "$v" ] || { rm -f "$base/.identity.$$"; refuse "the installed $k changed since $qid's automated checks."; }
@@ -294,12 +295,24 @@ if [ "$cmd" = start ]; then
     export D11_NONINTERACTIVE=1
     bnd=$repo/scripts/lib/bounded
     rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
-    ni_root() { "$bnd" 20 sudo -n /usr/bin/true < /dev/null > /dev/null 2>&1; }
-    # (§6) the owner container for V18: the one named, else the installer's own, else the first running container
-    # that is not Lockstep's; nothing is started or changed for it
-    if [ -z "$oc" ]; then
-      if [ "$(docker container inspect --format '{{.State.Running}}' personal-site-preview-1 2> /dev/null)" = true ]; then oc=personal-site-preview-1
-      else oc=$("$bnd" 30 docker ps --format '{{.Names}}' 2> /dev/null | grep -v -E '^lockstep' | LC_ALL=C sort | head -n 1); fi
+    # (review M1, M3) root counts only when it cannot lapse: `sudo -n -k` ignores any cached timestamp (never relied
+    # on, never refreshed), so these succeed only under a passwordless rule; the restoration's own commands are shown
+    # to run that way too (read-only forms), never inferred from the listing's text
+    ni_root() { "$bnd" 20 sudo -n -k /usr/bin/true < /dev/null > /dev/null 2>&1; }
+    ni_restore_auth() {
+      ni_root &&
+        "$bnd" 30 sudo -n -k /bin/launchctl print system/com.lockstep.pf-enforce < /dev/null > /dev/null 2>&1 &&
+        "$bnd" 60 sudo -n -k /usr/local/libexec/lockstep-pf-enforce --check < /dev/null > /dev/null 2>&1 &&
+        "$bnd" 20 sudo -n -k /sbin/pfctl -s info < /dev/null > /dev/null 2>&1 &&
+        "$bnd" 20 sudo -n -k -l /bin/launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist < /dev/null > /dev/null 2>&1 &&
+        "$bnd" 20 sudo -n -k -l /usr/local/libexec/lockstep-pf-enforce --apply < /dev/null > /dev/null 2>&1 &&
+        "$bnd" 20 sudo -n -k -l /sbin/pfctl -O -f /dev/null < /dev/null > /dev/null 2>&1
+    }
+    # (§6, review L7) the owner container for V18: the one named, else the installer's own personal-site-preview-1
+    # when it runs (the container the earlier updates already probe); never an arbitrary one of the owner's
+    # containers. Nothing is started or changed for it; without one, D-11 is BLOCKED and the rest runs.
+    if [ -z "$oc" ] && [ "$(docker container inspect --format '{{.State.Running}}' personal-site-preview-1 2> /dev/null)" = true ]; then
+      oc=personal-site-preview-1
     fi
     qid=q-$(date -u +%Y%m%dt%H%M%Sz)-$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')
     qdir=$base/$qid
@@ -329,7 +342,7 @@ if [ "$cmd" = start ]; then
     rec_set owner-container "${oc:-none}"
     rec_set started-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     : > "$qdir/blocked.txt"
-    trap 'rec_set interrupted-at-stage "$(rec_get stage)"; rec_set stage interrupted; echo "d6-sec-qualify: INTERRUPTED at stage $(rec_get interrupted-at-stage); D-11 puts its fault back on exit (watch for RECOVERY). Then: scripts/capsule/d6-sec-qualify abandon $qid" >&2; exit 130' INT TERM HUP
+    trap 'rec_set interrupted-at-stage "$(rec_get stage)"; rec_set stage interrupted; echo "d6-sec-qualify: INTERRUPTED at stage $(rec_get interrupted-at-stage); D-11 puts its fault back on exit (watch for RECOVERY), but the enforcement was NOT checked after it here: run scripts/capsule/d6-sec-qualify abandon $qid, which shows lockstep-pf-enforce --check" >&2; exit 130' INT TERM HUP
     block() { rec_set "blocked-$1" "$2"; printf '%s\t%s\n' "$1" "$2" >> "$qdir/blocked.txt"; say "BLOCKED $1: $2"; }
     sealed() { evidence_seal "$2" > /dev/null 2>> "$qdir/lifecycle.log" && verified "$1" "$2"; } # NAME DIR
     say "NONINTERACTIVE qualification $qid: revision $rev, package commit $pkg_commit, boot session $(rec_get boot-session); no prompt, no reboot"
@@ -345,12 +358,12 @@ if [ "$cmd" = start ]; then
     "$bnd" 20 sudo -n -l > "$qdir/privilege/sudo-l" 2>&1 < /dev/null
     q_sudo_summary "$qdir/privilege/sudo-l" "$rt" > "$qdir/privilege/sudo-summary.txt"
     recov=unavailable
-    [ "$(sed -n 's/^root-nopasswd //p' "$qdir/privilege/sudo-summary.txt")" = yes ] && recov=persistent
+    [ "$rootnow" = yes ] && ni_restore_auth && recov=persistent
     {
       echo "root-without-prompt $rootnow"
       echo "recovery-authorization $recov"
       cat "$qdir/privilege/sudo-summary.txt"
-      echo "method: sudo -n /usr/bin/true (bounded 20 s) and sudo -n -l, standard input closed; no password is asked, stored or entered"
+      echo "method: sudo -n -k (cached credentials ignored) of /usr/bin/true and the restoration's read-only commands (launchctl print, lockstep-pf-enforce --check, pfctl -s info), bounded; sudo -n -l for the record only; standard input closed; no password is asked, stored or entered"
     } > "$qdir/privilege/privilege.txt"
     rec_set privilege-root "$rootnow"
     rec_set privilege-recovery "$recov"
@@ -361,7 +374,8 @@ if [ "$cmd" = start ]; then
     say "3/11 Lockstep and boundary-user activity"
     svc=$(docker container inspect --format '{{.State.Running}}' lockstep-service 2> /dev/null)
     helper=$(ps -ww -A -o args= 2> /dev/null | grep -v grep | grep -c -E '(^|/)control-helper( |$)')
-    runtimes=$(ps -ww -A -o args= 2> /dev/null | grep -v grep | grep -c -E '(^|/)capsule-runtime( |$)')
+    # (review L3) any Lockstep execution or qualification process counts as activity, not only the runtime
+    runtimes=$(ps -ww -A -o args= 2> /dev/null | grep -v grep | grep -c -E '(^|/)(capsule-runtime|guest-exec|u8c-admission|check-d11-host|capsule-control-smoke|lockstep-u8c-admission)( |$)')
     workloads=$(q_boundary_workloads "$qdir/baseline/boundary-processes" | grep -c .)
     agents=$(grep -c . "$qdir/baseline/boundary-processes" 2> /dev/null)
     rec_set lockstep-activity "service ${svc:-absent}, control helpers $helper, runtime processes $runtimes, boundary workloads $workloads (of $agents boundary-user processes; the rest are launchd's per-user agents)"
@@ -372,8 +386,7 @@ if [ "$cmd" = start ]; then
     elif [ "$svc" = true ]; then
       block lockstep "the Lockstep service is running and cannot be shown idle from outside: preserved; the installation and D-11 are deferred"
     elif [ "$helper" != 0 ]; then
-      say "stopping the idle control pane and helper the ordinary way (./lockstep stop)"
-      "$bnd" 120 "$repo/lockstep" stop >> "$qdir/lifecycle.log" 2>&1
+      say "an idle control pane/helper runs: it is stopped the ordinary way only immediately before a mutation that will run"
     fi
     # ---- 4 build (§9.3)
     say "4/11 building the Supervisor and the admission suite (dev container)"
@@ -414,8 +427,14 @@ if [ "$cmd" = start ]; then
     elif [ "$rootnow" != yes ]; then
       block install "root is not available without a password prompt (sudo -n: a password is required); the owner's password is never asked, stored or entered by this run"
       rec_set pending-privileged-operation "sudo $repo/scripts/capsule/d6-sec-update8b-install --out <qualification>/install (the attended start runs it)"
+    elif [ "$recov" != persistent ]; then
+      # (review M3, §5) no mutation before its verification and recovery are shown to run without a prompt
+      block install "the verification and recovery commands (launchctl, lockstep-pf-enforce, pfctl) are not shown to run without a prompt: no mutation is begun"
     elif [ -n "$(rec_get blocked-lockstep)" ]; then
       block install "deferred: $(rec_get blocked-lockstep)"
+    elif [ "$helper" != 0 ] && say "stopping the idle control pane and helper the ordinary way (./lockstep stop)" &&
+      ! "$bnd" 120 "$repo/lockstep" stop >> "$qdir/lifecycle.log" 2>&1; then
+      block install "./lockstep stop did not stop the idle control helper: nothing was changed"
     elif why=$(host_quiet_refusal) && [ -n "$why" ]; then
       block install "$why"
     elif ! ni_root; then
@@ -444,7 +463,7 @@ if [ "$cmd" = start ]; then
     d11ran=no
     if [ "$(rec_get stage)" = recovery-required ]; then :
     elif [ "$installed" != yes ]; then block d11 "this package's v4.2 is not installed (the installation: $(rec_get blocked-install)$(rec_get failed | sed 's/^/; /'))"
-    elif [ "$rootnow" != yes ] || ! ni_root; then block d11 "root is not available without a prompt: D-11 reads pf as root"
+    elif [ "$rootnow" != yes ] || ! ni_restore_auth; then block d11 "root that cannot lapse is not available: D-11 reads pf as root for hours"
     elif [ "$built" != yes ]; then block d11 "no built Supervisor and admission suite"
     elif [ -z "$oc" ]; then block d11 "no running owner container for V18"
     elif why=$(host_quiet_refusal) && [ -n "$why" ]; then block d11 "$why"
@@ -452,14 +471,24 @@ if [ "$cmd" = start ]; then
     else
       rec_set operational-state "$sbase/$qid"
       say "D-11 noninteractive (fault stage: $([ "$recov" = persistent ] && echo authorized, restoration cannot lapse || echo DEFERRED, restoration could need a prompt))"
-      D11_RECOVERY_AUTH=$recov "$bnd" 21600 "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$sbase/$qid/d11-helper" --owner-container "$oc" --out "$qdir/d11" >> "$qdir/lifecycle.log" 2>&1
+      # (review H1) never cut short from outside: a deadline that killed D-11 inside its fault window would kill its own
+      # restoration too. check-d11-host bounds each of its steps itself (as in the attended run).
+      D11_RECOVERY_AUTH=$recov "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$sbase/$qid/d11-helper" --owner-container "$oc" --out "$qdir/d11" >> "$qdir/lifecycle.log" 2>&1
       qrc=$?
       d11ran=yes
+      # (review H1) the enforcement is shown in force after D-11, whatever D-11 reported
+      if ! "$bnd" 30 sudo -n launchctl print system/com.lockstep.pf-enforce < /dev/null > /dev/null 2>&1 ||
+        ! "$bnd" 60 sudo -n /usr/local/libexec/lockstep-pf-enforce --check < /dev/null > "$qdir/post-d11-enforce-check.txt" 2>&1; then
+        echo "RECOVERY REQUIRED (after D-11): the enforcement is not shown in force; run: sudo launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist && sudo /usr/local/libexec/lockstep-pf-enforce --apply && sudo /usr/local/libexec/lockstep-pf-enforce --check" >> "$qdir/lifecycle.log"
+        rec_set stage recovery-required
+        rec_set final "RECOVERY_REQUIRED (after D-11 the enforcement daemon or --check is not in force: lifecycle.log)"
+      fi
       rec_set d11-out "$qdir/d11"
       rec_set d11-helper-state "$sbase/$qid/d11-helper"
       rec_set d11-exit "$qrc"
       rec_set d11-verdict "$(grep '^check-d11-host: VERDICT ' "$qdir/d11/verdict.txt" 2> /dev/null | tail -n 1)"
-      if grep -q 'RECOVERY REQUIRED' "$qdir/d11/d11.log" "$qdir/d11/results-final.tsv" 2> /dev/null; then
+      if [ "$(rec_get stage)" = recovery-required ]; then :
+      elif grep -q 'RECOVERY REQUIRED' "$qdir/d11/d11.log" "$qdir/d11/results-final.tsv" 2> /dev/null; then
         rec_set stage recovery-required
         rec_set final "RECOVERY_REQUIRED (D-11: $(grep -h 'RECOVERY REQUIRED' "$qdir/d11/d11.log" "$qdir/d11/results-final.tsv" 2> /dev/null | head -n 2 | tr '\n' ' '))"
       elif [ "$qrc" = 64 ] || [ "$qrc" = 65 ]; then block d11 "d6-sec-update8b-qualify refused (exit $qrc; lifecycle.log)"
@@ -470,6 +499,12 @@ if [ "$cmd" = start ]; then
         disp=$(q_d11_disposition "$qdir/d11/results-final.tsv" "$qrc" "$(rec_get d11-verdict)")
         rec_set d11-disposition "$disp"
         say "D-11 disposition against the mandatory inventory: $disp"
+        # (review M2) a fault stage deferred at D-11's own gate is BLOCKED, not a failure, when all else is complete
+        if [ "$disp" != eligible ]; then
+          fd=$(q_d11_fault_deferred "$qdir/d11/results-final.tsv")
+          rec_set d11-fault-deferred "$fd"
+          [ "$fd" != ok ] || block fault "D-11 deferred its policy-loss fault (no restoration authorization that cannot lapse at its gate); every other criterion is complete"
+        fi
       fi
     fi
     # ---- 8 same-boot V10 (§8): labelled V10S, never the reboot requirement

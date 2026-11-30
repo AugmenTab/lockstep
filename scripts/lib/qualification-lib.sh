@@ -183,6 +183,8 @@ q_v0d_auto() {
   case " $d," in *" env_reset,"*) ;; *) echo "FAIL the runtime's Defaults lack env_reset ($d)"; return ;; esac
   case " $d," in *" !env_keep,"*) ;; *) echo "FAIL the runtime's Defaults do not clear env_keep ($d)"; return ;; esac
   case " $d," in *" !setenv,"*) ;; *) echo "FAIL the runtime's Defaults allow setenv ($d)"; return ;; esac
+  # (review L2) nothing may add a variable back after the list was cleared
+  case " $d" in *" env_keep="* | *" env_keep+="* | *"SSH_AUTH_SOCK"*) echo "FAIL the runtime's Defaults keep a variable again ($d)"; return ;; esac
   echo "PASS sudo applies '$d' to the runtime: the environment is reset and env_keep (which keeps SSH_AUTH_SOCK for the owner's other commands) is cleared for it"
 }
 
@@ -253,6 +255,26 @@ q_scenario_matrix() {
     }' "${att:-/dev/null}" "${post:-/dev/null}" "${sb:-/dev/null}" "$q_inventory"
 }
 
+# q_d11_fault_deferred RESULTS -> "ok" or "fail: REASON" (review M2): the attended results fall short ONLY because the
+# fault stage was deferred (check-d11-host's noninteractive gate: every negative line is a NOT_RUN of a fault
+# scenario), and everything else is the complete disposition: the results without the fault scenarios, judged by the
+# unchanged q_check_results against the inventory without the fault rows. It only tells BLOCKED from FAILED; it never
+# makes a run eligible (q_d11_disposition and q_final are unchanged).
+q_fault_ids="V11 V11b V12 V12b V11m V12c V12d V11e"
+q_d11_fault_deferred() {
+  local r=$1 d neg vl v
+  [ -f "$r" ] && [ -s "$r" ] || { echo "fail: no D-11 results"; return; }
+  neg=$(awk -F '\t' -v ids=" $q_fault_ids " '$1 ~ /^(FAIL|BLOCKED|NOT_RUN|INCONCLUSIVE)$/ { n++; if ($1 != "NOT_RUN" || index(ids, " " $2 " ") == 0) bad = 1 } END { print (n > 0 && !bad) ? "only" : "other" }' "$r")
+  [ "$neg" = only ] || { echo "fail: not only the fault stage is missing"; return; }
+  d=$(mktemp -d "${TMPDIR:-/tmp}/q-fault.XXXXXX") || { echo "fail: no temporary directory"; return; }
+  awk -F '\t' -v ids=" $q_fault_ids " 'index(ids, " " $2 " ") == 0' "$r" > "$d/results"
+  awk -F '\t' -v ids=" $q_fault_ids " '/^#/ || NF != 6 || index(ids, " " $2 " ") == 0' "$q_inventory" > "$d/inventory"
+  vl=$(awk -F '\t' '{ c[$1]++ } END { printf "check-d11-host: VERDICT INCOMPLETE (pass %d, fail %d, blocked %d, not-run %d, inconclusive %d, measured %d, accepted-residual %d, manual %d)\n", c["PASS"], c["FAIL"], c["BLOCKED"], c["NOT_RUN"], c["INCONCLUSIVE"], c["MEASURED"], c["ACCEPTED_RESIDUAL"], c["MANUAL"] }' "$d/results")
+  v=$(q_inventory=$d/inventory q_check_results attended "$d/results" 1 "$vl")
+  rm -rf "$d"
+  [ "$v" = ok ] && echo ok || echo "$v"
+}
+
 # q_interim RECORD -> the lifecycle disposition of a noninteractive run (never a final verdict):
 #   "ALL AVAILABLE AUTOMATED CHECKS PASSED — FINAL QUALIFICATION PENDING" only when the attended D-11 is the complete
 #     pre-reboot disposition (d11-disposition eligible, its seal verified), the same-boot verification passed, the
@@ -263,7 +285,10 @@ q_interim() {
   local rec=$1 b
   case $(q_get "$rec" stage) in recovery-required) echo "RECOVERY_REQUIRED ($(q_get "$rec" final))"; return ;; esac
   b=$(sed -n 's/^blocked-\([^ ]*\) .*/\1/p' "$rec" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')
-  case $(q_get "$rec" d11-disposition) in fail:*) echo "FAILED (attended D-11: $(q_get "$rec" d11-disposition | sed 's/^fail: //'))"; return ;; esac
+  case $(q_get "$rec" d11-disposition) in
+    fail:*) [ "$(q_get "$rec" d11-fault-deferred)" = ok ] && [ -n "$(q_get "$rec" blocked-fault)" ] ||
+      { echo "FAILED (attended D-11: $(q_get "$rec" d11-disposition | sed 's/^fail: //'))"; return; } ;;
+  esac
   [ -z "$(q_get "$rec" failed)" ] || { echo "FAILED ($(q_get "$rec" failed))"; return; }
   [ -z "$b" ] || { echo "BLOCKED (stages: $b)"; return; }
   [ "$(q_get "$rec" d11-disposition)" = eligible ] && [ "$(q_get "$rec" seal-d11)" = verified ] || { echo "BLOCKED (the attended D-11 is not the complete pre-reboot disposition)"; return; }

@@ -79,7 +79,18 @@ rt=/usr/local/libexec/lockstep/scripts/capsule-runtime
 d11_ni=${D11_NONINTERACTIVE:-0}
 d11_k=""
 [ "$d11_ni" != 1 ] || d11_k=-k
-sudo_auth() { if [ "$d11_ni" = 1 ]; then "$bounded" 20 sudo -n /usr/bin/true < /dev/null > /dev/null 2>&1; else sudo -v; fi; }
+sudo_auth() { if [ "$d11_ni" = 1 ]; then "$bounded" 20 sudo -n -k /usr/bin/true < /dev/null > /dev/null 2>&1; else sudo -v; fi; }
+# (Update 9 review M1) at the fault gate the restoration's own commands must run without any credential, cached or
+# not (sudo -n -k, read-only forms); the lifecycle's D11_RECOVERY_AUTH alone is never trusted
+restore_auth() {
+  [ "${D11_RECOVERY_AUTH:-}" = persistent ] && sudo_auth &&
+    "$bounded" 30 sudo -n -k /bin/launchctl print system/com.lockstep.pf-enforce < /dev/null > /dev/null 2>&1 &&
+    "$bounded" 60 sudo -n -k /usr/local/libexec/lockstep-pf-enforce --check < /dev/null > /dev/null 2>&1 &&
+    "$bounded" 20 sudo -n -k /sbin/pfctl -s info < /dev/null > /dev/null 2>&1 &&
+    "$bounded" 20 sudo -n -k -l /bin/launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist < /dev/null > /dev/null 2>&1 &&
+    "$bounded" 20 sudo -n -k -l /usr/local/libexec/lockstep-pf-enforce --apply < /dev/null > /dev/null 2>&1 &&
+    "$bounded" 20 sudo -n -k -l /sbin/pfctl -O -f /dev/null < /dev/null > /dev/null 2>&1
+}
 d11run=$out/work
 mkdir -p "$d11run"
 section() { awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$2"; }
@@ -263,6 +274,8 @@ enforce_off() {
   enforce_out=yes
 }
 cleanup() {
+  # (Update 9 re-review 1) noninteractively, a second signal never cuts the restoration short
+  [ "$d11_ni" != 1 ] || trap '' INT TERM HUP
   if [ "$enforce_out" = yes ]; then
     enforce_in && sudo -n /usr/local/libexec/lockstep-pf-enforce --apply > /dev/null 2>&1 ||
       echo "RECOVERY REQUIRED (D-11 trap): the policy may be flushed or lo0 re-skipped with no daemon; run: sudo launchctl bootstrap system /Library/LaunchDaemons/com.lockstep.pf-enforce.plist && sudo /usr/local/libexec/lockstep-pf-enforce --apply && sudo /usr/local/libexec/lockstep-pf-enforce --check"
@@ -276,6 +289,8 @@ cleanup() {
   [ -z "$cstate" ] || "$root/scripts/capsule-runtime" --state "$cstate" destroy d11c d11-control > /dev/null 2>&1
 }
 trap cleanup EXIT
+# (Update 9 review H1) noninteractively, a signal ends the run THROUGH the cleanup (the fault is put back first)
+[ "$d11_ni" != 1 ] || trap 'exit 130' INT TERM HUP
 echo "check-d11-host: out $out, revision $(git -c core.fsmonitor=false rev-parse HEAD)$([ -z "$(git -c core.fsmonitor=false status --porcelain)" ] || echo ' DIRTY')"
 
 # Every later scenario, named, so a stopped stage reports each one NOT_RUN (B7) rather than leaving it out.
@@ -627,10 +642,10 @@ if [ "$stage_ok" = yes ]; then
     stopped "another boundary capsule runs (only D-11's disposable capsules may be under the fault): $foreign_ha" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
       "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
       "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
-  elif [ "$d11_ni" = 1 ] && [ "${D11_RECOVERY_AUTH:-}" != persistent ]; then
+  elif [ "$d11_ni" = 1 ] && ! restore_auth; then
     # (Update 9 §5) never begin the policy loss when its restoration could need an authentication nobody can give
     fault_stop=yes
-    stopped "the fault stage is deferred: this noninteractive run has no authorization for the restoration that cannot lapse (D11_RECOVERY_AUTH=${D11_RECOVERY_AUTH:-unset})" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
+    stopped "the fault stage is deferred: the restoration's commands are not shown to run without a credential that could lapse (D11_RECOVERY_AUTH=${D11_RECOVERY_AUTH:-unset}; sudo -n -k)" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
       "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
       "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
   elif ! sudo_stage 7; then

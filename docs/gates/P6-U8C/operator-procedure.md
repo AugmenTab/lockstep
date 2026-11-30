@@ -131,6 +131,60 @@ operational state.
 - `resume`: 0 PASS, 1 FAIL, 65 refused (with the reason);
 - `start`: 0 ready for the reboot, 1 FAIL, 2 recovery required, 3 INCOMPLETE (an owner observation), 65 refused.
 
+## 5. Update 9: the noninteractive mode (when you are away)
+
+```sh
+scripts/capsule/d6-sec-qualify start --noninteractive --no-reboot    # optional first: add --plan
+```
+
+- **No prompts.** Standard input is closed and no terminal is opened. sudo is only ever `sudo -n`: without an
+  authorization that needs no password, every privileged stage is **BLOCKED** at once and recorded. It is never
+  prompted. No password is asked, stored or entered, and nothing keeps sudo alive.
+- **What always runs:**
+  - a read-only host baseline (`baseline/`): your containers, VMs, listeners, InternetSharing, the Application
+    Firewall, connectivity, resources, and pf with root;
+  - the build and the preparation;
+  - the final host state against the baseline (`host-final/`; `observations/v16.txt`);
+  - the automated V0d evidence (`observations/v0d.txt`);
+  - the scenario matrix (`scenario-matrix.tsv`: every inventory row, whatever ran);
+  - `summary.txt` and the export.
+- **What runs only with root that cannot lapse:** the installation, D-11 and the same-boot V10 (`same-boot/`, id
+  `V10S`). The same-boot V10 never satisfies the reboot requirement.
+  - "Root that cannot lapse" means a sudoers rule that needs no password. It is proven with `sudo -n -k`, which
+    ignores a cached sudo timestamp and never refreshes it.
+  - It must cover the restoration's own commands too: `launchctl`, `lockstep-pf-enforce` and `pfctl`, checked in
+    their read-only forms and as listed permissions.
+  - Without it, those stages are BLOCKED before any change. D-11 re-proves it at its fault gate, and otherwise its
+    fault scenarios are NOT_RUN and deferred.
+  - This Mac's `(ALL) ALL` is not such a rule. Granting one is the owner's decision, never this tool's. Note that
+    `(ALL) NOPASSWD: ALL` would also let sudo run the repository runtime as the boundary user, so D-11's V0c
+    negative tests would fail; only a root-only rule fits.
+  - Running Lockstep work, or the boundary user's workloads, are preserved, and those stages are deferred.
+- **Never done:** a reboot, or an answer to your two observations. They stay `DEFERRED-owner-observation`, and V10
+  stays `DEFERRED-actual-reboot`.
+- **Exit codes:**
+  - 3: every available automated check passed. The disposition is **ALL AVAILABLE AUTOMATED CHECKS PASSED — FINAL
+    QUALIFICATION PENDING**, at stage `pending-owner`.
+  - 4: blocked.
+  - 1: failed.
+  - 2: recovery required.
+  - Never 0: this mode never finishes a qualification.
+
+After a `pending-owner` result, in the same boot session:
+
+```sh
+scripts/capsule/d6-sec-qualify observe <ID>    # your two observations, shown beside their automated evidence
+# reboot when convenient, log in
+scripts/capsule/d6-sec-qualify resume <ID>     # unchanged: post-reboot V10, the final verdict, the archive
+```
+
+A `blocked` record is closed. A new `start` (attended or noninteractive) may follow without `abandon`.
+
+**F-U9-1.** After any capsule activity, launchd leaves three agents running as `_lockstep_capsule`:
+`/usr/sbin/distnoted agent`, `/usr/libexec/lsd` and `/usr/sbin/cfprefsd agent`. The installer's own smoke test starts
+them. They are not capsules, and the "boundary user runs anything" refusal no longer counts these exact three. Any other
+process of that user still refuses.
+
 ## If something goes wrong
 
 - **Interrupted** (Ctrl-C, terminal closed):

@@ -147,6 +147,25 @@ sed 's/\tV10\t/\tV10S\t/' "$w/post.tsv" > "$w/post-sb.tsv"
 printf 'post-reboot-boot-session boot-b\n' >> "$w/frec2"
 expect "L7 same-boot V10S lines as the post-reboot results: FAIL" says "$(q_final "$w/frec2" "$w/att/results-final.tsv" "$w/post-sb.tsv" 0 "$pvl" yes)" "FAIL (post-reboot"
 expect "L7 (control) observed, rebooted, complete: PASS" test "$(q_final "$w/frec2" "$w/att/results-final.tsv" "$w/post.tsv" 0 "$pvl" yes)" = PASS
+# (review M2) a fault stage deferred at D-11's gate: BLOCKED, never FAILED, but only when all else is complete
+fault=" V11 V11b V12 V12b V11m V12c V12d V11e "
+awk -F '\t' -v ids="$fault" 'index(ids, " " $2 " ") == 0' "$w/att/results-final.tsv" > "$w/fd.tsv"
+for id in V11 V11b V12 V12b V11m V12c V12d V11e; do printf 'NOT_RUN\t%s\tthe fault stage is deferred\n' "$id" >> "$w/fd.tsv"; done
+expect "L10 only the fault stage NOT_RUN, everything else complete: the deferral is recognised" test "$(q_d11_fault_deferred "$w/fd.tsv")" = ok
+expect "L10 ... and q_d11_disposition still fails it (never eligible)" says "$(q_d11_disposition "$w/fd.tsv" 1 x)" "fail:"
+awk -F '\t' '$2 != "V19"' "$w/fd.tsv" > "$w/fd-19.tsv"
+expect "L10 the fault deferred AND V19 missing: not a mere deferral" says "$(q_d11_fault_deferred "$w/fd-19.tsv")" "fail: missing mandatory evidence: V19"
+{ cat "$w/fd.tsv"; printf 'FAIL\tV3\tthe host LAN was reachable\n'; } > "$w/fd-f.tsv"
+expect "L10 the fault deferred AND a FAIL elsewhere: not a mere deferral" says "$(q_d11_fault_deferred "$w/fd-f.tsv")" "fail: not only the fault stage"
+{ cat "$w/fd.tsv"; printf 'BLOCKED\tV11\tx\n'; } > "$w/fd-b.tsv"
+expect "L10 a BLOCKED fault line (not the gate's NOT_RUN): not a mere deferral" says "$(q_d11_fault_deferred "$w/fd-b.tsv")" "fail: not only the fault stage"
+irec d11-disposition "fail: NOT_RUN:V11" d11-fault-deferred ok blocked-fault "deferred"
+expect "L10 q_interim: a recognised deferral is BLOCKED (stages: fault)" says "$(q_interim "$w/irec")" "BLOCKED (stages: fault)"
+irec d11-disposition "fail: NOT_RUN:V11" d11-fault-deferred "fail: x" blocked-fault "deferred"
+expect "L10 q_interim: an unrecognised one stays FAILED" says "$(q_interim "$w/irec")" "FAILED (attended D-11"
+sed 's/!setenv,/!setenv, env_keep+=SSH_AUTH_SOCK,/' "$w/sum.mac" > "$w/sum.readd"
+expect "L3 (review L2) V0d automated: FAIL when a variable is kept again after !env_keep" says "$(q_v0d_auto "$w/sum.readd")" "FAIL the runtime's Defaults keep a variable again"
+
 # the scenario matrix: every inventory row, whatever ran
 nrows=$(awk -F '\t' '!/^#/ && NF == 6' "$inv" | grep -c .)
 q_scenario_matrix "" "" "" "BLOCKED: root is not available" > "$w/m.blocked"
@@ -176,13 +195,19 @@ h=$root/scripts/lib/check-d11-host
 expect "S1 check-d11-host: 'sudo -v' only inside sudo_auth (attended), never on a noninteractive path" test "$(grep -n -E 'sudo -v( |;|$)' "$h" | grep -v -e '^[0-9]*:#' -e 'sudo_auth() {' | grep -c .)" = 0
 expect "S1 check-d11-host: the global 'sudo -k' is skipped in the noninteractive mode" grep -q '^\[ "\$d11_ni" = 1 \] || sudo -k$' "$h"
 expect "S1 check-d11-host: the V0c refusals ignore cached credentials per command (d11_k) in the noninteractive mode" test "$(grep -c -F -e 'sudo -n $d11_k -H -u' -e 'sudo -n ${d11_k:+"$d11_k"} -H' "$h")" = 4
-fg=$(grep -n 'D11_RECOVERY_AUTH:-}" != persistent' "$h" | head -n 1 | cut -d : -f 1)
+fg=$(grep -n -F 'elif [ "$d11_ni" = 1 ] && ! restore_auth; then' "$h" | head -n 1 | cut -d : -f 1)
+expect "S2 (review M1) the gate re-proves the restoration commands with sudo -n -k, never the environment alone" test "$(sed -n '/^restore_auth() {/,/^}/p' "$h" | grep -c -e 'D11_RECOVERY_AUTH:-}" = persistent' -e 'sudo -n -k /bin/launchctl print' -e 'sudo -n -k /usr/local/libexec/lockstep-pf-enforce --check' -e 'sudo -n -k /sbin/pfctl -s info')" = 4
+expect "S2 (review M1) the noninteractive authentication ignores cached credentials" grep -q -F 'sudo_auth() { if [ "$d11_ni" = 1 ]; then "$bounded" 20 sudo -n -k /usr/bin/true' "$h"
+expect "S2 (review H1) noninteractively a signal exits through the cleanup trap" grep -q -F '[ "$d11_ni" != 1 ] || trap '"'"'exit 130'"'"' INT TERM HUP' "$h"
+expect "S2 (review H1) the lifecycle never puts a deadline around D-11" test -z "$(grep -n 'd6-sec-update8b-qualify" --new-helper-state' "$root/scripts/capsule/d6-sec-qualify" | grep -F '$bnd')"
+expect "S2 (review H1) the lifecycle checks the enforcement after D-11 itself" grep -q 'RECOVERY REQUIRED (after D-11)' "$root/scripts/capsule/d6-sec-qualify"
+expect "S2 (review M3) noninteractively root means sudo -n -k (no cached credential)" grep -q -F 'ni_root() { "$bnd" 20 sudo -n -k /usr/bin/true' "$root/scripts/capsule/d6-sec-qualify"
 f7=$(grep -n 'elif ! sudo_stage 7; then' "$h" | head -n 1 | cut -d : -f 1)
 ff=$(grep -n 'sudo -n /sbin/pfctl -a "$anchor" -F rules' "$h" | head -n 1 | cut -d : -f 1)
 expect "S2 the fault gate comes before the stage-7 authentication and before the flush" test -n "$fg" -a -n "$f7" -a -n "$ff" -a "${fg:-0}" -lt "${f7:-0}" -a "${f7:-0}" -lt "${ff:-0}"
 expect "S2 the gate names every fault scenario NOT_RUN (V11 V11b V12 V12b V11m V12c V12d V11e)" test "$(sed -n "${fg:-1},$((${fg:-1} + 5))p" "$h" | grep -o -E '"V1[12][a-z]*:' | tr -d '":' | LC_ALL=C sort | tr '\n' ' ')" = "V11 V11b V11e V11m V12 V12b V12c V12d "
-expect "S2 the lifecycle passes the restoration authorization from sudo's listing only" grep -q 'D11_RECOVERY_AUTH=$recov "$bnd" 21600' "$root/scripts/capsule/d6-sec-qualify"
-nb=$(awk '/= start --noninteractive --no-reboot$/ { on = 1 } on && /# \(review L3\)/ { exit } on' "$root/scripts/capsule/d6-sec-qualify")
+expect "S2 the lifecycle passes the restoration authorization it proved" grep -q -F 'D11_RECOVERY_AUTH=$recov "$repo/scripts/capsule/d6-sec-update8b-qualify"' "$root/scripts/capsule/d6-sec-qualify"
+nb=$(awk '/= start --noninteractive --no-reboot$/ { on = 1 } on && /# \(review L3\) the installer.s network check/ { exit } on' "$root/scripts/capsule/d6-sec-qualify")
 expect "S3 the noninteractive branch exists" test "$(printf '%s\n' "$nb" | grep -c .)" -gt 100
 expect "S3 the noninteractive branch never opens /dev/tty and never reads input" test -z "$(printf '%s\n' "$nb" | grep -E '/dev/tty|read -r a|\[ -t 0 \]')"
 expect "S3 it closes standard input first and forbids an askpass helper" test "$(printf '%s\n' "$nb" | grep -c -E '^ *exec < /dev/null$|^ *unset SUDO_ASKPASS$')" = 2
@@ -262,12 +287,12 @@ last=${*: -1}
 case $1 in
   container)
     case $last in
-      fixture-owner) case $* in *Running*) echo true ;; *) echo "running 2026-11-01T00:00:00Z" ;; esac ;;
+      personal-site-preview-1) [ "${FX_NO_OWNER:-0}" = 0 ] || exit 1; case $* in *Running*) echo true ;; *) echo "running 2026-11-01T00:00:00Z" ;; esac ;;
       lockstep-service) [ "${FX_SERVICE:-absent}" = running ] || exit 1; case $* in *Running*) echo true ;; *) echo "running 2026-11-01T00:00:00Z" ;; esac ;;
       *) exit 1 ;;
     esac ;;
-  ps) case $* in *-q*) echo fixture-id ;; *) printf 'lockstep-postgres\nfixture-owner\n' ;; esac ;;
-  inspect) printf 'fixture-id\t/fixture-owner\timg\trunning\t2026-11-01T00:00:00Z\trestarts=0\tnet=10.0.0.2 \n' ;;
+  ps) case $* in *-q*) echo fixture-id ;; *) printf 'lockstep-postgres\npersonal-site-preview-1\nunrelated-db\n' ;; esac ;;
+  inspect) printf 'fixture-id\t/personal-site-preview-1\timg\trunning\t2026-11-01T00:00:00Z\trestarts=0\tnet=10.0.0.2 \n' ;;
   network) echo "n1 bridge bridge" ;;
   exec) exit 0 ;;
   build) exit 0 ;;
@@ -316,7 +341,7 @@ EOF
   expect "N1 the installer, D-11 and the same-boot tool never ran" sh -c "[ ! -s '$lg/d6-sec-update8b-install.calls' ] && [ ! -s '$lg/d6-sec-update8b-qualify.calls' ] && [ ! -s '$lg/d6-sec-same-boot.calls' ]"
   expect "N1 Lockstep was not stopped (nothing privileged could run)" sh -c "[ ! -s '$lg/lockstep.calls' ] && [ ! -s '$lg/service.calls' ]"
   expect "N1 the build and the preparation ran (independent stages)" test -n "$(rg supervisor-sha256)" -a -f "$base/$cur/prepare/SHA256SUMS"
-  expect "N1 the owner container was selected automatically, not Lockstep's" test "$(rg owner-container)" = fixture-owner
+  expect "N1 the owner container was selected automatically: the known one, never Lockstep's or an arbitrary one" test "$(rg owner-container)" = personal-site-preview-1
   expect "N1 the observations are DEFERRED, never observed" test "$(rg obligation-V16-owner-vms | cut -c 1-26)" = "DEFERRED-owner-observation" -a "$(rg obligation-V0d-ssh-auth-sock | cut -c 1-26)" = "DEFERRED-owner-observation"
   expect "N1 V10 stays pending the actual reboot" says "$(rg obligation-V10-reboot)" "DEFERRED-actual-reboot"
   expect "N1 the automated V0d evidence: sudo's listing PASS, the boundary fixture PASS" says "$(cat "$base/$cur/observations/v0d.txt" 2> /dev/null)" "method 1 (sudo -n -l as the owner, deterministic): PASS"
@@ -335,6 +360,9 @@ EOF
   expect "N1 resume of the blocked record: refused (65)" test $? = 65
   env PATH="$bin:$PATH" FX_LOG="$lg" "$fx/scripts/capsule/d6-sec-qualify" observe "$cur" > /dev/null 2>&1 < /dev/null
   expect "N1 observe of a blocked record: refused (65)" test $? = 65
+  # N1b (review L7) without personal-site-preview-1 no other owner container is chosen or probed
+  run_ni n1b FX_SUDO=none FX_NO_OWNER=1
+  expect "N1b no known owner container: none chosen, no docker exec into any container" test "$(rg owner-container)" = none -a -z "$(grep '^docker exec' "$lg/docker.calls")"
   # N2 root, but the Lockstep service runs: preserved, the privileged stages deferred
   run_ni n2 FX_SUDO=root FX_SERVICE=running
   expect "N2 an active Lockstep service: exit 4, nothing stopped" test "$(cat "$w/n2.rc")" = 4 -a ! -s "$lg/lockstep.calls" -a ! -s "$lg/service.calls"

@@ -43,7 +43,7 @@ snapshot_tool=$repo/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh
 section() { awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$2"; }
 r() { d11_result "$1" V10S "same-boot (not the reboot requirement): $2" > /dev/null; }
 rootok=no
-"$bounded" 20 sudo -n /usr/bin/true < /dev/null > /dev/null 2>&1 && rootok=yes
+"$bounded" 20 sudo -n -k /usr/bin/true < /dev/null > /dev/null 2>&1 && rootok=yes # (review M3) never a cached credential
 rs() { "$bounded" 60 sudo -n "$@" < /dev/null; } # a root read: never a prompt
 attest() { "$repo/scripts/capsule/host-boundary-effective" --helper-state "$hstate" --unattended 2>&1; }
 boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
