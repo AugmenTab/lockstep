@@ -231,7 +231,7 @@ that has its evidence directory but no log (a kill, a deadline) is **uncertain**
 | failed (unchanged) | the installer stopped before any change | 1 |
 | failed (restored) | the installer reverted to Update 8 and verified it | 1 |
 | recovery required | the revert did not verify | 2 |
-| uncertain | the status and the evidence disagree. Check `sudo /usr/local/libexec/lockstep-pf-enforce --check` first, then `abandon` | 2 |
+| uncertain | the status and the evidence disagree, or a kill or deadline, or an evidence directory without a log (the installer may still be running). Check `sudo /usr/local/libexec/lockstep-pf-enforce --check` first, then `abandon` | 2 |
 
 ## If something goes wrong
 

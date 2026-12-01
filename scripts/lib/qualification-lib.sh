@@ -317,7 +317,7 @@ q_install_outcome() {
     fi
     case $rc in
       1) echo "not-run: sudo did not run the installer, or it stopped before its evidence directory (exit 1, no installer evidence: no terminal for the password, or authentication refused); nothing is changed before that point" ;;
-      64 | 65) echo "not-run: the installer refused at its own checks before its evidence directory (exit $rc; its message is above); nothing is changed before that point" ;;
+      64 | 65) echo "not-run: the installer refused at its own checks before its evidence directory (exit $rc; its message is on the terminal, or in lifecycle.log in the noninteractive mode); nothing is changed before that point" ;;
       0) echo "uncertain: exit 0 without the installer's evidence ($log)" ;;
       *) echo "uncertain: exit $rc without the installer's evidence (killed or timed out: it may have changed the host or may still be running; check /var/db/lockstep-update8b/UNFINISHED and lockstep-pf-enforce --check)" ;;
     esac
