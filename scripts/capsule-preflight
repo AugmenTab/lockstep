@@ -11,7 +11,9 @@
 #
 # Host listeners beyond loopback fail the preflight unless DIR/capsule/lan-exception, the owner's scoped
 # and expiring exception for this project and these capsules, names each one (update 2 §3;
-# scripts/capsule/lan-exposure). There is no global or permanent allowance.
+# scripts/capsule/lan-exposure). There is no global or permanent allowance. (Phase 6 Update 9C) For boundary-user
+# execution (a version 2 configuration) with the host boundary attested now, the enforced policy decides instead,
+# and the listeners are reported as a NOTE (scripts/capsule/exposure-decision.sh).
 #
 # Prints one line per check, "PASS name" or "FAIL name: reason", and exits 0 only if all pass.
 set -u
@@ -251,25 +253,49 @@ elif printf '%s\n' "$lan" | grep -q '^exception refused: '; then
 elif [ ${#excarg[@]} -gt 0 ] && [ "$collected" = yes ] && ! printf '%s\n' "$lan" | grep -q '^inventory refused: '; then
   pass lan-exception
 fi
-if [ "$collected" = no ]; then :
-elif printf '%s\n' "$lan" | grep -q '^inventory refused: '; then
-  fail host-network-exposure "the host's listener inventory is not in the expected macOS netstat format ($(printf '%s\n' "$lan" | sed -n 's/^inventory refused: //p')); the exposure is unknown, so nothing is accepted. Check that /usr/sbin/netstat is the system's and rerun"
-elif [ "$lan_ok" = 0 ]; then pass host-network-exposure
-else
-  fail host-network-exposure "host services reachable from the guest through the Mac's other addresses:$(printf '%s\n' "$lan" | sed -n 's/^exposure refused://p'); bind them to 127.0.0.1, stop them, or have the owner name them in $exc"
-fi
 
 # ---- The host-enforced network boundary (C-P6.10b; Update 8B R5). Read-only. The EFFECTIVE policy, from the root
 # helper's snapshot, by exactly the attestation the Supervisor and the helper's per-run gate use (boundary-lib's
 # bl_boundary_attest; the older scripts/capsule/host-boundary ran pfctl unprivileged, which this Mac refuses, so the
 # preflight could never agree with the execution boundary). An unattended run requires it (FAIL otherwise); an
 # attended one is told (WARN) what an unattended run would do. The listener exception above is never a substitute.
+# (Update 9C) decided here, before host-network-exposure, which it can decide for boundary-user execution.
 # (review R5-11: always this checkout's library, never one named by the environment)
 # shellcheck source=scripts/capsule/boundary-lib.sh
 . "$here/capsule/boundary-lib.sh"
 hb_att=$(bl_boundary_attest "$hstate")
 hb_dec=$(printf '%s\n' "$hb_att" | sed -n '1p')
 hb_line=$(printf '%s\n' "$hb_att" | sed -n '2p')
+
+# ---- (Update 9C, F-U9B-4) host-network-exposure: scripts/capsule/exposure-decision.sh says what the check is and
+# when the attested host boundary decides it (boundary-user execution, the policy attested now); the listeners are
+# still listed then, as a NOTE. Otherwise the Phase 5 listener heuristic decides, unchanged.
+# shellcheck source=scripts/capsule/exposure-decision.sh
+. "$here/capsule/exposure-decision.sh"
+inv_state=ok
+[ "$collected" = yes ] || inv_state=uncollected
+if [ "$collected" = yes ] && printf '%s\n' "$lan" | grep -q '^inventory refused: '; then inv_state=refused; fi
+exposed_list=$(printf '%s\n' "$lan" | sed -n 's/^exposure refused://p')
+listeners=none
+if [ "$lan_ok" != 0 ]; then
+  # (review L5) "exposed" only with lan-exposure's own verdict line; a crash or usage error is no inventory at all
+  if [ -n "$exposed_list" ]; then listeners=exposed
+  elif [ "$inv_state" = ok ] && ! printf '%s\n' "$lan" | grep -q '^exception refused: '; then inv_state=refused; lan="inventory refused: lan-exposure gave no verdict (exit $lan_ok)"
+  else listeners=exposed; fi
+fi
+case $(bl_exposure_decision "$v2" "$hb_dec" "$inv_state" "$listeners") in
+  pass) pass host-network-exposure ;;
+  pass-boundary)
+    pass host-network-exposure
+    printf 'NOTE host-network-exposure: decided by the attested host boundary (boundary-user execution: %s'"'"'s TCP and UDP to every address of this Mac and every private range are blocked by the policy in force now); these listeners beyond loopback are reported, not approved:%s\n' "$bl_user" "$exposed_list" ;;
+  fail-inventory)
+    # (a netstat that failed was named above)
+    [ "$inv_state" != refused ] ||
+      fail host-network-exposure "the host's listener inventory is not in the expected macOS netstat format ($(printf '%s\n' "$lan" | sed -n 's/^inventory refused: //p')); the exposure is unknown, so nothing is accepted. Check that /usr/sbin/netstat is the system's and rerun" ;;
+  *)
+    fail host-network-exposure "host services reachable from the guest through the Mac's other addresses:$exposed_list; bind them to 127.0.0.1, stop them, or have the owner name them in $exc$([ "$v2" = yes ] && printf ' (boundary-user execution would decide this by the host boundary, which is not attested now: %s)' "$hb_dec")" ;;
+esac
+
 if [ "$hb_dec" = pass ]; then pass host-boundary
 elif [ "$unattended" = yes ]; then fail host-boundary "$hb_dec: $hb_line"
 # review R5-4: a version 2 (boundary-user) configuration's helper refuses EVERY run without the attestation, attended or

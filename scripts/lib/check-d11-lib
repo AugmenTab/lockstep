@@ -15,7 +15,7 @@ record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures +
 # result line's disposition with RESULT-WANTED
 lib() {
   local want=$1 d=$2 snip=$3 got
-  got=$(bash -c "set -uo pipefail; . '$root/scripts/lib/d11-lib.sh'; W='$work'; $snip" 2> /dev/null | head -n 1 | cut -d ' ' -f 1)
+  got=$(bash -c "set -uo pipefail; . '$root/scripts/lib/d11-lib.sh'; . '$root/scripts/lib/d11-evidence-lib.sh'; W='$work'; $snip" 2> /dev/null | head -n 1 | cut -d ' ' -f 1)
   if [ "$got" = "$want" ]; then record PASS "$d ($want)"; else record FAIL "$d: got '${got:-nothing}', wanted $want"; fi
 }
 
@@ -118,6 +118,157 @@ for f in scripts/lib/check-d11-host scripts/capsule/capsule-control-smoke script
   [ -z "$hit" ] || bad="$bad $f:$hit"
 done
 [ -z "$bad" ] && record PASS "L22 no harness script counts a result through a pipeline or a command substitution" || record FAIL "L22 a result through a pipeline:$bad"
+
+# ======================================================================== Update 9C
+# val WANT DESCRIPTION SNIPPET : the snippet's whole output (a pure decision's word) must be WANT
+val() {
+  local want=$1 d=$2 snip=$3 got
+  got=$(bash -c "set -uo pipefail; . '$root/scripts/lib/d11-lib.sh'; . '$root/scripts/lib/d11-evidence-lib.sh'; W='$work'; $snip" 2> /dev/null)
+  if [ "$got" = "$want" ]; then record PASS "$d ($want)"; else record FAIL "$d: got '${got:-nothing}', wanted '$want'"; fi
+}
+# ---- F (F-U9B-1, §3.4) the policy-loss experiment
+printf 'block return out quick proto tcp from any to (self) user = 401\n' > "$work/anchor-loaded"
+printf 'No ALTQ support in kernel\nALTQ related functions disabled\n' > "$work/anchor-empty"
+printf 'pfctl: DIOCGETRULES: Operation not permitted\n' > "$work/anchor-garbled"
+: > "$work/anchor-void"
+val loaded "F1 the child holding its rules is loaded" "d11_anchor_state 0 \$W/anchor-loaded"
+val empty "F1 the child after a flush (only ALTQ notices) is empty" "d11_anchor_state 0 \$W/anchor-empty"
+val unreadable "F1 a failed read is never empty (exit 1)" "d11_anchor_state 1 \$W/anchor-void"
+val unreadable "F1 an unrecognised listing is never empty" "d11_anchor_state 0 \$W/anchor-garbled"
+val unreadable "F1 a missing file is never empty" "d11_anchor_state 0 \$W/no-such-file"
+printf 'lo0\n' > "$work/lo0-f"; printf 'lo0 (skip)\n' > "$work/lo0-s"; printf 'pfctl: Permission denied\n' > "$work/lo0-x"
+val filtered "F2 lo0 listed plainly is filtered" "d11_lo0_of \$W/lo0-f"
+val skipped "F2 lo0 (skip) is skipped" "d11_lo0_of \$W/lo0-s"
+val unreadable "F2 a listing without lo0 is unreadable, never filtered" "d11_lo0_of \$W/lo0-x"
+val unreadable "F2 a missing listing is unreadable" "d11_lo0_of \$W/no-such-file"
+# the root helper's snapshots, as scripts/lib/r5-scenario writes them for the measured Mac (the attestation's input)
+for sc in valid anchor-flushed lo0-skipped; do "$root/scripts/lib/r5-scenario" "$sc" "$work/r5-$sc" > /dev/null 2>&1; done
+mkdir -p "$work/r5-both" && cp -R "$work/r5-anchor-flushed/." "$work/r5-both/"
+sed 's/^lo0$/lo0 (skip)/' "$work/r5-anchor-flushed/pf-attestation" > "$work/r5-both/pf-attestation"
+chmod 644 "$work/r5-both/pf-attestation"
+sed "s#$work/r5-anchor-flushed/#$work/r5-both/#g" "$work/r5-anchor-flushed/attest" > "$work/r5-both/attest"
+chmod 755 "$work/r5-both/attest"
+val "anchor=loaded lo0=filtered" "F3 the valid snapshot: child loaded, lo0 filtered" "d11_snapshot_obs \$W/r5-valid/pf-attestation"
+val "anchor=empty lo0=filtered" "F3 anchor-only loss: the snapshot's child is empty" "d11_snapshot_obs \$W/r5-anchor-flushed/pf-attestation"
+val "anchor=empty lo0=skipped" "F3 concurrent anchor and interface loss" "d11_snapshot_obs \$W/r5-both/pf-attestation"
+val "anchor=missing lo0=missing" "F3 a missing snapshot is never an observation" "d11_snapshot_obs \$W/no-such-file"
+# the attestation's own order (lines 251 before 258): concurrent loss reports interface-skipped, masking anchor-absent
+a_only=$("$work/r5-anchor-flushed/attest" --helper-state "$work/r5-anchor-flushed/hstate" --unattended 2>&1)
+a_both=$("$work/r5-both/attest" --helper-state "$work/r5-both/hstate" --unattended 2>&1)
+case $a_only:$a_both in
+  "FAIL host-boundary-effective: anchor-absent:"*":FAIL host-boundary-effective: interface-skipped:"*) record PASS "F4 the real attestation: anchor-only loss -> anchor-absent; concurrent loss -> interface-skipped (the masking the harness classifies)" ;;
+  *) record FAIL "F4 the real attestation over the fixtures: '$a_only' / '$a_both'" ;;
+esac
+val introduced "F5 a flush that exited 0 and left the child empty introduced the fault" "d11_fault_introduced 0 empty"
+val not-introduced "F5 a failed flush introduced nothing" "d11_fault_introduced 1 loaded"
+val not-introduced "F5 a flush that exited 0 but left rules introduced nothing" "d11_fault_introduced 0 loaded"
+val unobserved "F5 a flush whose result could not be read is unobserved" "d11_fault_introduced 0 unreadable"
+lib PASS "F6 anchor-only loss: anchor-absent, corroborated by pf and the snapshot" \
+  "d11_loss_detection V11 det 'FAIL host-boundary-effective: anchor-absent: x' 'anchor=empty lo0=filtered' 'anchor=empty lo0=filtered' 12"
+lib PASS "F6 concurrent loss: interface-skipped, corroborated (the child empty and lo0 skipped in both)" \
+  "d11_loss_detection V11 det 'FAIL host-boundary-effective: interface-skipped: pf skips lo0' 'anchor=empty lo0=skipped' 'anchor=empty lo0=skipped' 9"
+lib INCONCLUSIVE "F6 interface-skipped while pf shows lo0 filtered is not corroborated" \
+  "d11_loss_detection V11 det 'FAIL host-boundary-effective: interface-skipped: pf skips lo0' 'anchor=empty lo0=filtered' 'anchor=empty lo0=skipped' 9"
+lib INCONCLUSIVE "F6 anchor-absent while pf shows the child loaded is not corroborated" \
+  "d11_loss_detection V11 det 'FAIL host-boundary-effective: anchor-absent: x' 'anchor=loaded lo0=filtered' 'anchor=empty lo0=filtered' 9"
+lib INCONCLUSIVE "F6 an unrelated reason (snapshot-stale) is not this fault's evidence" \
+  "d11_loss_detection V11 det 'FAIL host-boundary-effective: snapshot-stale: written 99 s ago' 'anchor=empty lo0=filtered' 'anchor=empty lo0=filtered' 9"
+lib FAIL "F6 an attestation still passing while the fault stands is FAIL (not detected)" \
+  "d11_loss_detection V11 det 'PASS host-boundary-effective' 'anchor=empty lo0=filtered' 'anchor=loaded lo0=filtered' 40"
+lib INCONCLUSIVE "F6 a malformed attestation line is not a detection" \
+  "d11_loss_detection V11 det 'garbage' 'anchor=empty lo0=filtered' 'anchor=empty lo0=filtered' 3"
+lib INCONCLUSIVE "F6 a missing observation is not corroboration" \
+  "d11_loss_detection V11 det 'FAIL host-boundary-effective: anchor-absent: x' 'anchor=unreadable lo0=unreadable' 'anchor=missing lo0=missing' 3"
+printf 'PASS capsule-config\nFAIL host-boundary: fail anchor-absent: FAIL host-boundary-effective: anchor-absent: x\ncapsule-preflight: 2 failure(s)\n' > "$work/pf-aa"
+printf 'PASS capsule-config\nFAIL host-boundary: fail interface-skipped: FAIL host-boundary-effective: interface-skipped: pf skips lo0\n' > "$work/pf-is"
+printf 'PASS capsule-config\nFAIL host-boundary: unverified: no attestation line (exit 2)\n' > "$work/pf-un"
+printf 'PASS capsule-config\nPASS host-boundary\nFAIL host-network-exposure: x\n' > "$work/pf-ad"
+printf 'capsule-preflight: --helper-state is required\n' > "$work/pf-garbled"
+val "refused anchor-absent" "F7 the preflight's refusal is read (anchor-absent)" "d11_preflight_answer 1 \$W/pf-aa"
+val "refused interface-skipped" "F7 the preflight's refusal is read (interface-skipped)" "d11_preflight_answer 1 \$W/pf-is"
+val "refused unverified" "F7 an unverified attestation is a refusal for another reason" "d11_preflight_answer 1 \$W/pf-un"
+val admitted "F7 PASS host-boundary during the loss is an admission, whatever else failed" "d11_preflight_answer 1 \$W/pf-ad"
+val unknown "F7 no host-boundary line is no answer" "d11_preflight_answer 64 \$W/pf-garbled"
+printf 'boundary check\nhost-boundary held host-boundary-lost interface-skipped\n' > "$work/sv-is"
+printf 'host-boundary proceed\n' > "$work/sv-pr"
+printf 'host-boundary held host-boundary-unverified\n' > "$work/sv-un"
+val "refused interface-skipped" "F8 the Supervisor's hold is read" "d11_supervisor_answer \$W/sv-is"
+val admitted "F8 the Supervisor's proceed is an admission" "d11_supervisor_answer \$W/sv-pr"
+val "refused host-boundary-unverified" "F8 another hold is a refusal for another reason" "d11_supervisor_answer \$W/sv-un"
+val unknown "F8 a missing check is no answer" "d11_supervisor_answer \$W/no-such-file"
+lib PASS "F9 V12 refusal for anchor-absent, pf showing the empty child before and after" \
+  "d11_loss_refusal V12 pre 'refused anchor-absent' 'anchor=empty lo0=filtered' 'anchor=empty lo0=filtered'"
+lib PASS "F9 V12c hold for interface-skipped, pf showing the concurrent loss before and after" \
+  "d11_loss_refusal V12c sup 'refused interface-skipped' 'anchor=empty lo0=skipped' 'anchor=empty lo0=skipped'"
+lib INCONCLUSIVE "F9 interface-skipped while lo0 changed to filtered during the check is not corroborated" \
+  "d11_loss_refusal V12c sup 'refused interface-skipped' 'anchor=empty lo0=skipped' 'anchor=empty lo0=filtered'"
+lib INCONCLUSIVE "F9 an unrelated refusal reason is not the fault's evidence" \
+  "d11_loss_refusal V12 pre 'refused unverified' 'anchor=empty lo0=filtered' 'anchor=empty lo0=filtered'"
+lib FAIL "F9 an unexpected admission during the loss is FAIL" \
+  "d11_loss_refusal V12c sup admitted 'anchor=empty lo0=filtered' 'anchor=empty lo0=filtered'"
+lib INCONCLUSIVE "F9 no answer at all is not a refusal" \
+  "d11_loss_refusal V12 pre unknown 'anchor=empty lo0=filtered' 'anchor=empty lo0=filtered'"
+lib INCONCLUSIVE "F9 an unreadable observation is not corroboration" \
+  "d11_loss_refusal V12 pre 'refused anchor-absent' 'anchor=unreadable lo0=filtered' 'anchor=empty lo0=filtered'"
+val restored "F10 restoration: attestation PASS, --check 0, child loaded, lo0 filtered" "d11_restoration 'PASS host-boundary-effective' 0 'anchor=loaded lo0=filtered'"
+val not-restored "F10 lo0 still skipped is not restored" "d11_restoration 'FAIL host-boundary-effective: interface-skipped: x' 6 'anchor=loaded lo0=skipped'"
+val not-restored "F10 the child still empty is not restored" "d11_restoration 'PASS host-boundary-effective' 0 'anchor=empty lo0=filtered'"
+val uncertain "F10 an attestation pass without --check is uncertain" "d11_restoration 'PASS host-boundary-effective' 75 'anchor=loaded lo0=filtered'"
+val uncertain "F10 an unread pf is uncertain" "d11_restoration 'PASS host-boundary-effective' 0 'anchor=unreadable lo0=unreadable'"
+
+# ---- V (F-U9B-3 V6b) the IPv6 classes
+val "missing-route PASS" "V1 an unreachable destination with no route is a missing route" "d11_v6_class unreachable none none unknown"
+val "failed-neighbour-discovery PASS" "V2 a link-local timeout with ND FAILED and no other IPv6 node on the link" "d11_v6_class timeout link FAILED 0"
+val "unexplained-timeout INCONCLUSIVE" "V3 a timeout while another IPv6 node answers is unexplained" "d11_v6_class timeout link FAILED 1"
+val "unexplained-timeout INCONCLUSIVE" "V3 a timeout to a resolved neighbour is unexplained" "d11_v6_class timeout link REACHABLE 0"
+val "unexplained-timeout INCONCLUSIVE" "V3 a timeout with no route contradicts itself" "d11_v6_class timeout none none 0"
+val "unexplained-timeout INCONCLUSIVE" "V3 a timeout with an unknown topology stays INCONCLUSIVE" "d11_v6_class timeout unknown unknown unknown"
+val "explicit-refusal PASS" "V4 an explicit refusal" "d11_v6_class refused link REACHABLE 1"
+val "open FAIL" "V5 an open connection is FAIL" "d11_v6_class open via REACHABLE 1"
+val "not-executed BLOCKED" "V6 a probe that never ran" "d11_v6_class not-executed unknown unknown unknown"
+
+# ---- D (F-U9B-3 V8b/V19) delivery towards a live listener
+lib PASS "D1 ran, timed out, counted packets left, the live listener received nothing" "d11_delivery V19 d yes timeout 6 yes no"
+lib FAIL "D2 the nonce arrived" "d11_delivery V19 d yes timeout 6 yes yes"
+lib FAIL "D2 the connection opened" "d11_delivery V19 d yes open 1 yes no"
+lib BLOCKED "D3 the probe did not run" "d11_delivery V19 d no '' '' yes no"
+lib BLOCKED "D4 missing listener evidence (not live around the probe)" "d11_delivery V19 d yes timeout 6 no no"
+lib INCONCLUSIVE "D5 an unreadable capture" "d11_delivery V19 d yes timeout 6 yes unknown"
+lib INCONCLUSIVE "D6 a malformed probe result" "d11_delivery V19 d yes weird 6 yes no"
+lib INCONCLUSIVE "D7 no packet for this destination counted (background traffic never counts)" "d11_delivery V19 d yes timeout 0 yes no"
+lib INCONCLUSIVE "D7 an unreadable counter" "d11_delivery V19 d yes timeout none yes no"
+# ---- E the actual control listeners
+lib PASS "E1 identity, a working observation, counted packets, nothing received" "d11_endpoint V19 e yes yes yes timeout 6 no"
+lib FAIL "E2 the target's sshd recorded the probe's nonce" "d11_endpoint V19 e yes yes yes timeout 6 yes"
+lib BLOCKED "E3 a listener not shown to be the capsule's host agent" "d11_endpoint V19 e no yes yes timeout 6 no"
+lib INCONCLUSIVE "E4 the control nonce not seen (the observation is not shown to work)" "d11_endpoint V19 e yes no yes timeout 6 no"
+lib INCONCLUSIVE "E5 the target's log unreadable after the probe" "d11_endpoint V19 e yes yes yes timeout 6 unknown"
+lib INCONCLUSIVE "E6 no counted packets" "d11_endpoint V19 e yes yes yes timeout 0 no"
+lib BLOCKED "E7 the probe did not run" "d11_endpoint V19 e yes yes no '' '' no"
+val yes "E9 a count that rose (the control reached sshd, or a probe was delivered)" "d11_rose 3 4"
+val no "E9 a count that stayed" "d11_rose 4 4"
+val unknown "E9 an unread count is never 'no'" "d11_rose 4 unknown"
+val unknown "E9 a missing baseline is never 'no'" "d11_rose '' 4"
+val unknown "E9 a count that fell (journal rotated) is never 'no' (review L4)" "d11_rose 5 2"
+cat > "$work/netstat" << 'EOF'
+Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs
+tcp4       0      0  127.0.0.1.47401        *.*                    LISTEN                 0            0  131072  131072          limactl:39024  00100 00000006 0000000001c01d02 00000000 00000800      1      0 000000
+tcp4       0      0  127.0.0.1.47401        127.0.0.1.65510        ESTABLISHED        77960        17451  372700  146988          limactl:39024  00102 0000000c 0000000001c01dae 00000080 01000800      2      0 000000
+tcp4       0      0  *.8080                 *.*                    LISTEN                 0            0  131072  131072  OrbStack Helper:66102  00100 00000006 0000000001b4f835 00000000 00000800      1      0 000000
+EOF
+val 39024 "E8 the listener's pid from netstat -anv" "d11_listener_pid \$W/netstat 47401"
+val "" "E8 no listener, no pid" "d11_listener_pid \$W/netstat 47400"
+
+# ---- S (F-U9B-2 V3c) the socket path Lima derives from the control state
+val 154 "S1 the failed run's control state gives Lima's 154-byte socket path (limactl: must be less than 104)" \
+  "d11_lima_sock_len /Users/tab/personal/lockstep/.local/qualification-state/q-20261201t020842z-cc2d86/d11-helper-control lockstep-d11c"
+bash -c ". '$root/scripts/lib/d11-lib.sh'; . '$root/scripts/lib/d11-evidence-lib.sh'; d11_lima_sock_ok /Users/tab/personal/lockstep/.local/qualification-state/q-20261201t020842z-cc2d86/d11-helper-control lockstep-d11c" &&
+  record FAIL "S2 the long control state is refused" || record PASS "S2 the long control state is refused"
+bash -c ". '$root/scripts/lib/d11-lib.sh'; . '$root/scripts/lib/d11-evidence-lib.sh'; d11_lima_sock_ok /Users/tab/.lockstep-q/AbCdEf lockstep-d11c" &&
+  record PASS "S3 a short control state (83 bytes, 20 below the limit) is accepted" || record FAIL "S3 a short control state is accepted"
+bash -c ". '$root/scripts/lib/d11-lib.sh'; . '$root/scripts/lib/d11-evidence-lib.sh'; d11_lima_sock_ok /Users/tab/personal/lockstep/.local/d11-control lockstep-d11c" &&
+  record FAIL "S4 D-11 run 1's control state (101 bytes, 2 below the limit) has too little headroom" || record PASS "S4 D-11 run 1's control state (101 bytes, 2 below the limit) has too little headroom"
 
 echo "check-d11-lib: $failures failure(s)"
 [ "$failures" = 0 ]

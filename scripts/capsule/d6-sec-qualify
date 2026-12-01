@@ -205,6 +205,16 @@ if [ "$cmd" = abandon ]; then
     [ ! -e "/Users/Shared/lockstep/cvm-boundary/capsules/records/$c" ] ||
       echo "  REMAINING capsule $c: sudo -n -H -u $bu -- /usr/local/libexec/lockstep/scripts/capsule-runtime --state /Users/Shared/lockstep/cvm-boundary destroy $c <its project>"
   done
+  # (Update 9C) this qualification's V3c control state: released when nothing uses it; otherwise its capsule is named
+  cst=$(rec_get control-state)
+  if [ -n "$cst" ] && [ -e "$cst/capsules/records/d11c" ]; then
+    rec_set control-state-release "kept $cst: the control capsule d11c remains"
+    echo "  REMAINING control capsule d11c (its state $cst is kept): $repo/scripts/capsule-runtime --state $cst destroy d11c d11-control, then rm -rf $cst"
+  elif [ -n "$cst" ]; then
+    rel=$(q_control_release "$cst" "$qid")
+    rec_set control-state-release "$rel"
+    echo "  the V3c control state $cst: $rel"
+  fi
   rec_set final "ABANDONED (at stage $(rec_get stage))"
   rec_set stage abandoned
   echo "d6-sec-qualify: $qid is ABANDONED; a new start is possible."
@@ -492,13 +502,16 @@ if [ "$cmd" = start ]; then
     elif [ -z "$oc" ]; then block d11 "no running owner container for V18"
     elif why=$(host_quiet_refusal) && [ -n "$why" ]; then block d11 "$why"
     elif ! ( umask 077 && mkdir -p "$sbase/$qid" ) || ! chmod 700 "$sbase" "$sbase/$qid"; then block d11 "the operational state directory $sbase/$qid cannot be made"
+    elif ! cstate=$(q_control_alloc "$qid"); then block d11 "the V3c control state cannot be allocated: $cstate"
     else
       rec_set operational-state "$sbase/$qid"
+      rec_set control-state "$cstate"
       say "D-11 noninteractive (fault stage: $([ "$recov" = persistent ] && echo authorized, restoration cannot lapse || echo DEFERRED, restoration could need a prompt))"
       # (review H1) never cut short from outside: a deadline that killed D-11 inside its fault window would kill its own
       # restoration too. check-d11-host bounds each of its steps itself (as in the attended run).
-      D11_RECOVERY_AUTH=$recov "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$sbase/$qid/d11-helper" --owner-container "$oc" --out "$qdir/d11" >> "$qdir/lifecycle.log" 2>&1
+      D11_RECOVERY_AUTH=$recov "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$sbase/$qid/d11-helper" --control-state "$cstate" --owner-container "$oc" --out "$qdir/d11" >> "$qdir/lifecycle.log" 2>&1
       qrc=$?
+      rec_set control-state-release "$(q_control_release "$cstate" "$qid")"
       d11ran=yes
       # (review H1) the enforcement is shown in force after D-11, whatever D-11 reported
       if ! "$bnd" 30 sudo -n launchctl print system/com.lockstep.pf-enforce < /dev/null > /dev/null 2>&1 ||
@@ -612,7 +625,7 @@ if [ "$cmd" = start ]; then
       FAILED*)
         rec_set stage failed
         rec_set final "FAIL: $disp"
-        nxt="do not reboot to continue: this qualification failed ($qdir); a fix needs a new package or revision, then a new start"; ec=1 ;;
+        nxt="do not reboot to continue: this qualification failed ($qdir): $(q_failure_next "$qdir/d11/results-final.tsv")"; ec=1 ;;
       *)
         rec_set stage blocked
         rec_set final "NOT QUALIFIED: $disp"
@@ -659,8 +672,9 @@ if [ "$cmd" = start ]; then
     echo "  3 docker build --tag lockstep-dev:p1 .; the build step (Supervisor and admission suite)"
     echo "  4 scripts/capsule/d6-sec-update8b-prepare --out $qdir/prepare"
     echo "  5 sudo scripts/capsule/d6-sec-update8b-install --out $qdir/install   (or: identity check if v4.2 is installed)"
-    echo "  6 scripts/capsule/d6-sec-update8b-qualify --new-helper-state $sbase/$qid/d11-helper --owner-container $oc --out $qdir/d11"
-    echo "    (operational state, keys included, in $sbase/$qid, outside the evidence)"
+    echo "  6 scripts/capsule/d6-sec-update8b-qualify --new-helper-state $sbase/$qid/d11-helper --control-state $(q_control_base)/XXXXXX --owner-container $oc --out $qdir/d11"
+    echo "    (operational state, keys included, in $sbase/$qid, outside the evidence; the V3c control capsule's short state"
+    echo "    $(q_control_base)/XXXXXX, made for this qualification and removed after D-11)"
     echo "  7 the owner's observations (V16, V0d), one prompt"
     echo "  8 the disposition against scripts/lib/d11-inventory.tsv; reboot and 'scripts/capsule/d6-sec-qualify resume $qid' only if it says so"
     echo "  then: scripts/capsule/d6-sec-qualify export $qid (resume runs it itself)"
@@ -760,9 +774,14 @@ if [ "$cmd" = start ]; then
   ( umask 077 && mkdir -p "$sbase/$qid" ) && chmod 700 "$sbase" "$sbase/$qid" ||
     { rec_set stage refused; say "STOP before D-11: the operational state directory $sbase/$qid cannot be made"; next_step "fix it, then start again (v4.2 stays installed; the next start records it)"; exit 65; }
   rec_set operational-state "$sbase/$qid"
+  # (Update 9C, F-U9B-2) V3c's control capsule needs a SHORT private state (Lima's sockets under 104 bytes)
+  cstate=$(q_control_alloc "$qid") ||
+    { rec_set stage refused; say "STOP before D-11: the V3c control state cannot be allocated: $cstate"; next_step "fix it, then start again (v4.2 stays installed; the next start records it)"; exit 65; }
+  rec_set control-state "$cstate"
   say "6/8 the attended D-11 (it asks for sudo again only if the timestamp expired)"
-  "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$sbase/$qid/d11-helper" --owner-container "$oc" --out "$qdir/d11"
+  "$repo/scripts/capsule/d6-sec-update8b-qualify" --new-helper-state "$sbase/$qid/d11-helper" --control-state "$cstate" --owner-container "$oc" --out "$qdir/d11"
   qrc=$?
+  rec_set control-state-release "$(q_control_release "$cstate" "$qid")"
   rec_set d11-out "$qdir/d11"
   rec_set d11-helper-state "$sbase/$qid/d11-helper"
   rec_set d11-exit "$qrc"
@@ -798,7 +817,7 @@ if [ "$cmd" = start ]; then
     rec_set stage failed
     rec_set final "FAIL (attended D-11: ${disp#fail: })"
     say "D-11 did not qualify: ${disp#fail: }"
-    next_step "do NOT reboot to continue: this qualification FAILED before the reboot ($qdir/d11/results-final.tsv). The installed v4.2 policy stays as it is; a fix needs a new package (then roll back and start again)."
+    next_step "do NOT reboot to continue: this qualification FAILED before the reboot ($qdir/d11/results-final.tsv). The installed v4.2 package stays installed and is recognised by the next start; what this run needs: $(q_failure_next "$qdir/d11/results-final.tsv")"
     exit 1
   fi
   # ---- 7 the owner's observations, one interaction
@@ -897,6 +916,6 @@ if a=$(do_export "$qid"); then echo "d6-sec-qualify: the return archive (credent
 else echo "d6-sec-qualify: the return archive could not be made; run: scripts/capsule/d6-sec-qualify export $qid" >&2; fi
 case $final in
   PASS) printf '\nNEXT: D6-SEC v4.2 is qualified: record the result for Gate D (docs/gates/P6-U8C/decision-packet.md).\n' ;;
-  *) printf '\nNEXT: %s\n' "${recovery:+run the RECOVERY command(s) above; }the qualification FAILED after the reboot: read $qdir/final-matrix.tsv; a fix needs a new package and a new qualification" ;;
+  *) printf '\nNEXT: %s\n' "${recovery:+run the RECOVERY command(s) above; }the qualification FAILED after the reboot: read $qdir/final-matrix.tsv; $(q_failure_next "$qdir/post-reboot/results.tsv")" ;;
 esac
 case $final in PASS) exit 0 ;; *) exit 1 ;; esac

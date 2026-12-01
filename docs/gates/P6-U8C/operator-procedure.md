@@ -233,6 +233,44 @@ that has its evidence directory but no log (a kill, a deadline) is **uncertain**
 | recovery required | the revert did not verify | 2 |
 | uncertain | the status and the evidence disagree, or a kill or deadline, or an evidence directory without a log (the installer may still be running). Check `sudo /usr/local/libexec/lockstep-pf-enforce --check` first, then `abandon` | 2 |
 
+## 7. Update 9C: what the next run collects, and what it tells you
+
+**The command is unchanged:** `scripts/capsule/d6-sec-qualify start`, in a real terminal. v4.2 stays installed and is
+recognised; nothing is reinstalled. It stops before any reboot unless everything before the reboot passed.
+
+**No separate commands.** Everything below is collected inside the same run, with the sudo timestamp D-11 already uses:
+- **The enforcement daemon's own log** for stages 6–7 (`d11/work/stage7-enforce-log.txt`, only the daemon's line
+  format). You are no longer asked to run `sudo tail` yourself.
+- **What touched pf** in the same interval: macOS's unified log, filtered to `pfd`, InternetSharing's pf requests and
+  launchd's lines for Lockstep's two daemons (`d11/work/stage7-pf-events.log`). In the first execution this log showed
+  InternetSharing asking `pfd` to refresh pf one second after V21's Docker network was removed, nine seconds before
+  the deliberate loss began.
+- **Every observation of the policy-loss experiment** (`d11/work/v11-observations`): the boundary before the fault,
+  the flush's exit status, the child's rules and lo0's state as pf showed them, each attestation, root's snapshots at
+  detection, and the restoration.
+- **The V3c control capsule's own diagnostics**, kept before it is destroyed (`d11/work/v3c-diagnostics/`).
+- **The V19 listener table** (`d11/work/v19-listeners`; the raw `v19-netstat` stays local, it is not exported).
+
+**Where the control capsule's state lives.** V3c's unconfined control capsule needs Lima's socket paths under macOS's
+104-byte limit. Its state is a private directory `~/.lockstep-q/XXXXXX` (0700), made for this qualification and
+removed after D-11; `abandon` removes it too (or names the control capsule if one remains). It is never in the
+evidence or the export.
+
+**The policy-loss stage (V11, V12, V12c).** Before the deliberate loss, D-11 waits (at most about 75 s) until the
+boundary is in force three ways at once and the Supervisor admits; it never starts the fault from a state that is
+already lost. If lo0 is skipped by something else while the child is flushed, both `anchor-absent` and
+`interface-skipped` are valid refusals (the Planner's decision); the specific anchor-loss check is then made by a
+controlled step: lo0 is un-skipped with the daemon's own options method while the child stays empty, and
+`anchor-absent` is required.
+
+**What the NEXT line says when a run fails.** It now names what the results show instead of always "a new package":
+- an exposure (an open path, a delivered probe, an admission during the loss) or a policy-identity failure: a possible
+  runtime or firewall defect, for a separate decision; never an automatic rollback;
+- other FAILs: a diagnosis (a harness defect needs a new revision; the installed package stays);
+- BLOCKED or NOT_RUN: a missing prerequisite;
+- INCONCLUSIVE: incomplete evidence;
+- RECOVERY REQUIRED: recover first.
+
 ## If something goes wrong
 
 - **Interrupted** (Ctrl-C, terminal closed):

@@ -9,13 +9,14 @@
 #   scripts/capsule/d6-sec-update8b-qualify [--plan] [--out DIR]
 #   scripts/capsule/d6-sec-update8b-qualify --post-reboot --helper-state DIR [--out DIR]   after the reboot (V10)
 #   (Update 8C: the owner runs scripts/capsule/d6-sec-qualify, which calls this with the arguments its record names;
-#   --new-helper-state DIR names the attended run's fresh helper state.)
+#   --new-helper-state DIR names the attended run's fresh helper state; Update 9C: --control-state DIR the V3c control
+#   capsule's short private state, allocated by the lifecycle with q_control_alloc.)
 #
 # Exit: check-d11-host's (0 only for VERDICT PASS; INCOMPLETE until --post-reboot has passed); 64 usage; 65 refused.
 set -u
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
-plan=no post=no out="" hs_given="" hs_new="" oc_given=""
+plan=no post=no out="" hs_given="" hs_new="" oc_given="" cs_given=""
 while [ $# -gt 0 ]; do
   case $1 in
     --plan) plan=yes; shift ;;
@@ -24,6 +25,7 @@ while [ $# -gt 0 ]; do
     --helper-state) [ $# -ge 2 ] || { echo "usage: $0 --helper-state DIR" >&2; exit 64; }; hs_given=$2; shift 2 ;;
     --new-helper-state) [ $# -ge 2 ] || { echo "usage: $0 --new-helper-state DIR" >&2; exit 64; }; hs_new=$2; shift 2 ;;
     --owner-container) [ $# -ge 2 ] || { echo "usage: $0 --owner-container NAME" >&2; exit 64; }; oc_given=$2; shift 2 ;;
+    --control-state) [ $# -ge 2 ] || { echo "usage: $0 --control-state DIR" >&2; exit 64; }; cs_given=$2; shift 2 ;;
     -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "usage: $0 [--plan|--post-reboot] [--out DIR]" >&2; exit 64 ;;
   esac
@@ -60,13 +62,31 @@ else
   oc=""
   [ "$(docker container inspect --format '{{.State.Running}}' "${oc_given:-personal-site-preview-1}" 2> /dev/null)" = true ] && oc=${oc_given:-personal-site-preview-1}
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  hs=$ev/d11-helper-$stamp cs=$ev/d11-control-$stamp
+  hs=$ev/d11-helper-$stamp
   # Update 8C: the lifecycle names the helper state it records (and resumes with after the reboot)
-  if [ -n "$hs_new" ]; then [ ! -e "$hs_new" ] || refuse "$hs_new exists"; hs=$hs_new cs=$hs_new-control; fi
+  if [ -n "$hs_new" ]; then [ ! -e "$hs_new" ] || refuse "$hs_new exists"; hs=$hs_new; fi
+  # (Update 9C, F-U9B-2) the V3c control capsule's state: a SHORT private directory (Lima's socket paths must stay
+  # under macOS's 104 bytes; under .local/qualification-state they were 154 and V3c could never run). The lifecycle
+  # allocates it and passes it (and releases it after D-11); run on its own, this script allocates and releases one.
+  # shellcheck source=scripts/lib/qualification-lib.sh
+  . "$repo/scripts/lib/qualification-lib.sh"
+  cs_own=""
+  if [ -n "$cs_given" ]; then cs=$cs_given
+    q_owner_private_dir "$cs" && [ -f "$cs/.lockstep-qualification" ] || refuse "--control-state $cs is not a private control state made by q_control_alloc"
+  elif [ "$plan" = yes ]; then cs="(allocated at the run: $(q_control_base)/XXXXXX)"
+  else
+    cs_own=q-$(date -u +%Y%m%dt%H%M%Sz)-$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    cs=$(q_control_alloc "$cs_own") || refuse "the control capsule's state cannot be allocated: $cs"
+  fi
+  if [ "$plan" != yes ]; then why=$(q_control_sock_refusal "$cs"); [ -z "$why" ] || refuse "$why"; fi
+  # (Update 9C, F-U9B-3) the host's own IPv6 address (a global or unique-local one of en0), when it has one: V6b
+  # probes it as the most relevant protected IPv6 destination
+  lan6=$(ifconfig en0 inet6 2> /dev/null | awk '$1 == "inet6" && $2 !~ /^fe80/ && !/deprecated|detached|tentative/ { print $2; exit }')
   cmd=(scripts/lib/check-d11-host --attended --release "$release" --exchange /Users/Shared/lockstep/cvm-exchange
     --boundary-state /Users/Shared/lockstep/cvm-boundary --helper-state "$hs" --lan-address "$lan" --gateway "$gw"
     --icmp-policy residual --control-state "$cs" --pre-install-snapshot "$p0" --out "$out")
   [ -z "$oc" ] || cmd+=(--owner-container "$oc")
+  [ -z "$lan6" ] || cmd+=(--lan6-address "$lan6")
 fi
 echo "d6-sec-update8b-qualify: the D-11 command:"
 printf '  %q' "${cmd[@]}"; echo
@@ -79,6 +99,8 @@ if [ "$post" = no ]; then
 fi
 "${cmd[@]}"
 rc=$?
+# (Update 9C) a control state this script allocated is released here (one the lifecycle passed, by the lifecycle)
+[ -z "${cs_own:-}" ] || echo "d6-sec-update8b-qualify: the control state $cs: $(q_control_release "$cs" "$cs_own")"
 # Update 8C (F-U8B-4): D-11's log is written through a tee that may still be finishing; it settles first, then the
 # evidence is sealed LAST and verified. A seal that fails is a failed qualification, whatever D-11 said.
 # shellcheck source=scripts/lib/evidence-seal.sh

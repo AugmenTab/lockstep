@@ -57,13 +57,24 @@ env_args=(--user "$(id -u):$(id -g)" --volume "$repo:/work:ro" --volume "$runner
   --env "LOCKSTEP_HOST_BOUNDARY_CONFIG=sha256:$digest")
 
 if [ "$check" = yes ]; then
-  case $want in proceed | held:*) ;; *) echo "u8c-admission: --check-only needs --expect proceed|held:CODE" >&2; exit 64 ;; esac
+  # (Update 9C, F-U9B-1) --expect may name alternatives, A|B, each matched exactly (D-11's V12c: either valid diagnosis
+  # of the deliberate loss; the harness then corroborates the one given against pf)
+  alts=()
+  # (review L8) read -a drops a trailing empty field: an empty alternative anywhere is refused here
+  case $want in "" | "|"* | *"|" | *"||"*) echo "u8c-admission: --check-only needs --expect proceed|held:CODE (no empty alternative)" >&2; exit 64 ;; esac
+  IFS='|' read -r -a alts <<< "$want"
+  [ ${#alts[@]} -gt 0 ] || { echo "u8c-admission: --check-only needs --expect proceed|held:CODE" >&2; exit 64; }
+  for w in "${alts[@]}"; do
+    case $w in proceed | held:?*) ;; *) echo "u8c-admission: --check-only needs --expect proceed|held:CODE (alternatives separated by |)" >&2; exit 64 ;; esac
+  done
   "$repo/scripts/lib/bounded" 120 docker run --rm --network none "${env_args[@]}" lockstep-dev:p1 scripts/lib/u8c-admission-in-container check > "$out/check.txt" 2>&1
   got=$(grep '^host-boundary ' "$out/check.txt" | tail -n 1)
-  case $want in
-    proceed) [ "$got" = "host-boundary proceed" ] && finish "PASS the Supervisor's boundary check: $got" ;;
-    held:*) [ "$got" = "host-boundary held ${want#held:}" ] && finish "PASS the Supervisor's boundary check: $got" ;;
-  esac
+  for w in "${alts[@]}"; do
+    case $w in
+      proceed) [ "$got" = "host-boundary proceed" ] && finish "PASS the Supervisor's boundary check: $got" ;;
+      held:*) [ "$got" = "host-boundary held ${w#held:}" ] && finish "PASS the Supervisor's boundary check: $got" ;;
+    esac
+  done
   finish "FAIL the Supervisor's boundary check said '${got:-nothing}', expected $want ($out/check.txt)"
 fi
 

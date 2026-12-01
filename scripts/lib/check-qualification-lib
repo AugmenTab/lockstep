@@ -18,6 +18,7 @@ root=$PWD
 failures=0
 record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
 expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+not() { ! "$@"; }
 # shellcheck source=scripts/lib/evidence-seal.sh
 . "$root/scripts/lib/evidence-seal.sh"
 # shellcheck source=scripts/lib/qualification-lib.sh
@@ -368,6 +369,73 @@ rm -f "$bst/capsules/records/capb"
 expect "A3 a capsule without a record is refused" grep -q 'FAIL the capsule capb is not a disposable capsule' "$w/adm-3/summary.txt"
 expect "E8 the lifecycle's export is q_export, and resume makes it after the final seal" grep -q 'do_export() { q_export "$base/$1" "$base/exports"; }' "$root/scripts/capsule/d6-sec-qualify"
 expect "E8 the lifecycle keeps the D-11 helper state outside the evidence" grep -q -e '--new-helper-state "$sbase/$qid/d11-helper"' "$root/scripts/capsule/d6-sec-qualify"
+
+# ---- (Update 9C, F-U9B-2) the V3c control capsule's short private state
+qa=q-20261201t020842z-cc2d86 qb=q-20261201t030000z-0000ab
+sb=$(mktemp -d /private/tmp/lq.XXXXXX)
+expect "C1 a malformed qualification id is refused" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_alloc 'q-x')" "not a qualification id"
+long=$w/a-directory-long-enough-to-push-lima-past-the-limit
+expect "C2 a base whose Lima socket paths would be too long is refused before anything is made" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$long q_control_alloc "$qa")" "socket path would be"
+c1=$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_alloc "$qa")
+c2=$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_alloc "$qa")
+expect "C3 a short base: a new private directory (0700, the owner's)" q_owner_private_dir "$c1"
+expect "C3 the base itself is private (0700)" q_owner_private_dir "$sb/q"
+expect "C3 bound to its qualification by a marker" grep -qx "qualification $qa" "$c1/.lockstep-qualification"
+expect "C3 its Lima socket path keeps the headroom" test -z "$(q_control_sock_refusal "$c1")"
+expect "C4 two allocations never share a directory" test -n "$c1" -a -n "$c2" -a "$c1" != "$c2"
+ln -s "$sb/q" "$sb/link"
+expect "C5 a base that is a link is refused" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/link q_control_alloc "$qa")" "not this user's private directory"
+mkdir -m 770 "$sb/open"
+expect "C5 a group-writable base is refused" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/open q_control_alloc "$qa")" "not this user's private directory"
+expect "C6 release refuses another qualification's state" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qb")" "not marked for $qb"
+expect "C6 release refuses a directory not directly under the base" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$sb/open" "$qa")" "not directly under"
+mkdir -m 700 "$c2/sub"
+expect "C6 release refuses a nested directory" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2/sub" "$qa")" "not directly under"
+bash -c 'sleep 20; :' "$c2/in-use" > /dev/null 2>&1 &
+ip=$!
+sleep 1
+expect "C7 release refuses while a process names the state" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2" "$qa")" "a process still uses it"
+kill "$ip" 2> /dev/null; wait "$ip" 2> /dev/null
+bash -c 'sleep 20; :' --state "$c2" provision > /dev/null 2>&1 &
+ip=$!
+sleep 1
+expect "C7 (review L1) release refuses a process naming the state followed by a space" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2" "$qa")" "a process still uses it"
+kill "$ip" 2> /dev/null; wait "$ip" 2> /dev/null
+mkdir -p "$c1/capsules/records" && : > "$c1/capsules/records/d11c"
+expect "C7 (review L1) release keeps the state while the control capsule's record remains" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qa")" "control capsule d11c remains"
+rm -rf "$c1/capsules"
+expect "C8 release removes this qualification's own state" test "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qa")" = released -a ! -e "$c1"
+expect "C8 and an absent one is absent" test "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qa")" = absent
+LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2" "$qa" > /dev/null
+rm -rf "$sb"
+expect "C9 the lifecycle allocates, passes and releases the control state on the attended path" \
+  test "$(grep -c -e 'cstate=$(q_control_alloc "$qid")' -e '--control-state "$cstate"' -e 'rec_set control-state-release "$(q_control_release "$cstate" "$qid")"' "$root/scripts/capsule/d6-sec-qualify")" -ge 6
+expect "C9 d6-sec-update8b-qualify checks the socket path before D-11" grep -q -F 'why=$(q_control_sock_refusal "$cs")' "$root/scripts/capsule/d6-sec-update8b-qualify"
+expect "C9 the control state is never under the evidence or the qualification state" not grep -q -F 'cs=$hs_new-control' "$root/scripts/capsule/d6-sec-update8b-qualify"
+
+# ---- (Update 9C §8) what a failed qualification needs next, from its own results
+printf 'PASS\tV1\ta\nFAIL\tV3\tthe boundary capsule cannot reach x: the connection was OPEN\n' > "$w/fk-exp.tsv"
+printf 'PASS\tV1\ta\nFAIL\tV11\tno new daemon log line\nBLOCKED\tV3c\tx\nINCONCLUSIVE\tV19\ty\n' > "$w/fk-mix.tsv"
+printf 'FAIL\tV11\tRECOVERY REQUIRED: the policy is not shown restored\n' > "$w/fk-rec.tsv"
+expect "N1 an open connection is an exposure finding" test "$(q_failure_kinds "$w/fk-exp.tsv" | tr '\n' ' ')" = "exposure "
+expect "N2 other FAIL, BLOCKED and INCONCLUSIVE are told apart" test "$(q_failure_kinds "$w/fk-mix.tsv" | tr '\n' ' ')" = "other missing uncertain "
+expect "N3 a recovery line comes first" test "$(q_failure_kinds "$w/fk-rec.tsv" | head -n 1)" = recovery
+expect "N4 without results the lifecycle's record is named" says "$(q_failure_next "$w/no-such.tsv")" "no D-11 results"
+expect "N5 a harness or evidence failure keeps the installed package (no new package, no rollback)" says "$(q_failure_next "$w/fk-mix.tsv")" "the installed package stays"
+expect "N5 and never says to roll back" not says "$(q_failure_next "$w/fk-mix.tsv") $(q_failure_next "$w/fk-exp.tsv")" "then roll back"
+printf 'FAIL\tV19\tguest root cannot reach x: the target'"'"'s sshd refused one more non-SSH connection across the probe (delivered)\nFAIL\tV12b\ta run during the loss: outcome exited\nFAIL\tV11\tthe loss is detected by the attestation: the attestation still passed 40 s after the fault (the loss was not detected)\n' > "$w/fk-rev.tsv"
+expect "N7 (review M2) a delivered probe, a run during the loss and an undetected loss are exposures, not 'other'" test "$(q_failure_kinds "$w/fk-rev.tsv" | tr '\n' ' ')" = "exposure "
+expect "N8 (review M1) the post-reboot NEXT reads the post-reboot run's own results.tsv" grep -q -F 'q_failure_next "$qdir/post-reboot/results.tsv"' "$root/scripts/capsule/d6-sec-qualify"
+expect "N6 the lifecycle no longer tells every failure it needs a new package" not grep -q -e 'a fix needs a new package (then roll back' -e 'a fix needs a new package or revision, then a new start' "$root/scripts/capsule/d6-sec-qualify"
+
+# ---- (Update 9C, F-U9B-1) u8c-admission's --expect alternatives are validated before anything runs
+printf 'capsule capa\ndisposable yes\n' > "$bst/capsules/records/capa"
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-x1" --check-only --expect 'held:host-boundary-lost anchor-absent|bogus' > /dev/null 2>&1
+expect "X1 an alternative that is not proceed or held:CODE is refused (64)" test $? = 64
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-x2" --check-only --expect 'held:a||held:b' > /dev/null 2>&1
+expect "X1 an empty alternative is refused (64)" test $? = 64
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-x3" --check-only --expect 'proceed|' > /dev/null 2>&1
+expect "X1 (review L8) a trailing empty alternative is refused (64)" test $? = 64
 
 echo "check-qualification-lib: $failures failure(s)"
 [ "$failures" = 0 ]

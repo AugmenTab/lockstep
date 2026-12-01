@@ -568,3 +568,108 @@ EOF
   chmod 600 "$arc"
   echo "$arc"
 }
+
+# ---- (Update 9C, F-U9B-2) the V3c control capsule's operational state: a SHORT private directory
+# Lima 2.3.0 refuses an instance whose longest socket path, LIMA_HOME/INSTANCE/ssh.sock.1234567890123456, is not
+# shorter than UNIX_PATH_MAX (104 on macOS). Under .local/qualification-state/<ID>/ (F-U8C-2) that path was 154 bytes and
+# V3c's control capsule could never be created (vm-create-failed; limactl's own message reproduced in Update 9C). The
+# control state is therefore allocated under the owner's home, outside every evidence tree, as
+#   $HOME/.lockstep-q/XXXXXX          (0700, the owner's; mktemp's unique name; never a link)
+# bound to its qualification by a marker file, and released only by that qualification. Its Lima home holds the
+# control capsule's generated ssh key: it is never exported, and it is removed after D-11.
+q_control_base() { printf '%s\n' "${LOCKSTEP_QSTATE_SHORT_BASE:-$HOME/.lockstep-q}"; }
+q_control_instance=lockstep-d11c
+q_control_headroom=16
+# q_control_sock_len DIR -> the length of the longest socket path Lima derives for the control instance in DIR
+q_control_sock_len() { local p="$1/capsules/lima/$q_control_instance/ssh.sock.1234567890123456"; echo "${#p}"; }
+# q_control_sock_refusal DIR -> nothing when that path stays at least the headroom below the limit, or the reason
+q_control_sock_refusal() {
+  local n
+  n=$(q_control_sock_len "$1")
+  [ "$n" -le $((104 - 1 - q_control_headroom)) ] ||
+    echo "the control capsule's Lima socket path would be $n bytes ($1/capsules/lima/$q_control_instance/ssh.sock.1234567890123456); macOS allows fewer than 104 and this check keeps $q_control_headroom in reserve"
+}
+q_owner_private_dir() { # DIR -> 0 when DIR is a real directory (not a link) of this user, mode 0700, without an ACL
+  local l
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  [ "$(stat -f %u "$1" 2> /dev/null || stat -c %u "$1" 2> /dev/null)" = "$(id -u)" ] || return 1
+  [ "$(stat -f %Lp "$1" 2> /dev/null || stat -c %a "$1" 2> /dev/null)" = 700 ] || return 1
+  l=$(ls -lde "$1" 2> /dev/null) || return 1
+  [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" = 1 ] || return 1
+  case $(printf '%s\n' "$l" | awk 'NR == 1 { print $1 }') in *+) return 1 ;; esac
+  return 0
+}
+# q_control_alloc QID -> prints the new directory (exit 0), or the reason (exit 1). Nothing that exists is reused.
+q_control_alloc() {
+  local qid=$1 base d why
+  [[ $qid =~ ^q-[0-9]{8}t[0-9]{6}z-[0-9a-f]{6}$ ]] || { echo "not a qualification id: $qid"; return 1; }
+  base=$(q_control_base)
+  case $base in /*) ;; *) echo "the control-state base $base is not absolute"; return 1 ;; esac
+  if [ ! -e "$base" ] && [ ! -L "$base" ]; then (umask 077 && mkdir "$base") || { echo "$base cannot be made"; return 1; }; fi
+  q_owner_private_dir "$base" || { echo "$base is not this user's private directory (a link, another owner, a mode other than 0700, or an ACL)"; return 1; }
+  # the realpath is what Lima will use; it must be short too
+  base=$(cd -P "$base" && pwd -P) || { echo "$base cannot be resolved"; return 1; }
+  why=$(q_control_sock_refusal "$base/XXXXXX")
+  [ -z "$why" ] || { echo "$why"; return 1; }
+  d=$(umask 077 && mktemp -d "$base/XXXXXX") || { echo "a unique directory under $base cannot be made"; return 1; }
+  q_owner_private_dir "$d" || { rm -rf "$d"; echo "$d is not private after creation"; return 1; }
+  printf 'lockstep-control-state 1\nqualification %s\ncreated %s\n' "$qid" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$d/.lockstep-qualification" ||
+    { rm -rf "$d"; echo "$d cannot be marked"; return 1; }
+  printf '%s\n' "$d"
+}
+# q_control_release DIR QID -> "released", "absent" or the reason it was kept. Only a directory directly under the
+# base, private, marked for exactly this qualification, with no process naming it, is removed (with what is in it).
+q_control_release() {
+  local d=$1 qid=$2 base procs
+  [ -n "$d" ] || { echo absent; return 0; }
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then echo absent; return 0; fi
+  base=$(cd -P "$(q_control_base)" 2> /dev/null && pwd -P) || { echo "kept $d: the base cannot be resolved"; return 0; }
+  [ "$(dirname "$d")" = "$base" ] || { echo "kept $d: not directly under $base"; return 0; }
+  q_owner_private_dir "$d" || { echo "kept $d: not this user's private directory"; return 0; }
+  [ "$(sed -n 's/^qualification //p' "$d/.lockstep-qualification" 2> /dev/null)" = "$qid" ] || { echo "kept $d: not marked for $qid"; return 0; }
+  # (decided by the captured table, never by a pipeline's status: under pipefail an early grep -q exit would SIGPIPE ps
+  # and read as "nothing uses it")
+  # (review L1) a control capsule's record left behind (its destroy failed) keeps the state for the named recovery
+  [ ! -e "$d/capsules/records/d11c" ] || { echo "kept $d: the control capsule d11c remains (its record)"; return 0; }
+  procs=$(ps -ww -A -o args= 2> /dev/null) && [ -n "$procs" ] || { echo "kept $d: the process table cannot be read"; return 0; }
+  procs="$procs"$'\n'
+  case $procs in *"$d/"* | *"$d "* | *"$d"$'\t'* | *"$d"$'\n'*) echo "kept $d: a process still uses it"; return 0 ;; esac
+  rm -rf "$d" && echo released || echo "kept $d: it could not be removed"
+}
+
+# ---- (Update 9C §8) what a qualification that did not pass needs next, from its own results (never "a new package"
+# by default). One line per kind present:
+#   recovery   a RECOVERY REQUIRED line                                      -> recover the host first
+#   exposure   a FAIL showing an exposure (an open path, a delivered nonce, an admission during the loss, a
+#              connection outliving the restore) or of the installed policy's own identity (V0, V0b, V1, V1b, V1c, V2)
+#                                                                             -> a possible runtime or firewall defect
+#   other      any other FAIL                                                 -> diagnose; a harness defect needs a revision
+#   missing    BLOCKED or NOT_RUN                                             -> a prerequisite was missing
+#   uncertain  INCONCLUSIVE                                                   -> the evidence was incomplete
+q_failure_kinds() { # RESULTS.TSV -> the kinds present, in that order, one per line ("none" without results)
+  [ -f "$1" ] || { echo none; return 0; }
+  awk -F '\t' '
+    $3 ~ /RECOVERY REQUIRED/ { k["recovery"] = 1 }
+    $1 == "FAIL" && ($3 ~ /was OPEN|received the probe|recorded the probe|ADMITTED|delivers after the restore|reached the host|received data|\(delivered\)|a run during the loss|the loss was not detected|reads A.s workspace|reached the host.s LAN/ ||
+      $2 ~ /^(V1|V2|V1b|V1c|V0|V0b)$/) { k["exposure"] = 1; next }
+    $1 == "FAIL" { k["other"] = 1 }
+    $1 == "BLOCKED" || $1 == "NOT_RUN" { k["missing"] = 1 }
+    $1 == "INCONCLUSIVE" { k["uncertain"] = 1 }
+    END { n = split("recovery exposure other missing uncertain", o, " "); for (i = 1; i <= n; i++) if (o[i] in k) print o[i] }' "$1" 2> /dev/null
+  return 0
+}
+q_failure_next() { # RESULTS.TSV -> one sentence for NEXT (no reboot in any case)
+  local k s=""
+  for k in $(q_failure_kinds "$1"); do
+    case $k in
+      recovery) s="$s recover the host first (the RECOVERY line);" ;;
+      exposure) s="$s a FAIL shows an exposure or a policy-identity failure: a possible runtime or firewall defect, for a separate decision (a new package only if the policy or runtime is at fault; never an automatic rollback);" ;;
+      other) s="$s other FAILs need diagnosis (a qualification-harness defect needs a new revision; the installed package stays);" ;;
+      missing) s="$s BLOCKED or NOT_RUN criteria lacked a prerequisite: provide it, then start again (the installed package is recognised);" ;;
+      uncertain) s="$s INCONCLUSIVE criteria lacked decisive evidence: the qualification harness must obtain it;" ;;
+      none) s="$s there are no D-11 results: the record and lifecycle.log name what stopped it;" ;;
+    esac
+  done
+  [ -n "$s" ] || s=" the results name no failing criterion: read the record (the failure is the lifecycle's own);"
+  printf '%s\n' "${s# }"
+}

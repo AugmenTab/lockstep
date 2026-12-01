@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Phase 6 Update 9C (F-U9B-4): the preflight's host-network-exposure decision, model-free, positive and negative.
+#   T  the decision table (scripts/capsule/exposure-decision.sh)
+#   R  the real pieces together: this Mac's REAL listener inventory through the real scripts/capsule/lan-exposure,
+#      and the real attestation (bl_boundary_attest over scripts/lib/r5-scenario's snapshots): the boundary decides
+#      only when it attests now; stale, failed, flushed, unverified or version 1 leave the heuristic deciding (FAIL)
+#   W  the wiring in scripts/capsule-preflight
+# Nothing here uses sudo, starts a capsule or changes the host.
+#
+#   scripts/lib/check-preflight-exposure
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-preflight-exposure.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+# shellcheck source=scripts/capsule/exposure-decision.sh
+. "$root/scripts/capsule/exposure-decision.sh"
+# shellcheck source=scripts/capsule/boundary-lib.sh
+. "$root/scripts/capsule/boundary-lib.sh"
+dec() { # WANT DESCRIPTION ARGS...
+  local want=$1 d=$2 got
+  shift 2
+  got=$(bl_exposure_decision "$@")
+  [ "$got" = "$want" ] && record PASS "$d ($want)" || record FAIL "$d: got '$got', wanted '$want'"
+}
+
+# ---- T the decision table
+dec pass-boundary "T1 boundary-user execution, the boundary attested now, listeners beyond loopback: the policy decides" yes pass ok exposed
+dec pass "T2 nothing exposed (or all in the owner's exception): PASS in any mode" no unverified ok none
+dec fail-exposure "T3 version 1 (the runtime as the owner) with listeners: the heuristic decides, FAIL" no pass ok exposed
+dec fail-exposure "T4 boundary-user execution, the boundary NOT attested (anchor-absent): FAIL" yes "fail anchor-absent" ok exposed
+dec fail-exposure "T4 boundary-user execution, the attestation stale: FAIL" yes "fail snapshot-stale" ok exposed
+dec fail-exposure "T4 boundary-user execution, the attestation unverified (absent or unrunnable): FAIL" yes unverified ok exposed
+dec fail-exposure "T4 boundary-user execution, no decision at all: FAIL" yes "" ok exposed
+dec fail-inventory "T5 an incomplete inventory fails even with the boundary attested" yes pass uncollected exposed
+dec fail-inventory "T5 a refused inventory format fails even with the boundary attested" yes pass refused none
+dec fail-exposure "T6 an unknown listener state is never a pass" yes pass ok maybe
+
+# ---- R the real pieces
+if netstat -anv -p tcp > "$work/tcp" 2> /dev/null && netstat -anv -p udp > "$work/udp" 2> /dev/null; then
+  lan=$("$root/scripts/capsule/lan-exposure" --project pe-proj --capsule pecap --verify-capsule pever \
+    --lockstep-project 0b6f7d1e-2c4a-4e8b-9f10-3a5c7e9b1d24 --now "$(date +%s)" --tcp "$work/tcp" --udp "$work/udp")
+  lrc=$?
+  if printf '%s\n' "$lan" | grep -q '^inventory refused: '; then inv=refused; else inv=ok; fi
+  [ "$lrc" = 0 ] && lis=none || lis=exposed
+  record PASS "R0 this Mac's real inventory through lan-exposure: $inv, listeners $lis ($(printf '%s\n' "$lan" | sed -n 's/^exposure refused://p' | wc -w | tr -d ' ') beyond loopback)"
+  for sc in valid stale anchor-flushed lo0-skipped unrunnable; do
+    "$root/scripts/lib/r5-scenario" "$sc" "$work/r5-$sc" > /dev/null 2>&1
+    d=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/r5-$sc/attest bl_boundary_attest "$work/r5-$sc/hstate" | sed -n '1p')
+    got2=$(bl_exposure_decision yes "$d" "$inv" "$lis")
+    got1=$(bl_exposure_decision no "$d" "$inv" "$lis")
+    case $sc:$lis in
+      valid:exposed) want2=pass-boundary ;;
+      *:none) want2=pass ;;
+      *) want2=fail-exposure ;;
+    esac
+    [ "$inv" = ok ] || want2=fail-inventory
+    want1=$([ "$inv" != ok ] && echo fail-inventory || { [ "$lis" = none ] && echo pass || echo fail-exposure; })
+    [ "$got2" = "$want2" ] && [ "$got1" = "$want1" ] &&
+      record PASS "R1 $sc (the attestation decides '$d'): boundary-user $got2, version 1 $got1" ||
+      record FAIL "R1 $sc (the attestation decides '$d'): boundary-user $got2 (want $want2), version 1 $got1 (want $want1)"
+  done
+else record FAIL "R0 netstat could not list this Mac's listeners"; fi
+
+# ---- W the wiring
+pf=$root/scripts/capsule-preflight
+grep -qF '. "$here/capsule/exposure-decision.sh"' "$pf" && record PASS "W1 the preflight sources the decision" || record FAIL "W1 the preflight sources the decision"
+grep -qF 'hb_att=$(bl_boundary_attest "$hstate")' "$pf" && record PASS "W2 the boundary decision is still bl_boundary_attest's (check-r5-admission E)" || record FAIL "W2 bl_boundary_attest"
+a=$(grep -n -F 'hb_att=$(bl_boundary_attest "$hstate")' "$pf" | cut -d : -f 1)
+b=$(grep -n -F 'case $(bl_exposure_decision "$v2" "$hb_dec"' "$pf" | cut -d : -f 1)
+[ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && record PASS "W3 the attestation is decided before host-network-exposure, and passed to it" || record FAIL "W3 the order (attestation line ${a:-none}, decision line ${b:-none})"
+grep -qF "NOTE host-network-exposure: decided by the attested host boundary" "$pf" && record PASS "W4 the listeners are still reported when the boundary decides" || record FAIL "W4 the listeners' NOTE"
+[ "$(grep -c -E '(^|[;)][[:space:]]*|^[[:space:]]*)pass host-network-exposure' "$pf")" = 2 ] && record PASS "W5 exactly two PASS paths (nothing exposed; the attested boundary)" || record FAIL "W5 PASS paths: $(grep -n 'pass host-network-exposure' "$pf" | tr '\n' ' ')"
+grep -qF 'lan-exposure gave no verdict' "$pf" && record PASS "W7 (review L5) a lan-exposure without its verdict line is an incomplete inventory, never 'exposed'" || record FAIL "W7 the no-verdict path"
+bash -n "$pf" && record PASS "W6 the preflight parses" || record FAIL "W6 bash -n capsule-preflight"
+
+echo "check-preflight-exposure: $failures failure(s)"
+[ "$failures" = 0 ]
