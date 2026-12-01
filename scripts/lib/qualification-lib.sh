@@ -188,16 +188,79 @@ q_v0d_auto() {
   echo "PASS sudo applies '$d' to the runtime: the environment is reset and env_keep (which keeps SSH_AUTH_SOCK for the owner's other commands) is cleared for it"
 }
 
+# q_ps_table -> the whole process table, one "UID PID LSTART(5 fields) ARGS" line per process; status 1 and nothing
+# when it cannot be read completely (Update 9A: enumeration that is unavailable fails closed). Complete means ps
+# succeeded and launchd (pid 1, root) is in it: a restricted or empty listing is never taken as "nothing runs".
+q_ps_table() {
+  local t
+  t=$(ps -ww -A -o uid= -o pid= -o lstart= -o args= 2> /dev/null) || return 1
+  printf '%s\n' "$t" | awk '$1 == 0 && $2 == 1 { ok = 1 } END { exit !ok }' || return 1
+  printf '%s\n' "$t"
+}
+
+# q_apple_identity PID IDENTIFIER: the RUNNING process PID is Apple's own code with this signing identifier (Update 9A,
+# F-U9-1): codesign's dynamic validation of the process (the kernel's code-signing state of what actually runs, not
+# its argument strings) against the requirement 'anchor apple and identifier "IDENTIFIER"'. Unprivileged. A process
+# that is gone, unsigned, signed by anyone but Apple, another Apple binary, or a codesign that cannot run: status 1.
+q_apple_identity() {
+  [[ $1 =~ ^[1-9][0-9]*$ ]] && [[ $2 =~ ^com\.apple\.[A-Za-z0-9.]+$ ]] || return 1
+  codesign --verify -R="anchor apple and identifier \"$2\"" "$1" < /dev/null > /dev/null 2>&1
+}
+
 # q_boundary_workloads PS-FILE -> the boundary user's processes that are NOT the macOS per-user agents launchd starts
 # for any account that has run a process: exactly /usr/sbin/distnoted agent, /usr/libexec/lsd and /usr/sbin/cfprefsd
 # agent (the three observed on this Mac for _lockstep_capsule, Update 9 baseline). Printed one per line;
-# nothing when only such agents (or nothing) run. PS-FILE is `ps -o uid= -o pid= -o lstart= -o args=` output ("-":
-# standard input). The lifecycle's refusal (host_quiet_refusal, F-U9-1) and the noninteractive baseline use it; an
-# agent is matched by its exact executable and arguments, so anything else, a capsule's host agent included, remains.
+# nothing when only such agents (or nothing) run. PS-FILE is q_ps_table's format ("-": standard input). The
+# lifecycle's refusal (host_quiet_refusal, F-U9-1), D-11's fault gate (q_fault_exposure) and the noninteractive
+# baseline use it. An agent is exempt only when BOTH its exact executable and arguments match AND the running process
+# is verified as Apple's binary of that name (q_apple_identity, Update 9A); a look-alike, an unverifiable one, and
+# anything else, a capsule's host agent included, remains. An unreadable PS-FILE prints an UNAVAILABLE line (status 1):
+# never "nothing runs".
 q_boundary_workloads() {
-  awk '{ a = ""; for (i = 8; i <= NF; i++) a = a (a == "" ? "" : " ") $i
-         if (a ~ /^\/usr\/sbin\/(distnoted|cfprefsd) agent$/ || a == "/usr/libexec/lsd") next
-         print }' "$1" 2> /dev/null
+  local f=$1 line uid pid l1 l2 l3 l4 l5 args id
+  [ "$f" != - ] || f=/dev/stdin
+  [ "$f" = /dev/stdin ] || [ -r "$f" ] || { echo "UNAVAILABLE the boundary processes cannot be read ($f)"; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line"
+    [ -n "$uid" ] || continue
+    case $args in
+      "/usr/sbin/distnoted agent") id=com.apple.distnoted ;;
+      "/usr/libexec/lsd") id=com.apple.lsd ;;
+      "/usr/sbin/cfprefsd agent") id=com.apple.cfprefsd ;;
+      *) id="" ;;
+    esac
+    [ -n "$id" ] && q_apple_identity "$pid" "$id" && continue
+    printf '%s\n' "$line"
+  done < "$f"
+}
+
+# q_fault_exposure UID BSTATE INSTANCE... < PS-TABLE -> what D-11's deliberate policy loss must NOT expose (Update 9A):
+# every process of UID except
+#   - the verified launchd agents (q_boundary_workloads);
+#   - D-11's own disposable capsules: a process whose arguments name BSTATE/capsules/lima/lockstep-INSTANCE/ (their
+#     host agents and ssh control masters; the existing foreign-capsule rule, Update 8C N4);
+#   - Apple's Virtualization VM service (exact executable, verified by q_apple_identity), at most one per running host
+#     agent of those instances (Virtualization.framework runs each VM in one such service as the capsule's user).
+# One line per exposed process, or a summary line for VM services beyond D-11's host agents; nothing when the fault
+# exposes only D-11's own capsules. PS-TABLE must be q_ps_table's (the caller fails closed when that fails).
+q_vm_service=/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+q_fault_exposure() {
+  local u=$1 bs=$2 t line uid pid l1 l2 l3 l4 l5 args i own ha=0 vm=0 vml=""
+  shift 2
+  [[ $u =~ ^[0-9]+$ ]] && [ -n "$bs" ] && [ "$#" -gt 0 ] || { echo "UNAVAILABLE q_fault_exposure: no boundary uid, state or D-11 instance"; return 1; }
+  t=$(awk -v u="$u" '$1 == u' | q_boundary_workloads -)
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line"
+    own=no
+    for i in "$@"; do case $args in *"$bs/capsules/lima/lockstep-$i/"*) own=yes ;; esac; done
+    if [ "$own" = yes ]; then
+      case $args in *" hostagent "*) ha=$((ha + 1)) ;; esac
+    elif [ "$args" = "$q_vm_service" ] && q_apple_identity "$pid" com.apple.Virtualization.VirtualMachine; then
+      vm=$((vm + 1)) vml="$vml $pid"
+    else printf '%s\n' "$line"; fi
+  done <<< "$t"
+  [ "$vm" -le "$ha" ] || echo "$vm Virtualization VM services of uid $u (pids$vml) for $ha host agents of D-11's own capsules: a VM that is not D-11's may run"
 }
 
 # q_same_boot_check RESULTS -> "ok" or "fail: REASON": the same-boot verification (scripts/capsule/d6-sec-same-boot)

@@ -125,15 +125,16 @@ bu=_lockstep_capsule
 # (review L2) nothing of the boundary user, no Lockstep helper or service may run when D-11's fault could expose it:
 # only D-11's own disposable capsules are ever under the policy-loss fault
 host_quiet_refusal() {
-  local u w
+  local u w t
   u=$(id -u "$bu" 2> /dev/null)
   # (Update 9, F-U9-1) launchd starts its per-user agents (distnoted, lsd, cfprefsd, ...) for any account that ran a
   # process, and they stay: the installer's own smoke test leaves them. They are not capsules and not workloads; every
-  # other process of the boundary user still refuses (q_boundary_workloads names the exact agent binaries).
-  if [ -n "$u" ]; then
-    w=$(ps -ww -A -o uid= -o pid= -o lstart= -o args= 2> /dev/null | awk -v u="$u" '$1 == u' | q_boundary_workloads - | head -n 1)
-    [ -z "$w" ] || { echo "a process of $bu is running (one of your boundary capsules?): stop it first; D-11's policy-loss fault must expose only its own disposable capsules ($w)"; return; }
-  fi
+  # other process of the boundary user still refuses (q_boundary_workloads: the exact agent binaries, and since Update
+  # 9A the running code verified as Apple's). (Update 9A) Enumeration that is unavailable refuses (fail closed).
+  [ -n "$u" ] || { echo "the boundary user $bu cannot be resolved, so its processes cannot be checked (refused: fail closed)"; return; }
+  t=$(q_ps_table) || { echo "the process table cannot be read completely, so $bu's processes cannot be checked (refused: fail closed)"; return; }
+  w=$(printf '%s\n' "$t" | awk -v u="$u" '$1 == u' | q_boundary_workloads - | head -n 1)
+  [ -z "$w" ] || { echo "a process of $bu is running that is not a verified macOS agent (one of your boundary capsules?): stop it first; D-11's policy-loss fault must expose only its own disposable capsules ($w)"; return; }
   if [ "$(docker container inspect --format '{{.State.Running}}' lockstep-service 2> /dev/null)" = true ]; then
     echo "the Lockstep service is still running (scripts/service stop did not stop it)"; return
   fi
@@ -742,6 +743,15 @@ if [ "$cmd" = start ]; then
   # harness's exit and terminal verdict reconciled with its results
   disp=$(q_d11_disposition "$qdir/d11/results-final.tsv" "$qrc" "$(rec_get d11-verdict)")
   rec_set d11-disposition "$disp"
+  # (Update 9A) the fault stage deferred at D-11's own gate (a boundary process that is not D-11's or cannot be
+  # verified, or no sudo for it) while everything else is complete: BLOCKED, never eligible and never a reboot
+  if [ "$disp" != eligible ] && fd=$(q_d11_fault_deferred "$qdir/d11/results-final.tsv") && rec_set d11-fault-deferred "$fd" && [ "$fd" = ok ]; then
+    rec_set stage blocked
+    rec_set final "BLOCKED (attended D-11 deferred its policy-loss fault; every other criterion is complete)"
+    say "D-11 deferred its policy-loss fault: $(grep -h -m 1 $'^NOT_RUN\t' "$qdir/d11/results-final.tsv" 2> /dev/null | cut -f 3)"
+    next_step "do NOT reboot: this qualification is BLOCKED, not complete. Stop what the line above names (or give sudo when asked), then run scripts/capsule/d6-sec-qualify start again (v4.2 stays installed; the next start records it)."
+    exit 4
+  fi
   if [ "$disp" != eligible ]; then
     rec_set stage failed
     rec_set final "FAIL (attended D-11: ${disp#fail: })"

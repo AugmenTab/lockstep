@@ -76,7 +76,80 @@ cat > "$w/ps.agents" << 'EOF'
   401 23864 Wed Nov 25 09:19:58 2026     /usr/libexec/lsd
   401 51984 Sat Nov 28 18:46:43 2026     /usr/sbin/cfprefsd agent
 EOF
+# (Update 9A) a stand-in for codesign's dynamic validation: a running PID is "signed" as IDENTIFIER by Apple when the
+# line "PID IDENTIFIER" is in $w/signed; every requirement it is asked is logged ($w/codesign.calls)
+printf '23862 com.apple.distnoted\n23864 com.apple.lsd\n51984 com.apple.cfprefsd\n' > "$w/signed"
+cs_dir=$w # (the stand-in's own name: callers such as host_quiet_refusal have a local $w)
+codesign() {
+  local a req="" pid="" ident
+  for a in "$@"; do case $a in -R=*) req=${a#-R=} ;; [0-9]*) pid=$a ;; esac; done
+  printf '%s|%s|%s\n' "$1" "$req" "$pid" >> "$cs_dir/codesign.calls"
+  [ "${CODESIGN_DOWN:-0}" != 1 ] && [ "$1" = --verify ] || return 1
+  case $req in 'anchor apple and identifier "'*'"') ;; *) return 3 ;; esac
+  ident=${req#anchor apple and identifier \"} ident=${ident%\"}
+  grep -qx "$pid $ident" "$cs_dir/signed"
+}
 expect "L4 (F-U9-1) launchd's per-user agents only: no boundary workload" test -z "$(q_boundary_workloads "$w/ps.agents")"
+expect "L4a (Update 9A) the identity asked is Apple's anchor and the agent's own identifier, of the running pid" grep -qxF -e '--verify|anchor apple and identifier "com.apple.lsd"|23864' "$w/codesign.calls"
+printf '23862 com.apple.distnoted\n51984 com.apple.cfprefsd\n' > "$w/signed"
+expect "L4a an agent whose running code is not verified (exact path and arguments) is a workload" test "$(q_boundary_workloads "$w/ps.agents")" = "  401 23864 Wed Nov 25 09:19:58 2026     /usr/libexec/lsd"
+printf '23862 com.apple.lsd\n23864 com.apple.lsd\n51984 com.apple.cfprefsd\n' > "$w/signed"
+expect "L4a Apple code with another identifier under an agent's arguments is a workload" says "$(q_boundary_workloads "$w/ps.agents")" "/usr/sbin/distnoted agent"
+printf '23862 com.apple.distnoted\n23864 com.apple.lsd\n51984 com.apple.cfprefsd\n' > "$w/signed"
+expect "L4a identity verification unavailable (codesign fails): every agent is a workload (fail closed)" test "$(CODESIGN_DOWN=1 q_boundary_workloads "$w/ps.agents" | grep -c .)" = 3
+expect "L4a an unreadable process list: UNAVAILABLE, never 'nothing runs'" says "$(q_boundary_workloads "$w/no-such-ps"; echo "rc=$?")" "UNAVAILABLE the boundary processes cannot be read"
+expect "L4a ... with status 1" says "$(q_boundary_workloads "$w/no-such-ps" > /dev/null; echo "rc=$?")" "rc=1"
+expect "L4a q_apple_identity refuses a pid or identifier that is not one" test "$(q_apple_identity 0 com.apple.lsd; echo $?)$(q_apple_identity 23864 'com.apple.lsd" or anchor trusted'; echo $?)" = 11
+# q_ps_table: enumeration that is unavailable or incomplete fails closed
+[ "$(uname)" != Darwin ] || expect "L4b the real process table is complete (launchd, pid 1, as root)" test "$(q_ps_table | awk '$1 == 0 && $2 == 1' | grep -c .)" = 1
+expect "L4b ps failing: status 1, nothing printed" test "$(ps() { return 1; }; q_ps_table; echo "rc=$?")" = "rc=1"
+expect "L4b a listing without launchd (restricted or partial): status 1, nothing printed" test "$(ps() { cat "$w/ps.agents"; }; q_ps_table; echo "rc=$?")" = "rc=1"
+# the lifecycle's refusal itself (host_quiet_refusal, extracted), against stand-ins for id, ps and docker
+hq=$(sed -n '/^host_quiet_refusal() {/,/^}/p' "$root/scripts/capsule/d6-sec-qualify")
+hqr() { # PS-TABLE-FILE [ID-DOWN]
+  (
+    bu=_lockstep_capsule
+    id() { [ "${HQ_ID_DOWN:-0}" != 1 ] && echo 401; }
+    ps() { case "$*" in *uid=*) [ -n "${HQ_PS:-}" ] && cat "$HQ_PS" ;; *) : ;; esac; }
+    docker() { echo false; }
+    eval "$hq"
+    host_quiet_refusal
+  )
+}
+{ echo "    0     1 Wed Nov 25 09:00:00 2026     /sbin/launchd"; cat "$w/ps.agents"; } > "$w/ps.table"
+expect "L4c the refusal: only verified agents run: no refusal" test -z "$(HQ_PS=$w/ps.table hqr)"
+{ cat "$w/ps.table"; echo "  401 7 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent lockstep-x"; } > "$w/ps.table.ha"
+expect "L4c the refusal: a boundary host agent refuses" says "$(HQ_PS=$w/ps.table.ha hqr)" "a process of _lockstep_capsule is running that is not a verified macOS agent"
+expect "L4c the refusal: agents whose identity cannot be verified refuse (fail closed)" says "$(CODESIGN_DOWN=1 HQ_PS=$w/ps.table hqr)" "/usr/sbin/distnoted agent"
+expect "L4c the refusal: the boundary user not resolvable refuses (fail closed)" says "$(HQ_ID_DOWN=1 HQ_PS=$w/ps.table hqr)" "cannot be resolved"
+expect "L4c the refusal: the process table unreadable refuses (fail closed)" says "$(HQ_PS="" hqr)" "cannot be read completely"
+expect "L4c the refusal: an incomplete table (no launchd) refuses (fail closed)" says "$(HQ_PS=$w/ps.agents hqr)" "cannot be read completely"
+# q_fault_exposure: what D-11's deliberate policy loss would expose (the gate before each fault)
+bs=/Users/Shared/lockstep/cvm-boundary vms=$q_vm_service
+{
+  cat "$w/ps.table"
+  echo "  401 100 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile $bs/capsules/lima/lockstep-d11a/ha.pid --socket $bs/capsules/lima/lockstep-d11a/ha.sock lockstep-d11a"
+  echo "  401 101 Wed Nov 25 09:20:01 2026     $vms"
+  echo "  401 102 Wed Nov 25 09:20:02 2026     ssh: $bs/capsules/lima/lockstep-d11a/ssh.sock [mux]                     "
+  echo "  401 200 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile $bs/capsules/lima/lockstep-d11b/ha.pid --socket $bs/capsules/lima/lockstep-d11b/ha.sock lockstep-d11b"
+  echo "  401 201 Wed Nov 25 09:20:01 2026     $vms"
+  echo "  501 300 Wed Nov 25 09:20:01 2026     $vms"
+} > "$w/fx.ok"
+printf '23862 com.apple.distnoted\n23864 com.apple.lsd\n51984 com.apple.cfprefsd\n101 com.apple.Virtualization.VirtualMachine\n201 com.apple.Virtualization.VirtualMachine\n' > "$w/signed"
+expect "L4d the fault exposes nothing: D-11's two capsules (host agents, ssh masters, verified VM services), the agents" test -z "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok")"
+{ cat "$w/fx.ok"; echo "  401 400 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile $bs/capsules/lima/lockstep-brigid9/ha.pid lockstep-brigid9"; } > "$w/fx.foreign"
+expect "L4d another boundary capsule's host agent is exposed" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.foreign")" "lockstep-brigid9"
+{ cat "$w/fx.ok"; echo "  401 401 Wed Nov 25 09:20:00 2026     $vms"; } > "$w/fx.vm"
+printf '401 com.apple.Virtualization.VirtualMachine\n' >> "$w/signed"
+expect "L4d a third VM service for two D-11 host agents: a VM that is not D-11's may run" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.vm")" "3 Virtualization VM services of uid 401"
+sed '/^401 /d; /^201 /d' "$w/signed" > "$w/signed.1" && mv "$w/signed.1" "$w/signed"
+expect "L4d a VM service whose running code is not verified is exposed" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok")" "  401 201 "
+printf '23862 com.apple.distnoted\n23864 com.apple.lsd\n51984 com.apple.cfprefsd\n101 com.apple.Virtualization.VirtualMachine\n201 com.apple.Virtualization.VirtualMachine\n' > "$w/signed"
+{ cat "$w/fx.ok"; echo "  401 500 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /tmp/x/capsules/lima/lockstep-d11a/ha.pid lockstep-d11a"; } > "$w/fx.other"
+expect "L4d a 'd11a' under another state directory is exposed" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.other")" "/tmp/x/capsules"
+expect "L4d the verified agents unverifiable: exposed (fail closed)" test "$(CODESIGN_DOWN=1 q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok" | grep -c -E 'distnoted|lsd|cfprefsd|VM services|VirtualMachine')" -ge 3
+expect "L4d no D-11 instance named: UNAVAILABLE (fail closed)" says "$(q_fault_exposure 401 "$bs" < "$w/fx.ok")" "UNAVAILABLE"
+expect "L4d another uid's VM service is not the boundary user's" test -z "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok" | grep '  501 ')"
 { cat "$w/ps.agents"; echo "  401 7 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /Users/Shared/lockstep/cvm-boundary/capsules/lima/lockstep-x/ha.pid lockstep-x"; } > "$w/ps.ha"
 expect "L4 a capsule's host agent is a workload" says "$(q_boundary_workloads "$w/ps.ha")" "limactl hostagent"
 { echo "  401 8 Wed Nov 25 09:20:00 2026     /usr/sbin/distnoted agent --extra"; echo "  401 9 Wed Nov 25 09:20:00 2026     /tmp/lsd"; echo "  401 10 Wed Nov 25 09:20:00 2026     /usr/libexec/lsd x"; } > "$w/ps.fake"
@@ -206,6 +279,16 @@ f7=$(grep -n 'elif ! sudo_stage 7; then' "$h" | head -n 1 | cut -d : -f 1)
 ff=$(grep -n 'sudo -n /sbin/pfctl -a "$anchor" -F rules' "$h" | head -n 1 | cut -d : -f 1)
 expect "S2 the fault gate comes before the stage-7 authentication and before the flush" test -n "$fg" -a -n "$f7" -a -n "$ff" -a "${fg:-0}" -lt "${f7:-0}" -a "${f7:-0}" -lt "${ff:-0}"
 expect "S2 the gate names every fault scenario NOT_RUN (V11 V11b V12 V12b V11m V12c V12d V11e)" test "$(sed -n "${fg:-1},$((${fg:-1} + 5))p" "$h" | grep -o -E '"V1[12][a-z]*:' | tr -d '":' | LC_ALL=C sort | tr '\n' ' ')" = "V11 V11b V11e V11m V12 V12b V12c V12d "
+g1=$(grep -n -F 'foreign_ha=$(fault_exposure_now 1)' "$h" | head -n 1 | cut -d : -f 1)
+g2=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 2) && [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
+f2=$(grep -n 'sudo -n /sbin/pfctl -O -f "$d11run/opts-v11b/lo0-reskip.pf"' "$h" | head -n 1 | cut -d : -f 1)
+expect "S2a (Update 9A) the exposure is revalidated immediately before each deliberate loss (V11's flush, V11b's re-skip)" test -n "$g1" -a -n "$g2" -a -n "$f2" -a "${g1:-0}" -lt "${fg:-0}" -a "${g2:-0}" -gt "${ff:-0}" -a "${g2:-0}" -lt "${f2:-0}"
+expect "S2a the old host-agent-only test is gone (every boundary process is judged)" test -z "$(grep -n "/hostagent/' | grep -v -F" "$h")"
+expect "S2a the gate fails closed: no boundary user or no complete table is an exposure" test "$(sed -n '/^fault_exposure_now() {/,/^}/p' "$h" | grep -c -e 'UNAVAILABLE the boundary user cannot be resolved' -e 'q_ps_table) || { echo "UNAVAILABLE' -e 'q_fault_exposure "$u" "$bstate" d11a d11b')" = 3
+expect "S2a the lifecycle refuses on unavailable enumeration (q_ps_table)" grep -q -F 't=$(q_ps_table) || { echo "the process table cannot be read completely' "$root/scripts/capsule/d6-sec-qualify"
+ab=$(grep -n -F 'rec_set stage blocked' "$root/scripts/capsule/d6-sec-qualify" | tail -n 1 | cut -d : -f 1)
+af=$(grep -n -F 'rec_set final "FAIL (attended D-11:' "$root/scripts/capsule/d6-sec-qualify" | head -n 1 | cut -d : -f 1)
+expect "S2a (Update 9A) the attended start: a deferred fault is BLOCKED (exit 4, no reboot), decided before FAILED, never eligible" test -n "$ab" -a -n "$af" -a "${ab:-0}" -lt "${af:-0}" -a "$(sed -n "$((${ab:-1} - 1)),$((${ab:-1} + 5))p" "$root/scripts/capsule/d6-sec-qualify" | grep -c -e 'q_d11_fault_deferred' -e 'do NOT reboot' -e 'exit 4')" = 3
 expect "S2 the lifecycle passes the restoration authorization it proved" grep -q -F 'D11_RECOVERY_AUTH=$recov "$repo/scripts/capsule/d6-sec-update8b-qualify"' "$root/scripts/capsule/d6-sec-qualify"
 nb=$(awk '/= start --noninteractive --no-reboot$/ { on = 1 } on && /# \(review L3\) the installer.s network check/ { exit } on' "$root/scripts/capsule/d6-sec-qualify")
 expect "S3 the noninteractive branch exists" test "$(printf '%s\n' "$nb" | grep -c .)" -gt 100

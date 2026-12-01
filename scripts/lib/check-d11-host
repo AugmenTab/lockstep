@@ -61,6 +61,9 @@ mkdir -p "$out" || exit 70
 export D11_RESULTS=$out/results.tsv
 # shellcheck source=scripts/lib/d11-lib.sh
 . "$root/scripts/lib/d11-lib.sh"
+# (Update 9A) the boundary-process identity checks (q_ps_table, q_fault_exposure); pure functions only
+# shellcheck source=scripts/lib/qualification-lib.sh
+. "$root/scripts/lib/qualification-lib.sh"
 log=$out/d11.log
 exec > >(tee -a "$log") 2>&1
 result() { d11_result "$@"; }
@@ -121,6 +124,18 @@ stopped() { # REASON ID:TEXT...: the rest of the run is NOT_RUN for this reason
   shift
   stage_ok=no
   d11_not_run_all "$why" "$@"
+}
+# (Update 9A) GATE -> what a deliberate policy loss would expose now: nothing when only D-11's own capsules (d11a, d11b)
+# and the verified macOS agents run as the boundary user; otherwise the processes (at most three), or UNAVAILABLE when
+# the boundary user or the complete process table cannot be read (fail closed). The boundary user's table at this gate
+# is kept as $d11run/fault-gate-GATE-boundary-processes.
+fault_exposure_now() {
+  local u t
+  u=$(id -u "$capsule_user" 2> /dev/null)
+  [ -n "$u" ] || { echo "UNAVAILABLE the boundary user cannot be resolved"; return 0; }
+  t=$(q_ps_table) || { echo "UNAVAILABLE the process table cannot be read completely"; return 0; }
+  printf '%s\n' "$t" | awk -v u="$u" '$1 == u' > "$d11run/fault-gate-$1-boundary-processes"
+  printf '%s\n' "$t" | q_fault_exposure "$u" "$bstate" d11a d11b | head -n 3 | tr '\n' ' ' | sed 's/ $//'
 }
 
 # ======================================================================== V10 after an attended reboot
@@ -634,12 +649,14 @@ if [ "$stage_ok" = yes ]; then
   stage "7 policy loss and recovery"
   log_lines() { sudo -n wc -l < /var/log/lockstep-pf-enforce.log 2> /dev/null | tr -d ' '; }
   new_log() { sudo -n tail -n +"$(($1 + 1))" /var/log/lockstep-pf-enforce.log 2> /dev/null; }
-  # (Update 8C re-review N4) immediately before the fault: no host agent of the boundary user's but D-11's own capsules'
-  foreign_ha=$(ps -ww -A -o uid= -o args= 2> /dev/null | awk -v u="$(id -u "$capsule_user")" '$1 == u && /hostagent/' | grep -v -F -e "/lockstep-d11a/" -e "/lockstep-d11b/" | head -n 1)
+  # (Update 8C re-review N4; Update 9A) immediately before the fault: no process of the boundary user's but D-11's own
+  # capsules' and the verified macOS agents (q_fault_exposure). Enumeration or identity that cannot be established
+  # defers the fault (fail closed); it is never weakened. The boundary user's table is kept as evidence.
+  foreign_ha=$(fault_exposure_now 1)
   fault_stop=no
   if [ -n "$foreign_ha" ]; then
     fault_stop=yes
-    stopped "another boundary capsule runs (only D-11's disposable capsules may be under the fault): $foreign_ha" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
+    stopped "the fault stage is deferred: a process of $capsule_user other than D-11's own capsules and the verified macOS agents runs, or cannot be checked (only D-11's disposable capsules may be under the fault): $foreign_ha" "V11:policy loss and restore" "V11b:lo0 re-skip and restore" \
       "V12:preflight refuses during loss" "V12b:helper refuses during loss" "V11m:loss-window exposure" \
       "V12c:Supervisor holds during loss" "V12d:Supervisor admitted after recovery" "V11e:established connection across the restore"
   elif [ "$d11_ni" = 1 ] && ! restore_auth; then
@@ -721,6 +738,9 @@ if [ "$stage_ok" = yes ]; then
   else result FAIL V11 "the enforcement daemon could not be booted out; V11 not run"; fi
   if [ "$fault_stop" = yes ]; then : # V11b is NOT_RUN above: no fault while another boundary capsule runs
   elif [ "$enforce_out" = yes ]; then result BLOCKED V11b "the daemon is not back from V11; V11b is not started"
+  elif foreign_ha=$(fault_exposure_now 2) && [ -n "$foreign_ha" ]; then
+    # (Update 9A) revalidated immediately before the second deliberate loss too
+    result NOT_RUN V11b "the fault is deferred: a process of $capsule_user other than D-11's own capsules and the verified macOS agents runs, or cannot be checked: $foreign_ha"
   elif sudo_auth && enforce_off; then
     sudo -n "$snapshot_tool" "$d11run/s-v11b" > /dev/null 2>&1 && "$options_tool" "$d11run/s-v11b" "$d11run/opts-v11b" > /dev/null 2>&1 ||
       result FAIL V11b "setup: V11b options from the current state"
