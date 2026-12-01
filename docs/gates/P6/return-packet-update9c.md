@@ -1,6 +1,6 @@
 # Return: Phase 06 Update 9C — operational qualification completion (implementation)
 
-**Basis:** `58ed7f1`. **Code:** see the commit that carries this file (`git log -1 -- docs/gates/P6/return-packet-update9c.md`).
+**Basis:** `58ed7f1`. **Code:** `ebea50c` (tested; the preparation ran on it, clean). This return is the commit after it.
 
 **Status:**
 - The harness, lifecycle and preflight corrections are implemented and checked model-free.
@@ -176,7 +176,7 @@ unchanged.
 
 | What | Where | Result |
 |---|---|---|
-| Preparation (manifest, `bash -n`, 14 model-free checks) at the committed revision | `.local/evals/phase-06-update9c/prepare-final` | see the commit that records it |
+| Preparation (manifest, `bash -n`, 14 model-free checks) at `ebea50c`, clean tree | `.local/evals/phase-06-update9c/prepare-final` | **all PASS** (manifest PASS: package `8ad26e5` unchanged) |
 | `check-d11-lib` (new sections F, V, D, E, S) | prepare logs | all PASS |
 | `check-preflight-exposure` (new) | prepare logs | 23 PASS |
 | `check-qualification-lib` (new C, N, X) | prepare logs | all PASS |
