@@ -256,7 +256,14 @@ expect "B9 the noninteractive start checks it before invoking the installer" tes
 # F-U9A-3: the installation's outcome from the installer's evidence
 il() { mkdir -p "$w/il/$1"; printf '01:26:10Z d6-sec-update8b-install: owner=tab out=%s\n' "$w/il/$1" > "$w/il/$1/install.log"; [ -z "${2:-}" ] || printf '01:27:22Z %s\n' "$2" >> "$w/il/$1/install.log"; echo "$w/il/$1"; }
 expect "B10 sudo could not run the installer (exit 1, no evidence: run 0f900a): not-run, never 'restored'" test -n "$(q_install_outcome 1 "$w/il/absent" | grep '^not-run: sudo did not run the installer')" -a -z "$(q_install_outcome 1 "$w/il/absent" | grep -i restor)"
-expect "B10 the installer stopped at its own argument checks (exit 65, no log): not-run" says "$(q_install_outcome 65 "$w/il/absent")" "not-run: the installer stopped before its procedure"
+expect "B10 the installer refused at its own early checks (exit 65, no evidence directory): not-run" says "$(q_install_outcome 65 "$w/il/absent")" "not-run: the installer refused at its own checks"
+# (review H1) no log is not proof that nothing changed: the installer publishes its log only when it finishes
+expect "B10 (review H1) a deadline (exit 124) with no evidence: uncertain, never 'nothing changed'" test -n "$(q_install_outcome 124 "$w/il/absent" | grep '^uncertain: exit 124')" -a -z "$(q_install_outcome 124 "$w/il/absent" | grep -i 'nothing')"
+expect "B10 (review H1) a kill (exit 137) with no evidence: uncertain" says "$(q_install_outcome 137 "$w/il/absent")" "uncertain: exit 137 without the installer's evidence"
+mkdir -p "$w/il/begun"
+expect "B10 (review H1) the evidence directory exists but no log was published, exit 1: uncertain (it had begun)" says "$(q_install_outcome 1 "$w/il/begun")" "uncertain: exit 1; the installer had begun"
+expect "B10 (review H1) ... exit 65: uncertain too" says "$(q_install_outcome 65 "$w/il/begun")" "uncertain: exit 65; the installer had begun"
+expect "B10 (review L1) a result line embedded in other output is not the installer's" says "$(q_install_outcome 0 "$(il e 'x')" ; printf 'smoke: RESULT: Update 8B installed and verified.\n' >> "$w/il/e/install.log"; q_install_outcome 0 "$w/il/e")" "uncertain: exit 0 with the installer's last result 'none'"
 expect "B10 exit 0 without the installer's evidence: uncertain" says "$(q_install_outcome 0 "$w/il/absent")" "uncertain: exit 0 without the installer's evidence"
 expect "B10 a precondition refusal (run 2dd4ab's line): refused" test "$(q_install_outcome 65 "$(il r 'REFUSED: a process of _lockstep_capsule is running (a boundary capsule?). Nothing changed.')")" = "refused: a process of _lockstep_capsule is running (a boundary capsule?). Nothing changed."
 expect "B10 installed (run 274234's line): installed" test "$(q_install_outcome 0 "$(il i 'RESULT: Update 8B installed and verified. rules-sha256 ba64; runtime-release sha256:3c8e. Evidence: x')")" = installed

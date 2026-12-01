@@ -607,6 +607,7 @@ if [ "$cmd" = start ]; then
         nxt="$(rec_get final); run the recovery named in it, then sudo /usr/local/libexec/lockstep-pf-enforce --check, then scripts/capsule/d6-sec-qualify abandon $qid; do not reboot for qualification"; ec=2 ;;
       UNCERTAIN*)
         rec_set stage uncertain
+        rec_set final "$disp" # (review L3) the same form as the attended path's
         nxt="$(rec_get final); check sudo /usr/local/libexec/lockstep-pf-enforce --check and $qdir/install/install.log, then scripts/capsule/d6-sec-qualify abandon $qid; do not reboot for qualification"; ec=2 ;;
       FAILED*)
         rec_set stage failed
@@ -733,7 +734,11 @@ if [ "$cmd" = start ]; then
     rec_set install-outcome "$io"
     case $io in
       installed) say "installed and verified ($qdir/install)" ;;
-      not-run:*) rec_set stage refused; say "STOP: not installed. ${io#not-run: }."; next_step "run it from a genuine terminal where sudo can ask for the password (not Claude Code's ! prefix); no reboot is needed"; exit 65 ;;
+      not-run:*) rec_set stage refused; say "STOP: not installed. ${io#not-run: }."
+         # (review L2) the advice follows the status: sudo's own failure, or the installer's early refusal above
+         if [ "$irc" = 1 ]; then next_step "run it from a genuine terminal where sudo can ask for the password (not Claude Code's ! prefix); no reboot is needed"
+         else next_step "fix what the installer's message above names, then start again; no reboot is needed"; fi
+         exit 65 ;;
       refused:*) rec_set stage refused; say "STOP: the installer refused before any change: ${io#refused: }"; next_step "nothing changed; read $qdir/install/install.log"; exit 65 ;;
       failed-unchanged) rec_set stage failed; say "STOP: not installed; the installer stopped before any change"; next_step "no reboot is needed; read $qdir/install/install.log"; exit 1 ;;
       failed-restored) rec_set stage failed; say "STOP: not installed; the installer reverted to the Update 8 installation and verified it"; next_step "no reboot is needed; read $qdir/install/install.log"; exit 1 ;;

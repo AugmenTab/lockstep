@@ -296,8 +296,8 @@ q_fault_exposure() {
 # install.log) together with its exit status, never from the exit status alone (Update 9B, F-U9A-3: sudo's own exit 1,
 # when it cannot authenticate, is not the installer's exit 1):
 #   installed                  exit 0 and "RESULT: Update 8B installed and verified."
-#   not-run: REASON            no installer log: the installer never began its procedure, so it changed nothing
-#                              (exit 1 there is sudo's: no terminal for the password, or authentication refused)
+#   not-run: REASON            no installer evidence directory and exit 1 (sudo: no terminal for the password, or
+#                              authentication refused) or 64/65 (the installer's own early checks): nothing changed
 #   refused: REASON            exit 65 and its "REFUSED: ... Nothing changed." precondition refusal
 #   failed-restored            exit 1 and "RESULT: NOT installed; reverted to the Update 8 installation and verified"
 #   failed-unchanged           exit 1 and "RESULT: NOT installed; nothing had changed."
@@ -306,16 +306,26 @@ q_fault_exposure() {
 q_install_outcome() {
   local rc=$1 log=$2/install.log r
   case $rc in 2) echo "recovery-required: the installer's revert did not verify (exit 2; $log)"; return ;; esac
+  # (review H1) the installer keeps its log in root's run directory and publishes it to INSTALL-DIR only when it
+  # finishes; INSTALL-DIR itself it makes (as the owner) before any change, and every orderly exit after that publishes
+  # the log. So: no INSTALL-DIR and sudo's or the installer's own early status = it changed nothing; INSTALL-DIR without
+  # a log, or any other status (a kill, a deadline: it may still be running) = uncertain, never "nothing was changed"
   if [ ! -f "$log" ] || ! grep -q 'd6-sec-update8b-install: owner=' "$log" 2> /dev/null; then
+    if [ -d "$2" ]; then
+      echo "uncertain: exit $rc; the installer had begun (its evidence directory exists) but published no log: it may have changed the host or may still be running (check /var/db/lockstep-update8b/UNFINISHED and lockstep-pf-enforce --check)"
+      return
+    fi
     case $rc in
+      1) echo "not-run: sudo did not run the installer, or it stopped before its evidence directory (exit 1, no installer evidence: no terminal for the password, or authentication refused); nothing is changed before that point" ;;
+      64 | 65) echo "not-run: the installer refused at its own checks before its evidence directory (exit $rc; its message is above); nothing is changed before that point" ;;
       0) echo "uncertain: exit 0 without the installer's evidence ($log)" ;;
-      1) echo "not-run: sudo did not run the installer (exit 1, no installer log: no terminal for the password, or authentication refused); nothing was changed" ;;
-      *) echo "not-run: the installer stopped before its procedure (exit $rc, no installer log); nothing was changed" ;;
+      *) echo "uncertain: exit $rc without the installer's evidence (killed or timed out: it may have changed the host or may still be running; check /var/db/lockstep-update8b/UNFINISHED and lockstep-pf-enforce --check)" ;;
     esac
     return
   fi
-  r=$(grep -E 'RESULT: |REFUSED: ' "$log" | tail -n 1)
-  r=${r#*Z }
+  # (review L1) only the installer's own lines ("HH:MM:SSZ RESULT: ..." / "... REFUSED: ..."), never embedded output
+  r=$(grep -E '^[0-9]{2}:[0-9]{2}:[0-9]{2}Z (RESULT|REFUSED): ' "$log" | tail -n 1)
+  r=${r#* }
   case $rc:$r in
     "0:RESULT: Update 8B installed and verified."*) echo installed ;;
     "65:REFUSED: "*) echo "refused: ${r#REFUSED: }" ;;

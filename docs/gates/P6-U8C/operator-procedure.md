@@ -216,12 +216,17 @@ Before the installation, `start` checks the boundary user's processes:
   ```
 - **Anything else runs:** stop that workload yourself. It is never cleared automatically, and `bootout` is not the remedy.
 
-**How the installation's outcome is reported (F-U9A-3).** The outcome comes from the installer's own log together
-with its exit status, never from the exit status alone:
+**How the installation's outcome is reported (F-U9A-3).** The outcome comes from the installer's own evidence (its
+evidence directory and its log) together with its exit status, never from the exit status alone. The exits below are
+those of the attended `start`. In the noninteractive mode, "not run" and "refused" are BLOCKED (exit 4), and the
+others keep their exits.
+
+The installer makes its evidence directory before any change, but publishes its log only when it finishes. So a run
+that has its evidence directory but no log (a kill, a deadline) is **uncertain**, never "nothing changed".
 
 | Outcome | What it means | Exit |
 |---|---|---|
-| not run | sudo could not run the installer (no terminal, authentication refused); nothing was changed. Run `start` from a genuine terminal, not Claude Code's `!` prefix | 65 |
+| not run | there is no installer evidence directory, and either sudo could not run the installer (no terminal, authentication refused: run `start` from a genuine terminal, not Claude Code's `!` prefix) or the installer refused at its own early checks (its message is shown). Nothing was changed | 65 |
 | refused | the installer's precondition refused; nothing was changed | 65 |
 | failed (unchanged) | the installer stopped before any change | 1 |
 | failed (restored) | the installer reverted to Update 8 and verified it | 1 |
