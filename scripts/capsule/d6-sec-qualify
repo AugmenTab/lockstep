@@ -504,7 +504,7 @@ if [ "$cmd" = start ]; then
         if [ "$disp" != eligible ]; then
           fd=$(q_d11_fault_deferred "$qdir/d11/results-final.tsv")
           rec_set d11-fault-deferred "$fd"
-          [ "$fd" != ok ] || block fault "D-11 deferred its policy-loss fault (no restoration authorization that cannot lapse at its gate); every other criterion is complete"
+          [ "$fd" != ok ] || block fault "D-11 deferred its policy-loss fault ($(grep -h -m 1 $'^NOT_RUN\t' "$qdir/d11/results-final.tsv" 2> /dev/null | cut -f 3)); every other criterion is complete"
         fi
       fi
     fi
@@ -744,12 +744,13 @@ if [ "$cmd" = start ]; then
   disp=$(q_d11_disposition "$qdir/d11/results-final.tsv" "$qrc" "$(rec_get d11-verdict)")
   rec_set d11-disposition "$disp"
   # (Update 9A) the fault stage deferred at D-11's own gate (a boundary process that is not D-11's or cannot be
-  # verified, or no sudo for it) while everything else is complete: BLOCKED, never eligible and never a reboot
+  # verified) while everything else is complete: BLOCKED, never eligible and never a reboot. (A declined sudo also
+  # records BLOCKED SUDO, which is not a mere deferral: that run stays FAILED.)
   if [ "$disp" != eligible ] && fd=$(q_d11_fault_deferred "$qdir/d11/results-final.tsv") && rec_set d11-fault-deferred "$fd" && [ "$fd" = ok ]; then
     rec_set stage blocked
     rec_set final "BLOCKED (attended D-11 deferred its policy-loss fault; every other criterion is complete)"
     say "D-11 deferred its policy-loss fault: $(grep -h -m 1 $'^NOT_RUN\t' "$qdir/d11/results-final.tsv" 2> /dev/null | cut -f 3)"
-    next_step "do NOT reboot: this qualification is BLOCKED, not complete. Stop what the line above names (or give sudo when asked), then run scripts/capsule/d6-sec-qualify start again (v4.2 stays installed; the next start records it)."
+    next_step "do NOT reboot: this qualification is BLOCKED, not complete. Stop what the line above names, then run scripts/capsule/d6-sec-qualify start again (v4.2 stays installed; the next start records it)."
     exit 4
   fi
   if [ "$disp" != eligible ]; then

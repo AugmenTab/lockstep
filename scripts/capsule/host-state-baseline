@@ -67,8 +67,10 @@ snapshot() {
       grep -v -e 'grep' -e 'host-state-baseline' | LC_ALL=C sort -n -k 2
   } > "$out/owner-vms"
   u=$(id -u "$bu" 2> /dev/null)
-  if [ -n "$u" ]; then
-    ps -ww -A -o uid= -o pid= -o lstart= -o args= 2> /dev/null | awk -v u="$u" '$1 == u' | LC_ALL=C sort -n -k 2 > "$out/boundary-processes"
+  # (Update 9A review L5) a table that cannot be read completely (ps failing, launchd absent) is UNAVAILABLE, never empty
+  if [ -n "$u" ] && pt=$(ps -ww -A -o uid= -o pid= -o lstart= -o args= 2> /dev/null) && printf '%s\n' "$pt" | awk '$1 == 0 && $2 == 1 { ok = 1 } END { exit !ok }'; then
+    printf '%s\n' "$pt" | awk -v u="$u" '$1 == u' | LC_ALL=C sort -n -k 2 > "$out/boundary-processes"
+  elif [ -n "$u" ]; then echo "UNAVAILABLE the process table cannot be read completely" > "$out/boundary-processes"
   else echo "UNAVAILABLE the boundary user $bu does not exist" > "$out/boundary-processes"; fi
   {
     if s=$(b 20 docker container inspect --format '{{.State.Status}} {{.State.StartedAt}}' lockstep-service); then echo "service $s"; else echo "service absent"; fi

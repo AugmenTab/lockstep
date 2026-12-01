@@ -150,6 +150,35 @@ expect "L4d a 'd11a' under another state directory is exposed" says "$(q_fault_e
 expect "L4d the verified agents unverifiable: exposed (fail closed)" test "$(CODESIGN_DOWN=1 q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok" | grep -c -E 'distnoted|lsd|cfprefsd|VM services|VirtualMachine')" -ge 3
 expect "L4d no D-11 instance named: UNAVAILABLE (fail closed)" says "$(q_fault_exposure 401 "$bs" < "$w/fx.ok")" "UNAVAILABLE"
 expect "L4d another uid's VM service is not the boundary user's" test -z "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok" | grep '  501 ')"
+# (review L2) the VM allowance counts distinct running D-11 instances, not host-agent processes
+{ grep -v -e 'lockstep-d11b' -e '  401 201 ' "$w/fx.ok"; echo "  401 110 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile $bs/capsules/lima/lockstep-d11a/ha.pid --socket x lockstep-d11a"; echo "  401 201 Wed Nov 25 09:20:01 2026     $vms"; } > "$w/fx.dup"
+expect "L4e (review L2) a second 'd11a' host agent does not admit a second VM service" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.dup")" "2 Virtualization VM services of uid 401"
+# (review L3) only Lima's two shapes of D-11's own capsule are exempt
+{ cat "$w/fx.ok"; echo "  401 600 Wed Nov 25 09:20:00 2026     /bin/sh -c sleep 99 $bs/capsules/lima/lockstep-d11a/x"; } > "$w/fx.shape"
+expect "L4e (review L3) another process naming D-11's capsule directory is exposed" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.shape")" "/bin/sh -c sleep 99"
+# the real codesign (Darwin): the running bash verifies as Apple's com.apple.bash, and not as another identifier
+if [ "$(uname)" = Darwin ]; then
+  expect "L4f the real codesign: this bash (pid $$) verifies as com.apple.bash" test "$(unset -f codesign; q_apple_identity $$ com.apple.bash; echo $?)" = 0
+  expect "L4f the real codesign: this bash does NOT verify as com.apple.lsd" test "$(unset -f codesign; q_apple_identity $$ com.apple.lsd; echo $?)" != 0
+fi
+# (review H1) D-11's gate function itself, under pipefail: many exposures and an UNAVAILABLE path give OUTPUT and status 0
+fen=$(sed -n '/^fault_exposure_now() {/,/^}/p' "$root/scripts/lib/check-d11-host")
+fe() { # PS-TABLE-FILE BSTATE
+  (
+    set -uo pipefail
+    capsule_user=_lockstep_capsule bstate=$2 d11run=$w
+    id() { echo 401; }
+    ps() { cat "$FE_PS"; }
+    eval "$fen"
+    o=$(fault_exposure_now t)
+    printf '%s|rc=%s' "$o" "$?"
+  )
+}
+{ cat "$w/ps.table"; for p in 701 702 703 704 705; do echo "  401 $p Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /x/capsules/lima/lockstep-f$p/ha.pid lockstep-f$p"; done; } > "$w/fe.many"
+expect "L4g (review H1) five exposed processes under pipefail: output (the first three) and status 0" says "$(FE_PS=$w/fe.many fe x "$bs")" "lockstep-f703/ha.pid lockstep-f703|rc=0"
+expect "L4g ... the fourth is cut, not the decision" test -z "$(FE_PS=$w/fe.many fe x "$bs" | grep 'lockstep-f704')"
+expect "L4g q_fault_exposure's own UNAVAILABLE (no state directory): output and status 0" says "$(FE_PS=$w/ps.table fe x "")" "UNAVAILABLE q_fault_exposure: no boundary uid, state or D-11 instance|rc=0"
+expect "L4g the boundary table at the gate is kept" test -s "$w/fault-gate-t-boundary-processes"
 { cat "$w/ps.agents"; echo "  401 7 Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /Users/Shared/lockstep/cvm-boundary/capsules/lima/lockstep-x/ha.pid lockstep-x"; } > "$w/ps.ha"
 expect "L4 a capsule's host agent is a workload" says "$(q_boundary_workloads "$w/ps.ha")" "limactl hostagent"
 { echo "  401 8 Wed Nov 25 09:20:00 2026     /usr/sbin/distnoted agent --extra"; echo "  401 9 Wed Nov 25 09:20:00 2026     /tmp/lsd"; echo "  401 10 Wed Nov 25 09:20:00 2026     /usr/libexec/lsd x"; } > "$w/ps.fake"
@@ -280,9 +309,16 @@ ff=$(grep -n 'sudo -n /sbin/pfctl -a "$anchor" -F rules' "$h" | head -n 1 | cut 
 expect "S2 the fault gate comes before the stage-7 authentication and before the flush" test -n "$fg" -a -n "$f7" -a -n "$ff" -a "${fg:-0}" -lt "${f7:-0}" -a "${f7:-0}" -lt "${ff:-0}"
 expect "S2 the gate names every fault scenario NOT_RUN (V11 V11b V12 V12b V11m V12c V12d V11e)" test "$(sed -n "${fg:-1},$((${fg:-1} + 5))p" "$h" | grep -o -E '"V1[12][a-z]*:' | tr -d '":' | LC_ALL=C sort | tr '\n' ' ')" = "V11 V11b V11e V11m V12 V12b V12c V12d "
 g1=$(grep -n -F 'foreign_ha=$(fault_exposure_now 1)' "$h" | head -n 1 | cut -d : -f 1)
-g2=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 2) && [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
+g2=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 2); [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
+g1b=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 1b); [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
+a2=$(grep -n -F 'elif ! sudo_auth; then result NOT_RUN V11b' "$h" | head -n 1 | cut -d : -f 1)
+g2b=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 2b); [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
+e1=$(grep -n '^  elif enforce_off; then' "$h" | head -n 1 | cut -d : -f 1)
+e2=$(grep -n '^  elif enforce_off; then' "$h" | sed -n 2p | cut -d : -f 1)
 f2=$(grep -n 'sudo -n /sbin/pfctl -O -f "$d11run/opts-v11b/lo0-reskip.pf"' "$h" | head -n 1 | cut -d : -f 1)
-expect "S2a (Update 9A) the exposure is revalidated immediately before each deliberate loss (V11's flush, V11b's re-skip)" test -n "$g1" -a -n "$g2" -a -n "$f2" -a "${g1:-0}" -lt "${fg:-0}" -a "${g2:-0}" -gt "${ff:-0}" -a "${g2:-0}" -lt "${f2:-0}"
+expect "S2a (Update 9A) the exposure is revalidated before each deliberate loss (V11's flush, V11b's re-skip)" test -n "$g1" -a -n "$g2" -a -n "$f2" -a "${g1:-0}" -lt "${fg:-0}" -a "${g2:-0}" -gt "${ff:-0}" -a "${g2:-0}" -lt "${f2:-0}"
+expect "S2a (review M1) and again after the authentication, as the last check before boot-out (V11: after sudo_stage 7; V11b: after sudo_auth)" test -n "$g1b" -a -n "$a2" -a -n "$g2b" -a -n "$e1" -a -n "$e2" -a "${f7:-0}" -lt "${g1b:-0}" -a "$((${g1b:-0} + 6))" = "${e1:-0}" -a "${a2:-0}" -lt "${g2b:-0}" -a "$((${g2b:-0} + 3))" = "${e2:-0}" -a "${e2:-0}" -lt "${f2:-0}"
+expect "S2a (review H1) the gates decide by the output, never by a pipeline status" test -z "$(grep -n -F 'fault_exposure_now 2) &&' "$h")" -a "$(sed -n '/^fault_exposure_now() {/,/^}/p' "$h" | grep -c -e '^  return 0$' -e "awk 'NR <= 3'")" = 2
 expect "S2a the old host-agent-only test is gone (every boundary process is judged)" test -z "$(grep -n "/hostagent/' | grep -v -F" "$h")"
 expect "S2a the gate fails closed: no boundary user or no complete table is an exposure" test "$(sed -n '/^fault_exposure_now() {/,/^}/p' "$h" | grep -c -e 'UNAVAILABLE the boundary user cannot be resolved' -e 'q_ps_table) || { echo "UNAVAILABLE' -e 'q_fault_exposure "$u" "$bstate" d11a d11b')" = 3
 expect "S2a the lifecycle refuses on unavailable enumeration (q_ps_table)" grep -q -F 't=$(q_ps_table) || { echo "the process table cannot be read completely' "$root/scripts/capsule/d6-sec-qualify"

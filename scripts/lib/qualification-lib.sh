@@ -221,7 +221,9 @@ q_boundary_workloads() {
   [ "$f" != - ] || f=/dev/stdin
   [ "$f" = /dev/stdin ] || [ -r "$f" ] || { echo "UNAVAILABLE the boundary processes cannot be read ($f)"; return 1; }
   while IFS= read -r line || [ -n "$line" ]; do
-    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line"
+    # (Update 9A review L1) a split that cannot run (bash 3.2's here-string needs a temporary file) keeps the line
+    uid="" pid="" args=""
+    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line" || { [ -z "$line" ] || printf '%s\n' "$line"; continue; }
     [ -n "$uid" ] || continue
     case $args in
       "/usr/sbin/distnoted agent") id=com.apple.distnoted ;;
@@ -237,30 +239,43 @@ q_boundary_workloads() {
 # q_fault_exposure UID BSTATE INSTANCE... < PS-TABLE -> what D-11's deliberate policy loss must NOT expose (Update 9A):
 # every process of UID except
 #   - the verified launchd agents (q_boundary_workloads);
-#   - D-11's own disposable capsules: a process whose arguments name BSTATE/capsules/lima/lockstep-INSTANCE/ (their
-#     host agents and ssh control masters; the existing foreign-capsule rule, Update 8C N4);
-#   - Apple's Virtualization VM service (exact executable, verified by q_apple_identity), at most one per running host
-#     agent of those instances (Virtualization.framework runs each VM in one such service as the capsule's user).
-# One line per exposed process, or a summary line for VM services beyond D-11's host agents; nothing when the fault
-# exposes only D-11's own capsules. PS-TABLE must be q_ps_table's (the caller fails closed when that fails).
+#   - D-11's own disposable capsules, in exactly the two shapes Lima gives them (review L3): the host agent
+#     "…limactl hostagent --pidfile BSTATE/capsules/lima/lockstep-INSTANCE/ha.pid …" and its ssh control master
+#     "ssh: BSTATE/capsules/lima/lockstep-INSTANCE/ssh.sock [mux]" (the existing foreign-capsule rule, Update 8C N4);
+#   - Apple's Virtualization VM service (exact executable, verified by q_apple_identity), at most one per D-11
+#     INSTANCE whose host agent runs (review L2: distinct instances, not host-agent processes; Virtualization.framework
+#     runs each VM in one such service as the capsule's user).
+# One line per exposed process, or a summary line for VM services beyond D-11's running instances; nothing when the
+# fault exposes only D-11's own capsules. PS-TABLE must be q_ps_table's (the caller fails closed when that fails).
 q_vm_service=/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
 q_fault_exposure() {
-  local u=$1 bs=$2 t line uid pid l1 l2 l3 l4 l5 args i own ha=0 vm=0 vml=""
+  local u=$1 bs=$2 t line uid pid l1 l2 l3 l4 l5 args i own running="" ha=0 vm=0 vml="" n=0 want
   shift 2
   [[ $u =~ ^[0-9]+$ ]] && [ -n "$bs" ] && [ "$#" -gt 0 ] || { echo "UNAVAILABLE q_fault_exposure: no boundary uid, state or D-11 instance"; return 1; }
   t=$(awk -v u="$u" '$1 == u' | q_boundary_workloads -)
+  want=$(printf '%s\n' "$t" | grep -c .)
+  # (review L1) fed through a pipe, not a here-string; every non-empty line must be seen, or the result is UNAVAILABLE
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line"
+    n=$((n + 1))
+    uid="" pid="" args=""
+    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line" || { printf '%s\n' "$line"; continue; }
     own=no
-    for i in "$@"; do case $args in *"$bs/capsules/lima/lockstep-$i/"*) own=yes ;; esac; done
-    if [ "$own" = yes ]; then
-      case $args in *" hostagent "*) ha=$((ha + 1)) ;; esac
+    for i in "$@"; do
+      case $args in
+        *"limactl hostagent --pidfile $bs/capsules/lima/lockstep-$i/ha.pid "*)
+          own=yes
+          case " $running " in *" $i "*) ;; *) running="$running $i" ha=$((ha + 1)) ;; esac ;;
+        "ssh: $bs/capsules/lima/lockstep-$i/ssh.sock [mux]") own=yes ;;
+      esac
+    done
+    if [ "$own" = yes ]; then :
     elif [ "$args" = "$q_vm_service" ] && q_apple_identity "$pid" com.apple.Virtualization.VirtualMachine; then
       vm=$((vm + 1)) vml="$vml $pid"
     else printf '%s\n' "$line"; fi
-  done <<< "$t"
-  [ "$vm" -le "$ha" ] || echo "$vm Virtualization VM services of uid $u (pids$vml) for $ha host agents of D-11's own capsules: a VM that is not D-11's may run"
+  done < <(printf '%s\n' "$t")
+  [ "$n" = "$want" ] || echo "UNAVAILABLE q_fault_exposure: $n of $want boundary processes were judged"
+  [ "$vm" -le "$ha" ] || echo "$vm Virtualization VM services of uid $u (pids$vml) for $ha running D-11 capsules:$running: a VM that is not D-11's may run"
 }
 
 # q_same_boot_check RESULTS -> "ok" or "fail: REASON": the same-boot verification (scripts/capsule/d6-sec-same-boot)
