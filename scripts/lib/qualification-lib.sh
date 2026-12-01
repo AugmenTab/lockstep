@@ -217,14 +217,18 @@ q_apple_identity() {
 # anything else, a capsule's host agent included, remains. An unreadable PS-FILE prints an UNAVAILABLE line (status 1):
 # never "nothing runs".
 q_boundary_workloads() {
-  local f=$1 line uid pid l1 l2 l3 l4 l5 args id
+  local f=$1 t line uid pid l1 l2 l3 l4 l5 args id n=0 want
   [ "$f" != - ] || f=/dev/stdin
   [ "$f" = /dev/stdin ] || [ -r "$f" ] || { echo "UNAVAILABLE the boundary processes cannot be read ($f)"; return 1; }
-  while IFS= read -r line || [ -n "$line" ]; do
+  t=$(cat "$f") || { echo "UNAVAILABLE the boundary processes cannot be read ($f)"; return 1; }
+  want=$(printf '%s\n' "$t" | grep -c .)
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    n=$((n + 1))
     # (Update 9A review L1) a split that cannot run (bash 3.2's here-string needs a temporary file) keeps the line
     uid="" pid="" args=""
-    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line" || { [ -z "$line" ] || printf '%s\n' "$line"; continue; }
-    [ -n "$uid" ] || continue
+    read -r uid pid l1 l2 l3 l4 l5 args <<< "$line" || { printf '%s\n' "$line"; continue; }
+    [ -n "$uid" ] || { printf '%s\n' "$line"; continue; }
     case $args in
       "/usr/sbin/distnoted agent") id=com.apple.distnoted ;;
       "/usr/libexec/lsd") id=com.apple.lsd ;;
@@ -233,7 +237,9 @@ q_boundary_workloads() {
     esac
     [ -n "$id" ] && q_apple_identity "$pid" "$id" && continue
     printf '%s\n' "$line"
-  done < "$f"
+  done < <(printf '%s\n' "$t")
+  # every non-empty line must have been judged; otherwise nothing is concluded from it
+  [ "$n" = "$want" ] || { echo "UNAVAILABLE q_boundary_workloads: $n of $want boundary processes were judged"; return 1; }
 }
 
 # q_fault_exposure UID BSTATE INSTANCE... < PS-TABLE -> what D-11's deliberate policy loss must NOT expose (Update 9A):
@@ -262,12 +268,16 @@ q_fault_exposure() {
     read -r uid pid l1 l2 l3 l4 l5 args <<< "$line" || { printf '%s\n' "$line"; continue; }
     own=no
     for i in "$@"; do
-      case $args in
-        *"limactl hostagent --pidfile $bs/capsules/lima/lockstep-$i/ha.pid "*)
-          own=yes
-          case " $running " in *" $i "*) ;; *) running="$running $i" ha=$((ha + 1)) ;; esac ;;
-        "ssh: $bs/capsules/lima/lockstep-$i/ssh.sock [mux]") own=yes ;;
+      # (re-review L2) the host agent's FIRST word is a limactl executable and its arguments start exactly so
+      case ${args%% *} in
+        */limactl | limactl)
+          case ${args#* } in
+            "hostagent --pidfile $bs/capsules/lima/lockstep-$i/ha.pid "*)
+              own=yes
+              case " $running " in *" $i "*) ;; *) running="$running $i" ha=$((ha + 1)) ;; esac ;;
+          esac ;;
       esac
+      [ "$args" != "ssh: $bs/capsules/lima/lockstep-$i/ssh.sock [mux]" ] || own=yes
     done
     if [ "$own" = yes ]; then :
     elif [ "$args" = "$q_vm_service" ] && q_apple_identity "$pid" com.apple.Virtualization.VirtualMachine; then

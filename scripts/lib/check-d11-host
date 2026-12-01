@@ -750,7 +750,7 @@ if [ "$stage_ok" = yes ]; then
     # (Update 9A) revalidated immediately before the second deliberate loss too; decided by the output only, never by
     # the status (review H1: a pipeline status under pipefail must not let an exposure through)
     result NOT_RUN V11b "the fault is deferred: a process of $capsule_user other than D-11's own capsules and the verified macOS agents runs, or cannot be checked: $foreign_ha"
-  elif ! sudo_auth; then result NOT_RUN V11b "the owner's sudo was not given for V11b"
+  elif ! sudo_stage V11b; then result NOT_RUN V11b "the owner's sudo was not given for V11b" # (re-review L1: BLOCKED SUDO, never a mere deferral)
   elif foreign_ha=$(fault_exposure_now 2b); [ -n "$foreign_ha" ]; then
     # (review M1) and again after the authentication, right before the re-skip
     result NOT_RUN V11b "the fault is deferred: after the authentication, a process of $capsule_user other than D-11's own capsules and the verified macOS agents runs, or cannot be checked: $foreign_ha"

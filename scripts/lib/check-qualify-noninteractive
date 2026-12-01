@@ -156,6 +156,15 @@ expect "L4e (review L2) a second 'd11a' host agent does not admit a second VM se
 # (review L3) only Lima's two shapes of D-11's own capsule are exempt
 { cat "$w/fx.ok"; echo "  401 600 Wed Nov 25 09:20:00 2026     /bin/sh -c sleep 99 $bs/capsules/lima/lockstep-d11a/x"; } > "$w/fx.shape"
 expect "L4e (review L3) another process naming D-11's capsule directory is exposed" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.shape")" "/bin/sh -c sleep 99"
+{ grep -v 'lockstep-d11b' "$w/fx.ok"; echo "  401 610 Wed Nov 25 09:20:00 2026     /bin/sh -c : limactl hostagent --pidfile $bs/capsules/lima/lockstep-d11b/ha.pid x"; } > "$w/fx.embed"
+expect "L4e (re-review L2) a host-agent shape embedded in another command is exposed, and admits no VM service" test "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.embed" | grep -c -e '  401 610 ' -e '2 Virtualization VM services')" = 2
+# (re-review L3) the fail-closed paths of the splitting itself: a split that fails keeps the line; lines not judged at
+# all give UNAVAILABLE (read is replaced inside a subshell only)
+split_fails() { if [ "${2:-}" = uid ]; then return 1; fi; builtin read "$@"; } # the per-line split's read fails
+expect "L4h a failing per-line split keeps every line (verified agents included): fail closed" test "$( (read() { split_fails "$@"; }; q_boundary_workloads "$w/ps.agents") | grep -c .)" = 3
+expect "L4h lines that are never judged: UNAVAILABLE, status 1" says "$( (read() { return 1; }; q_boundary_workloads "$w/ps.agents"; echo "rc=$?") )" "UNAVAILABLE q_boundary_workloads: 0 of 3 boundary processes were judged"
+expect "L4h the fault exposure, lines never judged: UNAVAILABLE" says "$( (read() { return 1; }; q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok") )" "UNAVAILABLE"
+expect "L4h the fault exposure, a failing per-line split: D-11's capsules and the VM services are exposed, never exempt" test "$( (read() { split_fails "$@"; }; q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok") | grep -c -e 'hostagent' -e 'VirtualMachine')" -ge 4
 # the real codesign (Darwin): the running bash verifies as Apple's com.apple.bash, and not as another identifier
 if [ "$(uname)" = Darwin ]; then
   expect "L4f the real codesign: this bash (pid $$) verifies as com.apple.bash" test "$(unset -f codesign; q_apple_identity $$ com.apple.bash; echo $?)" = 0
@@ -261,6 +270,9 @@ expect "L10 the fault deferred AND V19 missing: not a mere deferral" says "$(q_d
 expect "L10 the fault deferred AND a FAIL elsewhere: not a mere deferral" says "$(q_d11_fault_deferred "$w/fd-f.tsv")" "fail: not only the fault stage"
 { cat "$w/fd.tsv"; printf 'BLOCKED\tV11\tx\n'; } > "$w/fd-b.tsv"
 expect "L10 a BLOCKED fault line (not the gate's NOT_RUN): not a mere deferral" says "$(q_d11_fault_deferred "$w/fd-b.tsv")" "fail: not only the fault stage"
+{ cat "$w/fd.tsv"; printf "BLOCKED\tSUDO\tthe owner's sudo was not given for stage V11b\n"; } > "$w/fd-s.tsv"
+expect "L10 (re-review L1) a declined sudo beside the fault NOT_RUN lines: not a mere deferral (FAILED, not BLOCKED)" says "$(q_d11_fault_deferred "$w/fd-s.tsv")" "fail: not only the fault stage"
+expect "L10 (re-review L1) V11b's authentication records BLOCKED SUDO (sudo_stage), never only NOT_RUN" grep -q -F 'elif ! sudo_stage V11b; then result NOT_RUN V11b' "$root/scripts/lib/check-d11-host"
 irec d11-disposition "fail: NOT_RUN:V11" d11-fault-deferred ok blocked-fault "deferred"
 expect "L10 q_interim: a recognised deferral is BLOCKED (stages: fault)" says "$(q_interim "$w/irec")" "BLOCKED (stages: fault)"
 irec d11-disposition "fail: NOT_RUN:V11" d11-fault-deferred "fail: x" blocked-fault "deferred"
@@ -311,13 +323,13 @@ expect "S2 the gate names every fault scenario NOT_RUN (V11 V11b V12 V12b V11m V
 g1=$(grep -n -F 'foreign_ha=$(fault_exposure_now 1)' "$h" | head -n 1 | cut -d : -f 1)
 g2=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 2); [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
 g1b=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 1b); [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
-a2=$(grep -n -F 'elif ! sudo_auth; then result NOT_RUN V11b' "$h" | head -n 1 | cut -d : -f 1)
+a2=$(grep -n -F 'elif ! sudo_stage V11b; then result NOT_RUN V11b' "$h" | head -n 1 | cut -d : -f 1)
 g2b=$(grep -n -F 'elif foreign_ha=$(fault_exposure_now 2b); [ -n "$foreign_ha" ]; then' "$h" | head -n 1 | cut -d : -f 1)
 e1=$(grep -n '^  elif enforce_off; then' "$h" | head -n 1 | cut -d : -f 1)
 e2=$(grep -n '^  elif enforce_off; then' "$h" | sed -n 2p | cut -d : -f 1)
 f2=$(grep -n 'sudo -n /sbin/pfctl -O -f "$d11run/opts-v11b/lo0-reskip.pf"' "$h" | head -n 1 | cut -d : -f 1)
 expect "S2a (Update 9A) the exposure is revalidated before each deliberate loss (V11's flush, V11b's re-skip)" test -n "$g1" -a -n "$g2" -a -n "$f2" -a "${g1:-0}" -lt "${fg:-0}" -a "${g2:-0}" -gt "${ff:-0}" -a "${g2:-0}" -lt "${f2:-0}"
-expect "S2a (review M1) and again after the authentication, as the last check before boot-out (V11: after sudo_stage 7; V11b: after sudo_auth)" test -n "$g1b" -a -n "$a2" -a -n "$g2b" -a -n "$e1" -a -n "$e2" -a "${f7:-0}" -lt "${g1b:-0}" -a "$((${g1b:-0} + 6))" = "${e1:-0}" -a "${a2:-0}" -lt "${g2b:-0}" -a "$((${g2b:-0} + 3))" = "${e2:-0}" -a "${e2:-0}" -lt "${f2:-0}"
+expect "S2a (review M1) and again after the authentication, as the last check before boot-out (V11: after sudo_stage 7; V11b: after sudo_stage V11b)" test -n "$g1b" -a -n "$a2" -a -n "$g2b" -a -n "$e1" -a -n "$e2" -a "${f7:-0}" -lt "${g1b:-0}" -a "$((${g1b:-0} + 6))" = "${e1:-0}" -a "${a2:-0}" -lt "${g2b:-0}" -a "$((${g2b:-0} + 3))" = "${e2:-0}" -a "${e2:-0}" -lt "${f2:-0}"
 expect "S2a (review H1) the gates decide by the output, never by a pipeline status" test -z "$(grep -n -F 'fault_exposure_now 2) &&' "$h")" -a "$(sed -n '/^fault_exposure_now() {/,/^}/p' "$h" | grep -c -e '^  return 0$' -e "awk 'NR <= 3'")" = 2
 expect "S2a the old host-agent-only test is gone (every boundary process is judged)" test -z "$(grep -n "/hostagent/' | grep -v -F" "$h")"
 expect "S2a the gate fails closed: no boundary user or no complete table is an exposure" test "$(sed -n '/^fault_exposure_now() {/,/^}/p' "$h" | grep -c -e 'UNAVAILABLE the boundary user cannot be resolved' -e 'q_ps_table) || { echo "UNAVAILABLE' -e 'q_fault_exposure "$u" "$bstate" d11a d11b')" = 3
