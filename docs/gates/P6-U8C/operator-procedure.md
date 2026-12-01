@@ -185,6 +185,49 @@ A `blocked` record is closed. A new `start` (attended or noninteractive) may fol
 them. They are not capsules, and the "boundary user runs anything" refusal no longer counts these exact three. Any other
 process of that user still refuses.
 
+## 6. Update 9A/9B: the boundary user's macOS agents, and reinstalling
+
+**The verified agents.** launchd starts Apple's per-user agents for `_lockstep_capsule`. Exactly four are recognised:
+- `/usr/sbin/distnoted agent`;
+- `/usr/libexec/lsd`;
+- `/usr/sbin/cfprefsd agent`;
+- `/usr/libexec/secd` (Update 9B).
+
+Each is recognised only when its arguments match **and** the running process passes `codesign --verify -R='anchor apple and identifier "com.apple.<name>"'`.
+
+The rules for these agents:
+- **They need no action.** They never block `start` or D-11, and you need not clear them for a qualification.
+- **Anything else refuses.** A process that is not one of the four, cannot be verified, or cannot be listed still refuses `start` and defers D-11's policy-loss fault.
+- **Nothing broader is exempt.** There is no "any Apple-signed binary" exception, and the classification grants no authority.
+
+**Reinstalling (F-U9A-1).** The packaged installer (`scripts/capsule/d6-sec-update8b-install`, frozen) refuses if
+**any** process of `_lockstep_capsule` runs, the verified agents included. This matters only for a new installation,
+for example after a rollback. When v4.2 of this package is already installed, `start` recognises it and skips the
+installation.
+
+Before the installation, `start` checks the boundary user's processes:
+- **Nothing runs:** the installation proceeds.
+- **Only verified agents run:** `start` stops with `sudo launchctl bootout user/<uid>` as the documented precondition. You run it yourself, attended:
+  ```sh
+  ps -ww -U _lockstep_capsule -o pid=,args=   # confirm: only the verified agents, no capsule, no runtime
+  sudo launchctl bootout user/401             # removes only the boundary user's launchd session
+  ps -U _lockstep_capsule -o pid=             # must print nothing
+  scripts/capsule/d6-sec-qualify start
+  ```
+- **Anything else runs:** stop that workload yourself. It is never cleared automatically, and `bootout` is not the remedy.
+
+**How the installation's outcome is reported (F-U9A-3).** The outcome comes from the installer's own log together
+with its exit status, never from the exit status alone:
+
+| Outcome | What it means | Exit |
+|---|---|---|
+| not run | sudo could not run the installer (no terminal, authentication refused); nothing was changed. Run `start` from a genuine terminal, not Claude Code's `!` prefix | 65 |
+| refused | the installer's precondition refused; nothing was changed | 65 |
+| failed (unchanged) | the installer stopped before any change | 1 |
+| failed (restored) | the installer reverted to Update 8 and verified it | 1 |
+| recovery required | the revert did not verify | 2 |
+| uncertain | the status and the evidence disagree. Check `sudo /usr/local/libexec/lockstep-pf-enforce --check` first, then `abandon` | 2 |
+
 ## If something goes wrong
 
 - **Interrupted** (Ctrl-C, terminal closed):

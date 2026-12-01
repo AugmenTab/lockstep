@@ -165,12 +165,7 @@ expect "L4h a failing per-line split keeps every line (verified agents included)
 expect "L4h lines that are never judged: UNAVAILABLE, status 1" says "$( (read() { return 1; }; q_boundary_workloads "$w/ps.agents"; echo "rc=$?") )" "UNAVAILABLE q_boundary_workloads: 0 of 3 boundary processes were judged"
 expect "L4h the fault exposure, lines never judged: UNAVAILABLE" says "$( (read() { return 1; }; q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok") )" "UNAVAILABLE"
 expect "L4h the fault exposure, a failing per-line split: D-11's capsules and the VM services are exposed, never exempt" test "$( (read() { split_fails "$@"; }; q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.ok") | grep -c -e 'hostagent' -e 'VirtualMachine')" -ge 4
-# the real codesign (Darwin): the running bash verifies as Apple's com.apple.bash, and not as another identifier
-if [ "$(uname)" = Darwin ]; then
-  expect "L4f the real codesign: this bash (pid $$) verifies as com.apple.bash" test "$(unset -f codesign; q_apple_identity $$ com.apple.bash; echo $?)" = 0
-  expect "L4f the real codesign: this bash does NOT verify as com.apple.lsd" test "$(unset -f codesign; q_apple_identity $$ com.apple.lsd; echo $?)" != 0
-fi
-# (review H1) D-11's gate function itself, under pipefail: many exposures and an UNAVAILABLE path give OUTPUT and status 0
+# (review H1) D-11's gate function itself (used by L4g and B8), under pipefail
 fen=$(sed -n '/^fault_exposure_now() {/,/^}/p' "$root/scripts/lib/check-d11-host")
 fe() { # PS-TABLE-FILE BSTATE
   (
@@ -183,6 +178,108 @@ fe() { # PS-TABLE-FILE BSTATE
     printf '%s|rc=%s' "$o" "$?"
   )
 }
+signed_before_b=$(cat "$cs_dir/signed")
+# ======================================================================== B (Update 9B) secd, F-U9A-1, F-U9A-3
+cat > "$w/ps.four" << 'EOF'
+    0     1 Wed Nov 25 09:00:00 2026     /sbin/launchd
+  401 37544 Mon Nov 30 19:26:40 2026     /usr/sbin/distnoted agent
+  401 37545 Mon Nov 30 19:26:40 2026     /usr/libexec/lsd
+  401 37546 Mon Nov 30 19:26:40 2026     /usr/sbin/cfprefsd agent
+  401 37547 Mon Nov 30 19:26:40 2026     /usr/libexec/secd
+EOF
+four_signed() { printf '37544 com.apple.distnoted\n37545 com.apple.lsd\n37546 com.apple.cfprefsd\n37547 com.apple.secd\n%s' "${1:-}" > "$cs_dir/signed"; }
+awk '$1 == 401' "$w/ps.four" > "$w/ps.four401"
+four_signed
+: > "$cs_dir/codesign.calls"
+expect "B1 the four verified agents together (secd included): no workload" test -z "$(q_boundary_workloads "$w/ps.four401")"
+expect "B1 secd: the identity asked is Apple's anchor and com.apple.secd, of its running pid" grep -qxF -e '--verify|anchor apple and identifier "com.apple.secd"|37547' "$cs_dir/codesign.calls"
+printf '37544 com.apple.distnoted\n37545 com.apple.lsd\n37546 com.apple.cfprefsd\n' > "$cs_dir/signed"
+expect "B2 an unverified secd (exact path and arguments) is a workload" test "$(q_boundary_workloads "$w/ps.four401")" = "  401 37547 Mon Nov 30 19:26:40 2026     /usr/libexec/secd"
+four_signed
+printf '37544 com.apple.distnoted\n37545 com.apple.lsd\n37546 com.apple.cfprefsd\n37547 com.apple.lsd\n' > "$cs_dir/signed"
+expect "B3 secd's arguments with another signing identity (com.apple.lsd) is a workload" says "$(q_boundary_workloads "$w/ps.four401")" "/usr/libexec/secd"
+four_signed
+cat > "$w/ps.secdfake" << 'EOF'
+  401 901 Mon Nov 30 19:30:00 2026     /usr/libexec/secd
+  401 902 Mon Nov 30 19:30:00 2026     /tmp/usr/libexec/secd
+  401 903 Mon Nov 30 19:30:00 2026     /usr/libexec/secd --agent
+  401 904 Mon Nov 30 19:30:00 2026     /usr/libexec/secd2
+  401 905 Mon Nov 30 19:30:00 2026     /bin/sh -c /usr/libexec/secd
+EOF
+expect "B4 processes impersonating secd through argument strings (unsigned pid, other path, extra or embedded arguments) are workloads" test "$(q_boundary_workloads "$w/ps.secdfake" | grep -c .)" = 5
+expect "B4 ... signed as secd, but with other arguments: still workloads (both must match)" test "$(four_signed '903 com.apple.secd
+905 com.apple.secd
+'; q_boundary_workloads "$w/ps.secdfake" | grep -c .)" = 5
+four_signed
+expect "B5 process identity unavailable (codesign fails): all four agents are workloads (fail closed)" test "$(CODESIGN_DOWN=1 q_boundary_workloads "$w/ps.four401" | grep -c .)" = 4
+{ cat "$w/ps.four401"; echo "  401 7 Mon Nov 30 19:30:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /x/lockstep-y/ha.pid lockstep-y"; } > "$w/ps.four.ha"
+expect "B6 the four agents beside an unexpected workload: exactly that workload" test "$(q_boundary_workloads "$w/ps.four.ha")" = "  401 7 Mon Nov 30 19:30:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /x/lockstep-y/ha.pid lockstep-y"
+# host_quiet_refusal (attended and noninteractive start) with the four
+expect "B7 the refusal: the four verified agents: no refusal" test -z "$(HQ_PS=$w/ps.four hqr)"
+{ cat "$w/ps.four"; echo "  401 7 Mon Nov 30 19:30:00 2026     /opt/homebrew/bin/limactl hostagent lockstep-y"; } > "$w/ps.four.full.ha"
+expect "B7 the refusal: the four beside a workload: refuses, naming it" says "$(HQ_PS=$w/ps.four.full.ha hqr)" "lockstep-y"
+expect "B7 the refusal: enumeration unavailable: refuses (fail closed)" says "$(HQ_PS="" hqr)" "cannot be read completely"
+expect "B7 the refusal: an incomplete table (the four, no launchd): refuses (fail closed)" says "$(HQ_PS=$w/ps.four401 hqr)" "cannot be read completely"
+# q_fault_exposure and D-11's gate (every deliberate policy loss) with the four
+{ cat "$w/ps.four"; grep -e 'lockstep-d11' -e 'VirtualMachine' "$w/fx.ok"; } > "$w/fx.four"
+printf '37544 com.apple.distnoted\n37545 com.apple.lsd\n37546 com.apple.cfprefsd\n37547 com.apple.secd\n101 com.apple.Virtualization.VirtualMachine\n201 com.apple.Virtualization.VirtualMachine\n' > "$cs_dir/signed"
+expect "B8 the fault exposes nothing: the four verified agents and D-11's own capsules" test -z "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.four")"
+{ cat "$w/fx.four"; echo "  401 950 Mon Nov 30 19:30:00 2026     /usr/bin/python3 -m http.server"; } > "$w/fx.four.x"
+expect "B8 an unexpected process beside the four still blocks the deliberate policy loss" says "$(q_fault_exposure 401 "$bs" d11a d11b < "$w/fx.four.x")" "http.server"
+expect "B8 D-11's gate itself: the four and D-11's capsules: nothing (status 0)" test "$(FE_PS=$w/fx.four fe x "$bs")" = "|rc=0"
+expect "B8 D-11's gate itself: an unverified secd blocks the loss" says "$(sed '/^37547 /d' "$cs_dir/signed" > "$w/s.tmp"; cp "$w/s.tmp" "$cs_dir/signed"; FE_PS=$w/fx.four fe x "$bs")" "/usr/libexec/secd|rc=0"
+expect "B8 D-11's gate itself: enumeration unavailable blocks the loss" says "$(FE_PS=$w/ps.four401 fe x "$bs")" "UNAVAILABLE the process table cannot be read completely|rc=0"
+four_signed
+# F-U9A-1: the lifecycle's check before the packaged installer (extracted), against stand-ins for id and ps
+ib=$(sed -n '/^installer_boundary_refusal() {/,/^}/p' "$root/scripts/capsule/d6-sec-qualify")
+ibr() {
+  (
+    bu=_lockstep_capsule
+    id() { [ "${HQ_ID_DOWN:-0}" != 1 ] && echo 401; }
+    ps() { [ -n "${HQ_PS:-}" ] && cat "$HQ_PS"; }
+    eval "$ib"
+    installer_boundary_refusal
+  )
+}
+grep -v '^  401 ' "$w/ps.four" > "$w/ps.none"
+expect "B9 (F-U9A-1) no boundary process: the installation may run" test -z "$(HQ_PS=$w/ps.none ibr)"
+expect "B9 only the four verified agents: the documented attended precondition, never performed by the script" says "$(HQ_PS=$w/ps.four ibr)" "This check found no workload: the documented precondition is sudo launchctl bootout user/401"
+expect "B9 ... naming the four agents" says "$(HQ_PS=$w/ps.four ibr)" "/usr/libexec/lsd /usr/libexec/secd /usr/sbin/cfprefsd /usr/sbin/distnoted"
+expect "B9 an unidentified process: stop it, no bootout suggested (never cleared automatically)" test -n "$(HQ_PS=$w/ps.four.full.ha ibr | grep 'not a verified macOS agent')" -a -z "$(HQ_PS=$w/ps.four.full.ha ibr | grep bootout)"
+expect "B9 an agent that cannot be verified: no bootout suggested (fail closed)" test -z "$(CODESIGN_DOWN=1 HQ_PS=$w/ps.four ibr | grep bootout)"
+expect "B9 enumeration unavailable: refused (fail closed)" says "$(HQ_PS="" ibr)" "cannot be read completely"
+expect "B9 the lifecycle never runs launchctl bootout itself" test -z "$(grep -n 'launchctl bootout user' "$root/scripts/capsule/d6-sec-qualify" | grep -v -e 'echo ' -e '#')"
+qa=$(grep -n -F 'why=$(installer_boundary_refusal)' "$root/scripts/capsule/d6-sec-qualify" | tail -n 1 | cut -d : -f 1)
+qs=$(grep -n -F 'sudo "$repo/scripts/capsule/d6-sec-update8b-install" --out' "$root/scripts/capsule/d6-sec-qualify" | head -n 1 | cut -d : -f 1)
+expect "B9 the attended start checks it before invoking the installer" test -n "$qa" -a -n "$qs" -a "${qa:-0}" -lt "${qs:-0}"
+expect "B9 the noninteractive start checks it before invoking the installer" test "$(grep -c -F 'elif why=$(installer_boundary_refusal) && [ -n "$why" ]; then' "$root/scripts/capsule/d6-sec-qualify")" = 1
+# F-U9A-3: the installation's outcome from the installer's evidence
+il() { mkdir -p "$w/il/$1"; printf '01:26:10Z d6-sec-update8b-install: owner=tab out=%s\n' "$w/il/$1" > "$w/il/$1/install.log"; [ -z "${2:-}" ] || printf '01:27:22Z %s\n' "$2" >> "$w/il/$1/install.log"; echo "$w/il/$1"; }
+expect "B10 sudo could not run the installer (exit 1, no evidence: run 0f900a): not-run, never 'restored'" test -n "$(q_install_outcome 1 "$w/il/absent" | grep '^not-run: sudo did not run the installer')" -a -z "$(q_install_outcome 1 "$w/il/absent" | grep -i restor)"
+expect "B10 the installer stopped at its own argument checks (exit 65, no log): not-run" says "$(q_install_outcome 65 "$w/il/absent")" "not-run: the installer stopped before its procedure"
+expect "B10 exit 0 without the installer's evidence: uncertain" says "$(q_install_outcome 0 "$w/il/absent")" "uncertain: exit 0 without the installer's evidence"
+expect "B10 a precondition refusal (run 2dd4ab's line): refused" test "$(q_install_outcome 65 "$(il r 'REFUSED: a process of _lockstep_capsule is running (a boundary capsule?). Nothing changed.')")" = "refused: a process of _lockstep_capsule is running (a boundary capsule?). Nothing changed."
+expect "B10 installed (run 274234's line): installed" test "$(q_install_outcome 0 "$(il i 'RESULT: Update 8B installed and verified. rules-sha256 ba64; runtime-release sha256:3c8e. Evidence: x')")" = installed
+expect "B10 a failure reverted and verified: failed-restored" test "$(q_install_outcome 1 "$(il f 'RESULT: NOT installed; reverted to the Update 8 installation and verified (attestation PASS). Keep x and report it.')")" = failed-restored
+expect "B10 a failure before any change: failed-unchanged" test "$(q_install_outcome 1 "$(il u 'RESULT: NOT installed; nothing had changed.')")" = failed-unchanged
+expect "B10 exit 2: recovery-required" says "$(q_install_outcome 2 "$(il x 'RESULT: NOT installed, and the revert did NOT verify. The host now: y.')")" "recovery-required:"
+expect "B10 exit 2 without any evidence: still recovery-required (never less)" says "$(q_install_outcome 2 "$w/il/absent")" "recovery-required:"
+expect "B10 exit 0 beside a refusal line: uncertain" says "$(q_install_outcome 0 "$(il r2 'REFUSED: x. Nothing changed.')")" "uncertain: exit 0"
+expect "B10 exit 1 beside the installed line: uncertain" says "$(q_install_outcome 1 "$(il i2 'RESULT: Update 8B installed and verified.')")" "uncertain: exit 1"
+expect "B10 killed (exit 137) mid-procedure, no result: uncertain" says "$(q_install_outcome 137 "$(il k)")" "uncertain: exit 137 with the installer's last result 'none'"
+for rl in "$root/.local/evals/phase-06-u8c/q-20261201t012301z-274234/install:0:installed" "$root/.local/evals/phase-06-u8c/q-20261201t011456z-2dd4ab/install:65:refused: a process of _lockstep_capsule"; do
+  d=${rl%%:*} rest=${rl#*:}
+  [ ! -f "$d/install.log" ] || expect "B10 the real installer log $(basename "$(dirname "$d")") (exit ${rest%%:*}): ${rest#*:}" says "$(q_install_outcome "${rest%%:*}" "$d")" "${rest#*:}"
+done
+expect "B10 both lifecycle branches decide the installation by q_install_outcome" test "$(grep -c 'io=$(q_install_outcome "$irc" "$qdir/install")' "$root/scripts/capsule/d6-sec-qualify")" = 2
+expect "B10 no lifecycle message claims a restore except the installer's own restored outcome" test "$(grep -c -i 'restored and verified' "$root/scripts/capsule/d6-sec-qualify")" = 0
+expect "B10 q_interim: an uncertain installation is UNCERTAIN (never FAILED or BLOCKED)" says "$(printf 'stage uncertain\nfinal the installation outcome cannot be established\n' > "$w/rec.unc"; q_interim "$w/rec.unc")" "UNCERTAIN (the installation outcome"
+printf '%s\n' "$signed_before_b" > "$cs_dir/signed"
+# the real codesign (Darwin): the running bash verifies as Apple's com.apple.bash, and not as another identifier
+if [ "$(uname)" = Darwin ]; then
+  expect "L4f the real codesign: this bash (pid $$) verifies as com.apple.bash" test "$(unset -f codesign; q_apple_identity $$ com.apple.bash; echo $?)" = 0
+  expect "L4f the real codesign: this bash does NOT verify as com.apple.lsd" test "$(unset -f codesign; q_apple_identity $$ com.apple.lsd; echo $?)" != 0
+fi
 { cat "$w/ps.table"; for p in 701 702 703 704 705; do echo "  401 $p Wed Nov 25 09:20:00 2026     /opt/homebrew/bin/limactl hostagent --pidfile /x/capsules/lima/lockstep-f$p/ha.pid lockstep-f$p"; done; } > "$w/fe.many"
 expect "L4g (review H1) five exposed processes under pipefail: output (the first three) and status 0" says "$(FE_PS=$w/fe.many fe x "$bs")" "lockstep-f703/ha.pid lockstep-f703|rc=0"
 expect "L4g ... the fourth is cut, not the decision" test -z "$(FE_PS=$w/fe.many fe x "$bs" | grep 'lockstep-f704')"
@@ -387,6 +484,15 @@ echo "$s \$* (uid \$(id -u))" >> "\$FX_LOG/$s.calls"
 exit 0
 EOF
   done
+  # (Update 9B) the stand-in installer leaves the real installer's log lines, so its outcome is read from evidence
+  stub "$fx/scripts/capsule/d6-sec-update8b-install" << 'EOF'
+#!/usr/bin/env bash
+echo "d6-sec-update8b-install $* (uid $(id -u))" >> "$FX_LOG/d6-sec-update8b-install.calls"
+if [ "${1:-}" = --out ] && mkdir -p "$2"; then
+  printf '00:00:00Z d6-sec-update8b-install: owner=fixture out=%s\n00:00:01Z RESULT: Update 8B installed and verified. (fixture)\n' "$2" > "$2/install.log"
+fi
+exit 0
+EOF
   stub "$bin/sudo" << 'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FX_LOG/sudo.calls"
@@ -467,7 +573,15 @@ EOF
   expect "N1 ran with standard input closed and no controlling terminal" test "$(tr '\n' ' ' < "$lg/prepare.env" 2> /dev/null)" = "stdin-not-tty no-ctty "
   expect "N1 no prompt: every sudo call had -n, none -v/-S/-A" no_prompt
   expect "N1 stage blocked, the disposition BLOCKED" test "$(rg stage)" = blocked -a "$(rg lifecycle-disposition | cut -c 1-7)" = BLOCKED
-  expect "N1 the installation BLOCKED for root (the password is never asked)" says "$(rg blocked-install)" "root is not available without a password prompt"
+  # (Update 9B) the fixture lifecycle reads the HOST's installed release: once a real v4.2 (u8b-) is installed, the
+  # fixture's installation is blocked first as "another package's v4.2", before the root and activity checks
+  host_v42=no
+  if grep -q '^release u8b-' /usr/local/libexec/lockstep/release-manifest 2> /dev/null; then host_v42=yes; fi
+  if [ "$host_v42" = yes ]; then
+    expect "N1 (this host has a real v4.2) the installation BLOCKED as another package's, before root is considered" says "$(rg blocked-install)" "another package"
+  else
+    expect "N1 the installation BLOCKED for root (the password is never asked)" says "$(rg blocked-install)" "root is not available without a password prompt"
+  fi
   expect "N1 D-11 and the same-boot V10 BLOCKED" test -n "$(rg blocked-d11)" -a -n "$(rg blocked-same-boot)"
   expect "N1 the installer, D-11 and the same-boot tool never ran" sh -c "[ ! -s '$lg/d6-sec-update8b-install.calls' ] && [ ! -s '$lg/d6-sec-update8b-qualify.calls' ] && [ ! -s '$lg/d6-sec-same-boot.calls' ]"
   expect "N1 Lockstep was not stopped (nothing privileged could run)" sh -c "[ ! -s '$lg/lockstep.calls' ] && [ ! -s '$lg/service.calls' ]"
@@ -497,7 +611,11 @@ EOF
   # N2 root, but the Lockstep service runs: preserved, the privileged stages deferred
   run_ni n2 FX_SUDO=root FX_SERVICE=running
   expect "N2 an active Lockstep service: exit 4, nothing stopped" test "$(cat "$w/n2.rc")" = 4 -a ! -s "$lg/lockstep.calls" -a ! -s "$lg/service.calls"
-  expect "N2 the installation deferred (the service is preserved)" says "$(rg blocked-install)" "deferred: the Lockstep service is running"
+  if [ "$host_v42" = yes ]; then
+    expect "N2 (this host has a real v4.2) the installation BLOCKED as another package's; the service is preserved" says "$(rg blocked-install)" "another package"
+  else
+    expect "N2 the installation deferred (the service is preserved)" says "$(rg blocked-install)" "deferred: the Lockstep service is running"
+  fi
   expect "N2 the installer never ran" never d6-sec-update8b-install
   expect "N2 no prompt" no_prompt
   # N3 the authorization lapses before the mutation
@@ -511,7 +629,8 @@ EOF
     expect "N4 the installer ran as sudo -n only" grep -q -E -- '^-n .*/d6-sec-update8b-install --out ' "$lg/sudo.calls"
     expect "N4 an installation whose identity does not verify: FAILED (exit 1), D-11 not run" test "$(cat "$w/n4.rc")" = 1 -a ! -s "$lg/d6-sec-update8b-qualify.calls"
   else
-    expect "N4 (this host holds another package's v4.2) the installation BLOCKED, never run" says "$(rg blocked-install)" "another package"
+    # (this host holds another package's v4.2, or, Update 9B, only verified agents of the boundary user run)
+    expect "N4 the installation BLOCKED before the installer, never run (another package's v4.2, or F-U9A-1)" test -n "$(rg blocked-install | grep -e 'another package' -e 'F-U9A-1')"
   fi
   expect "N4 no prompt" no_prompt
   # N5 a failed preparation

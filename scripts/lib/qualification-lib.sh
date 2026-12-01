@@ -208,8 +208,10 @@ q_apple_identity() {
 }
 
 # q_boundary_workloads PS-FILE -> the boundary user's processes that are NOT the macOS per-user agents launchd starts
-# for any account that has run a process: exactly /usr/sbin/distnoted agent, /usr/libexec/lsd and /usr/sbin/cfprefsd
-# agent (the three observed on this Mac for _lockstep_capsule, Update 9 baseline). Printed one per line;
+# for any account that has run a process: exactly /usr/sbin/distnoted agent, /usr/libexec/lsd, /usr/sbin/cfprefsd
+# agent (the three observed on this Mac for _lockstep_capsule, Update 9 baseline) and /usr/libexec/secd (Update 9B,
+# F-U9A-2: started by launchd after the v4.2 smoke test). This is a fixed list, never "any Apple-signed binary", and
+# it only classifies processes for the qualification's safety checks: it grants no authority. Printed one per line;
 # nothing when only such agents (or nothing) run. PS-FILE is q_ps_table's format ("-": standard input). The
 # lifecycle's refusal (host_quiet_refusal, F-U9-1), D-11's fault gate (q_fault_exposure) and the noninteractive
 # baseline use it. An agent is exempt only when BOTH its exact executable and arguments match AND the running process
@@ -233,6 +235,8 @@ q_boundary_workloads() {
       "/usr/sbin/distnoted agent") id=com.apple.distnoted ;;
       "/usr/libexec/lsd") id=com.apple.lsd ;;
       "/usr/sbin/cfprefsd agent") id=com.apple.cfprefsd ;;
+      # (Update 9B, F-U9A-2) Apple's per-user Security agent, started by launchd beside the three above
+      "/usr/libexec/secd") id=com.apple.secd ;;
       *) id="" ;;
     esac
     [ -n "$id" ] && q_apple_identity "$pid" "$id" && continue
@@ -286,6 +290,39 @@ q_fault_exposure() {
   done < <(printf '%s\n' "$t")
   [ "$n" = "$want" ] || echo "UNAVAILABLE q_fault_exposure: $n of $want boundary processes were judged"
   [ "$vm" -le "$ha" ] || echo "$vm Virtualization VM services of uid $u (pids$vml) for $ha running D-11 capsules:$running: a VM that is not D-11's may run"
+}
+
+# q_install_outcome EXIT INSTALL-DIR -> the installation's disposition, from the installer's own evidence (its
+# install.log) together with its exit status, never from the exit status alone (Update 9B, F-U9A-3: sudo's own exit 1,
+# when it cannot authenticate, is not the installer's exit 1):
+#   installed                  exit 0 and "RESULT: Update 8B installed and verified."
+#   not-run: REASON            no installer log: the installer never began its procedure, so it changed nothing
+#                              (exit 1 there is sudo's: no terminal for the password, or authentication refused)
+#   refused: REASON            exit 65 and its "REFUSED: ... Nothing changed." precondition refusal
+#   failed-restored            exit 1 and "RESULT: NOT installed; reverted to the Update 8 installation and verified"
+#   failed-unchanged           exit 1 and "RESULT: NOT installed; nothing had changed."
+#   recovery-required: REASON  exit 2 (its revert did not verify), whatever else
+#   uncertain: REASON          anything else (a status and evidence that do not agree, a kill, no result line)
+q_install_outcome() {
+  local rc=$1 log=$2/install.log r
+  case $rc in 2) echo "recovery-required: the installer's revert did not verify (exit 2; $log)"; return ;; esac
+  if [ ! -f "$log" ] || ! grep -q 'd6-sec-update8b-install: owner=' "$log" 2> /dev/null; then
+    case $rc in
+      0) echo "uncertain: exit 0 without the installer's evidence ($log)" ;;
+      1) echo "not-run: sudo did not run the installer (exit 1, no installer log: no terminal for the password, or authentication refused); nothing was changed" ;;
+      *) echo "not-run: the installer stopped before its procedure (exit $rc, no installer log); nothing was changed" ;;
+    esac
+    return
+  fi
+  r=$(grep -E 'RESULT: |REFUSED: ' "$log" | tail -n 1)
+  r=${r#*Z }
+  case $rc:$r in
+    "0:RESULT: Update 8B installed and verified."*) echo installed ;;
+    "65:REFUSED: "*) echo "refused: ${r#REFUSED: }" ;;
+    "1:RESULT: NOT installed; reverted to the Update 8 installation and verified"*) echo failed-restored ;;
+    "1:RESULT: NOT installed; nothing had changed."*) echo failed-unchanged ;;
+    *) echo "uncertain: exit $rc with the installer's last result '${r:-none}' ($log)" ;;
+  esac
 }
 
 # q_same_boot_check RESULTS -> "ok" or "fail: REASON": the same-boot verification (scripts/capsule/d6-sec-same-boot)
@@ -371,7 +408,10 @@ q_d11_fault_deferred() {
 #   "BLOCKED (...)", "FAILED (...)" or "RECOVERY_REQUIRED (...)" otherwise, from the record
 q_interim() {
   local rec=$1 b
-  case $(q_get "$rec" stage) in recovery-required) echo "RECOVERY_REQUIRED ($(q_get "$rec" final))"; return ;; esac
+  case $(q_get "$rec" stage) in
+    recovery-required) echo "RECOVERY_REQUIRED ($(q_get "$rec" final))"; return ;;
+    uncertain) echo "UNCERTAIN ($(q_get "$rec" final))"; return ;; # (Update 9B, F-U9A-3)
+  esac
   b=$(sed -n 's/^blocked-\([^ ]*\) .*/\1/p' "$rec" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')
   case $(q_get "$rec" d11-disposition) in
     fail:*) [ "$(q_get "$rec" d11-fault-deferred)" = ok ] && [ -n "$(q_get "$rec" blocked-fault)" ] ||
