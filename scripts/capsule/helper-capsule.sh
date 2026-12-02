@@ -275,9 +275,12 @@ capsule_v3_config() { # CONFIG
       2:runtime-state) cap_state=$val ;;
       3:capsule) cap_name=$val ;;
       4:project) cap_project=$val ;;
-      [5-7]:verify-capsule) cap_verify=$val ;;
-      [5-7]:lockstep-project) cap_lockstep_project=$val ;;
-      [5-7]:runtime-uid-accepted) cap_v3_uid=$val ;;
+      [5-8]:verify-capsule) cap_verify=$val ;;
+      [5-8]:lockstep-project) cap_lockstep_project=$val ;;
+      [5-8]:runtime-uid-accepted) cap_v3_uid=$val ;;
+      # (Caesura launch amendment) the one added project folder the owner lets the service write (scripts/service
+      # mounts it read-write); part of this configuration's digest, so the Supervisor's boundary is bound to it too.
+      [5-8]:project-folder) [[ $val =~ ^/[A-Za-z0-9._/-]+$ ]] || { capsule_off "project-folder must be a plain absolute path"; return 1; } ;;
       *) capsule_off "$f is malformed (line $n)"; return 1 ;;
     esac
   done < "$f"

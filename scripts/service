@@ -155,8 +155,14 @@ boundary_args() { # RUNNER-DIR
 # (C-C.R1 R6), checked again here right before mounting. With no folder mounted the
 # container runs exactly as before.
 folder_args() {
-  local file=${LOCKSTEP_SERVICE_FOLDERS:-} line mode p real n=0 root="" added="" mounted=0
+  local file=${LOCKSTEP_SERVICE_FOLDERS:-} line mode p real n=0 root="" added="" mounted=0 cfg writable=""
   [ -n "$file" ] && [ -f "$file" ] || return 0
+  # (Caesura launch amendment) a version 3 capsule configuration in the helper's state may name one added folder as
+  # the project folder Lockstep writes its work branches into: that "ro" line is mounted read-write instead.
+  cfg=$(dirname "$(dirname "$file")")/capsule/config
+  if [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ "$(sed -n '1p' "$cfg" 2>/dev/null)" = "lockstep-capsule 3" ]; then
+    writable=$(sed -n 's/^project-folder //p' "$cfg" | head -n 1)
+  fi
   while IFS= read -r line; do
     n=$((n + 1))
     mode=${line%% *}
@@ -174,6 +180,9 @@ folder_args() {
     if [ "$mode" = rw ] && [ $n = 1 ]; then
       args+=(--volume "$p:$p")
       root=$p
+    elif [ "$mode" = ro ] && [ -n "$writable" ] && [ "$p" = "$writable" ]; then
+      args+=(--volume "$p:$p")
+      added="$added:$p"
     elif [ "$mode" = ro ]; then
       args+=(--volume "$p:$p:ro")
       added="$added:$p"
