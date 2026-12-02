@@ -209,12 +209,16 @@ admissionOf row =
     , admissionAt = Store.admissionRowAt row
     }
 
--- | X3 for a stored project row: its folder is directly inside the projects folder given now.
+{- | X3 for a stored project row: its folder is one the service may see now, directly inside the projects folder or
+an added folder. Owner decision 2026-12-02: a folder the owner added is the owner's project, not read-only.
+-}
 writable :: ProjectFolders -> Projects.ProjectRow -> Bool
 writable folders row =
-  case (foldersRoot folders, Projects.rowFolder row) of
-    (Just root, Just folder) -> insideProjectsFolder (T.pack root) folder
-    _ -> False
+  case Projects.rowFolder row of
+    Just folder -> inRoot folder || folder `elem` fmap T.pack (foldersAdded folders)
+    Nothing -> False
+ where
+  inRoot folder = maybe False (\root -> insideProjectsFolder (T.pack root) folder) (foldersRoot folders)
 
 -- | A connected project's folder, Engineer and repository; Nothing when it is not connected.
 connection :: Projects.ProjectRow -> O.Orville (Maybe (T.Text, T.Text, RepositoryId))

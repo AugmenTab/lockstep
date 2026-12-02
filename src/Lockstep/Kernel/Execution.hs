@@ -158,7 +158,7 @@ refusals =
     [ ("unknown-project", "Lockstep has no such project.")
     , ("unknown-task", "Lockstep has no such task.")
     , ("project-has-no-folder", "This project has no folder yet. Connect one on the project's page first.")
-    , ("folder-read-only", "Lockstep can only work in projects kept in its own projects folder. This project's folder was added from elsewhere on this computer, so Lockstep only reads it.")
+    , ("folder-read-only", "This project's folder is not among the folders Lockstep can see now, so Lockstep only reads it. Add the folder again to let Lockstep work in it.")
     , ("ownership-invalid", "Lockstep's record of which project this folder belongs to does not match any more. Nothing was changed.")
     , ("repository-changed", "This project's folder is not the one Lockstep connected any more. Nothing was changed.")
     , ("checks-changed", "How work is checked in this project changed since this page was shown. Nothing was changed; the page now shows it as it is.")

@@ -59,7 +59,9 @@ import Lockstep.Kernel.Project
 import Lockstep.Kernel.Repository (RegistrationRefusal (AuthoritativeRemoteAmbiguous, AuthoritativeRemoteUnknown))
 import Lockstep.Persistence.Projects qualified as Store
 
--- | The folders the service may see: the projects folder (if any), then the added folders.
+{- | The folders the service may see: the projects folder (if any), then the added folders. Lockstep may work in a
+project kept in either (owner decision 2026-12-02: added folders are not read-only).
+-}
 data ProjectFolders
   = ProjectFolders
   { foldersRoot :: Maybe FilePath

@@ -150,6 +150,6 @@ whereItRuns status =
           , placementChecksDigest = enablementChecksDigest e
           }
     Just NeedsFolder -> RunsNowhere (T.pack "Lockstep may not work in this project yet: it has no folder.")
-    Just FolderReadOnly -> RunsNowhere (T.pack "Lockstep may not work in this project: its folder was added from elsewhere and is only read.")
+    Just FolderReadOnly -> RunsNowhere (T.pack "Lockstep may not work in this project: its folder is not among the folders it can see now.")
     Just (NotEnabled _) -> RunsNowhere (T.pack "Lockstep may not work in this project yet: you have not allowed it on the project's page.")
     Nothing -> RunsNowhere (T.pack "Lockstep could not tell whether it may work in this project.")
