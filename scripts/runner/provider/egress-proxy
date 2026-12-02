@@ -67,6 +67,7 @@
 import hashlib
 import http.client
 import http.server
+import ipaddress
 import json
 import math
 import os
@@ -900,7 +901,53 @@ def refused_target(method, target, host_header):
     return (clean_host(host), clean_port(port) if sep else default)
 
 
-def run_passthrough(allowed, mapping, run, ledger_dir):
+# Update 11 (O5, the Dev Capsule's egress boundary): every CONNECT that is not an offline --map stand-in
+# is resolved HERE, on the host, and refused unless every address the name has is a public (global)
+# address that is not one of this host's own; the tunnel then connects to the address that was checked
+# (pinned), never to the name again, so a second resolution (DNS rebinding) cannot change the target.
+# An IP literal is refused: the guest gets no resolver and must name what it wants.
+# --policy public admits any such public host (today's capsule posture, dev-capsules.md section 7);
+# --policy allowlist (the default) admits only --allow names, as before.
+def own_addresses():
+    found = set()
+    for name in (socket.gethostname(), "localhost"):
+        try:
+            for info in socket.getaddrinfo(name, None):
+                found.add(info[4][0])
+        except OSError:
+            pass
+    return found
+
+
+def public_target(host, port):
+    """(address, family) to connect to, or a refusal code."""
+    try:
+        ipaddress.ip_address(host)
+        return "ip-literal-refused"
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return "unresolvable"
+    if not infos:
+        return "unresolvable"
+    own = own_addresses()
+    chosen = None
+    for family, _, _, _, sockaddr in infos:
+        text = sockaddr[0].split("%", 1)[0]
+        try:
+            address = ipaddress.ip_address(text)
+        except ValueError:
+            return "address-refused"
+        if not address.is_global or address.is_multicast or text in own:
+            return "address-refused"
+        if chosen is None or (family == socket.AF_INET and chosen[1] != socket.AF_INET):
+            chosen = (text, family)
+    return chosen
+
+
+def run_passthrough(allowed, mapping, run, ledger_dir, policy="allowlist", listen=None):
     os.makedirs(os.path.join(ledger_dir, "runs"), mode=0o700, exist_ok=True)
     summary_path = os.path.join(ledger_dir, "runs", run)
     refusals_path = summary_path + ".refusals"
@@ -963,15 +1010,32 @@ def run_passthrough(allowed, mapping, run, ledger_dir):
 
         def do_CONNECT(self):
             host, _, port = self.path.rpartition(":")
-            if port != "443" or host not in allowed:
+            host = host.lower()
+            if port != "443" or not re.fullmatch(r"[a-z0-9.-]{1,253}", host) or \
+                    (host not in allowed and not (policy == "public" and host not in mapping)):
                 self.deny("host-refused")
                 return
-            target_host, target_port = mapping.get(host, (host, 443))
-            try:
-                upstream = socket.create_connection((target_host, target_port), timeout=30)
-            except OSError:
-                self.deny("upstream-unreachable")
-                return
+            if host in mapping:
+                target_host, target_port = mapping[host]
+                try:
+                    upstream = socket.create_connection((target_host, target_port), timeout=30)
+                except OSError:
+                    self.deny("upstream-unreachable")
+                    return
+            else:
+                target = public_target(host, 443)
+                if isinstance(target, str):
+                    self.deny(target)
+                    return
+                address, family = target
+                upstream = socket.socket(family, socket.SOCK_STREAM)
+                upstream.settimeout(30)
+                try:
+                    upstream.connect((address, 443))
+                except OSError:
+                    upstream.close()
+                    self.deny("upstream-unreachable")
+                    return
             with lock:
                 state["tunnels"] += 1
                 state["hosts"].add(host)
@@ -1011,8 +1075,11 @@ def run_passthrough(allowed, mapping, run, ledger_dir):
             upstream.close()
             self.close_connection = True
 
-    address = socket.gethostbyname(socket.gethostname())
-    server = http.server.ThreadingHTTPServer((address, 8080), Handler)
+    if listen is None:
+        address, listen_port = socket.gethostbyname(socket.gethostname()), 8080
+    else:
+        address, listen_port = listen
+    server = http.server.ThreadingHTTPServer((address, listen_port), Handler)
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     with open(os.path.join(ledger_dir, "runs", run + ".ready"), "w", encoding="ascii") as f:
@@ -1042,14 +1109,25 @@ def main():
             print("ok")
             return 0
         if command == "passthrough":
-            a = arguments(sys.argv[2:], {"run", "ledger", "allow", "map"})
+            a = arguments(sys.argv[2:], {"run", "ledger", "allow", "map", "policy", "listen"})
             for need in ("run", "ledger", "allow"):
                 if need not in a:
                     raise Refusal("usage")
             if not re.fullmatch(r"[0-9a-f]{32}", a["run"]):
                 raise Refusal("usage")
+            policy = a.get("policy", "allowlist")
+            if policy not in ("allowlist", "public"):
+                raise Refusal("usage")
+            listen = None
+            if "listen" in a:
+                m = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", a["listen"])
+                if not m or not 0 < int(m.group(1)) < 65536:
+                    raise Refusal("usage")
+                listen = ("127.0.0.1", int(m.group(1)))
             allowed = set()
             for host in a["allow"].split(","):
+                if host == "-" and policy == "public":
+                    continue
                 if not re.fullmatch(r"[a-z0-9.-]{1,253}", host):
                     raise Refusal("usage")
                 allowed.add(host)
@@ -1061,7 +1139,7 @@ def main():
                     if name not in allowed or not re.fullmatch(r"[a-z0-9.-]{1,253}", th) or not tp.isdigit():
                         raise Refusal("usage")
                     mapping[name] = (th, int(tp))
-            return run_passthrough(allowed, mapping, a["run"], a["ledger"])
+            return run_passthrough(allowed, mapping, a["run"], a["ledger"], policy, listen)
         if command != "serve":
             raise Refusal("usage")
         a = arguments(sys.argv[2:], {"config", "credential", "ledger", "run", "role", "upstream", "ca"})

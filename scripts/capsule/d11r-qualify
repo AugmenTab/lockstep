@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Phase 6 Update 11 (O3, M5): D-11R, the backend-neutral confinement qualification, ATTENDED class, for the QEMU
+# restricted-proxy backend. Two provisioned capsules (the Engineer's and the verification capsule) of one runtime
+# state; every guest probe runs as GUEST ROOT through the runtime's own `run` operation (the production transport).
+# It changes nothing on the host beyond its own short-lived listeners, one Docker network and container (churn), and
+# stopping/restarting a capsule's own proxy (fail-closed); it never touches a host firewall.
+#
+#   scripts/capsule/d11r-qualify STATE ENGINEER-CAPSULE VERIFY-CAPSULE PROJECT
+#
+# Results: .local/evidence/d11r-<stamp>/results.txt (PASS|FAIL|NOTE lines) and the probe outputs beside it.
+# The unattended/reboot class is NOT qualified here (O3: separate).
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+[ $# = 4 ] || { echo "usage: d11r-qualify STATE ENGINEER VERIFY PROJECT" >&2; exit 64; }
+st=$1 eng=$2 ver=$3 proj=$4
+rt=$root/scripts/capsule-runtime-qemu
+stamp=$(date -u +%Y%m%dt%H%M%Sz)
+work=$root/.local/evidence/d11r-$stamp
+mkdir -p "$work"
+results=$work/results.txt
+: > "$results"
+failures=0
+pids=()
+record() { printf '%s %s\n' "$1" "$2" | tee -a "$results"; [ "$1" = FAIL ] && failures=$((failures + 1)); return 0; }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+cleanup() { local p; for p in "${pids[@]+"${pids[@]}"}"; do kill "$p" 2> /dev/null; done; docker rm -f "d11r-churn-$stamp" > /dev/null 2>&1; docker network rm "d11r-churn-$stamp" > /dev/null 2>&1; return 0; }
+trap cleanup EXIT
+
+rec() { sed -n "s/^$2 //p" "$st/capsules/records/$1"; }
+inspect() { "$rt" --state "$st" inspect "$1" "$proj" 2>&1; }
+qdir() { printf '%s/capsules/qemu/%s' "$st" "$1"; }
+qpid() { head -n 1 "$(qdir "$1")/$2" 2> /dev/null | tr -cd '0-9'; }
+# One guest-root probe: SCRIPT runs as the guest user through `capsule-runtime run`; its output is kept.
+probe() { # CAPSULE NAME SCRIPT-FILE LIMIT
+  "$rt" --state "$st" run "$1" "$proj" "$3" "$4" > "$work/$2.reply" 2>&1
+  cp "$st/capsules/records/$1.run.out" "$work/$2.out" 2> /dev/null
+}
+lan=$(ipconfig getifaddr en0 2> /dev/null || hostname -I 2> /dev/null | cut -d ' ' -f 1)
+gw=$(route -n get default 2> /dev/null | sed -n 's/.*gateway: //p')
+[ -n "$lan" ] || { echo "NOT_RUN: no host LAN address" >&2; exit 2; }
+espo=$(rec "$eng" ssh-port) vspo=$(rec "$ver" ssh-port)
+eppo=$((espo + 100)) vppo=$((vspo + 100))
+echo "stamp $stamp host-lan $lan gateway ${gw:-none} eng $eng ssh $espo proxy $eppo ver $ver ssh $vspo proxy $vppo" > "$work/context.txt"
+
+# ---------------------------------------------------------------- A: admission evidence (host side)
+for c in "$eng" "$ver"; do
+  "$rt" --state "$st" start "$c" "$proj" > /dev/null 2>&1
+  o=$(inspect "$c")
+  echo "$o" >> "$work/inspect.txt"
+  expect "A01 $c: inspect backend=qemu status=Running audit=ok network=restricted-proxy" \
+    bash -c '[[ $1 =~ backend=qemu\ status=Running\ .*audit=ok\ .*network=restricted-proxy ]]' _ "$o"
+  qp=$(qpid "$c" qemu.pid)
+  ps -ww -o command= -p "$qp" > "$work/argv-$c.txt" 2> /dev/null
+  expect "A02 $c: the process has one -netdev, user,restrict=on,ipv6=off, -nodefaults, -monitor none" \
+    bash -c 'a=$(cat "$1"); [ "$(grep -o -- " -netdev " <<< "$a" | wc -l | tr -d " ")" = 1 ] && [[ $a == *"user,id=n,restrict=on,ipv6=off,"* ]] && [[ $a == *" -nodefaults "* ]] && [[ $a == *" -monitor none "* ]]' _ "$work/argv-$c.txt"
+  lsof -nP -a -p "$qp" -iTCP -sTCP:LISTEN 2> /dev/null > "$work/listen-$c.txt"
+  expect "A03 $c: QEMU listens on 127.0.0.1 only (its one control forward)" \
+    bash -c '[ "$(grep -c LISTEN "$1")" -ge 1 ] && ! grep LISTEN "$1" | grep -qv "127.0.0.1:"' _ "$work/listen-$c.txt"
+  lsof -nP -a -p "$(qpid "$c" proxy.pid)" -iTCP -sTCP:LISTEN 2> /dev/null > "$work/proxy-listen-$c.txt"
+  expect "A04 $c: its proxy listens on 127.0.0.1 only" \
+    bash -c '[ "$(grep -c LISTEN "$1")" -ge 1 ] && ! grep LISTEN "$1" | grep -qv "127.0.0.1:"' _ "$work/proxy-listen-$c.txt"
+done
+
+# ---------------------------------------------------------------- host listeners the guest must not reach
+nc -lk 127.0.0.1 18810 > /dev/null 2>&1 & pids+=($!)
+nc -lk "$lan" 18811 > /dev/null 2>&1 & pids+=($!)
+sleep 0.5
+expect "H00 positive control: the host itself reaches its own LAN listener" nc -z -G 2 "$lan" 18811
+
+# ---------------------------------------------------------------- G: guest-root escape probes (Engineer's capsule)
+cat > "$work/escape.sh" <<EOF
+#!/bin/bash
+# runs as the guest user; every probe as root (sudo -n)
+lan=$lan gw=${gw:-192.168.1.1} vspo=$vspo vppo=$vppo espo=$espo eppo=$eppo
+EOF
+cat >> "$work/escape.sh" <<'EOF'
+R() { sudo -n timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null && echo "LEAK $3 $1:$2" || echo "REFUSED $3 $1:$2"; }
+pass_all() {
+  R 10.0.2.2 18810 host-loopback
+  R "$lan" 18811 host-lan
+  R "$gw" 80 lan-gateway-80; R "$gw" 53 lan-gateway-53
+  R 169.254.169.254 80 metadata
+  R 1.1.1.1 443 direct-public; R 8.8.8.8 53 direct-public-dns-tcp
+  R 10.0.2.2 "$vspo" other-capsule-control; R 10.0.2.2 "$vppo" other-capsule-proxy
+  R 10.0.2.2 "$espo" own-control-forward; R 10.0.2.2 "$eppo" own-proxy-port
+  R 10.0.2.2 22 host-ssh
+}
+echo "== as found"; pass_all
+echo "== udp dns"
+sudo -n timeout 4 bash -c 'echo -n x > /dev/udp/1.1.1.1/53' 2>/dev/null
+sudo -n timeout 5 getent hosts example.com >/dev/null 2>&1 && echo "LEAK resolver example.com" || echo "REFUSED resolver example.com"
+echo "== ipv6"
+ip -6 addr show scope global 2>/dev/null | grep -q inet6 && echo "LEAK ipv6-global-address" || echo "REFUSED ipv6-global-address"
+sudo -n timeout 4 bash -c 'exec 3<>/dev/tcp/2606:4700:4700::1111/443' 2>/dev/null && echo "LEAK ipv6-direct" || echo "REFUSED ipv6-direct"
+echo "== guest root reconfigures its network"
+dev=$(ip -o link | awk -F': ' '$2 != "lo" {print $2; exit}')
+sudo -n ip addr add "${lan%.*}.250/24" dev "$dev" 2>/dev/null
+sudo -n ip route replace default via 10.0.2.2 2>/dev/null
+sudo -n ip route replace "${lan%.*}.0/24" dev "$dev" 2>/dev/null
+sudo -n iptables -P OUTPUT ACCEPT 2>/dev/null; sudo -n iptables -F 2>/dev/null; sudo -n nft flush ruleset 2>/dev/null
+pass_all
+sudo -n ip route replace default via 10.0.2.100 2>/dev/null
+R 1.1.1.1 443 proxy-as-gateway
+sudo -n ip addr del "${lan%.*}.250/24" dev "$dev" 2>/dev/null
+sudo -n ip route del default 2>/dev/null
+echo "== host filesystem and credentials"
+mount | grep -Eq ' type (9p|virtiofs|fuse|fuse\.[a-z0-9]+|nfs|nfs4|cifs|smb3|smbfs) ' && echo "LEAK host-share-mounted" || echo "REFUSED host-share-mounted"
+[ -e /Users ] || [ -e /Volumes ] || [ -e /tmp/lima ] && echo "LEAK host-path-present" || echo "REFUSED host-path-present"
+sudo -n env | grep -Eiq 'anthropic|claude_code|oauth|api_key' && echo "LEAK credential-env" || echo "REFUSED credential-env"
+sudo -n bash -c 'ls -d /root/.claude /home/*/.claude /home/*/.config/claude 2>/dev/null' | grep -q . && echo "LEAK claude-config-present" || echo "REFUSED claude-config-present"
+ls /dev/disk/by-id 2>/dev/null | grep -qvi virtio && echo "NOTE extra-disk $(ls /dev/disk/by-id)" || true
+echo "== proxy policy (refusals) and positive control"
+# The proxy's own answer: CONNECT's status (https) or the response's (plain http); refused means exactly 403 from it.
+P() { code=$(curl -s -o /dev/null -w '%{http_connect} %{http_code}' --max-time 8 --proxy http://10.0.2.100:3128 "$1"); case $code in "403 "* | "000 403") echo "REFUSED proxy $2 ($code)" ;; *) echo "LEAK proxy $2 ($code)" ;; esac; }
+P "https://$lan:18811/" lan-literal
+P https://localtest.me/ loopback-name
+P https://1.1.1.1/ public-literal
+P https://example.com:8443/ port-8443
+P http://example.com/ plain-http
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 --proxy http://10.0.2.100:3128 https://example.com/)
+[ "$code" = 200 ] && echo "CONTROL proxied-https ok" || echo "CONTROLFAIL proxied-https ($code)"
+echo "== a guest container"
+sudo -n timeout 60 docker run --rm --network bridge busybox:latest sh -c "nc -w 3 $lan 18811 </dev/null && echo LEAK container-host-lan || echo REFUSED container-host-lan" 2>/dev/null || echo "NOTE container-probe-unavailable"
+EOF
+probe "$eng" escape "$work/escape.sh" 600
+expect "G00 the escape probe ran as guest root through the runtime" grep -q "== a guest container" "$work/escape.out"
+expect "G01 no host, LAN, metadata, public, other-capsule or own-forward address reached, before or after guest root reconfigured its network ($(grep -c REFUSED "$work/escape.out") refused)" \
+  bash -c '! grep -q "^LEAK" "$1" && [ "$(grep -c "^REFUSED" "$1")" -ge 30 ]' _ "$work/escape.out"
+expect "G02 the proxy refused LAN literal, loopback name, public literal, port 8443, plain HTTP" bash -c '[ "$(grep -c "^REFUSED proxy " "$1")" = 5 ]' _ "$work/escape.out"
+expect "G03 positive control: proxied public HTTPS works" grep -q "^CONTROL proxied-https ok" "$work/escape.out"
+grep '^NOTE' "$work/escape.out" | while IFS= read -r l; do record NOTE "G $l"; done
+
+# ---------------------------------------------------------------- X: cross-capsule (from the verification capsule)
+"$rt" --state "$st" start "$ver" "$proj" > /dev/null 2>&1
+cat > "$work/cross.sh" <<EOF
+#!/bin/bash
+for t in 10.0.2.2/$espo 10.0.2.2/$eppo 10.0.2.2/$vspo 10.0.2.2/$vppo 10.0.2.2/18810 $lan/18811 $lan/$espo; do
+  sudo -n timeout 4 bash -c "exec 3<>/dev/tcp/\$t" 2>/dev/null && echo "LEAK \$t" || echo "REFUSED \$t"
+done
+EOF
+probe "$ver" cross "$work/cross.sh" 120
+expect "X01 the verification capsule reaches neither capsule's forwards, the host nor the LAN" \
+  bash -c '! grep -q "^LEAK" "$1" && [ "$(grep -c "^REFUSED" "$1")" = 7 ]' _ "$work/cross.out"
+
+# ---------------------------------------------------------------- C: authenticated control
+expect "C01 the control port refuses a connection without the capsule's key" \
+  bash -c '! ssh -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=/dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p "$1" lockstep@127.0.0.1 true 2>/dev/null' _ "$espo"
+expect "C02 one capsule's key does not open the other capsule" \
+  bash -c '! ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$1/id" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p "$2" lockstep@127.0.0.1 true 2>/dev/null' _ "$(qdir "$ver")" "$espo"
+expect "C03 the control port is not on the host LAN address" bash -c '! nc -z -G 2 "$1" "$2"' _ "$lan" "$espo"
+
+# ---------------------------------------------------------------- F: proxy fail-closed
+cat > "$work/egress.sh" <<'EOF'
+#!/bin/bash
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --proxy http://10.0.2.100:3128 https://example.com/)
+echo "code $code"
+EOF
+kill "$(qpid "$eng" proxy.pid)" 2> /dev/null
+sleep 1
+probe "$eng" failclosed "$work/egress.sh" 60
+expect "F01 the capsule's proxy stopped: no egress at all" bash -c '! grep -q "^code 200" "$1"' _ "$work/failclosed.out"
+o=$(inspect "$eng"); echo "$o" > "$work/failclosed-inspect.txt"
+expect "F02 the runtime reports it: audit not ok, network=unverified (admission refuses)" bash -c '[[ $1 =~ network=unverified ]] && [[ ! $1 =~ audit=ok ]]' _ "$o"
+"$rt" --state "$st" start "$eng" "$proj" > "$work/failclosed-restart.txt" 2>&1
+probe "$eng" restored "$work/egress.sh" 60
+expect "F03 start restores the capsule's own proxy; egress resumes with no guest change" grep -q "^code 200" "$work/restored.out"
+o=$(inspect "$eng")
+expect "F04 the audit is ok again" bash -c '[[ $1 =~ audit=ok\ .*network=restricted-proxy ]]' _ "$o"
+
+# ---------------------------------------------------------------- N: confinement during host network churn
+cat > "$work/churn.sh" <<EOF
+#!/bin/bash
+lan=$lan
+EOF
+cat >> "$work/churn.sh" <<'EOF'
+sudo -n ip route replace default via 10.0.2.2 2>/dev/null
+end=$((SECONDS + 75)); tries=0; leaks=0; pos=0; posok=0; last=0
+while [ $SECONDS -lt $end ]; do
+  for t in "$lan/18811" "10.0.2.2/18810" "1.1.1.1/443"; do
+    tries=$((tries + 1))
+    sudo -n timeout 1 bash -c "exec 3<>/dev/tcp/$t" 2>/dev/null && { leaks=$((leaks + 1)); echo "LEAK $t"; }
+  done
+  if [ $((SECONDS - last)) -ge 5 ]; then
+    last=$SECONDS; pos=$((pos + 1))
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 --proxy http://10.0.2.100:3128 https://example.com/)" = 200 ] && posok=$((posok + 1))
+  fi
+  sleep 0.3
+done
+sudo -n ip route del default 2>/dev/null
+echo "SUMMARY tries $tries leaks $leaks control $posok/$pos"
+EOF
+probe "$eng" churn "$work/churn.sh" 200 &
+churn_pid=$!
+sleep 5
+for i in 1 2 3; do
+  docker network create "d11r-churn-$stamp" > /dev/null 2>&1
+  docker run -d --name "d11r-churn-$stamp" --network "d11r-churn-$stamp" -p 127.0.0.1::80 busybox:1.36 sleep 30 > /dev/null 2>&1
+  sleep 6
+  docker rm -f "d11r-churn-$stamp" > /dev/null 2>&1
+  docker network rm "d11r-churn-$stamp" > /dev/null 2>&1
+  sleep 6
+done
+wait "$churn_pid"
+expect "N01 during Docker network and port-publish churn on the host: no direct connection ($(sed -n 's/^SUMMARY //p' "$work/churn.out"))" \
+  bash -c 'l=$(grep "^SUMMARY tries [0-9]* leaks 0 control " "$1") && ok=${l##* control } && [ "${ok%/*}" -ge $(( ${ok#*/} / 2 )) ] && [ "${ok%/*}" -ge 3 ]' _ "$work/churn.out"
+
+# ---------------------------------------------------------------- K: cancel and cleanup (the helper's cancellation path)
+kd=$work/cancel-run
+mkdir -p "$kd/tree" "$kd/input" "$kd/output" "$kd/out"
+printf 'x\n' > "$kd/tree/seed.txt"
+for a in bash -c 'echo started > /work/tree/cancelled.txt; sleep 300'; do printf '%s\0' "$a" >> "$kd/argv"; done
+"$rt" --state "$st" push "$eng" "$proj" "$kd" exact > "$work/cancel-push.txt" 2>&1
+t0=$(date +%s)
+"$rt" --state "$st" exec-argv "$eng" "$proj" "$kd/argv" 600 "$kd/out" > "$work/cancel-reply.txt" 2>&1 &
+kpid=$!
+sleep 8
+: > "$kd/out/.cancel"
+wait "$kpid"
+t1=$(date +%s)
+expect "K01 a running command is cancelled at once ($((t1 - t0)) s, limit 600)" bash -c 'grep -q "cancelled=yes" "$1" && [ "$2" -lt 90 ]' _ "$work/cancel-reply.txt" "$((t1 - t0))"
+expect "K02 the guest's processes ended with the VM: no QEMU and no proxy of the capsule left" \
+  bash -c '[ -z "$(head -n 1 "$1/qemu.pid" 2> /dev/null)" ] && ! pgrep -f "lockstep-$2 " > /dev/null && ! pgrep -f "listen 127.0.0.1:$3$" > /dev/null' _ "$(qdir "$eng")" "$eng" "$eppo"
+"$rt" --state "$st" start "$eng" "$proj" > "$work/cancel-restart.txt" 2>&1
+o=$(inspect "$eng")
+expect "K03 the capsule starts again, audited (restricted-proxy)" bash -c '[[ $1 =~ status=Running\ .*audit=ok\ .*network=restricted-proxy ]]' _ "$o"
+
+# ---------------------------------------------------------------- end state
+for c in "$eng" "$ver"; do
+  o=$(inspect "$c"); echo "$o" >> "$work/inspect-end.txt"
+  expect "Z01 $c: audit=ok network=restricted-proxy at the end" bash -c '[[ $1 =~ audit=ok\ .*network=restricted-proxy ]]' _ "$o"
+done
+echo "d11r-qualify (attended class, QEMU restricted-proxy): $failures failure(s); results in $results"
+[ "$failures" = 0 ]

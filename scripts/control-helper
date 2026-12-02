@@ -2001,7 +2001,7 @@ execute_attest() { # ID CHALLENGE
   started=$(date +%s)
   if [ "$capsule_mode" = 2 ]; then
     decision="fail capsule-mode-unavailable" detail="capsule mode was asked for but is unavailable (see the helper log)"
-  elif [ "$capsule_mode" = 1 ] && [ "${cap_v2:-0}" = 1 ] && declare -F capsule_admission_decision > /dev/null; then
+  elif [ "$capsule_mode" = 1 ] && { [ "${cap_v2:-0}" = 1 ] || [ "${cap_v3:-0}" = 1 ]; } && declare -F capsule_admission_decision > /dev/null; then
     d=$(capsule_admission_decision)
     decision=$(printf '%s\n' "$d" | sed -n '1p')
     detail=$(printf '%s\n' "$d" | sed -n '3p')

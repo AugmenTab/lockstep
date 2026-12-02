@@ -117,6 +117,7 @@ capsule_run_admission() {
 # and the detail. Made afresh every time: nothing an earlier call found is reused.
 capsule_admission_decision() {
   local why att
+  if [ "${cap_v3:-0}" = 1 ]; then capsule_v3_decision; return 0; fi
   why=$(capsule_boundary_check)
   if [ -n "$why" ]; then printf 'fail capsule-boundary-refused\npath\n%s\n' "$(printf '%s' "$why" | tr '\n' ' ' | sed 's/^ *//')"; return 0; fi
   att=$(bl_boundary_attest "$state")
@@ -220,6 +221,78 @@ capsule_boundary_config() { # CONFIG
   return 0
 }
 
+# Phase 6 Update 11: version 3 ("lockstep-capsule 3"), the restricted-network QEMU backend (scripts/capsule/
+# qemu-backend.sh). The runtime runs as this helper's user, which the owner accepts explicitly (O6) by naming its uid:
+#
+#   lockstep-capsule 3
+#   runtime-state ABSOLUTE-DIR          its capsules/backend-qemu marker selects the QEMU backend (required)
+#   capsule NAME
+#   project NAME
+#   verify-capsule NAME                 required: independent verification and the read-only roles
+#   [lockstep-project ID]
+#   runtime-uid-accepted UID            the owner's acceptance that the runtime runs as this uid (must be this helper's)
+#
+# The boundary is the guest's topology (restrict=on user networking, one control forward, one proxy forward), not a
+# host packet filter. Its admission, at the helper's start, before every run and for attest-boundary: the
+# configuration unchanged, the backend marker present, both capsules QEMU capsules whose running process and proxy
+# match their records (inspect: audit=ok, network=restricted-proxy; a stopped verification capsule: its recorded
+# vector only, audited again when restore starts it), the trusted snapshot present. scripts/service makes the
+# boundary REQUIRED for any configuration other than version 1, bound to this file's digest.
+cap_v3=0
+cap_v3_uid=""
+
+capsule_v3_check() { # prints why the version 3 boundary does not hold now, or nothing
+  local out
+  [ "$(cfg_sha256 "$capsule_dir/config")" = "$cap_config_digest" ] || { echo "the capsule configuration changed since the helper started; restart the helper"; return 0; }
+  [ "$(id -u)" = "$cap_v3_uid" ] || { echo "the runtime would run as uid $(id -u), not the accepted uid $cap_v3_uid"; return 0; }
+  [ -f "$cap_state/capsules/backend-qemu" ] && [ ! -L "$cap_state/capsules/backend-qemu" ] || { echo "the runtime state does not select the QEMU backend"; return 0; }
+  out=$(caprt inspect "$cap_name" "$cap_project" 2>&1)
+  [[ $out =~ ^capsule-runtime\ 1\ inspect\ ok\ .*backend=qemu\ status=Running\ .*audit=ok\ .*network=restricted-proxy ]] ||
+    { echo "the capsule $cap_name is not a running restricted QEMU capsule ($(printf '%s' "$out" | clean_detail))"; return 0; }
+  out=$(caprt inspect "$cap_verify" "$cap_project" 2>&1)
+  [[ $out =~ ^capsule-runtime\ 1\ inspect\ ok\ .*backend=qemu\ status=Running\ .*audit=ok\ .*network=restricted-proxy ]] ||
+    [[ $out =~ ^capsule-runtime\ 1\ inspect\ ok\ .*backend=qemu\ status=Stopped\ .*audit=not-running ]] ||
+    { echo "the verification capsule $cap_verify is not a restricted QEMU capsule ($(printf '%s' "$out" | clean_detail))"; return 0; }
+  [ -f "$cap_state/capsules/snapshots/$cap_verify/verify.disk" ] || { echo "the verification capsule has no 'verify' snapshot"; return 0; }
+}
+
+capsule_v3_decision() { # the three lines of capsule_admission_decision
+  local why
+  why=$(capsule_v3_check)
+  if [ -n "$why" ]; then printf 'fail capsule-boundary-refused\npath\n%s\n' "$(printf '%s' "$why" | tr '\n' ' ' | sed 's/^ *//')"; return 0; fi
+  printf 'pass\nattestation\nqemu restricted-proxy capsules %s %s, runtime uid %s (owner-accepted)\n' "$cap_name" "$cap_verify" "$cap_v3_uid"
+}
+
+cfg_sha256() { shasum -a 256 "$1" 2> /dev/null | cut -d ' ' -f 1; }
+
+capsule_v3_config() { # CONFIG
+  local f=$1 line n=0 key val
+  while IFS= read -r line; do
+    n=$((n + 1))
+    key=${line%% *} val=${line#* }
+    case $n:$key in
+      1:lockstep-capsule) [ "$val" = 3 ] || { capsule_off "$f is malformed (line 1)"; return 1; } ;;
+      2:runtime-state) cap_state=$val ;;
+      3:capsule) cap_name=$val ;;
+      4:project) cap_project=$val ;;
+      [5-7]:verify-capsule) cap_verify=$val ;;
+      [5-7]:lockstep-project) cap_lockstep_project=$val ;;
+      [5-7]:runtime-uid-accepted) cap_v3_uid=$val ;;
+      *) capsule_off "$f is malformed (line $n)"; return 1 ;;
+    esac
+  done < "$f"
+  [ -n "$cap_verify" ] || { capsule_off "version 3 needs a verify-capsule"; return 1; }
+  [[ $cap_v3_uid =~ ^[0-9]{1,10}$ ]] || { capsule_off "version 3 needs runtime-uid-accepted (the owner's acceptance of the runtime's uid)"; return 1; }
+  [ "$cap_v3_uid" = "$(id -u)" ] || { capsule_off "runtime-uid-accepted $cap_v3_uid is not this helper's uid $(id -u)"; return 1; }
+  cap_config_digest=$(cfg_sha256 "$f")
+  [ -n "$cap_config_digest" ] || { capsule_off "the configuration's digest cannot be made"; return 1; }
+  # The QEMU backend's own runtime (scripts/capsule-runtime stays the installed package's, Lima).
+  cap_rt=$root/scripts/capsule-runtime-qemu
+  [ -x "$cap_rt" ] || { capsule_off "version 3 needs scripts/capsule-runtime-qemu"; return 1; }
+  v3_lines=$n
+  return 0
+}
+
 # The calling (sub)shell's process id. macOS's bash 3.2 has no BASHPID, and under set -u reading it
 # ends the run's subshell before it can answer; the parent of a child shell is the caller.
 self_pid() { sh -c 'echo "$PPID"'; }
@@ -236,6 +309,9 @@ init_capsule() {
   if [ "$(sed -n '1p' "$f")" = "lockstep-capsule 2" ]; then
     capsule_boundary_config "$f" || return 0
     n=11
+  elif [ "$(sed -n '1p' "$f")" = "lockstep-capsule 3" ]; then
+    capsule_v3_config "$f" || return 0
+    n=$v3_lines
   else
     [ "$(wc -c < "$f" | tr -d ' ')" -le 1024 ] || { capsule_off "$f is malformed"; return 0; }
     while IFS= read -r line; do
@@ -277,6 +353,8 @@ init_capsule() {
   cap_limit=$(sed -n 's/^exec-limit //p' "$cap_state/capsules/records/$cap_name")
   [[ $cap_limit =~ ^[0-9]{1,6}$ ]] || { capsule_off "the capsule has no limit"; return 0; }
   if [ -n "$cap_verify" ]; then
+    # Version 3: a stopped QEMU capsule cannot be audited as a process; the decision below accepts it stopped.
+    [ "$cap_v3_uid" != "" ] && caprt start "$cap_verify" "$cap_project" > /dev/null 2>&1
     out=$(caprt inspect "$cap_verify" "$cap_project" 2>&1)
     [[ $out =~ ^capsule-runtime\ 1\ inspect\ ok\ .*audit=ok.*template=current ]] || { capsule_off "the verification capsule is not ready or not current ($(printf '%s' "$out" | clean_detail))"; return 0; }
     [ -f "$cap_state/capsules/snapshots/$cap_verify/verify.disk" ] || { capsule_off "the verification capsule has no 'verify' snapshot"; return 0; }
@@ -287,6 +365,12 @@ init_capsule() {
     bl_running_hostagent "$cap_state" "$cap_name" || { cap_v2=0; capsule_off "no host agent runs for the started capsule $cap_name"; return 0; }
     out=$(capsule_boundary_check)
     [ -z "$out" ] || { cap_v2=0; capsule_off "$out"; return 0; }
+  fi
+  # Version 3: the restricted QEMU boundary holds now, or capsule mode is unavailable (never a run without it).
+  if [ -n "$cap_v3_uid" ]; then
+    out=$(capsule_v3_check)
+    [ -z "$out" ] || { capsule_off "$out"; return 0; }
+    cap_v3=1
   fi
   # A capsule run left behind by a helper that crashed (kill -9; P5.5 review 3, M4): its guest program is
   # cancelled (the runtime ends it and stops the VM) and its process killed, before anything else, so it
@@ -340,7 +424,7 @@ init_capsule() {
   fi
   capsule_mode=1
   capsule_status_write - - = =
-  log "capsule mode on: capsule $cap_name, project $cap_project, verification ${cap_verify:-none}, command limit ${cap_limit}s, runtime as $([ "$cap_v2" = 1 ] && echo "$cap_user (uid $cap_uid), release sha256:$cap_release" || echo "this helper's user (attended)")"
+  log "capsule mode on: capsule $cap_name, project $cap_project, verification ${cap_verify:-none}, command limit ${cap_limit}s, runtime as $([ "$cap_v2" = 1 ] && echo "$cap_user (uid $cap_uid), release sha256:$cap_release" || { [ "$cap_v3" = 1 ] && echo "this helper's user (uid $cap_v3_uid, owner-accepted), QEMU restricted-proxy boundary"; } || echo "this helper's user (attended)")"
 }
 
 # The status the service shows the operator (DIR/runner/capsule-status; Lockstep.Application.CapsuleStatus).
@@ -439,7 +523,7 @@ execute_capsule_run() { # ID OP RUN
   fi
   # Version 2 (E-U4-1): the boundary path must hold at this execution boundary too, or nothing runs.
   local refusal=""
-  [ "$cap_v2" = 1 ] && refusal=$(capsule_run_admission)
+  { [ "$cap_v2" = 1 ] || [ "$cap_v3" = 1 ]; } && refusal=$(capsule_run_admission)
   if [ -n "$refusal" ]; then
     finished=$(date +%s)
     log "$op $id: refused, the boundary-user path does not hold: $refusal"
@@ -507,7 +591,7 @@ execute_capsule_run() { # ID OP RUN
   # only while the boundary admits (a stopped guest is never restarted under a lost policy; the next run starts it
   # after its own admission).
   if [ "$(vm_status_of "$target")" != Running ]; then
-    if [ "$cap_v2" != 1 ] || [ -z "$(capsule_run_admission)" ]; then
+    if { [ "$cap_v2" != 1 ] && [ "$cap_v3" != 1 ]; } || [ -z "$(capsule_run_admission)" ]; then
       caprt start "$target" "$cap_project" >> "$dir/.capsule.log" 2>&1
     else log "$op $id: the stopped capsule $target is left stopped: the boundary does not admit now"; fi
   fi
@@ -592,7 +676,7 @@ execute_capsule_live_run() { # ID OP RUN
   self_pid > "$dir/.capsule-pid"
   # Version 2 (E-U4-1): the boundary path must hold at this execution boundary too, or nothing runs.
   local xd=$dir
-  if [ "$cap_v2" = 1 ]; then
+  if [ "$cap_v2" = 1 ] || [ "$cap_v3" = 1 ]; then
     refusal=$(capsule_run_admission)
     [ -n "$refusal" ] || xd=$(capsule_exchange "$dir" "$run") || refusal="the run could not be put in the exchange"
     if [ -n "$refusal" ]; then

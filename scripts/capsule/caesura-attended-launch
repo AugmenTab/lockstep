@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Phase 6 Update 11 (O4): the ATTENDED exploratory Caesura trial's one launch action. Not Gate D; never unattended:
+# run it only while the owner is at the machine to monitor and stop (scripts/service stop; then this script --restore).
+#
+#   scripts/capsule/caesura-attended-launch            preflight, switch the helper to the Caesura capsule pair
+#                                                      (version 3), start the helper with the runner channel, open
+#   scripts/capsule/caesura-attended-launch --check    preflight only (changes nothing)
+#   scripts/capsule/caesura-attended-launch --restore  stop the helper and service; put the previous configuration back
+#
+# Refuses unless: the Caesura PRD and architecture exist (owner-supplied; never invented), the latest D-11R attended run
+# passed with no failure, both QEMU capsules pass their audit and the verification snapshot exists, the provider
+# subscription login is present, no helper is running, and the owner's uid acceptance file exists (O6).
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+st=$root/.local/u11/rt
+in=$root/.local/u11/caesura
+ctl=$root/.local/control
+eng=caesura-e ver=caesura-v proj=caesura
+rt=$root/scripts/capsule-runtime-qemu
+mode=${1:-launch}
+bad=0
+say() { printf '%s\n' "$*"; }
+need() { if "${@:2}"; then say "ok   $1"; else say "MISSING $1"; bad=1; fi; }
+
+if [ "$mode" = --restore ]; then
+  pkill -f "control-helper --state $ctl " 2> /dev/null
+  "$root/scripts/service" stop > /dev/null 2>&1
+  [ -f "$ctl/capsule/config.before-caesura" ] && mv -f "$ctl/capsule/config.before-caesura" "$ctl/capsule/config" && say "restored the previous capsule configuration"
+  exit 0
+fi
+
+latest=$(ls -1d "$root"/.local/evidence/d11r-* 2> /dev/null | tail -n 1)
+need "Caesura PRD ($in/prd.md)" test -s "$in/prd.md"
+need "Caesura architecture ($in/architecture.md)" test -s "$in/architecture.md"
+need "owner uid acceptance ($in/runtime-uid-accepted = $(id -u))" bash -c '[ "$(cat "$1" 2> /dev/null)" = "$2" ]' _ "$in/runtime-uid-accepted" "$(id -u)"
+need "latest D-11R attended run passed (${latest:-none})" bash -c '[ -n "$1" ] && grep -q "^PASS Z01" "$1/results.txt" && ! grep -q "^FAIL" "$1/results.txt"' _ "$latest"
+for c in "$eng" "$ver"; do
+  "$rt" --state "$st" start "$c" "$proj" > /dev/null 2>&1
+  need "capsule $c audited (restricted-proxy)" bash -c '[[ $("$1" --state "$2" inspect "$3" "$4" 2>&1) =~ audit=ok\ .*network=restricted-proxy ]]' _ "$rt" "$st" "$c" "$proj"
+done
+need "verification snapshot" test -f "$st/capsules/snapshots/$ver/verify.disk"
+need "provider subscription login" test -d "$ctl/provider"
+need "no helper already running" bash -c '! pgrep -f "control-helper --state $1 " > /dev/null' _ "$ctl"
+[ "$bad" = 0 ] || { say "caesura-attended-launch: NOT READY (nothing changed)"; exit 2; }
+[ "$mode" = --check ] && { say "caesura-attended-launch: READY (nothing changed)"; exit 0; }
+
+# The switch: the previous configuration kept once, the version 3 one written (0600). scripts/service then makes the
+# Supervisor's boundary REQUIRED, bound to this file's digest.
+[ -f "$ctl/capsule/config.before-caesura" ] || cp -p "$ctl/capsule/config" "$ctl/capsule/config.before-caesura"
+umask 077
+printf 'lockstep-capsule 3\nruntime-state %s\ncapsule %s\nproject %s\nverify-capsule %s\nruntime-uid-accepted %s\n' \
+  "$st" "$eng" "$proj" "$ver" "$(id -u)" > "$ctl/capsule/config.new"
+chmod 600 "$ctl/capsule/config.new"
+mv -f "$ctl/capsule/config.new" "$ctl/capsule/config"
+nohup "$root/scripts/control-helper" --state "$ctl" --runner < /dev/null >> "$ctl/helper/caesura-trial.out" 2>&1 &
+for _ in $(seq 1 600); do grep -q "QEMU restricted-proxy boundary" "$ctl/helper/helper.log" 2> /dev/null && break; grep -q "capsule mode UNAVAILABLE" "$ctl/helper/helper.log" 2> /dev/null && break; sleep 0.5; done
+tail -n 3 "$ctl/helper/helper.log"
+grep -q "QEMU restricted-proxy boundary" "$ctl/helper/helper.log" || { say "the helper did not enter version 3 capsule mode; run --restore"; exit 1; }
+"$root/scripts/lockstep" open
+say "Attended trial: create/connect the Caesura project, Plan -> draft from $in/prd.md and $in/architecture.md, review, Approve once."
+say "Stop at any time: scripts/capsule/caesura-attended-launch --restore"

@@ -1,0 +1,1 @@
+stamp 20261202t202828z host-lan 192.168.1.236 gateway 192.168.1.254 eng caesura-e ssh 47400 proxy 47500 ver caesura-v ssh 47402 proxy 47502

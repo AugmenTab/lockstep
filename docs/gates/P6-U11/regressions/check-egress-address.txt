@@ -1,0 +1,5 @@
+scripts/lib/check-egress-address, 2026-12-02: PASS (0 failed), 19 cases:
+refused (address-refused): rfc1918-10, rfc1918-172, rfc1918-192, host-lan, loopback, link-local, cgnat, unspecified,
+multicast, v6-loopback, v6-ula, v6-link-local, v4-mapped-private, mixed-public-private
+unresolvable -> unresolvable; literals 10.0.0.1, 1.1.1.1, ::1 -> ip-literal-refused
+public name -> pinned to its checked IPv4 address (93.184.215.14, AF_INET)

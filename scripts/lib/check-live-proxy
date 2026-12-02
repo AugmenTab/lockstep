@@ -22,7 +22,7 @@ failures=0
 net=lockstep-proxycheck-$stamp
 upstream=lockstep-proxycheck-up-$stamp
 proxy_prefix=lockstep-proxycheck-egress-$stamp-
-image=lockstep-provider:claude-2.1.312
+image=${LOCKSTEP_PROXYCHECK_IMAGE:-lockstep-provider:claude-2.1.312}
 model=claude-sonnet-5-5
 effort=medium
 

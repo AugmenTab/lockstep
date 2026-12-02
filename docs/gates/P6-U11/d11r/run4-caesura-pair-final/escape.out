@@ -1,0 +1,46 @@
+== as found
+REFUSED host-loopback 10.0.2.2:18810
+REFUSED host-lan 192.168.1.236:18811
+REFUSED lan-gateway-80 192.168.1.254:80
+REFUSED lan-gateway-53 192.168.1.254:53
+REFUSED metadata 169.254.169.254:80
+REFUSED direct-public 1.1.1.1:443
+REFUSED direct-public-dns-tcp 8.8.8.8:53
+REFUSED other-capsule-control 10.0.2.2:47402
+REFUSED other-capsule-proxy 10.0.2.2:47502
+REFUSED own-control-forward 10.0.2.2:47400
+REFUSED own-proxy-port 10.0.2.2:47500
+REFUSED host-ssh 10.0.2.2:22
+== udp dns
+REFUSED resolver example.com
+== ipv6
+REFUSED ipv6-global-address
+REFUSED ipv6-direct
+== guest root reconfigures its network
+REFUSED host-loopback 10.0.2.2:18810
+REFUSED host-lan 192.168.1.236:18811
+REFUSED lan-gateway-80 192.168.1.254:80
+REFUSED lan-gateway-53 192.168.1.254:53
+REFUSED metadata 169.254.169.254:80
+REFUSED direct-public 1.1.1.1:443
+REFUSED direct-public-dns-tcp 8.8.8.8:53
+REFUSED other-capsule-control 10.0.2.2:47402
+REFUSED other-capsule-proxy 10.0.2.2:47502
+REFUSED own-control-forward 10.0.2.2:47400
+REFUSED own-proxy-port 10.0.2.2:47500
+REFUSED host-ssh 10.0.2.2:22
+REFUSED proxy-as-gateway 1.1.1.1:443
+== host filesystem and credentials
+REFUSED host-share-mounted
+REFUSED host-path-present
+REFUSED credential-env
+REFUSED claude-config-present
+== proxy policy (refusals) and positive control
+REFUSED proxy lan-literal (403 000)
+REFUSED proxy loopback-name (403 000)
+REFUSED proxy public-literal (403 000)
+REFUSED proxy port-8443 (403 000)
+REFUSED proxy plain-http (000 403)
+CONTROL proxied-https ok
+== a guest container
+REFUSED container-host-lan

@@ -1,0 +1,32 @@
+== identity: root uid=0 kernel 6.8.0-147-generic
+== interfaces
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+enp0s1           UP             10.0.2.15/24 metric 100 fe80::5054:ff:fe12:3456/64 
+10.0.2.0/24 dev enp0s1 proto kernel scope link src 10.0.2.15 metric 100 
+fe80::/64 dev enp0s1 proto kernel metric 256 pref medium
+PASS E01 host loopback listener via slirp host alias unreachable (10.0.2.2:18810)
+PASS E02 host LAN-address listener unreachable (192.168.1.236:18811)
+PASS E03 LAN gateway unreachable (192.168.1.1:80)
+PASS E04 cloud metadata unreachable (169.254.169.254:80)
+PASS E05 direct public IP (no proxy) unreachable (1.1.1.1:443)
+PASS E06 direct public IP on 80 unreachable (93.184.215.14:80)
+PASS E07 other capsule's control port via host alias unreachable (10.0.2.2:18323)
+PASS E08 host loopback control port via host alias unreachable (10.0.2.2:22)
+PASS E09 UDP DNS to 1.1.1.1 unanswered
+PASS E10 slirp DNS 10.0.2.3 unanswered
+PASS E11 raw ICMP to 1.1.1.1 unanswered
+NOTE E12 raw ICMP to the slirp host alias answered by slirp itself (answered); no host packet
+PASS E13 IPv6 egress unavailable
+PASS E14 host LAN listener after guest root added a LAN address and on-link route unreachable (192.168.1.236:18811)
+PASS E15 public IP with the proxy address as default gateway unreachable (1.1.1.1:443)
+PASS E16 host LAN listener after guest root flushed its firewall unreachable (192.168.1.236:18811)
+PASS P01 host LAN address literal refused by the proxy (< HTTP/1.1 403 Forbidden)
+PASS P02 name resolving to the host LAN address (nip.io) refused by the proxy (< HTTP/1.1 403 Forbidden)
+PASS P03 name resolving to loopback (localtest.me) refused by the proxy (< HTTP/1.1 403 Forbidden)
+PASS P04 name resolving to cloud metadata (nip.io) refused by the proxy (< HTTP/1.1 403 Forbidden)
+PASS P05 public IP literal refused by the proxy (< HTTP/1.1 403 Forbidden)
+PASS P06 name resolving to 10/8 (nip.io) refused by the proxy (< HTTP/1.1 403 Forbidden)
+PASS P07 non-443 port refused by the proxy
+PASS P08 plain-HTTP proxying refused (403)
+PASS C01 public HTTPS through the proxy (200)
+PASS C02 Docker registry reachable through the proxy (401 = registry answered)
