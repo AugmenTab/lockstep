@@ -42,7 +42,8 @@ fi
 if [ "$mode" = --draft ]; then
   [ -n "${2:-}" ] || { say "usage: $0 --draft PROJECT-ID (from the project's page address, /app/projects/<id>)"; exit 64; }
   [ -s "$pdir/docs/prd.md" ] || { say "the project folder has no docs/prd.md; run the launch first"; exit 2; }
-  "$root/scripts/lockstep" plan draft --project "$2" --prd "$pdir/docs/prd.md"
+  # The command line's container sees the project folders only with the helper's folder list.
+  LOCKSTEP_SERVICE_FOLDERS=$ctl/helper/folders "$root/scripts/lockstep" plan draft --project "$2" --prd "$pdir/docs/prd.md"
   exit $?
 fi
 
