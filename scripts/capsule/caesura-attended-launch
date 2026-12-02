@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
-# Phase 6 Update 11 (O4): the ATTENDED exploratory Caesura trial's one launch action. Not Gate D; never unattended:
-# run it only while the owner is at the machine to monitor and stop (scripts/service stop; then this script --restore).
+# Phase 6 Update 11 (O4) + the Caesura launch amendment: the ATTENDED exploratory Caesura trial. Not Gate D; never
+# unattended: run it only while the owner is at the machine to monitor and stop (this script --restore).
 #
-#   scripts/capsule/caesura-attended-launch            preflight, switch the helper to the Caesura capsule pair
-#                                                      (version 3), start the helper with the runner channel, open
-#   scripts/capsule/caesura-attended-launch --check    preflight only (changes nothing)
-#   scripts/capsule/caesura-attended-launch --restore  stop the helper and service; put the previous configuration back
+#   scripts/capsule/caesura-attended-launch                     preflight, make the project folder, switch the helper
+#                                                               to the Caesura capsule pair (version 3), start it, open
+#   scripts/capsule/caesura-attended-launch --check             preflight only (changes nothing)
+#   scripts/capsule/caesura-attended-launch --draft PROJECT-ID  ask Lockstep's Planner to draft the plan from the PRD
+#   scripts/capsule/caesura-attended-launch --restore           stop the helper and service; previous configuration back
 #
-# Refuses unless: the Caesura PRD and architecture exist (owner-supplied; never invented), the latest D-11R attended run
-# passed with no failure, both QEMU capsules pass their audit and the verification snapshot exists, the provider
-# subscription login is present, no helper is running, and the owner's uid acceptance file exists (O6).
+# Requirements input: the owner-approved PRD v2.0 committed in the Caesura repository (docs/prd.md). Lockstep derives the
+# architecture and the plan itself; nothing here writes either. The project folder is a local clone under the projects
+# folder (writable, as Brigid's was) whose only remote is the owner's local repository: Lockstep cannot push to GitHub.
+# Refuses unless: the PRD is committed and unmodified, the latest D-11R attended run passed with no failure, both QEMU
+# capsules pass their audit, the verification snapshot exists, the provider subscription login is present, no helper
+# is running, and the owner's uid acceptance file exists (O6).
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
 st=$root/.local/u11/rt
 in=$root/.local/u11/caesura
 ctl=$root/.local/control
+src=$HOME/personal/caesura
+projects=$HOME/lockstep-projects
+pdir=$projects/caesura
 eng=caesura-e ver=caesura-v proj=caesura
 rt=$root/scripts/capsule-runtime-qemu
 mode=${1:-launch}
@@ -24,15 +31,25 @@ say() { printf '%s\n' "$*"; }
 need() { if "${@:2}"; then say "ok   $1"; else say "MISSING $1"; bad=1; fi; }
 
 if [ "$mode" = --restore ]; then
+  "$root/lockstep" stop
   pkill -f "control-helper --state $ctl " 2> /dev/null
   "$root/scripts/service" stop > /dev/null 2>&1
   [ -f "$ctl/capsule/config.before-caesura" ] && mv -f "$ctl/capsule/config.before-caesura" "$ctl/capsule/config" && say "restored the previous capsule configuration"
   exit 0
 fi
 
+if [ "$mode" = --draft ]; then
+  [ -n "${2:-}" ] || { say "usage: $0 --draft PROJECT-ID (from the project's page address, /app/projects/<id>)"; exit 64; }
+  [ -s "$pdir/docs/prd.md" ] || { say "the project folder has no docs/prd.md; run the launch first"; exit 2; }
+  "$root/scripts/lockstep" plan draft --project "$2" --prd "$pdir/docs/prd.md"
+  exit $?
+fi
+
 latest=$(ls -1d "$root"/.local/evidence/d11r-* 2> /dev/null | tail -n 1)
-need "Caesura PRD ($in/prd.md)" test -s "$in/prd.md"
-need "Caesura architecture ($in/architecture.md)" test -s "$in/architecture.md"
+need "Caesura repository ($src) with the approved PRD committed (docs/prd.md)" git -C "$src" cat-file -e HEAD:docs/prd.md
+need "the PRD's working copy is the committed one" git -C "$src" diff --quiet HEAD -- docs/prd.md
+need "projects folder ($projects)" test -d "$projects"
+need "project folder $pdir free, or already a clone of $src" bash -c '[ ! -e "$1" ] || [ "$(git -C "$1" remote get-url origin 2> /dev/null)" = "$2" ]' _ "$pdir" "$src"
 need "owner uid acceptance ($in/runtime-uid-accepted = $(id -u))" bash -c '[ "$(cat "$1" 2> /dev/null)" = "$2" ]' _ "$in/runtime-uid-accepted" "$(id -u)"
 need "latest D-11R attended run passed (${latest:-none})" bash -c '[ -n "$1" ] && grep -q "^PASS Z01" "$1/results.txt" && ! grep -q "^FAIL" "$1/results.txt"' _ "$latest"
 for c in "$eng" "$ver"; do
@@ -45,18 +62,45 @@ need "no helper already running" bash -c '! pgrep -f "control-helper --state $1 
 [ "$bad" = 0 ] || { say "caesura-attended-launch: NOT READY (nothing changed)"; exit 2; }
 [ "$mode" = --check ] && { say "caesura-attended-launch: READY (nothing changed)"; exit 0; }
 
+# The project folder: the owner's repository at its committed head, cloned once (no GitHub remote, so no push).
+if [ ! -e "$pdir" ]; then
+  git clone --quiet --no-hardlinks "$src" "$pdir" || { say "the clone into $pdir failed"; exit 1; }
+fi
+say "project folder: $pdir at $(git -C "$pdir" rev-parse --short HEAD) (PRD sha256 $(shasum -a 256 "$pdir/docs/prd.md" | cut -c 1-16))"
+
 # The switch: the previous configuration kept once, the version 3 one written (0600). scripts/service then makes the
 # Supervisor's boundary REQUIRED, bound to this file's digest.
+mkdir -p "$in"
 [ -f "$ctl/capsule/config.before-caesura" ] || cp -p "$ctl/capsule/config" "$ctl/capsule/config.before-caesura"
 umask 077
 printf 'lockstep-capsule 3\nruntime-state %s\ncapsule %s\nproject %s\nverify-capsule %s\nruntime-uid-accepted %s\n' \
   "$st" "$eng" "$proj" "$ver" "$(id -u)" > "$ctl/capsule/config.new"
 chmod 600 "$ctl/capsule/config.new"
 mv -f "$ctl/capsule/config.new" "$ctl/capsule/config"
-nohup "$root/scripts/control-helper" --state "$ctl" --runner < /dev/null >> "$ctl/helper/caesura-trial.out" 2>&1 &
-for _ in $(seq 1 600); do grep -q "QEMU restricted-proxy boundary" "$ctl/helper/helper.log" 2> /dev/null && break; grep -q "capsule mode UNAVAILABLE" "$ctl/helper/helper.log" 2> /dev/null && break; sleep 0.5; done
-tail -n 3 "$ctl/helper/helper.log"
-grep -q "QEMU restricted-proxy boundary" "$ctl/helper/helper.log" || { say "the helper did not enter version 3 capsule mode; run --restore"; exit 1; }
-"$root/scripts/lockstep" open
-say "Attended trial: create/connect the Caesura project, Plan -> draft from $in/prd.md and $in/architecture.md, review, Approve once."
+# The helper as ./lockstep starts it (its session channel key in helper/ and pane/, its command line) plus --runner,
+# which ./lockstep does not pass (the stabilization S1 procedure). ./lockstep then finds it running and starts only the
+# service, the control pane and the browser sign-in.
+key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s' "$key" > "$ctl/helper/channel.key"
+printf '%s' "$key" > "$ctl/pane/channel.key"
+chmod 600 "$ctl/helper/channel.key" "$ctl/pane/channel.key"
+key=""
+mark=$(wc -l < "$ctl/helper/helper.log" 2> /dev/null || echo 0)
+nohup "$root/scripts/control-helper" --state "$ctl" --service-port "${LOCKSTEP_SERVICE_PORT:-8000}" --projects "$projects" --runner < /dev/null >> "$ctl/helper/caesura-trial.out" 2>&1 &
+since() { tail -n +"$((mark + 1))" "$ctl/helper/helper.log" 2> /dev/null; }
+for _ in $(seq 1 600); do since | grep -q "QEMU restricted-proxy boundary" && break; since | grep -q "capsule mode UNAVAILABLE" && break; kill -0 $! 2> /dev/null || break; sleep 0.5; done
+since | tail -n 5
+since | grep -q "QEMU restricted-proxy boundary" || { say "the helper did not enter version 3 capsule mode (see $ctl/helper/caesura-trial.out); run --restore"; exit 1; }
+"$root/lockstep"
+# ./lockstep's own service start carries none of the helper's environment; restart it as the helper would (the runner
+# channel, which makes the boundary REQUIRED for this version 3 configuration, and the project folders), then check.
+LOCKSTEP_SERVICE_RUNNER=$ctl/runner LOCKSTEP_SERVICE_FOLDERS=$ctl/helper/folders \
+  "$root/scripts/service" restart --port "${LOCKSTEP_SERVICE_PORT:-8000}" > /dev/null 2>&1
+env_now=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' lockstep-service 2> /dev/null)
+for want in "LOCKSTEP_RUNNER_DIR=$ctl/runner" LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner "LOCKSTEP_HOST_BOUNDARY_CONFIG=sha256:$(shasum -a 256 "$ctl/capsule/config" | cut -d ' ' -f 1)" "LOCKSTEP_PROJECT_FOLDERS=$projects"; do
+  grep -qF -- "$want" <<< "$env_now" || { say "the service lacks $want: NOT launched for engineering; run --restore"; exit 1; }
+done
+say "service: runner channel, BoundaryRequired (config digest bound) and the projects folder in place"
+say "Attended trial, in the browser: New project -> name Caesura, existing folder $pdir."
+say "Then: scripts/capsule/caesura-attended-launch --draft <project id>; on the project's Plan page review the draft and Approve once."
 say "Stop at any time: scripts/capsule/caesura-attended-launch --restore"
