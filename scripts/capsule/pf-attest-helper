@@ -1,0 +1,186 @@
+#!/bin/bash
+# The root-owned, read-only pf snapshot helper of D6-SEC (docs/gates/P6-U4/d6-sec-decisions.md, D6-SEC-5).
+# NOT INSTALLED by Lockstep. The owner installs a copy as /usr/local/libexec/lockstep-pf-attest (root:wheel 0755),
+# run every 15 s by the LaunchDaemon com.lockstep.pf-attest. It only reads pf (pfctl -s / -T show) and writes one
+# snapshot, atomically, for scripts/capsule/host-boundary-effective to check. It takes no input from Lockstep.
+#
+#   lockstep-pf-attest [--output FILE] [--pfctl PATH] [--anchor NAME]
+#       (defaults: /var/db/lockstep/pf-attestation, /sbin/pfctl, com.lockstep.capsule)
+#   The output directory is lockstep-pf-enforce's state directory (Update 8A: /var/db/lockstep; macOS's /var/run is
+#   root:daemon 0775). It, and every directory above it, must be root's (the helper's own), not group/other-writable
+#   unless sticky, and without an ACL; the snapshot's place must be a regular file or absent. /var/db survives a reboot:
+#   host-boundary-effective refuses a snapshot written before the host's last boot.
+#   --anchor com.apple/100.lockstep   the D6-SEC v4 child placement (Update 7), set only by the root-owned plist
+#
+# Snapshot (lockstep-pf-attestation 1):
+#   boot-session ID            this boot's session (Update 8A; the attestation refuses another boot's)
+#   anchor-name NAME           the anchor this snapshot describes
+#   == info                    pfctl -s info
+#   == main-rules              pfctl -s nat, then pfctl -s rules (the main ruleset: translation, then filtering)
+#   == anchor-contents NAME    every filter anchor called before Lockstep's (child placement: before Apple's
+#                              `anchor "com.apple/*" all`, which reaches it), flattened with its sub-anchors
+#   == nat-contents NAME       every translation anchor, flattened with its sub-anchors
+#   == apple-children          child placement only: pfctl -a com.apple -s Anchors, in pf's (evaluation) order
+#   == anchor-rules            pfctl -a ANCHOR -s rules
+#   == table lockstep_private  pfctl -a ANCHOR -t lockstep_private -T show
+#   == interfaces              pfctl -s Interfaces -v
+#   == unreadable WHAT         a read that failed (the attestation then refuses: policy-unreadable)
+# A nested anchor called "quick", or nesting deeper than 8, is left as its call line, so the attestation refuses
+# (anchor-uninspected) rather than guess.
+set -u
+export LC_ALL=C
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+out=/var/db/lockstep/pf-attestation
+pfctl=/sbin/pfctl
+anchor=com.lockstep.capsule
+while [ $# -gt 0 ]; do
+  case $1 in
+    --output) [ $# -ge 2 ] || exit 64; out=$2; shift 2 ;;
+    --pfctl) [ $# -ge 2 ] || exit 64; pfctl=$2; shift 2 ;;
+    --anchor) [ $# -ge 2 ] || exit 64; anchor=$2; shift 2 ;;
+    *) echo "usage: lockstep-pf-attest [--output FILE] [--pfctl PATH] [--anchor com.lockstep.capsule|com.apple/100.lockstep]" >&2; exit 64 ;;
+  esac
+done
+# Only Lockstep's two placements; the line in the main ruleset that reaches the anchor ends the "earlier" part.
+case $anchor in
+  com.lockstep.capsule) reach="anchor \"$anchor\" all" ;;
+  com.apple/100.lockstep) reach='anchor "com.apple/*" all' ;;
+  *) echo "lockstep-pf-attest: --anchor must be com.lockstep.capsule or com.apple/100.lockstep" >&2; exit 64 ;;
+esac
+umask 022
+# R-U4-5: the output directory must be the helper's own (root's, when installed), a real directory, writable by
+# nobody else; otherwise another user could swap the temporary file or the snapshot for a link.
+dir=$(dirname "$out")
+[ -e "$dir" ] || mkdir -m 755 "$dir" || exit 70
+[ -d "$dir" ] && [ ! -L "$dir" ] || { echo "lockstep-pf-attest: $dir is not a directory" >&2; exit 70; }
+downer=$(stat -c %u "$dir" 2>/dev/null || stat -f %u "$dir")
+dmode=$(stat -c %a "$dir" 2>/dev/null || stat -f %Lp "$dir")
+[ "$downer" = "$(id -u)" ] || { echo "lockstep-pf-attest: $dir is not owned by uid $(id -u)" >&2; exit 70; }
+case $dmode in *[2367][0-7] | *[2367]) echo "lockstep-pf-attest: $dir is writable by group or others" >&2; exit 70 ;; esac
+has_acl() { # as lockstep-pf-enforce's: macOS ls -lde lists ACL entries on lines of their own ("@" hides "+")
+  local l
+  l=$(ls -lde "$1" 2> /dev/null) || l=$(ls -ld "$1" 2> /dev/null) || return 0
+  [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" -gt 1 ] && return 0
+  case $(printf '%s\n' "$l" | awk 'NR == 1 { print $1 }') in *+) return 0 ;; esac
+  return 1
+}
+! has_acl "$dir" || { echo "lockstep-pf-attest: $dir has an ACL" >&2; exit 70; }
+# Update 8A: every directory above it too (as lockstep-pf-enforce's ancestors_ok): root's or the helper's own, no ACL,
+# not group/other-writable unless sticky; otherwise someone could rename the directory away and put their own in place
+a=$(cd -P "$dir" 2> /dev/null && pwd -P) || exit 70
+while [ "$a" != / ]; do
+  a=$(dirname "$a")
+  ao=$(stat -c %u "$a" 2>/dev/null || stat -f %u "$a")
+  { [ "$ao" = 0 ] || [ "$ao" = "$(id -u)" ]; } || { echo "lockstep-pf-attest: $a (above $dir) is not root's" >&2; exit 70; }
+  ! has_acl "$a" || { echo "lockstep-pf-attest: $a (above $dir) has an ACL" >&2; exit 70; }
+  case $(stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a") in
+    *[2367][0-7] | *[2367]) [ -k "$a" ] || { echo "lockstep-pf-attest: $a (above $dir) is writable by group or others and not sticky" >&2; exit 70; } ;;
+  esac
+done
+[ ! -L "$out" ] || { echo "lockstep-pf-attest: $out is a link" >&2; exit 70; }
+[ ! -e "$out" ] || [ -f "$out" ] || { echo "lockstep-pf-attest: $out exists and is not a regular file" >&2; exit 70; }
+# temporary files of a run that was killed (power loss, SIGKILL) survive a reboot in /var/db: cleared after 5 min
+find "$dir" -maxdepth 1 -type f -name '.pf-attestation*' -mmin +5 -exec rm -f {} + 2> /dev/null
+tmp=$(mktemp "$dir/.pf-attestation.XXXXXX") || exit 70
+marks=$(mktemp "$dir/.pf-attestation-unreadable.XXXXXX") || { rm -f "$tmp"; exit 70; }
+trap 'rm -f "$tmp" "$marks"' EXIT
+
+# read WHAT ARGS... : pfctl's output; a failure is recorded (in a file: reads run in subshells), never silently empty.
+# Update 8B (F-D11-2): stdout and stderr are kept apart. On stderr exactly two lines are recognized as benign, the
+# notices the Mac's pfctl prints on every call ("No ALTQ support in kernel", "ALTQ related functions disabled"); any
+# other diagnostic is reported. A read that fails is recorded with its exit status and its first real diagnostic (never
+# the notice). A read that succeeds but says something else on stderr is not trusted either. One failure has a
+# meaning of its own: the table read answering "Table does not exist." (the child flushed, or loaded without it) is an
+# absent table, written as an empty table section, so the attestation names it (anchor-absent, table-incomplete).
+read_pf() {
+  local what=$1 res rc err diag
+  shift
+  err=$(mktemp "$dir/.pf-attestation-err.XXXXXX") || { printf '== unreadable %s: no temporary file\n' "$what" >> "$marks"; return 1; }
+  res=$("$pfctl" "$@" 2> "$err")
+  rc=$?
+  diag=$(grep -v -x -e 'No ALTQ support in kernel' -e 'ALTQ related functions disabled' -e '' "$err")
+  rm -f "$err"
+  if [ "$rc" != 0 ]; then
+    [ "$what" = table ] && [ "$diag" = "pfctl: Table does not exist." ] && return 0
+    printf '== unreadable %s: exit %s: %s\n' "$what" "$rc" "$(printf '%s\n' "${diag:-no diagnostic}" | head -n 1)" >> "$marks"
+    return 1
+  fi
+  if [ -n "$diag" ]; then
+    printf '== unreadable %s: unexpected diagnostic: %s\n' "$what" "$(printf '%s\n' "$diag" | head -n 1)" >> "$marks"
+    return 1
+  fi
+  printf '%s\n' "$res" | grep -v -e '^No ALTQ support' -e '^ALTQ related functions disabled' -e '^$'
+}
+
+# flatten KIND NAME DEPTH : the rules of anchor NAME (KIND rules|nat) with its sub-anchors' rules in place of their calls
+flatten() {
+  local kind=$1 name=$2 depth=$3 base line child sub
+  if [ "$depth" -gt 8 ]; then printf 'anchor "%s" all\n' "$name"; return; fi
+  case $name in
+    */\*)
+      base=${name%/\*}
+      read_pf "anchors of $base" -a "$base" -s Anchors | sed 's/^[[:space:]]*//' | while IFS= read -r child; do
+        [ -n "$child" ] && flatten "$kind" "$child" $((depth + 1))
+      done
+      return
+      ;;
+  esac
+  read_pf "$kind of $name" -a "$name" -s "$kind" | while IFS= read -r line; do
+    sub=$(printf '%s\n' "$line" | sed -n -E 's/^(anchor|nat-anchor|rdr-anchor|binat-anchor) "([^"]*)".*/\2/p')
+    if [ -n "$sub" ] && ! printf '%s\n' "$line" | grep -q -E '(^|[[:space:]])quick([[:space:]]|$)'; then
+      case $sub in /*) ;; *) sub="$name/$sub" ;; esac
+      flatten "$kind" "$sub" $((depth + 1))
+    else
+      printf '%s\n' "$line"
+    fi
+  done
+}
+
+written=$(date +%s)
+info=$(read_pf info -s info)
+nat=$(read_pf nat -s nat)
+rules=$(read_pf rules -s rules)
+arules=$(read_pf "anchor rules" -a "$anchor" -s rules)
+table=$(read_pf table -a "$anchor" -t lockstep_private -T show)
+ifaces=$(read_pf interfaces -s Interfaces -v)
+children=""
+[ "$anchor" = com.lockstep.capsule ] || children=$(read_pf "anchors of com.apple" -a com.apple -s Anchors)
+# The body is assembled in memory first, so every failed read (marked in a file) is known before anything is written.
+body=$(
+  printf 'anchor-name %s\n' "$anchor"
+  printf '== info\n%s\n' "$info"
+  printf '== main-rules\n'
+  [ -z "$nat" ] || printf '%s\n' "$nat"
+  [ -z "$rules" ] || printf '%s\n' "$rules"
+  # Every filter anchor called before the line that reaches Lockstep's, flattened.
+  printf '%s\n' "$rules" | awk -v a="$reach" '$0 == a { exit } { print }' | sed -n 's/^anchor "\([^"]*\)".*/\1/p' | while IFS= read -r name; do
+    printf '== anchor-contents %s\n' "$name"
+    flatten rules "$name" 0
+  done
+  # Every translation anchor, flattened.
+  printf '%s\n' "$nat" | sed -n -E 's/^(nat|rdr|binat)-anchor "([^"]*)".*/\2/p' | sort -u | while IFS= read -r name; do
+    printf '== nat-contents %s\n' "$name"
+    flatten nat "$name" 0
+  done
+  if [ "$anchor" != com.lockstep.capsule ]; then
+    printf '== apple-children\n'
+    [ -z "$children" ] || printf '%s\n' "$children" | sed 's/^[[:space:]]*//'
+  fi
+  printf '== anchor-rules\n'; [ -z "$arules" ] || printf '%s\n' "$arules"
+  printf '== table lockstep_private\n'; [ -z "$table" ] || printf '%s\n' "$table"
+  printf '== interfaces\n'; [ -z "$ifaces" ] || printf '%s\n' "$ifaces"
+)
+# R-U4-7: one view of pf: a main ruleset that changed while it was read is not attested.
+again=$(read_pf "rules (again)" -s rules)
+[ "$again" = "$rules" ] || printf '== unreadable rules: the main ruleset changed while it was read\n' >> "$marks"
+# R-U4-6: the first failed read goes right after the header (never lost at the end); the whole snapshot is written
+# in one go, its size checked, and only then moved into place.
+# Update 8A: the boot session (kern.bootsessionuuid; Linux boot_id), so that the attestation refuses a snapshot of an
+# earlier boot whatever the clock says. An unreadable id is a failed read (the attestation then refuses).
+bsess=$( { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null || cat /proc/sys/kernel/random/boot_id 2> /dev/null; } | head -n 1 | tr -d '[:space:]')
+[ -n "$bsess" ] || { printf '== unreadable boot session: kern.bootsessionuuid\n' >> "$marks"; bsess=unreadable; }
+snapshot=$(printf 'lockstep-pf-attestation 1\nwritten-at %s\nboot-session %s\n' "$written" "$bsess"; head -n 1 "$marks"; printf '%s\n' "$body")
+printf '%s\n' "$snapshot" > "$tmp" || exit 70
+[ "$(wc -c < "$tmp" | tr -d ' ')" = "$((${#snapshot} + 1))" ] || exit 70
+chmod 644 "$tmp" || exit 70
+mv -f "$tmp" "$out" || exit 70

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8C (review R1): scripts/service configures the deployed Supervisor's host-boundary attestation from the
+# owner's capsule configuration in the helper's state (the runner channel's parent): a version 2 configuration makes
+# the boundary REQUIRED, over the runner channel, bound to that configuration's digest; version 1 (attended) or none
+# configures nothing. Model-free: a docker stand-in first on PATH records the container's arguments; nothing runs.
+#
+#   scripts/lib/check-service-boundary
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+sha() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" | cut -d ' ' -f 1; else sha256sum "$1" | cut -d ' ' -f 1; fi; }
+
+w=$root/.local/check-service-boundary-$$
+inst=.local/u8csvc$$-install
+[ ! -e "$w" ] && [ ! -e "$inst" ] || { echo "NOT_RUN check-service-boundary: $w or $inst exists"; exit 2; }
+cleanup() { rm -rf "$w" "$root/$inst"; }
+trap cleanup EXIT
+umask 077
+mkdir -p "$w/bin" "$w/hs/runner" "$w/hs/capsule" "$root/$inst/bin"
+chmod 700 "$w/hs" "$w/hs/runner" "$w/hs/capsule"
+printf '#!/bin/sh\nexit 0\n' > "$root/$inst/bin/lockstep"
+chmod 755 "$root/$inst/bin/lockstep"
+printf '{}\n' > "$w/config.json"
+# the stand-in: records one argument per line
+printf '#!/bin/sh\nfor a in "$@"; do printf "%%s\\n" "$a"; done > "%s/docker-args"\nexit 0\n' "$w" > "$w/bin/docker"
+chmod 755 "$w/bin/docker"
+svc() { rm -f "$w/docker-args"; PATH="$w/bin:$PATH" LOCKSTEP_SERVICE_INSTALL_DIR=$inst LOCKSTEP_SERVICE_CONFIG="$w/config.json" LOCKSTEP_SERVICE_RUNNER="$w/hs/runner" "$root/scripts/service" cli boundary check < /dev/null > /dev/null 2>&1; }
+has() { grep -qxF -- "$1" "$w/docker-args" 2> /dev/null; }
+# (review T2) only a stand-in that ran says anything: its argument file must exist
+none_set() { [ -f "$w/docker-args" ] && grep -qx run "$w/docker-args" && ! grep -q -e '^LOCKSTEP_UNATTENDED_HELPER_STATE=' -e '^LOCKSTEP_HOST_BOUNDARY_' "$w/docker-args"; }
+v2() {
+  printf 'lockstep-capsule 2\nruntime-state /Users/Shared/lockstep/cvm-boundary\ncapsule cap1\nproject p1\nverify-capsule ver1\nlockstep-project 00000000-0000-4000-8000-000000000000\nexecution boundary-user\nboundary-user _lockstep_capsule\nruntime /usr/local/libexec/lockstep/scripts/capsule-runtime\nruntime-release sha256:%064d\nhost-boundary-rules sha256:%064d\nexchange /Users/Shared/lockstep/cvm-exchange\n' 0 0 > "$w/hs/capsule/config"
+  chmod 600 "$w/hs/capsule/config"
+}
+
+rmdir "$w/hs/capsule"
+svc
+expect "S0 no capsule directory: the runner channel only, no boundary variables (attended)" has "LOCKSTEP_RUNNER_DIR=$w/hs/runner"
+expect "S0 and nothing about the host boundary" none_set
+mkdir -m 700 "$w/hs/capsule"
+svc
+expect "S0b capsule mode asked for (DIR/capsule) but no configuration: required, with no digest a helper can match (review A1)" has "LOCKSTEP_HOST_BOUNDARY_CONFIG=missing"
+printf 'lockstep-capsule 1\nruntime-state /x\ncapsule cap1\nproject p1\n' > "$w/hs/capsule/config"
+svc
+expect "S1 a version 1 (attended) configuration: no boundary variables" none_set
+v2
+svc
+expect "S2 version 2: the boundary is required, the helper state is the runner channel's directory" has "LOCKSTEP_UNATTENDED_HELPER_STATE=$w/hs/runner"
+expect "S2 over the runner channel" has "LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner"
+expect "S2 bound to this configuration's digest" has "LOCKSTEP_HOST_BOUNDARY_CONFIG=sha256:$(sha "$w/hs/capsule/config")"
+expect "S2 the runner directory is mounted at its own path" has "$w/hs/runner:$w/hs/runner"
+expect "S2 no attestation script is named (the container has none)" test -z "$(grep '^LOCKSTEP_HOST_BOUNDARY_ATTEST=' "$w/docker-args")"
+printf 'garbage\n' > "$w/hs/capsule/config"
+svc
+expect "S3 a configuration that is neither version: still required (a helper with capsule mode unavailable holds)" has "LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner"
+rm -f "$w/hs/capsule/config"
+v2
+mv "$w/hs/capsule/config" "$w/real-config"
+ln -s "$w/real-config" "$w/hs/capsule/config"
+svc
+expect "S4 a configuration that is a symbolic link: required, with no digest a helper can match" has "LOCKSTEP_HOST_BOUNDARY_CONFIG=unreadable"
+rm -f "$w/hs/capsule/config"
+v2
+rm -f "$w/docker-args"
+PATH="$w/bin:$PATH" LOCKSTEP_SERVICE_INSTALL_DIR=$inst LOCKSTEP_SERVICE_CONFIG="$w/config.json" "$root/scripts/service" cli boundary check < /dev/null > /dev/null 2>&1
+expect "S5 without the helper's runner channel nothing about the boundary is set (the Supervisor has no runner either)" none_set
+
+echo "check-service-boundary: $failures failure(s)"
+[ "$failures" = 0 ]

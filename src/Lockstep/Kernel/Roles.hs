@@ -24,17 +24,21 @@ module Lockstep.Kernel.Roles
   , verdictName
   , Review (..)
   , RoleAnswer (..)
+  , Clarification (..)
+  , PlanDraft (..)
   , checkAnswer
+  , reviewScopeGap
+  , changedPaths
   , textValid
   , criterionIdValid
   ) where
 
 import Data.Char qualified as Char
 import Data.List qualified as L
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Flipstone.Prelude
-import Text.Show (Show)
+import Text.Show (Show, show)
 
 import Lockstep.Kernel.GitBasis (treePathValid)
 
@@ -189,6 +193,22 @@ data RoleAnswer
   | AnswerChallenge Challenge
   | AnswerImplementation Implementation
   | AnswerReview Review
+  | -- | C-P6.3 I4: the Planner's answer to a person's question; information only.
+    AnswerClarification Clarification
+  | -- | C-P6.4 M10: the Planner's draft of a Master Plan; the Supervisor judges it, it decides nothing.
+    AnswerPlan PlanDraft
+  deriving (Eq, Show)
+
+-- | C-P6.3 I4: what the Planner says in answer to a question (1–4000 characters).
+newtype Clarification
+  = Clarification {clarificationText :: T.Text}
+  deriving (Eq, Show)
+
+{- | C-P6.4 M10: the plan document the Planner drafted, as JSON text (at most
+200000 characters); its format and rules are checked by the Supervisor.
+-}
+newtype PlanDraft
+  = PlanDraft {planDraftDocument :: T.Text}
   deriving (Eq, Show)
 
 -- | 1–4000 characters, not only spaces; new lines and tabs, no other control character.
@@ -248,6 +268,8 @@ checkAnswer role answer =
     (Challenger, AnswerChallenge c) -> answer <$ challenge c
     (Implementer, AnswerImplementation i) -> answer <$ rule "summary-invalid" (textValid (implementationSummary i))
     (Reviewer, AnswerReview r) -> answer <$ review r
+    (Planner, AnswerClarification c) -> answer <$ rule "text-invalid" (textValid (clarificationText c))
+    (Planner, AnswerPlan p) -> answer <$ rule "plan-invalid" (not (T.null (T.strip (planDraftDocument p))) && T.length (planDraftDocument p) <= 200000)
     _ -> Left (T.pack "wrong-kind")
  where
   rule code ok =
@@ -296,3 +318,36 @@ checkAnswer role answer =
     rule "test-invalid" (maybe True (\(t, k) -> treePathValid (filePath t) && contentValid (fileText t) && checkValid k) (findingTest f))
   review r = do
     rule "reasons-invalid" (not (L.null (reviewReasons r)) && L.length (reviewReasons r) <= 20 && L.all textValid (reviewReasons r))
+
+{- | Stabilization S3: why an approval may not stand as a comprehensive review,
+or Nothing when it may. Its inputs: whether the Reviewer must declare what it
+read (every provider-backed Reviewer must), the files the change touches
+(basis to candidate, the frozen tests included), the files of the candidate
+tree, and the files the Reviewer says it read, if it says. An approval stands
+only if it declares a list, the list names only files of the candidate tree
+or the change, and it covers every file of the change.
+-}
+reviewScopeGap :: Bool -> [T.Text] -> [T.Text] -> Maybe [T.Text] -> Maybe T.Text
+reviewScopeGap required changed tree inspected =
+  case inspected of
+    Nothing
+      | required -> Just (T.pack "The Reviewer did not say which files it read, so its approval cannot count as a review of the whole change.")
+      | otherwise -> Nothing
+    Just read'
+      | not (L.null unknown) -> Just (T.pack "The Reviewer says it read files that are not in the change: " <> named unknown <> T.pack ".")
+      | not (L.null missed) -> Just (T.pack "The Reviewer approved without reading all of the change; it did not read: " <> named missed <> T.pack ".")
+      | otherwise -> Nothing
+     where
+      -- At most 20 paths named, then how many more.
+      named ps =
+        T.intercalate (T.pack ", ") (L.take 20 ps)
+          <> if L.length ps > 20 then T.pack " and " <> T.pack (show (L.length ps - 20)) <> T.pack " more" else T.empty
+      unknown = L.sort (L.nub [p | p <- read', p `L.notElem` tree, p `L.notElem` changed])
+      missed = L.sort (L.nub [p | p <- changed, p `L.notElem` read'])
+
+{- | S3: the files a change touches between two trees: added, changed (bytes or
+mode) and removed, sorted.
+-}
+changedPaths :: [(T.Text, T.Text)] -> [(T.Text, T.Text)] -> [T.Text]
+changedPaths before after =
+  L.sort (L.nub ([p | (p, v) <- after, L.lookup p before /= Just v] <> [p | (p, _) <- before, isNothing (L.lookup p after)]))

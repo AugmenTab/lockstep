@@ -23,6 +23,7 @@ module Lockstep.Kernel.Transaction
   , plainCodeText
   , mkPlainCode
   , noCodingAgent
+  , providerAuthRejectedCode
   , haltCodeText
   , haltCodeFromText
   , Counters (..)
@@ -44,6 +45,8 @@ module Lockstep.Kernel.Transaction
   , stateFromColumns
   , reproduces
   , haltChoices
+  , retryOperation
+  , uncertainOutstanding
   ) where
 
 import Data.List qualified as L
@@ -53,6 +56,7 @@ import Flipstone.Prelude
 import Text.Show (Show)
 
 import Lockstep.Kernel.Enum (parseEnumText)
+import Lockstep.Kernel.Invalidation (stopOnlyCodes)
 import Lockstep.Kernel.Roles (Check (..))
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Kernel.Transition (Principal (..))
@@ -109,14 +113,44 @@ reproduces check outcome out err =
         && (checkSignature check `T.isInfixOf` out || checkSignature check `T.isInfixOf` err)
     _ -> False
 
-{- | The choices a person is offered for a halt: accepting non-reproduction only
-where reproduction is missing; otherwise retrying the stage or stopping.
+{- | The choices a person is offered for a halt. Where a supplied reproduction
+command did not reproduce (stabilization S2): accepting non-reproduction (the
+candidate tests must still be RED), a replan (the Planner's discovery runs
+again) or stopping; never a retry, which would run the same command at the same
+basis again. Otherwise retrying the stage ('retryOperation') or stopping.
 -}
 haltChoices :: Stage -> T.Text -> [T.Text]
-haltChoices stage code =
-  if stage == StageReproduction && haltCodeFromText code == HaltFixed FixedReproductionMissing
-    then [T.pack "accept-non-reproduction", T.pack "retry", T.pack "stop"]
-    else [T.pack "retry", T.pack "stop"]
+haltChoices stage code
+  -- C-P6.7 V4: nothing may run again on what was rejected or changed.
+  | code `L.elem` stopOnlyCodes = [T.pack "stop"]
+  | replanHalt stage code = [T.pack "accept-non-reproduction", T.pack "replan", T.pack "stop"]
+  -- A protected test changed in the candidate: verifying the same commit again can only find it again.
+  | stage == StageVerify && haltCodeFromText code == HaltFixed FixedProtectedTestChanged = [T.pack "stop"]
+  | otherwise = [T.pack "retry", T.pack "stop"]
+
+-- | The one halt where non-reproduction may be accepted and a replan is offered.
+replanHalt :: Stage -> T.Text -> Bool
+replanHalt stage code =
+  stage == StageReproduction && haltCodeFromText code == HaltFixed FixedReproductionMissing
+
+{- | Stabilization S2: what a retry at a halted stage actually executes again
+(the stage runs from its start), in the words a person reads.
+-}
+retryOperation :: Stage -> T.Text
+retryOperation stage =
+  T.pack $
+    case stage of
+      StageBasis -> "Retry checks the project's folder and its Git state again (fix the folder first)."
+      StageDiscovery -> "Retry runs the Planner's search for the cause again."
+      StageReproduction -> "Retry runs the same reproduction command again."
+      StageCandidate -> "Retry asks the Planner for new candidate tests and runs them at the basis."
+      StageChallengePre -> "Retry runs the challenger on the candidate tests again."
+      StageFreeze -> "Retry makes Lockstep's commit of the tests again."
+      StageImplement -> "Retry runs the Implementer again."
+      StageVerify -> "Retry runs the verification commands again."
+      StageChallengePost -> "Retry runs the challenger on the change again."
+      StageReview -> "Retry runs the Reviewer again."
+      StageAccept -> "Retry makes Lockstep's acceptance commit again."
 
 data Stage
   = StageBasis
@@ -279,6 +313,13 @@ noCodingAgent :: T.Text
 noCodingAgent =
   T.pack "no-coding-agent"
 
+{- | Stabilization S1: the role-failure code of a role whose provider refused
+its sign-in (HTTP 401; an expired access token that could not be renewed).
+-}
+providerAuthRejectedCode :: T.Text
+providerAuthRejectedCode =
+  T.pack "provider-auth-rejected"
+
 haltCodeText :: HaltCode -> T.Text
 haltCodeText code =
   case code of
@@ -340,6 +381,8 @@ data RecordKind
   | RecordPostFinding
   | RecordReview
   | RecordAcceptance
+  | -- | Update 2 R6.3: a person's cancel of the task stopped this fix.
+    RecordCancellation
   deriving (Eq, Show, Enum, Bounded)
 
 recordKindText :: RecordKind -> T.Text
@@ -369,10 +412,22 @@ recordKindText kind =
       RecordPostFinding -> "post-finding"
       RecordReview -> "review"
       RecordAcceptance -> "acceptance"
+      RecordCancellation -> "cancellation"
 
 parseRecordKind :: T.Text -> Maybe RecordKind
 parseRecordKind =
   parseEnumText recordKindText
+
+{- | Update 2 R-U2-1: whether a helper's uncertain outcome still waits for the
+person — an @uncertain@ record with no person's @resume@ after it — whatever
+the transaction's current halt code says (an invalidation re-halts with
+another code). The kinds are in record order.
+-}
+uncertainOutstanding :: [RecordKind] -> Bool
+uncertainOutstanding kinds =
+  case L.dropWhile (`L.notElem` [RecordUncertain, RecordResume]) (L.reverse kinds) of
+    RecordUncertain : _ -> True
+    _ -> False
 
 data Counters
   = Counters
@@ -457,8 +512,14 @@ data TxInput
   | DiscoveryAnswered
   | Reproduced
   | NotReproduced
+  | -- | S2: the discovery gave no reproduction command; nothing ran, nothing was reproduced
+    ReproductionOmitted
   | CandidateClassified [BaselineClass]
+  | -- | C-P6.6 G5: a green-only kind's candidate tests, as classified at the basis
+    CandidateCharacterized [BaselineClass]
   | CandidateRejected T.Text
+  | -- | C-P6.7 V4: the fix stopped counting (its cause's code); it halts at its stage.
+    Invalidated T.Text
   | RegressionFailed
   | ChallengeDisposed [Disposition]
   | TestsFrozen
@@ -477,6 +538,8 @@ data TxInput
   | ScopeRefused T.Text
   | HumanRetry
   | HumanAcceptNonReproduction
+  | -- | S2: a person sends the transaction back to the Planner's discovery
+    HumanReplan
   | HumanStop
   | HumanDone
   deriving (Eq, Show)
@@ -490,8 +553,11 @@ txInputName input =
       DiscoveryAnswered -> "discovery-answered"
       Reproduced -> "reproduced"
       NotReproduced -> "not-reproduced"
+      ReproductionOmitted -> "reproduction-omitted"
       CandidateClassified _ -> "candidate-classified"
+      CandidateCharacterized _ -> "candidate-characterized"
       CandidateRejected _ -> "candidate-rejected"
+      Invalidated _ -> "invalidated"
       RegressionFailed -> "regression-failed"
       ChallengeDisposed _ -> "challenge-disposed"
       TestsFrozen -> "tests-frozen"
@@ -510,12 +576,13 @@ txInputName input =
       ScopeRefused _ -> "scope-refused"
       HumanRetry -> "human-retry"
       HumanAcceptNonReproduction -> "human-accept-non-reproduction"
+      HumanReplan -> "human-replan"
       HumanStop -> "human-stop"
       HumanDone -> "human-done"
 
 humanInput :: TxInput -> Bool
 humanInput input =
-  input `L.elem` [HumanRetry, HumanAcceptNonReproduction, HumanStop, HumanDone]
+  input `L.elem` [HumanRetry, HumanAcceptNonReproduction, HumanReplan, HumanStop, HumanDone]
 
 {- | T2: the next transaction, or a refusal code. Check order: @agent-assertion@;
 @not-authorized@ (a person's input from the Supervisor, or a Supervisor's
@@ -563,14 +630,19 @@ stepTransaction principal input tx
     case state of
       Running stage
         | HumanStop <- input -> to (Stopped (fixed FixedStoppedByPerson))
+        -- C-P6.7 V4: an invalidated fix halts at the stage it is at, before anything runs on it.
+        | Invalidated cause <- input -> refusedAt stage cause
         | Just next <- roleEnd stage -> next
         | otherwise -> running stage
       Halted stage code ->
         case input of
           HumanStop -> to (Stopped code)
+          Invalidated cause -> refusedAt stage cause
           HumanRetry -> to (Running stage)
           HumanAcceptNonReproduction
-            | stage == StageReproduction && haltCodeFromText code == HaltFixed FixedReproductionMissing -> to (Running StageCandidate)
+            | replanHalt stage code -> to (Running StageCandidate)
+          HumanReplan
+            | replanHalt stage code -> to (Running StageDiscovery)
           _ -> illegal
       Accepted ->
         case input of
@@ -585,11 +657,27 @@ stepTransaction principal input tx
       (StageDiscovery, DiscoveryAnswered) -> to (Running StageReproduction)
       (StageReproduction, Reproduced) -> to (Running StageCandidate)
       (StageReproduction, NotReproduced) -> halt StageReproduction FixedReproductionMissing
+      -- S2: no separate command is not a halt; the candidate tests must still be RED.
+      (StageReproduction, ReproductionOmitted) -> to (Running StageCandidate)
       (StageCandidate, CandidateClassified classes) ->
         let
           made = counters {candidatesMade = candidatesMade counters + 1}
         in
           if L.all (`L.elem` [RedConfirmed, GreenConfirmed]) classes && RedConfirmed `L.elem` classes
+            then toWith (Running StageChallengePre) made
+            else
+              if RunFailed `L.elem` classes
+                then toWith (Halted StageCandidate (fixed FixedBaselineRunFailed)) made
+                else
+                  if candidatesMade made <= maxCorrections
+                    then toWith (Running StageCandidate) made
+                    else toWith (Halted StageCandidate (fixed FixedCandidatesExhausted)) made
+      -- C-P6.6 G5 b: a green-only kind goes on only when every test passes at the basis; a red one is corrected, never accepted.
+      (StageCandidate, CandidateCharacterized classes) ->
+        let
+          made = counters {candidatesMade = candidatesMade counters + 1}
+        in
+          if not (L.null classes) && L.all (== GreenConfirmed) classes
             then toWith (Running StageChallengePre) made
             else
               if RunFailed `L.elem` classes

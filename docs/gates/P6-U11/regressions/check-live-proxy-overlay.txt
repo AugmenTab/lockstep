@@ -1,0 +1,21 @@
+PASS a loosely written valid request is answered (200)
+PASS the upstream received the checked document, written anew
+PASS not the client's own bytes
+PASS the settlement counts the cache write the final message reported
+PASS a model written twice is refused: body-refused
+PASS tools written twice are refused: body-refused
+PASS neither reached the upstream
+PASS a regional-inference field is refused: field-refused
+PASS a service tier is refused: field-refused
+PASS a request without the configured effort is refused: effort-refused
+PASS a body nested too deep is refused: body-refused
+PASS none of them reached the upstream
+PASS after the run's first refusal a valid request is refused: run-stopped
+PASS and it does not reach the upstream
+PASS the run's first refusal is its stop: body-refused
+PASS a proxy for a run name already used does not start
+PASS the ledger has that run once
+PASS with an unreadable ledger nothing is sent: 403 ledger-unreadable
+PASS nothing reached the upstream
+PASS the run's stop says why: ledger-unreadable
+PASS the credential is in no file kept

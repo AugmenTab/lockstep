@@ -153,7 +153,9 @@ take_lock() {
 }
 take_lock
 release_lock() {
-  [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ] && rm -rf "$lock"
+  # Update 8B (review R5-6): the boundary announcement is this running helper's; it goes with it, so an unattended
+  # attestation never passes on the announcement of a helper that has stopped
+  [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ] && rm -f "$state/runner/capsule-boundary" && rm -rf "$lock"
 }
 trap release_lock EXIT
 
@@ -1241,6 +1243,10 @@ fi
 
 # C-P4.L.N: the CLI's identity inside the role container (C-P4.L.R3), which owns the auth volume.
 provider_cli_uid=2000000000
+# S1: the host the pinned CLI (2.1.312) renews an expired subscription access token at: its own OAuth
+# TOKEN_URL, https://platform.claude.com/v1/oauth/token (read from the pinned binary; check-live-renewal
+# verifies it). Not allowed unless the owner lists it in provider/egress-hosts (a security decision).
+provider_renewal_host=platform.claude.com
 
 # The egress allowlist (provider/egress-hosts): exact hostnames, one a line, no wildcard. Prints them
 # comma-joined for the filter; fails if missing, empty or malformed.
@@ -1334,6 +1340,12 @@ init_provider() {
       log "live runs off: native subscription uses no credential file; remove $provider_dir/credential"
       return 0
     fi
+    # S1: the sign-in check before each run is local (a login is stored); it cannot see an expired
+    # access token. Name the renewal path once, so an expiry is never a surprise.
+    case ",$egress_hosts," in
+      *",$provider_renewal_host,"*) log "native renewal: the CLI may renew an expired access token at $provider_renewal_host (allowed in egress-hosts)" ;;
+      *) log "native renewal: blocked: the CLI renews an expired access token at $provider_renewal_host, which $provider_dir/egress-hosts does not allow; a run that starts after the access token expires fails with HTTP 401 (provider-auth-rejected) until the owner signs in again (--provider-auth-login) or allows that host (docs/architecture/provider-auth-renewal.md)" ;;
+    esac
   fi
   tmp=$(mktemp "$runner/.provider.XXXXXX") || return 0
   printf 'lockstep-provider 1 %s\n' "${BASH_REMATCH[1]}" > "$tmp"
@@ -1512,7 +1524,7 @@ execute_native_run() { # ID OP RUN
   local results=$runner_results journal_file=$helper/runner-journal
   local net=$live_net_prefix$3 filter=$egress_prefix$3 role=readonly summary=$provider_dir/ledger/runs/$3
   local started finished rc=125 outcome marker=$runner_work/$3/.timed-out failed=$runner_work/$3/.egress-failed
-  local watchdog p out_bytes err_bytes n status tokens
+  local watchdog p out_bytes err_bytes n status tokens refused_hosts
   local -a argv=() args=() filter_args=()
   [ "$op" = run-live-write ] && role=write
   read -r wall outlim errlim <<< "$(runner_limits "$op")"
@@ -1534,9 +1546,9 @@ execute_native_run() { # ID OP RUN
   journal "start $id $op"
   rm -f "$marker" "$failed" "$summary" "$summary.ready"
   mkdir -p "$provider_dir/ledger/runs" 2>/dev/null || true
-  # The filter allows only the configured hosts; offline-test maps the real host to the stand-in.
+  # The filter allows only the configured hosts; offline-test maps each of them to the stand-in.
   filter_args=(--run "$run" --ledger /ledger --allow "$egress_hosts")
-  [ -n "$test_upstream" ] && filter_args+=(--map "api.anthropic.com=$test_upstream")
+  [ -n "$test_upstream" ] && filter_args+=(--map "$(offline_map)")
   if docker network create --internal "$net" >/dev/null 2>&1 &&
     docker run -d --name "$filter" --network "$net" --network-alias lockstep-egress --read-only \
       --tmpfs /tmp:rw,nosuid,nodev,size=16777216 --cap-drop ALL --security-opt no-new-privileges \
@@ -1608,6 +1620,7 @@ execute_native_run() { # ID OP RUN
   err_bytes=$(wc -c < "$dir/stderr" | tr -d ' ')
   # Usage in tokens (C-P4.L.N N5), from the CLI's own JSON result on stdout; no dollars.
   tokens=$(native_tokens "$dir/stdout")
+  refused_hosts=$(native_refused_hosts "$summary")
   if [ -e "$runner_work/$run/.cancelled" ]; then outcome=cancelled
   elif [ -e "$marker" ]; then outcome=timed-out
   elif [ -e "$failed" ]; then outcome=provider-stopped
@@ -1619,16 +1632,55 @@ execute_native_run() { # ID OP RUN
   if [ "$outcome" = provider-stopped ]; then
     write_result "$id" "$op" provider-stopped - "$started" "$finished" "" \
       "exit $rc" "run $run" "image $runner_image" "provider-stop egress-failed" \
-      "egress.micro 0" "egress.tokens $tokens" || true
+      "egress.micro 0" "egress.tokens $tokens" "egress.refused $refused_hosts" || true
   else
     write_result "$id" "$op" "$outcome" - "$started" "$finished" "" \
       "exit $rc" "run $run" "image $runner_image" \
       "stdout-bytes $out_bytes" "stderr-bytes $err_bytes" \
       "stdout-sha256 $(sha256 < "$dir/stdout")" "stderr-sha256 $(sha256 < "$dir/stderr")" \
-      "limits $wall $outlim $errlim" "egress.micro 0" "egress.tokens $tokens" || true
+      "limits $wall $outlim $errlim" "egress.micro 0" "egress.tokens $tokens" \
+      "egress.refused $refused_hosts" || true
   fi
   journal "end $id $outcome"
-  log "$op $id: $outcome (exit $rc, $tokens tokens)"
+  log "$op $id: $outcome (exit $rc, $tokens tokens)$(native_refusal_note "$refused_hosts")"
+}
+
+# S1 (post-Phase-5 stabilization): the hosts the passthrough filter refused in a run, from its summary
+# ("refused-hosts HOST:PORT:REASON,..."; only names, ports and codes), or "-". As a result field value
+# ([A-Za-z0-9._:-], at most 80): entries joined by "_" (no host name has one), whole entries only, the
+# renewal host's first (it names the cause of an expired sign-in); "more" ends a list that was cut (so a
+# list none of whose entries fit is "more", never "-", which says there was none).
+native_refused_hosts() { # SUMMARY-FILE
+  local v e out="" cut=0 IFS=,
+  v=$(sed -n 's/^refused-hosts //p' "$1" 2>/dev/null | head -n 1 | tr -cd 'a-z0-9.,:-' | cut -c 1-600)
+  for e in $v; do
+    case $e in "$provider_renewal_host":*) ;; *) continue ;; esac
+    if [ $((${#out} + ${#e} + 6)) -le 80 ]; then out="$out${out:+_}$e"; else cut=1; fi
+  done
+  for e in $v; do
+    [ -n "$e" ] && [ "$e" != - ] || continue
+    case $e in "$provider_renewal_host":*) continue ;; esac
+    if [ $((${#out} + ${#e} + 6)) -le 80 ]; then out="$out${out:+_}$e"; else cut=1; fi
+  done
+  [ "$cut" = 1 ] && out="$out${out:+_}more"
+  printf '%s' "${out:--}"
+}
+
+# A note for the helper log when a run had refusals; names the renewal host when it was among them.
+native_refusal_note() { # REFUSED-HOSTS
+  case $1 in
+    - | "") ;;
+    *"$provider_renewal_host:443:host-refused"*)
+      printf '; egress refused %s: the CLI could not renew an expired sign-in (its renewal host %s is not in %s/egress-hosts); see docs/architecture/provider-auth-renewal.md' "$1" "$provider_renewal_host" "$provider_dir" ;;
+    *) printf '; egress refused %s' "$1" ;;
+  esac
+}
+
+# Offline test only: every allowed host is mapped to the stand-in ("HOST=UPSTREAM,...").
+offline_map() {
+  local h out="" IFS=,
+  for h in $egress_hosts; do out="$out${out:+,}$h=$test_upstream"; done
+  printf '%s' "$out"
 }
 
 # The run's token usage from the CLI's JSON result (stdout): input + output + cache, in the image's
@@ -1856,13 +1908,38 @@ handle_runner() { # NAME
   [[ ${lines[3]} =~ $re_op ]] || { refuse "$id" unknown malformed; return; }
   op=${BASH_REMATCH[1]}
   case $op in
-    run-readonly | run-write | run-verify | run-live-readonly | run-live-write | cancel-run) ;;
+    run-readonly | run-write | run-verify | run-live-readonly | run-live-write | cancel-run | attest-boundary) ;;
     *) refuse "$id" unknown unknown-op; return ;;
   esac
-  [[ ${lines[4]} =~ ^expect\ run-([0-9a-f]{32})$ ]] || { refuse "$id" "$op" bad-expect; return; }
+  # Update 8C (R1): an attestation names a challenge (attest-<32 hex>), never a run directory.
+  if [ "$op" = attest-boundary ]; then
+    [[ ${lines[4]} =~ ^expect\ attest-([0-9a-f]{32})$ ]] || { refuse "$id" "$op" bad-expect; return; }
+  else
+    [[ ${lines[4]} =~ ^expect\ run-([0-9a-f]{32})$ ]] || { refuse "$id" "$op" bad-expect; return; }
+  fi
   run=${BASH_REMATCH[1]}
   [[ ${lines[5]} =~ $re_argv ]] || { refuse "$id" "$op" malformed; return; }
   sha=${BASH_REMATCH[1]}
+  # Update 8C (R1): the Supervisor's host-boundary attestation. It carries no argument vector, names no run, starts
+  # nothing and is never "busy": the decision this helper's own per-run gate takes, answered at once, signed. It is
+  # asked every engine pass, so its replay record keeps only what the freshness window still admits (attest-seen).
+  if [ "$op" = attest-boundary ]; then
+    [ "$sha" = none ] || { refuse "$id" "$op" malformed; return; }
+    if grep -q " $id\$" "$helper/attest-seen" 2>/dev/null || grep -qxF "$id" "$helper/runner-seen" 2>/dev/null; then
+      journal "refused $id replayed"
+      log "refused $id: replayed"
+      return
+    fi
+    now=$(date +%s)
+    if [ "$issued" -lt $((now - 120)) ] || [ "$issued" -gt $((now + 10)) ]; then
+      refuse "$id" "$op" stale
+      return
+    fi
+    { awk -v floor=$((now - 300)) '$1 >= floor' "$helper/attest-seen" 2>/dev/null; echo "$issued $id"; } > "$helper/.attest-seen" &&
+      place "$helper/.attest-seen" "$helper/attest-seen"
+    execute_attest "$id" "$run"
+    return
+  fi
   if grep -qxF "$id" "$helper/runner-seen" 2>/dev/null; then
     journal "refused $id replayed"
     log "refused $id: replayed"
@@ -1878,8 +1955,8 @@ handle_runner() { # NAME
     if [ -n "$active_pid" ] && [ "$active_run" = "$run" ]; then
       : > "$runner_work/$run/.cancelled"
       docker kill "$runner_name_prefix$run" >/dev/null 2>&1 || true
-      # A capsule run: the runtime watches for this and ends the guest program.
-      [ -d "$runner_work/$run/.capsule-out" ] && : > "$runner_work/$run/.capsule-out/.cancel"
+      # A capsule run: the runtime watches for this and ends the guest program (where it watches: capsule_cancel).
+      declare -F capsule_cancel > /dev/null && capsule_cancel "$run"
       now=$(date +%s)
       write_result "$id" "$op" ok - "$now" "$now" "" "run $run" || true
     else
@@ -1911,6 +1988,40 @@ handle_runner() { # NAME
   active_op=$op
 }
 
+# Update 8C (R1): the answer to attest-boundary: outcome ok, and the fields
+#   challenge <32 hex>     the request's challenge, repeated
+#   decision pass | fail CODE | unverified
+#   config-sha256 HEX|-    the capsule configuration this helper serves (the Supervisor holds it to its own)
+#   rules-sha256 HEX|-, runtime-release HEX|-, boundary-uid N|-
+# Capsule mode off, or unavailable: fail capsule-boundary-unconfigured / fail capsule-mode-unavailable. Version 2:
+# capsule_admission_decision, the same function the per-run gate (capsule_run_admission) uses.
+execute_attest() { # ID CHALLENGE
+  local id=$1 challenge=$2 ipad=$ripad opad=$ropad results=$runner_results journal_file=$helper/runner-journal
+  local started finished decision="fail capsule-boundary-unconfigured" detail="capsule mode is off" d
+  started=$(date +%s)
+  if [ "$capsule_mode" = 2 ]; then
+    decision="fail capsule-mode-unavailable" detail="capsule mode was asked for but is unavailable (see the helper log)"
+  elif [ "$capsule_mode" = 1 ] && { [ "${cap_v2:-0}" = 1 ] || [ "${cap_v3:-0}" = 1 ]; } && declare -F capsule_admission_decision > /dev/null; then
+    d=$(capsule_admission_decision)
+    decision=$(printf '%s\n' "$d" | sed -n '1p')
+    detail=$(printf '%s\n' "$d" | sed -n '3p')
+    case $decision in pass | unverified) ;; "fail "*) [[ $decision =~ ^fail\ [a-z-]{1,64}$ ]] || decision=unverified ;; *) decision=unverified ;; esac
+  elif [ "$capsule_mode" = 1 ]; then
+    decision="fail capsule-boundary-unconfigured" detail="capsule mode is on in attended mode (version 1): no host boundary is configured"
+  fi
+  finished=$(date +%s)
+  write_result "$id" attest-boundary ok - "$started" "$finished" "$(printf '%s' "$detail" | clean_detail)" \
+    "challenge $challenge" "decision $decision" "config-sha256 ${cap_config_digest:--}" "rules-sha256 ${cap_rules:--}" \
+    "runtime-release ${cap_release:--}" "boundary-uid ${cap_uid:--}" || true
+  # Asked every engine pass: recorded when the decision changes (the first answer included), not every time.
+  if [ "$decision" != "$last_attest" ]; then
+    journal "attest $id $decision"
+    log "attest-boundary $id: $decision${detail:+ ($(printf '%s' "$detail" | clean_detail))}"
+    last_attest=$decision
+  fi
+}
+last_attest=""
+
 runner_tick() {
   if [ -n "$active_pid" ] && ! kill -0 "$active_pid" 2>/dev/null; then
     wait "$active_pid" 2>/dev/null
@@ -1918,7 +2029,7 @@ runner_tick() {
     # once, interrupted (never replayed), instead of leaving the engine to wait out the run's whole limit.
     if ! grep -qx "[0-9]* end $active_id .*" "$helper/runner-journal" 2>/dev/null; then
       # Its guest program, if any, is ended (the runtime watches this file) and its tree never taken.
-      [ -d "$runner_work/$active_run/.capsule-out" ] && : > "$runner_work/$active_run/.capsule-out/.cancel"
+      declare -F capsule_cancel > /dev/null && capsule_cancel "$active_run"
       [ "$capsule_mode" = 1 ] || docker rm -f "$runner_name_prefix$active_run" > /dev/null 2>&1 || true
       now=$(date +%s)
       ipad=$ripad opad=$ropad results=$runner_results write_result "$active_id" "$active_op" interrupted - "$now" "$now" "the run's process ended without an answer" || true
@@ -1994,7 +2105,7 @@ done
 if [ -n "$active_pid" ]; then
   docker rm -f "$runner_name_prefix$active_run" >/dev/null 2>&1 || true
   # A capsule run is ended too (the runtime stops the guest program and the run's tree is not taken).
-  [ -d "$runner_work/$active_run/.capsule-out" ] && : > "$runner_work/$active_run/.capsule-out/.cancel"
+  declare -F capsule_cancel > /dev/null && capsule_cancel "$active_run"
   wait "$active_pid" 2>/dev/null
 fi
 log "stopped"

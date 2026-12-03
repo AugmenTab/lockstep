@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# The Caesura trial's toolchain inside a QEMU Dev Capsule guest (Ubuntu arm64), run as root through the capsule's own
+# ssh config:   ssh -F <capsule>/ssh_config capsule sudo -n bash -s < scripts/capsule/caesura-toolchain
+# Everything downloads through the capsule's restricted proxy (public HTTPS only). Idempotent. Installs: JDK 17, Flutter
+# stable (/opt/flutter), Android command-line tools + platform/build tools (/opt/android-sdk, licences accepted), Gradle
+# proxy settings for the guest user, then warms the caches with a throwaway `flutter build apk` (so a verification
+# capsule restored from its snapshot does not download them on every run). Prints TOOLCHAIN OK or where it failed.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+. /etc/environment
+export http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+user=lockstep
+home=/home/$user
+step() { echo "== $*"; }
+
+step "packages"
+apt-get update -q
+apt-get install -y -q --no-install-recommends openjdk-17-jdk-headless unzip xz-utils zip ca-certificates curl git file \
+  qemu-user-static binfmt-support
+# Android's aapt2 (from Google's Maven) is built for x86-64 Linux only; on this arm64 guest it runs under user-mode
+# emulation (binfmt). Only build tools are affected; nothing about the capsule's boundary changes.
+systemctl restart systemd-binfmt 2> /dev/null || update-binfmts --enable > /dev/null 2>&1 || true
+[ -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ] && echo "binfmt qemu-x86_64: registered" || { echo "binfmt qemu-x86_64 NOT registered"; exit 4; }
+# aapt2 is dynamically linked against x86-64 glibc: Ubuntu multiarch, amd64 from the main archive (HTTPS), arm64 from
+# ports as before.
+if ! dpkg --print-foreign-architectures | grep -qx amd64; then
+  sed -i '/^Architectures:/d; s|^URIs: https://ports.ubuntu.com/ubuntu-ports.*|&\nArchitectures: arm64|' /etc/apt/sources.list.d/ubuntu.sources
+  printf 'Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates\nComponents: main\nArchitectures: amd64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\nTypes: deb\nURIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\nComponents: main\nArchitectures: amd64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' > /etc/apt/sources.list.d/amd64.sources
+  dpkg --add-architecture amd64
+  apt-get update -q
+fi
+apt-get install -y -q --no-install-recommends libc6:amd64 libstdc++6:amd64 zlib1g:amd64
+[ -e /lib64/ld-linux-x86-64.so.2 ] && echo "x86-64 glibc: present" || { echo "x86-64 glibc missing"; exit 4; }
+
+step "flutter"
+if [ ! -x /opt/flutter/bin/flutter ]; then
+  git clone --quiet --depth 1 -b stable https://github.com/flutter/flutter.git /opt/flutter
+fi
+chown -R "$user:$user" /opt/flutter
+ln -sf /opt/flutter/bin/flutter /usr/local/bin/flutter
+ln -sf /opt/flutter/bin/dart /usr/local/bin/dart
+
+step "android sdk"
+sdk=/opt/android-sdk
+if [ ! -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]; then
+  mkdir -p "$sdk/cmdline-tools"
+  curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+  rm -rf /tmp/cmdline-tools && unzip -q /tmp/cmdline-tools.zip -d /tmp
+  rm -rf "$sdk/cmdline-tools/latest" && mv /tmp/cmdline-tools "$sdk/cmdline-tools/latest"
+fi
+chown -R "$user:$user" "$sdk"
+grep -q '^ANDROID_HOME=' /etc/environment || printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nJAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64\n' "$sdk" "$sdk" >> /etc/environment
+
+step "gradle proxy (guest user)"
+mkdir -p "$home/.gradle"
+printf 'systemProp.http.proxyHost=10.0.2.100\nsystemProp.http.proxyPort=3128\nsystemProp.https.proxyHost=10.0.2.100\nsystemProp.https.proxyPort=3128\norg.gradle.daemon=false\norg.gradle.jvmargs=-Xmx3g\n' > "$home/.gradle/gradle.properties"
+chown -R "$user:$user" "$home/.gradle"
+
+step "as the guest user: flutter, licences, warm-up build"
+sudo -u "$user" -H env http_proxy="$http_proxy" https_proxy="$https_proxy" HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" \
+  ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64 PATH="/opt/flutter/bin:$sdk/cmdline-tools/latest/bin:$PATH" \
+  bash -euo pipefail -c '
+    flutter config --no-analytics --android-sdk "$ANDROID_HOME" > /dev/null
+    flutter --disable-analytics > /dev/null 2>&1 || true
+    yes | sdkmanager --licenses > /dev/null 2>&1 || true
+    sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+    flutter precache --android > /dev/null
+    flutter --version
+    rm -rf /tmp/warm && mkdir -p /tmp/warm && cd /tmp/warm
+    flutter create --quiet --platforms android warmapp > /dev/null
+    cd warmapp
+    flutter test > /tmp/warm/test.log 2>&1 && echo "warm-up flutter test: ok"
+    flutter build apk --debug > /tmp/warm/build.log 2>&1 && echo "warm-up flutter build apk: ok" || { tail -n 30 /tmp/warm/build.log; exit 3; }
+  '
+step "TOOLCHAIN OK"

@@ -7,15 +7,17 @@ module Main
 
 import Control.Exception.Safe (finally)
 import Data.List qualified as L
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Network.Wai.Handler.Warp qualified as Warp
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (ExitCode (ExitFailure), exitWith)
-import System.IO (hPutStr, hPutStrLn, putStr, putStrLn, stderr)
+import System.IO (FilePath, hPutStr, hPutStrLn, putStr, putStrLn, stderr)
 import System.Log.FastLogger qualified as FL
 import Text.Show (show)
 
+import Lockstep.Application.Backlog (ImportReport (..), exportBacklog, importBacklogFile)
 import Lockstep.Application.Command
   ( Actor (ActorCli)
   , CommandEnvelope
@@ -33,6 +35,7 @@ import Lockstep.Application.Command
   , revisionInt
   , submitCommand
   )
+import Lockstep.Application.Conversation (Channel (CliChannel), Sender (SenderHuman))
 import Lockstep.Application.Database
   ( DatabaseRuntime
   , MigrateError (..)
@@ -53,7 +56,7 @@ import Lockstep.Application.Database
   )
 import Lockstep.Application.Dispatcher (Job (..), findJob, findJobForReceipt, jobStateCode, requestStop, startDispatcher, stopDispatcher)
 import Lockstep.Application.Engine (Engine (..))
-import Lockstep.Application.EngineWorker (EngineWorker, requestEngineStop, startEngineWorker, stopEngineWorkerWithin)
+import Lockstep.Application.EngineWorker (EngineWorker, boundaryFromEnvironment, requestEngineStop, startEngineWorker, stopEngineWorkerWithin)
 import Lockstep.Application.Executor (Executor (..), RunOutcome (..), executeOnce, noExecutorFaults)
 import Lockstep.Application.Ledger
   ( LedgerFailure (..)
@@ -79,6 +82,8 @@ import Lockstep.Application.Ledger qualified as Ledger
 import Lockstep.Application.LedgerRefusal (LedgerRefusal (InvalidKind, WorkOrderNotClaimed), refusalFailure)
 import Lockstep.Application.LedgerView (projectLedger, projectionTimeText, renderProjection)
 import Lockstep.Application.OperatorTrust (issueSignIn, revokeAllSessions, signInUrl)
+import Lockstep.Application.Plans (DraftView (..), ProposalRefusal (..), proposePlanFile, requestDraftFiles)
+import Lockstep.Application.Plans qualified as Plans
 import Lockstep.Application.Profiles
   ( AddOutcome (..)
   , ProfileFailure (..)
@@ -91,6 +96,8 @@ import Lockstep.Application.Profiles
   , setRepositoryProfile
   , showProfile
   )
+import Lockstep.Application.Proposals (decideImprovement, listProposals, proposeImprovement)
+import Lockstep.Application.Proposals qualified as Proposals
 import Lockstep.Application.Reconciler (ReconcileOutcome (..), Reconciliation (..), reconcileOnce)
 import Lockstep.Application.Repositories
   ( EngineerRecord (..)
@@ -114,6 +121,8 @@ import Lockstep.Foundation.Cli
   , EffectChoice (..)
   , EvidenceArgs (..)
   , ExecuteArgs (..)
+  , ProposalArgs (..)
+  , ProposalChoice (..)
   , QueueArgs (..)
   , RegisterArgs (..)
   , RenameArgs (..)
@@ -131,8 +140,10 @@ import Lockstep.Foundation.SystemConfig
   )
 import Lockstep.Kernel.Capsule (capsuleNameText)
 import Lockstep.Kernel.Effect (Intent (..), IntentRequest (..), OperationId (..), effectKeyText, intentStateName)
+import Lockstep.Kernel.HostBoundary (BoundaryDecision (..))
 import Lockstep.Kernel.Identity (EngineerId (..), JobId (..), ReceiptId (..), RepositoryId (..), TicketId (..), Uuid, WorkOrderId (..), WorkUnitId (..), identityText, jobIdNumber, parseUuid, uuidText)
 import Lockstep.Kernel.Profile (profileIdText)
+import Lockstep.Kernel.Proposal (Decision (..), ProposalInput (..), Proposer (..), evidenceFromKey, parseScope)
 import Lockstep.Kernel.Reconciliation (Resolution (..))
 import Lockstep.Kernel.Ticket qualified as Ticket
 import Lockstep.Kernel.Transition qualified as K
@@ -188,9 +199,43 @@ main = do
     Right (ControlServe port state) ->
       -- C-P3.1: the control pane reads no database configuration.
       runControlPane port state
+    Right (BacklogImport project file jira) ->
+      withRequiredDatabase (backlogImport project file jira)
+    Right (BacklogExport project) ->
+      withRequiredDatabase (backlogExport project)
+    Right (PlanPropose project file) ->
+      withRequiredDatabase (planPropose project file)
+    Right (PlanDraft project prd architecture) ->
+      withRequiredDatabase (planDraft project prd architecture)
+    Right (ProposalPropose proposalArgs) ->
+      withRequiredDatabase (proposalPropose proposalArgs)
+    Right (ProposalList private) ->
+      withRequiredDatabase (proposalList private)
+    Right (ProposalDecide choice proposal current) ->
+      withRequiredDatabase (proposalDecide choice proposal current)
+    Right BoundaryCheck ->
+      -- Update 8C (R1): no database; the engine pass's own check, once.
+      boundaryCheck
     Right command ->
       -- C-P2.8 §5: the ledger commands (every other command is matched above).
       withRequiredDatabase (ledgerCommand command)
+
+{- | Update 8C (R1): the Supervisor's host-boundary decision as its engine pass
+takes it ('boundaryFromEnvironment'), once. Prints @host-boundary proceed@
+(exit 0) or @host-boundary held CODE@ (exit 1); with no unattended
+configuration, @host-boundary not-required@ (exit 3), so that a qualification
+can never take attended use for an admission.
+-}
+boundaryCheck :: IO ()
+boundaryCheck = do
+  required <- fmap (fromMaybe "") (lookupEnv "LOCKSTEP_UNATTENDED_HELPER_STATE")
+  if L.null required
+    then putStrLn "host-boundary not-required" >> exitWith (ExitFailure 3)
+    else do
+      decision <- boundaryFromEnvironment
+      case decision of
+        Proceed -> putStrLn "host-boundary proceed"
+        HoldAtSafeBoundary code -> putStrLn ("host-boundary held " <> T.unpack code) >> exitWith (ExitFailure 1)
 
 {- | C-P1.7 E4: this build has no fault-injection flag, so a fault plan is
 refused before arguments, configuration or the database are read.
@@ -501,6 +546,129 @@ refuse :: String -> IO ()
 refuse message = do
   hPutStrLn stderr ("lockstep: " <> message)
   exitWith (ExitFailure 65)
+
+{- | C-P6.1 B14: imports a document file into a project and prints the
+decision; a refusal prints @refused CODE@ and exits 65.
+-}
+backlogImport :: String -> FilePath -> Maybe String -> DatabaseRuntime -> IO ()
+backlogImport project file jira runtime = do
+  result <- importBacklogFile runtime (T.pack project) (fmap T.pack jira) file
+  case result of
+    Left reason -> notReady reason
+    Right (Left code) -> do
+      putStrLn ("refused " <> T.unpack code)
+      refuse ("backlog import refused (" <> T.unpack code <> ")")
+    Right (Right report) -> putStr (T.unpack (reportRendered report))
+
+-- | C-P6.1 B11, B14.
+backlogExport :: String -> DatabaseRuntime -> IO ()
+backlogExport project runtime = do
+  result <- exportBacklog runtime (T.pack project)
+  case result of
+    Left reason -> notReady reason
+    Right (Left code) -> do
+      putStrLn ("refused " <> T.unpack code)
+      refuse ("backlog export refused (" <> T.unpack code <> ")")
+    Right (Right document) -> putStrLn (T.unpack document)
+
+{- | C-P6.4 M4: proposes a plan document as the project's next revision and
+prints its number and digest; a refusal prints @refused CODE@ (and each
+problem) and exits 65. A proposal is not an approval.
+-}
+planPropose :: String -> FilePath -> DatabaseRuntime -> IO ()
+planPropose project file runtime = do
+  key <- generateIdempotencyKey
+  result <- proposePlanFile runtime key (T.pack project) (T.pack "command-line") file
+  case result of
+    Left reason -> notReady reason
+    Right (Left (ProposalRefusal code problems)) -> do
+      putStrLn ("refused " <> T.unpack code)
+      traverse_ (putStrLn . ("  " <>) . T.unpack) problems
+      refuse ("plan propose refused (" <> T.unpack code <> ")")
+    Right (Right r) ->
+      putStrLn ("proposed revision " <> show (Plans.revisionNumber r) <> " digest " <> T.unpack (Plans.revisionDigest r) <> "; approve or reject it on the project's plan page")
+
+-- | C-P6.4 M10: records a request for the Planner to draft a plan; @lockstep serve@ drafts it.
+planDraft :: String -> FilePath -> Maybe FilePath -> DatabaseRuntime -> IO ()
+planDraft project prd architecture runtime = do
+  key <- generateIdempotencyKey
+  result <- requestDraftFiles runtime key (T.pack project) (T.pack "command-line") prd architecture
+  case result of
+    Left reason -> notReady reason
+    Right (Left code) -> do
+      putStrLn ("refused " <> T.unpack code)
+      refuse ("plan draft refused (" <> T.unpack code <> ")")
+    Right (Right d) ->
+      putStrLn ("draft " <> T.unpack (draftId d) <> " requested (PRD " <> T.unpack (draftPrdDigest d) <> "); lockstep serve drafts it")
+
+{- | C-P6.9 P1, P2: records a person's proposal (or gives the same one back)
+and prints its id; a refusal prints @refused CODE@ for each problem and exits 65.
+-}
+proposalPropose :: ProposalArgs -> DatabaseRuntime -> IO ()
+proposalPropose a runtime =
+  case (parseScope (T.pack (proposalArgScope a)), traverse (evidenceFromKey . T.pack) (proposalArgEvidence a)) of
+    (Nothing, _) -> refusedWith ["scope-unknown"]
+    (_, Nothing) -> refusedWith ["evidence-invalid"]
+    (Just scope, Just evidence) -> do
+      key <- generateIdempotencyKey
+      result <-
+        proposeImprovement runtime key $
+          ProposalInput
+            { inputScope = scope
+            , inputTarget = T.pack (proposalArgTarget a)
+            , inputCurrent = T.pack (proposalArgCurrent a)
+            , inputProposed = T.pack (proposalArgProposed a)
+            , inputTitle = T.pack (proposalArgTitle a)
+            , inputBenefit = T.pack (proposalArgBenefit a)
+            , inputRisks = T.pack (proposalArgRisks a)
+            , inputEvidence = evidence
+            , inputPrivate = proposalArgPrivate a
+            , inputProposer = ByPerson (T.pack "command-line")
+            }
+      case result of
+        Left reason -> notReady reason
+        Right (Left codes) -> refusedWith (fmap T.unpack codes)
+        Right (Right v) -> putStrLn ("proposal " <> T.unpack (Proposals.proposalId v) <> " support " <> show (Proposals.proposalSupport' v) <> "; nothing changes until you decide")
+ where
+  refusedWith codes = do
+    traverse_ (putStrLn . ("refused " <>)) codes
+    refuse "proposal propose refused"
+
+-- | C-P6.9 P4: one line per proposal.
+proposalList :: Bool -> DatabaseRuntime -> IO ()
+proposalList private runtime = do
+  result <- listProposals runtime private
+  case result of
+    Left reason -> notReady reason
+    Right views -> traverse_ (putStrLn . T.unpack . line) views
+ where
+  line v =
+    T.intercalate
+      (T.pack " ")
+      [ Proposals.proposalId v
+      , Proposals.proposalScope v
+      , Proposals.proposalTarget v
+      , Proposals.proposalCurrent v <> T.pack "->" <> Proposals.proposalProposed v
+      , T.pack ("support=" <> show (Proposals.proposalSupport' v))
+      , fromMaybe (T.pack "undecided") (Proposals.proposalDecision v)
+      , Proposals.proposalTitle v
+      ]
+
+-- | C-P6.9 P5, P6: the person's decision; it installs nothing.
+proposalDecide :: ProposalChoice -> String -> String -> DatabaseRuntime -> IO ()
+proposalDecide choice proposal current runtime = do
+  let
+    decision =
+      case choice of
+        ChooseApproveProposal -> ApproveProposal
+        ChooseRejectProposal -> RejectProposal
+  result <- decideImprovement runtime (SenderHuman CliChannel) (T.pack proposal) (T.pack current) decision
+  case result of
+    Left reason -> notReady reason
+    Right (Left code) -> do
+      putStrLn ("refused " <> T.unpack code)
+      refuse ("proposal decision refused (" <> T.unpack code <> ")")
+    Right (Right v) -> putStrLn ("proposal " <> T.unpack (Proposals.proposalId v) <> " " <> maybe "undecided" T.unpack (Proposals.proposalDecision v) <> "; nothing was installed")
 
 -- | C-P2.1 I10.
 engineerAdd :: String -> DatabaseRuntime -> IO ()

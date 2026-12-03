@@ -1,0 +1,5 @@
+2026-11-24T05:35:51Z
+== probe rules, verbose (evaluations)
+pfctl: DIOCGETRULES: Invalid argument
+== lo0
+lo0 (skip)

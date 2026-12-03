@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8C (F-U8B-3): the genuine positive product admission on this Mac, model-free. Run by D-11 (V21, and
+# V12c during the authorized policy loss) while ITS helper serves the runner channel in boundary-user execution
+# (version 2) with the disposable D-11 capsules. Nothing here uses sudo, changes the host or touches the owner's
+# capsules; it starts only a disposable PostgreSQL (its own private Docker network) and the dev container.
+#
+#   scripts/capsule/u8c-admission --helper-state DIR --out DIR             the admission scenario (V21)
+#   scripts/capsule/u8c-admission --helper-state DIR --out DIR --check-only --expect proceed|held:CODE
+#
+# The service's container configuration is exactly scripts/service's for a version 2 configuration (the owner's uid,
+# the runner directory mounted at its own path, LOCKSTEP_UNATTENDED_HELPER_STATE, LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner,
+# LOCKSTEP_HOST_BOUNDARY_CONFIG=sha256:<the configuration's digest>); the repository is mounted read-only.
+#   admission    the real Supervisor (test/u8c-admission: boundaryFromEnvironment, engineOnceAttested, helperRunner)
+#                runs a harmless scripted engineering task to acceptance in the capsules, then is held for another
+#                configuration; then the helper's own record must show the runs in the configured capsule and its
+#                attest-boundary answers
+#   check-only   the built Supervisor's `lockstep boundary check` once; its line must be the expected one
+# Evidence in --out: summary.txt (last line: "u8c-admission: PASS|FAIL ..."), suite.log or check.txt, passes.txt,
+# counts.txt, helper-since.log, journal-since.txt. Exit 0 only for PASS.
+set -u
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+hs="" out="" check=no want=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --helper-state) [ $# -ge 2 ] || exit 64; hs=$2; shift 2 ;;
+    --out) [ $# -ge 2 ] || exit 64; out=$2; shift 2 ;;
+    --check-only) check=yes; shift ;;
+    --expect) [ $# -ge 2 ] || exit 64; want=$2; shift 2 ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "u8c-admission: unknown argument $1" >&2; exit 64 ;;
+  esac
+done
+case $hs in /*) ;; *) echo "u8c-admission: --helper-state ABS_DIR is required" >&2; exit 64 ;; esac
+[ -n "$out" ] && [ ! -e "$out" ] || { echo "u8c-admission: --out must name a new directory" >&2; exit 64; }
+mkdir -p "$out" || exit 70
+summary=$out/summary.txt
+finish() { echo "u8c-admission: $1" | tee -a "$summary"; [ "${1%% *}" = PASS ] && exit 0; exit 1; }
+config=$hs/capsule/config
+runner=$hs/runner
+[ "$(sed -n '1p' "$config" 2> /dev/null)" = "lockstep-capsule 2" ] || finish "FAIL the helper state has no version 2 capsule configuration ($config)"
+[ -f "$runner/channel.key" ] || finish "FAIL no runner channel at $runner (is the D-11 helper running?)"
+digest=$(shasum -a 256 "$config" | cut -d ' ' -f 1)
+capsule=$(sed -n '3s/^capsule //p' "$config")
+echo "u8c-admission: helper state $hs, configuration sha256:$digest, capsule $capsule, revision $(git -C "$repo" -c core.fsmonitor=false rev-parse HEAD)" > "$summary"
+# (Update 8C amendment §4) the first unattended product execution runs only in DISPOSABLE capsules: persistent guest
+# execution before admission (R7) is a tracked limitation, so a persistent capsule is refused here, never admitted
+if [ "$check" = no ]; then
+  bst=$(sed -n '2s/^runtime-state //p' "$config")
+  for c in "$capsule" "$(sed -n '5s/^verify-capsule //p' "$config")"; do
+    [ -n "$c" ] && [ "$(sed -n 's/^disposable //p' "$bst/capsules/records/$c" 2> /dev/null | tail -n 1)" = yes ] ||
+      finish "FAIL the capsule ${c:-none} is not a disposable capsule (its record $bst/capsules/records/${c:-none}): the first unattended qualification runs only in disposable capsules (R7)"
+  done
+fi
+env_args=(--user "$(id -u):$(id -g)" --volume "$repo:/work:ro" --volume "$runner:$runner" --workdir /work
+  --env "LOCKSTEP_UNATTENDED_HELPER_STATE=$runner" --env LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner
+  --env "LOCKSTEP_HOST_BOUNDARY_CONFIG=sha256:$digest")
+
+if [ "$check" = yes ]; then
+  # (Update 9C, F-U9B-1) --expect may name alternatives, A|B, each matched exactly (D-11's V12c: either valid diagnosis
+  # of the deliberate loss; the harness then corroborates the one given against pf)
+  alts=()
+  # (review L8) read -a drops a trailing empty field: an empty alternative anywhere is refused here
+  case $want in "" | "|"* | *"|" | *"||"*) echo "u8c-admission: --check-only needs --expect proceed|held:CODE (no empty alternative)" >&2; exit 64 ;; esac
+  IFS='|' read -r -a alts <<< "$want"
+  [ ${#alts[@]} -gt 0 ] || { echo "u8c-admission: --check-only needs --expect proceed|held:CODE" >&2; exit 64; }
+  for w in "${alts[@]}"; do
+    case $w in proceed | held:?*) ;; *) echo "u8c-admission: --check-only needs --expect proceed|held:CODE (alternatives separated by |)" >&2; exit 64 ;; esac
+  done
+  "$repo/scripts/lib/bounded" 120 docker run --rm --network none "${env_args[@]}" lockstep-dev:p1 scripts/lib/u8c-admission-in-container check > "$out/check.txt" 2>&1
+  got=$(grep '^host-boundary ' "$out/check.txt" | tail -n 1)
+  for w in "${alts[@]}"; do
+    case $w in
+      proceed) [ "$got" = "host-boundary proceed" ] && finish "PASS the Supervisor's boundary check: $got" ;;
+      held:*) [ "$got" = "host-boundary held ${w#held:}" ] && finish "PASS the Supervisor's boundary check: $got" ;;
+    esac
+  done
+  finish "FAIL the Supervisor's boundary check said '${got:-nothing}', expected $want ($out/check.txt)"
+fi
+
+stamp=$(date -u +%Y%m%dt%H%M%Sz)
+net=lockstep-u8c-$stamp pg=lockstep-u8c-pg-$stamp suite_c=lockstep-u8c-suite-$stamp
+# (review P5/L21) the suite's container is named, and removed first: a timed-out suite must not go on sending requests
+cleanup() { docker rm -f "$suite_c" > /dev/null 2>&1; docker rm -f "$pg" > /dev/null 2>&1; docker network rm "$net" > /dev/null 2>&1; }
+trap cleanup EXIT
+mark=$(wc -l < "$hs/helper/helper.log" 2> /dev/null | tr -d ' ')
+jmark=$(wc -l < "$hs/helper/runner-journal" 2> /dev/null | tr -d ' ')
+password=$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')
+docker network create --internal "$net" > /dev/null || finish "FAIL the disposable database network could not be made"
+docker run -d --name "$pg" --network "$net" --env POSTGRES_PASSWORD="$password" "$(cat "$repo/scripts/lib/postgres-image")" > /dev/null ||
+  finish "FAIL the disposable database could not be started"
+ok=no
+for _ in $(seq 1 60); do docker exec "$pg" pg_isready -q -h 127.0.0.1 -U postgres 2> /dev/null && { ok=yes; break; }; sleep 1; done
+[ "$ok" = yes ] || finish "FAIL the disposable database did not become ready"
+"$repo/scripts/lib/bounded" 3600 docker run --rm --name "$suite_c" --network "$net" "${env_args[@]}" --volume "$out:$out" \
+  --env "LOCKSTEP_U8C_RUNNER_DIR=$runner" --env "LOCKSTEP_U8C_EVIDENCE=$out" \
+  --env "LOCKSTEP_TEST_PG_HOST=$pg" --env LOCKSTEP_TEST_PG_PORT=5432 --env LOCKSTEP_TEST_PG_USER=postgres --env "LOCKSTEP_TEST_PG_PASSWORD=$password" \
+  lockstep-dev:p1 scripts/lib/u8c-admission-in-container admission > "$out/suite.log" 2>&1
+rc=$?
+docker rm -f "$suite_c" > /dev/null 2>&1
+tail -n "+$((${mark:-0} + 1))" "$hs/helper/helper.log" > "$out/helper-since.log" 2> /dev/null
+tail -n "+$((${jmark:-0} + 1))" "$hs/helper/runner-journal" > "$out/journal-since.txt" 2> /dev/null
+[ "$rc" = 0 ] || finish "FAIL the Supervisor's admission scenario did not pass (exit $rc; $out/suite.log)"
+grep -q 'u8c-admission: PASS' "$out/verdict.txt" 2> /dev/null || finish "FAIL the suite passed but wrote no verdict"
+runs=$(grep -c -E "run-(write|readonly|verify) [0-9a-f]+: (exited|timed-out|output-limit).*" "$out/helper-since.log")
+incap=$(grep -c -E "capsule ($capsule|$(sed -n '5s/^verify-capsule //p' "$config"))" "$out/helper-since.log")
+[ "$runs" -ge 1 ] || finish "FAIL the helper's log shows no run of the scenario"
+[ "$incap" -ge 1 ] || finish "FAIL the helper's log does not show the runs in the configured capsules"
+# (review P6) the helper records an attestation decision when it changes: the latest one in this D-11 helper's whole
+# log must be a pass (the log is this run's own, a fresh helper state)
+last_att=$(grep -E 'attest-boundary [0-9a-f]+: ' "$hs/helper/helper.log" 2> /dev/null | tail -n 1)
+case $last_att in *": pass"*) ;; *) finish "FAIL the helper's latest attestation decision is not a pass (${last_att:-none})" ;; esac
+# (review P4) the helper's own wording for a refused run (helper-capsule.sh, control-helper refuse) and the journal
+! grep -q -E 'run-(write|readonly|verify) [0-9a-f]+: refused|refused [0-9a-f]{32}: ' "$out/helper-since.log" ||
+  finish "FAIL a run of the admitted scenario was refused at the helper ($(grep -m 1 -E 'refused' "$out/helper-since.log"))"
+! grep -q -E '^[0-9]+ end [0-9a-f]+ refused$' "$out/journal-since.txt" || finish "FAIL the helper's journal shows a refused run during the scenario"
+finish "PASS the real Supervisor was admitted through the helper ($runs runs in the capsules, $(sed -n 's/^accepted //p' "$out/counts.txt") accepted, held for another configuration)"

@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Phase 6 Update 7 (D6-SEC v4 §D): the effective host-boundary attestation (scripts/capsule/host-boundary-effective)
+# for the CHILD placement com.apple/100.lockstep, over the owner's Mac's measured pf state (E-U6A-1 S1b, 2026-11-24:
+# docs/gates/P6-U6A/evidence/e-u6a-1-repeat/S1/compare.txt) and the variants an installation or a policy loss could
+# produce. Model-free: no pfctl runs, nothing on the host is read or changed. Passing it does NOT pass D-11.
+#
+#   scripts/lib/check-host-boundary-effective-u7 [ATTESTATION-SCRIPT]   (default: scripts/capsule/host-boundary-effective)
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+hbe=${1:-$PWD/scripts/capsule/host-boundary-effective}
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-hbe7.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+me=$(id -un)
+uid=$(id -u)
+now=1800000000
+child=com.apple/100.lockstep
+
+cat > "$work/rules" << EOF
+block return out quick proto tcp from any to (self) user = $uid
+block return out quick proto udp from any to (self) user = $uid
+block return out quick proto tcp from any to <lockstep_private> user = $uid
+block return out quick proto udp from any to <lockstep_private> user = $uid
+EOF
+record_for() { # ANCHOR
+  mkdir -p "$work/state/capsule"
+  printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$1" "$me" "$(digest < "$work/rules")" > "$work/state/capsule/host-boundary"
+  chmod 600 "$work/state/capsule/host-boundary"
+}
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+
+# S1b, measured: the main ruleset (pfctl -s nat, pfctl -s rules), unchanged by Lockstep's child placement.
+measured_main() {
+  printf '%s\n' 'nat-anchor "com.apple/*" all' 'nat-anchor "com.apple.internet-sharing" all' \
+    'rdr-anchor "com.apple/*" all' 'rdr-anchor "com.apple.internet-sharing" all' \
+    'scrub-anchor "com.apple/*" all fragment reassemble' 'scrub-anchor "com.apple.internet-sharing" all fragment reassemble' \
+    'anchor "com.apple/*" all' 'anchor "com.apple.internet-sharing" all'
+}
+# com.apple's children (pfctl -a com.apple -s Anchors) after the install: Lockstep's child, E-U6A-1's empty probe
+# residue (D2; "100.lockstep" sorts before "100.lockstep-probe"), Apple's two.
+measured_children() {
+  printf '%s\n' "$child" com.apple/100.lockstep-probe com.apple/200.AirDrop com.apple/250.ApplicationFirewall
+}
+# InternetSharing's translation anchor, FLATTENED as the helper writes it (its sub-anchor calls replaced by their
+# rules): with the D1 residue (shared_v4/v6 kept after the A5 VM was deleted) they hold no translation rule (S1b).
+measured_sharing_nat() { :; }
+measured_ifaces() {
+  printf '%s\n' ALL anpi0 anpi1 anpi2 ap1 awdl0 bridge0 bridge100 bridge101 bridge103 en0 en1 en2 en3 en4 en5 en6 gif0 llw0 \
+    'lo0 (skip)' stf0 utun0 utun1 utun2 utun3 vmenet0 vmenet1 vmenet3
+}
+
+reset() {
+  record_for "$child"
+  printf 'Status: Enabled for 22 days 06:12:09          Debug: Urgent\n' > "$work/info"
+  measured_main > "$work/main"
+  measured_children > "$work/children"
+  measured_sharing_nat > "$work/sharingnat"
+  : > "$work/applenat"
+  printf '%s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8 > "$work/table"
+  measured_ifaces | sed 's/^lo0 (skip)$/lo0/' > "$work/ifaces" # the installed state: lo0 un-skipped (stage B)
+  cp "$work/rules" "$work/arules"
+  written=$now name=$child nochildren=""
+}
+snap() {
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\n' "$written"
+    [ -z "$name" ] || printf 'anchor-name %s\n' "$name"
+    printf '== info\n'; cat "$work/info"
+    printf '== main-rules\n'; cat "$work/main"
+    printf '== nat-contents com.apple/*\n'; cat "$work/applenat"
+    printf '== nat-contents com.apple.internet-sharing\n'; cat "$work/sharingnat"
+    [ -n "$nochildren" ] || { printf '== apple-children\n'; cat "$work/children"; }
+    printf '== anchor-rules\n'; cat "$work/arules"
+    printf '== table lockstep_private\n'; sed 's/^/   /' "$work/table"
+    printf '== interfaces\n'; cat "$work/ifaces"
+  } > "$work/$1.snap"
+  chmod 644 "$work/$1.snap"
+}
+run() { "$hbe" --helper-state "$work/state" --snapshot "$work/$1.snap" --now "$now" --unattended > "$work/out" 2>&1; rc=$?; }
+passes() {
+  snap "$1"; run "$1"
+  if [ "$rc" = 0 ] && grep -qx 'PASS host-boundary-effective' "$work/out"; then record PASS "$2"; else record FAIL "$2: $(cat "$work/out")"; fi
+}
+refused() {
+  snap "$1"; run "$1"
+  if [ "$rc" = 1 ] && grep -q "^FAIL host-boundary-effective: $2: " "$work/out"; then record PASS "$3 ($2)"; else record FAIL "$3: $(cat "$work/out")"; fi
+}
+add_first() { { printf '%s\n' "$1"; cat "$work/main"; } > "$work/main.new"; mv "$work/main.new" "$work/main"; }
+
+# P1 the installed v4 state: the child first under com.apple, lo0 un-skipped, InternetSharing with its D1 residue
+reset; passes p1 "P1 child first under com.apple/*, lo0 filtered, InternetSharing residue present: passes"
+# P2 the D2 residue (E-U6A-1's empty probe child) sorts AFTER Lockstep's child, so it does not refuse
+# (a premise of the design, not a test of the attestation: pf lists and evaluates children in name order)
+reset; [ "$(LC_ALL=C sort "$work/children" | head -n 1)" = "$child" ] && record PASS "P2 premise: '100.lockstep' sorts before '100.lockstep-probe' (the D2 residue is evaluated after)" || record FAIL "P2 sort order"
+# P3 a VM network coming up (InternetSharing adds shared_v4 NAT and a bridge): no refusal
+reset; printf '%s\n' bridge102 vmenet2 >> "$work/ifaces"
+printf '%s\n' 'nat on en0 inet from 192.168.64.0/24 to any -> (en0:0) extfilter ei' 'no nat on bridge102 inet from 192.168.64.1 to 192.168.64.0/24' >> "$work/sharingnat"
+passes p3 "P3 InternetSharing adds a VM network (its NAT, a new bridge): passes"
+
+# R1 the Mac as it is today (S1b): Lockstep's child not loaded, lo0 skipped
+reset; measured_ifaces > "$work/ifaces"; grep -v -x -F "$child" "$work/children" > "$work/c2"; mv "$work/c2" "$work/children"; : > "$work/arules"
+refused r1 anchor-absent "R1 the measured host today (no child loaded)"
+# R2 the child loaded, but lo0 still skipped (the options load not done, or something re-skipped it)
+reset; measured_ifaces > "$work/ifaces"
+refused r2 interface-skipped "R2 child loaded, lo0 still skipped"
+# R3 lo0 absent from the interface list: not shown as filtered
+reset; grep -v -x lo0 "$work/ifaces" > "$work/i2"; mv "$work/i2" "$work/ifaces"
+refused r3 interface-unverified "R3 lo0 missing from pf's interface list"
+# R4 another child sorting before Lockstep's (it would be evaluated first and is not inspected)
+reset; { echo com.apple/050.other; cat "$work/children"; } > "$work/c2"; mv "$work/c2" "$work/children"
+refused r4 anchor-not-first "R4 a child before Lockstep's under com.apple"
+# R5 a helper without child support (no apple-children section)
+reset; nochildren=yes
+refused r5 policy-unreadable "R5 no apple-children section in the snapshot"
+# R6 the main ruleset reloaded from a pf.conf without Apple's wildcard call
+reset; grep -v -x -F 'anchor "com.apple/*" all' "$work/main" > "$work/m2"; mv "$work/m2" "$work/main"
+refused r6 anchor-unreachable "R6 the main ruleset no longer calls com.apple/*"
+# R7 Apple's call conditioned on an interface (would not reach lo0 or other traffic)
+reset; sed 's|^anchor "com.apple/\*" all$|anchor "com.apple/*" on en0 all|' "$work/main" > "$work/m2"; mv "$work/m2" "$work/main"
+refused r7 anchor-unreachable "R7 com.apple/* called only on en0"
+# R8 a pass quick in the main ruleset before Apple's call
+reset; add_first 'pass out quick all'
+refused r8 anchor-bypassed "R8 an earlier pass quick before com.apple/*"
+# R9 the child's rules altered (another uid)
+reset; sed "s/user = $uid\$/user = $((uid + 1))/" "$work/rules" > "$work/arules"
+refused r9 anchor-altered "R9 the child's rules name another uid"
+# R10 the child flushed (policy loss: rules gone, the empty anchor still listed, as E-U6A-1 D2 showed)
+reset; : > "$work/arules"
+refused r10 anchor-absent "R10 the child's rules flushed (empty anchor left listed)"
+# R11 a snapshot written for the other placement
+reset; name=com.lockstep.capsule
+refused r11 snapshot-malformed "R11 a snapshot that describes com.lockstep.capsule"
+# R12 a record naming any other anchor
+reset; record_for com.apple/100.lockstep-probe
+refused r12 boundary-expected-malformed "R12 a record naming another anchor"
+# R13 the table emptied (the child's const table lost)
+reset; : > "$work/table"
+refused r13 table-incomplete "R13 <lockstep_private> empty in the child"
+
+# C1 the U3-U5 main placement still attests as before (regression)
+reset; record_for com.lockstep.capsule; name=com.lockstep.capsule; nochildren=yes; add_first 'anchor "com.lockstep.capsule" all'
+passes c1 "C1 the main placement (com.lockstep.capsule first in the main ruleset) still passes"
+
+echo "check-host-boundary-effective-u7: $failures failure(s)"
+[ "$failures" = 0 ]

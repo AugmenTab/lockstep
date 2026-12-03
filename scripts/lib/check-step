@@ -49,12 +49,57 @@ case "${1:-}" in
     scripts/lib/check-forbidden-facilities
     scripts/lib/check-source-paths
     scripts/lib/check-henforcer-configs
+    # C-P6.10b: the host-boundary attestation, against a stand-in pfctl (model-free, no host rule).
+    scripts/lib/check-host-boundary
+    scripts/lib/check-host-boundary-review
+    # Update 3 §5.2: the effective-policy attestation over the root helper's snapshot (model-free; not D-11).
+    scripts/lib/check-host-boundary-effective
+    scripts/lib/check-host-boundary-effective-review
+    # Update 4 §3.5, §3.4, §4: effective-policy fixtures, the root snapshot helper, versioned capsule templates.
+    scripts/lib/check-host-boundary-effective-u4
+    # Update 6A §6.1: the same attestation over the owner's Mac's measured pf state and its install variants.
+    # (check-sudoers-env, U6-D3, needs a package download for real sudo; it runs separately, see its header.)
+    scripts/lib/check-host-boundary-effective-u6a
+    # Update 7 (D6-SEC v4): the child placement com.apple/100.lockstep, and the Part 2 enforcement script against a
+    # stateful stand-in pfctl modelled on the Mac's measured state.
+    scripts/lib/check-host-boundary-effective-u7
+    scripts/lib/check-pf-enforce
+    # Update 8A: the state directory /var/db/lockstep (trust, boot-scoped snapshots, one path everywhere, Part 1 unchanged).
+    scripts/lib/check-state-dir-u8a
+    # Update 8: the owner's one-command rollback (d6-sec-v4.md §F) against stand-ins.
+    scripts/lib/check-d6-sec-rollback
+    # Update 8: Part 1 (account, tree, runtime release, sudoers, sudo-boundary tests) as one verified command.
+    scripts/lib/check-d6-sec-install-part1
+    # Update 8: Part 2 (child, enforcement, P2, record, daemons, attestation) as one verified command; rollback on stop.
+    scripts/lib/check-d6-sec-install-part2
+    scripts/lib/check-pf-attest-helper
+    # Update 8B: the portable deadline (B2), the D-11 result vocabulary and probes (B1, B6), the v4.2 attestation of
+    # the control-channel passes (F-D11-1), one admission decision for the preflight, the helper and the Supervisor
+    # (R5), and the consolidated v4.2 installer against stand-ins (D2).
+    scripts/lib/check-bounded
+    scripts/lib/check-d11-lib
+    scripts/lib/check-host-boundary-effective-u8b
+    scripts/lib/check-r5-admission
+    scripts/lib/check-d6-sec-update8b-install
+    scripts/lib/check-capsule-template
+    # Update 8C (R1): scripts/service's unattended configuration of the Supervisor (a docker stand-in records it); the
+    # evidence seal (F-U8B-4); the qualification lifecycle's decisions (F-U8B-2).
+    scripts/lib/check-service-boundary
+    scripts/lib/check-evidence-seal
+    scripts/lib/check-qualification-lib
+    # Update 9: the noninteractive, non-rebooting qualification (its lifecycle part runs as the owner on the Mac,
+    # through d6-sec-update8b-prepare; as root here only the library and structure parts run).
+    scripts/lib/check-qualify-noninteractive
     ;;
 
   build)
     stack build --pedantic --test --no-run-tests
     scripts/lib/check-boundary-fixture
     scripts/lib/check-kernel-boundary
+    # Update 5 (U5-B..D): the boundary-user invocation chain and the installed release, with real uid separation
+    # (in this container, as root: accounts, a setuid sudo stand-in, the real installer, helper and runtime).
+    # Update 8C (R1): here, after the build, so that the Supervisor binary just built attests through the real helper.
+    scripts/lib/check-capsule-boundary "$(stack path --local-install-root)/bin/lockstep"
     ;;
 
   unit)

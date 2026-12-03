@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Update 8B (R5, U8B-14/15): the preflight and the execution boundary take ONE host-boundary admission decision, the
+# Supervisor's. Model-free. It holds boundary-lib's decider (used by scripts/capsule-preflight and the helper's per-run
+# gate, helper-capsule.sh capsule_run_admission) to:
+#   A  the shared case table test/fixtures/host-boundary/attestation-decisions.txt, which the Haskell
+#      parseAttestation is held to as well (test/unit/Lockstep/Kernel/HostBoundaryTest.hs);
+#   B  the real attestation over every evidence scenario of test/fixtures/host-boundary/r5-scenarios.txt
+#      (scripts/lib/r5-scenario), which the Supervisor is held to as well (test/integration/.../R5AdmissionTest.hs);
+#   C  the Supervisor's way of running it: from /, PATH and LC_ALL only, 10 s, 4096 bytes, absolute script;
+#   D  a pass followed by a policy loss: the next decision refuses (no preflight result is remembered);
+#   E  the wiring: the preflight and both per-run gates of the helper use it.
+#
+#   scripts/lib/check-r5-admission
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-r5.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+# shellcheck source=scripts/capsule/boundary-lib.sh
+. "$root/scripts/capsule/boundary-lib.sh"
+
+# ---- A the shared case table
+n=0
+while IFS= read -r row; do
+  case $row in "" | "#"*) continue ;; esac
+  n=$((n + 1))
+  ex=${row%%|*} rest=${row#*|}
+  out=${rest%|*} want=${rest##*|}
+  # only "\n" is an escape in the table, exactly as HostBoundaryTest reads it (review R5-3)
+  got=$(bl_attestation_decision "$ex" "${out//\\n/$'\n'}")
+  [ "$got" = "$want" ] && record PASS "A$n $want <- exit $ex: ${out:0:60}" || record FAIL "A$n exit $ex '${out}': got '$got', the table says '$want'"
+done < "$root/test/fixtures/host-boundary/attestation-decisions.txt"
+[ "$n" -ge 20 ] && record PASS "A the table has $n rows" || record FAIL "A the table has only $n rows"
+
+# ---- B every evidence scenario, through the real attestation, as the preflight and the helper decide it
+while IFS='|' read -r sc want; do
+  case $sc in "" | "#"*) continue ;; esac
+  "$root/scripts/lib/r5-scenario" "$sc" "$work/$sc" || { record FAIL "B $sc: the scenario could not be made"; continue; }
+  got=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/$sc/attest bl_boundary_attest "$work/$sc/hstate" | sed -n '1p')
+  [ "$got" = "$want" ] && record PASS "B $sc: $want" || record FAIL "B $sc: got '$got', wanted '$want' ($(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/$sc/attest bl_boundary_attest "$work/$sc/hstate" | sed -n '2p'))"
+done < "$root/test/fixtures/host-boundary/r5-scenarios.txt"
+# with no LOCKSTEP_HOST_BOUNDARY_ATTEST, the repository's attestation is run (on this machine there is no root
+# snapshot, so it must refuse, never pass)
+got=$(env -u LOCKSTEP_HOST_BOUNDARY_ATTEST bash -c ". '$root/scripts/capsule/boundary-lib.sh'; bl_boundary_attest '$work/valid/hstate'" | sed -n '1p')
+case $got in "fail "* | unverified) record PASS "B by default the repository's own attestation decides (here: $got, never pass without a root snapshot)" ;;
+  *) record FAIL "B the default attestation gave '$got'" ;; esac
+
+# ---- C the Supervisor's way of running it
+cat > "$work/env-attest" << EOF
+#!/bin/sh
+{ pwd; env | grep -v -E '^(PWD|SHLVL|_|OLDPWD)=' | sort; printf 'args %s\n' "\$*"; } > "$work/env-seen"
+echo 'PASS host-boundary-effective'
+EOF
+chmod 755 "$work/env-attest"
+got=$(cd "$work" && FOO=leak LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/env-attest bl_boundary_attest /some/hstate | sed -n '1p')
+seen=$(tr '\n' ';' < "$work/env-seen" 2> /dev/null)
+[ "$got" = pass ] && [ "$seen" = "/;LC_ALL=C;PATH=/usr/bin:/bin:/usr/sbin:/sbin;args --helper-state /some/hstate --unattended;" ] &&
+  record PASS "C it runs from /, with only PATH and LC_ALL, with --helper-state DIR --unattended (as Lockstep.Effects.HostBoundary.attest)" ||
+  record FAIL "C the attestation's context: $seen (decision $got)"
+printf '#!/bin/sh\nsleep 30\necho "PASS host-boundary-effective"\n' > "$work/slow-attest"; chmod 755 "$work/slow-attest"
+s=$(date +%s); got=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/slow-attest bl_boundary_attest /x | sed -n '1p'); e=$(date +%s)
+[ "$got" = unverified ] && [ $((e - s)) -le 14 ] && record PASS "C an attestation past 10 s is unverified (it took $((e - s)) s)" || record FAIL "C a slow attestation: $got after $((e - s)) s"
+printf '#!/bin/sh\necho "PASS host-boundary-effective"\nhead -c 5000 /dev/zero | tr "\\\\0" x\n' > "$work/loud-attest"; chmod 755 "$work/loud-attest"
+got=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/loud-attest bl_boundary_attest /x | sed -n '1p')
+[ "$got" = unverified ] && record PASS "C an attestation printing more than 4096 bytes is unverified" || record FAIL "C a loud attestation: $got"
+got=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=relative/attest bl_boundary_attest /x | sed -n '1p')
+[ "$got" = unverified ] && record PASS "C a relative attestation path is unverified (the Supervisor's rule)" || record FAIL "C a relative path: $got"
+got=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/no-such-attest bl_boundary_attest /x | sed -n '1p')
+[ "$got" = unverified ] && record PASS "C a missing attestation is unverified" || record FAIL "C a missing attestation: $got"
+
+# ---- D a pass, then the policy lost: the very next decision refuses (nothing from the earlier pass carries over)
+"$root/scripts/lib/r5-scenario" valid "$work/d" > /dev/null
+first=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/d/attest bl_boundary_attest "$work/d/hstate" | sed -n '1p')
+"$root/scripts/lib/r5-scenario" anchor-flushed "$work/d" > /dev/null
+second=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/d/attest bl_boundary_attest "$work/d/hstate" | sed -n '1p')
+"$root/scripts/lib/r5-scenario" lo0-skipped "$work/d" > /dev/null
+third=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/d/attest bl_boundary_attest "$work/d/hstate" | sed -n '1p')
+"$root/scripts/lib/r5-scenario" valid "$work/d" > /dev/null
+fourth=$(LOCKSTEP_HOST_BOUNDARY_ATTEST=$work/d/attest bl_boundary_attest "$work/d/hstate" | sed -n '1p')
+[ "$first|$second|$third|$fourth" = "pass|fail anchor-absent|fail interface-skipped|pass" ] &&
+  record PASS "D pass, then child flushed (refused), lo0 re-skipped (refused), restored (pass): each decision is made afresh" ||
+  record FAIL "D the sequence gave $first|$second|$third|$fourth"
+
+# ---- E the wiring (behaviour of the helper's gate: scripts/lib/check-capsule-boundary U8B-R*)
+pf=$root/scripts/capsule-preflight
+hc=$root/scripts/capsule/helper-capsule.sh
+grep -qF 'hb_att=$(bl_boundary_attest "$hstate")' "$pf" && record PASS "E the preflight decides by bl_boundary_attest" || record FAIL "E the preflight decides by bl_boundary_attest"
+! grep -qF '"$here/capsule/host-boundary" --helper-state' "$pf" && record PASS "E the preflight no longer runs the unprivileged host-boundary" || record FAIL "E the preflight still runs the unprivileged host-boundary"
+[ "$(grep -c 'refusal=$(capsule_run_admission)' "$hc")" = 2 ] && ! grep -q 'refusal=$(capsule_boundary_check)' "$hc" &&
+  record PASS "E both per-run gates of the helper (run, role run) take the admission with the attestation" ||
+  record FAIL "E the helper's per-run gates: $(grep -n 'refusal=$(capsule_' "$hc" | tr '\n' ' ')"
+grep -q 'att=$(bl_boundary_attest "$state")' "$hc" && record PASS "E the helper's admission decides by bl_boundary_attest" || record FAIL "E the helper's admission decides by bl_boundary_attest"
+
+echo "check-r5-admission: $failures failure(s)"
+[ "$failures" = 0 ]

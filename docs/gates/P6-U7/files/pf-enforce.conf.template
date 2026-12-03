@@ -1,0 +1,5 @@
+lockstep-pf-enforce 1
+anchor com.apple/100.lockstep
+rules-file /etc/pf.anchors/com.lockstep.capsule
+rules-sha256 RULES_SHA256
+table-sha256 TABLE_SHA256

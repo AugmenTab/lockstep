@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8B (F-D11-1, D6-SEC v4.2): the effective host-boundary attestation (scripts/capsule/host-boundary-
+# effective) over the v4.2 child: Lockstep's two control-channel pass rules (uid-scoped, lo0, TCP, 127.0.0.1 to/from
+# 47400-47431) before the four blocks. It must accept exactly that narrow form and refuse any pass rule that is wider.
+# Same measured host as check-host-boundary-effective-u7 (E-U6A-1 S1b). Model-free; passing it does NOT pass D-11.
+#
+#   scripts/lib/check-host-boundary-effective-u8b
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+hbe=$PWD/scripts/capsule/host-boundary-effective
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-hbe8b.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+me=$(id -un)
+uid=$(id -u)
+now=1800000000
+child=com.apple/100.lockstep
+export LOCKSTEP_TEST_SNAPSHOT_OWNER=$uid
+
+# The v4.2 rules as pfctl prints them (pfctl_parser print_rule order: ... from/to, user, flags, state; "flags any"
+# prints nothing, a pass without state prints "no state"). The installer records the real printout's digest.
+pass_to="pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state"
+pass_from="pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $uid flags A/A no state"
+blocks() {
+  printf '%s\n' "block return out quick proto tcp from any to (self) user = $uid" "block return out quick proto udp from any to (self) user = $uid" \
+    "block return out quick proto tcp from any to <lockstep_private> user = $uid" "block return out quick proto udp from any to <lockstep_private> user = $uid"
+}
+reset() { # the installed v4.2 state
+  { printf '%s\n' "$pass_to" "$pass_from"; blocks; } > "$work/arules"
+}
+keep_record=no
+snap() { # the measured host (S1b) with the child installed, lo0 un-skipped, and $work/arules as the child's rules
+  mkdir -p "$work/state/capsule"
+  if [ "$keep_record" = no ]; then # the record is made from these rules, unless the case keeps an earlier one
+    printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user %s\nrules-sha256 %s\n' "$child" "$me" "$(digest < "$work/arules")" > "$work/state/capsule/host-boundary"
+    chmod 600 "$work/state/capsule/host-boundary"
+  fi
+  {
+    printf 'lockstep-pf-attestation 1\nwritten-at %s\nanchor-name %s\n' "$now" "$child"
+    printf '== info\nStatus: Enabled for 22 days 06:12:09          Debug: Urgent\n'
+    printf '== main-rules\n'
+    # (Update 8C S5) the helper writes the main translation rules (pfctl -s nat) at the head
+    [ ! -s "$work/mainx" ] || cat "$work/mainx"
+    printf '%s\n' 'nat-anchor "com.apple/*" all' 'nat-anchor "com.apple.internet-sharing" all' 'rdr-anchor "com.apple/*" all' \
+      'rdr-anchor "com.apple.internet-sharing" all' 'scrub-anchor "com.apple/*" all fragment reassemble' \
+      'scrub-anchor "com.apple.internet-sharing" all fragment reassemble' 'anchor "com.apple/*" all' 'anchor "com.apple.internet-sharing" all'
+    printf '== nat-contents com.apple/*\n== nat-contents com.apple.internet-sharing\n'
+    [ ! -s "$work/natx" ] || cat "$work/natx"
+    printf '== apple-children\n%s\n' "$child" com.apple/100.lockstep-probe com.apple/200.AirDrop com.apple/250.ApplicationFirewall
+    printf '== anchor-rules\n'; cat "$work/arules"
+    printf '== table lockstep_private\n'
+    printf '   %s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8
+    printf '== interfaces\n%s\n' ALL bridge100 en0 lo0 utun0
+  } > "$work/s.snap"
+  chmod 644 "$work/s.snap"
+  "$hbe" --helper-state "$work/state" --snapshot "$work/s.snap" --now "$now" --uptime 100000 --unattended > "$work/out" 2>&1
+  rc=$?
+}
+passes() { snap; if [ "$rc" = 0 ] && grep -qx 'PASS host-boundary-effective' "$work/out"; then record PASS "$1"; else record FAIL "$1: $(cat "$work/out")"; fi; }
+refused() { # CODE DESCRIPTION
+  snap
+  if [ "$rc" = 1 ] && grep -q "^FAIL host-boundary-effective: $1: " "$work/out"; then record PASS "$2 ($1)"; else record FAIL "$2: $(cat "$work/out")"; fi
+}
+with_pass() { # RULE...: the two narrow pass rules replaced by these, before the blocks
+  { printf '%s\n' "$@"; blocks; } > "$work/arules"
+}
+
+reset; passes "Q1 the installed v4.2 child (two narrow control-channel passes, then the four blocks): passes"
+# the v4.1 child (no pass rules) still attests: the record decides which one is installed
+blocks > "$work/arules"; passes "Q2 the v4.1 child (blocks only) still attests against its own record"
+# a pass rule wider than the control channel, in any one dimension, is refused
+with_pass "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a pass to every loopback port (no port range)"
+with_pass "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 1:65535 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a pass to another port range"
+with_pass "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47432 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a range one port wider"
+with_pass "pass out quick inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a pass on every interface (not on lo0)"
+with_pass "pass out quick on lo0 inet proto udp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a UDP pass"
+with_pass "pass out quick on lo0 inet proto tcp from any to 127.0.0.1 port 47400:47431 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a pass from any source"
+with_pass "pass out quick on lo0 inet proto tcp from 127.0.0.1 to any port 47400:47431 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a pass to any destination"
+with_pass "pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 port 47400:47431 user = $uid no state" "$pass_from"
+refused anchor-pass-too-broad "Q3 a pass naming the range on both ends (not one of the two forms)"
+with_pass "$pass_to" "pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $uid no state"
+refused anchor-pass-too-broad "Q3 the reply pass without flags A/A (a SYN from a port in the range could open any loopback service: review U8B-S1)"
+with_pass "$pass_to" "$pass_from" "pass out quick all user = $uid no state"
+refused anchor-pass-too-broad "Q3 a third, general pass beside the two"
+with_pass "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state" "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state"
+passes "Q4 (the attestation checks each pass rule's form; the record's digest pins the exact set)"
+# a pass rule for another uid
+with_pass "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $((uid + 1)) no state" "$pass_from"
+refused rule-uid-wrong "Q5 a pass rule for another uid"
+# a block rule that does not end in the uid (e.g. "user = 4010") is still caught
+{ printf '%s\n' "$pass_to" "$pass_from"; blocks | sed "1s/user = $uid\$/user = ${uid}0/"; } > "$work/arules"
+refused rule-uid-wrong "Q6 a block rule for a uid that only begins like this one"
+# the passes after the blocks would be dead rules, and the order is part of the recorded digest: a reordered set
+# with a stale record is anchor-altered
+reset; snap
+{ blocks; printf '%s\n' "$pass_to" "$pass_from"; } > "$work/arules"
+keep_record=yes
+refused anchor-altered "Q7 the recorded rules in another order (the passes after the blocks)"
+keep_record=no
+
+# Update 8C (review S5): translation rules on loopback, or to it, are refused (the passes match the translated packet)
+reset
+: > "$work/mainx"
+: > "$work/natx"
+printf '%s\n' 'nat on bridge100 inet from 192.168.64.0/24 to any -> (en0) round-robin' > "$work/natx"
+passes "Q8 InternetSharing's own NAT for its bridge (not loopback) still attests"
+printf '%s\n' 'rdr on lo0 inet proto tcp from any to 127.0.0.1 port 5432 -> 127.0.0.1 port 47400' > "$work/mainx"
+: > "$work/natx"
+refused translation-loopback "Q8 an rdr on lo0 in the main ruleset"
+printf '%s\n' 'rdr on en0 inet proto tcp from any to 192.168.1.10 port 22 -> 127.0.0.1 port 47401' > "$work/mainx"
+refused translation-loopback "Q8 an rdr from another interface TO 127.0.0.1 (into the control range)"
+printf '%s\n' 'nat on lo0 inet from 127.0.0.1 to any -> 127.0.0.2' > "$work/mainx"
+refused translation-loopback "Q8 a nat on lo0"
+printf '%s\n' 'binat on lo0 inet from 127.0.0.1 to any -> 10.0.0.1' > "$work/mainx"
+refused translation-loopback "Q8 a binat on lo0"
+printf '%s\n' 'rdr on ! lo0 inet proto tcp from any to any port 80 -> 127.0.0.1 port 47400' > "$work/mainx"
+refused translation-loopback "Q8 a negated-interface rdr redirecting to loopback"
+: > "$work/mainx"
+printf '%s\n' 'rdr on bridge100 inet proto tcp from any to any port 53 -> 127.0.0.1 port 47402' > "$work/natx"
+refused translation-loopback "Q8 a rule in a translation anchor redirecting to loopback"
+printf '%s\n' 'rdr on lo0 inet6 proto tcp from any to ::1 port 22 -> ::1 port 47400' > "$work/natx"
+refused translation-loopback "Q8 an IPv6 loopback redirection in a translation anchor"
+: > "$work/natx"
+# (review A4) no interface (applies on lo0 too), a pool or a table target, an IPv4-mapped loopback target
+printf '%s\n' 'rdr inet proto tcp from any to 127.0.0.1 port 47400 -> 192.168.64.5 port 22' > "$work/mainx"
+refused translation-loopback "Q8 an rdr with no interface (it applies on lo0 too)"
+printf '%s\n' 'rdr on en0 inet proto tcp from any to any port 80 -> { 127.0.0.1, 127.0.0.2 } round-robin' > "$work/mainx"
+refused translation-loopback "Q8 an rdr to a pool"
+printf '%s\n' 'rdr on en0 inet proto tcp from any to any port 80 -> <somewhere>' > "$work/mainx"
+refused translation-loopback "Q8 an rdr to a table (its members are not shown)"
+printf '%s\n' 'rdr on en0 inet6 proto tcp from any to any port 80 -> ::ffff:127.0.0.1 port 47400' > "$work/mainx"
+refused translation-loopback "Q8 an rdr to an IPv4-mapped loopback address"
+# (review A5) not refused: every interface but loopback to a non-loopback target; an exemption on lo0
+printf '%s\n' 'nat on ! lo0 inet from 192.168.64.0/24 to any -> (en0)' > "$work/mainx"
+passes "Q8 a nat on every interface but lo0 to the uplink still attests"
+printf '%s\n' 'no rdr on lo0 inet proto tcp from any to any port 22' > "$work/mainx"
+passes "Q8 an exemption (no rdr) on lo0 still attests"
+: > "$work/mainx"
+passes "Q8 removed again: attests"
+
+echo "check-host-boundary-effective-u8b: $failures failure(s)"
+[ "$failures" = 0 ]

@@ -1,0 +1,6 @@
+PASS C10 apt-get update over HTTPS through the proxy
+PASS C11 apt-get install docker.io docker-compose-v2
+PASS C12 docker pull busybox through the proxy
+PASS C13 docker compose: two services talk on the guest network
+PASS C14 guest container cannot reach the host LAN listener
+PASS C15 20 concurrent proxied downloads all 200

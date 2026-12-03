@@ -41,16 +41,25 @@ import System.IO (FilePath)
 import Text.Show (show)
 
 import Lockstep.Application.Activity (readActivity)
+import Lockstep.Application.Cancellation (CancelOutcome (..), cancellationOf, requestCancel)
 import Lockstep.Application.CapsuleStatus (StopOutcome (..), capsuleStatusFromEnvironment, stopCapsuleRun)
 import Lockstep.Application.Command (IdempotencyKey, WorkspaceState (..), generateIdempotencyKey, idempotencyKeyText, mkIdempotencyKey, readWorkspace)
-import Lockstep.Application.Conversation (Channel (..), Sender (..), StoredRequest (..), postMessage)
+import Lockstep.Application.Conversation (Channel (..), Conversation (..), Sender (..), StoredRequest (..), conversation, postMessage)
 import Lockstep.Application.Database (DatabaseRuntime, NotReadyReason (..), Readiness (..), checkReadiness, revisionNumber)
 import Lockstep.Application.Decisions (DecisionReceipt (..), applyDecision, decidedReceipt, findDecision, listDecisions, receiptApplied)
+import Lockstep.Application.Dispatch (dispatchView)
+import Lockstep.Application.EffectiveChecks (effectiveChecksOf)
 import Lockstep.Application.Engine (TransactionView (..), decideCompletion, haltRequest, projectStarted, transactionForWorkOrder, transactionView)
 import Lockstep.Application.Execution (Admission (..), ExecutionStatus (..), admitBug, enableExecution, executionStatus, findAdmission)
+import Lockstep.Application.Inbox (inboxEntries, recentRequests)
+import Lockstep.Application.Inbox qualified as Inbox
 import Lockstep.Application.LedgerView (EffectLine (..), LedgerProjection (..), OrderLine (..), projectLedger)
 import Lockstep.Application.OperatorTrust (Session (..), exchangeSignIn, lookupSession, revokeSession)
-import Lockstep.Application.ProjectChecks (ChecksOutcome (..), ChecksRefusal (FewerChecksUnconfirmed), ExpectedChecks (..), ProjectChecks (..), QueueEntry (..), checksRefusalCode, chooseChecksTyped, projectChecks)
+import Lockstep.Application.PhaseGates (phaseGatesOf)
+import Lockstep.Application.PhaseSignoffs (SignoffRequest (..), signoffPhaseGate)
+import Lockstep.Application.Plans (PlanDecision (..), decidePlan, planView)
+import Lockstep.Application.Progress (loadProgress)
+import Lockstep.Application.ProjectChecks (ChecksChoice (..), ChecksOutcome (..), ChecksRefusal (FewerChecksUnconfirmed), ExpectedChecks (..), ProjectChecks (..), QueueEntry (..), checksRefusalCode, chooseChecksTyped, projectChecks)
 import Lockstep.Application.Projects
   ( NewProject (..)
   , ProjectFolders (..)
@@ -62,6 +71,7 @@ import Lockstep.Application.Projects
   , offeredFolders
   , projectFoldersFromEnvironment
   )
+import Lockstep.Application.Summary (projectSummary)
 import Lockstep.Application.Tasks
   ( NewTask (..)
   , TaskDecision (..)
@@ -80,21 +90,23 @@ import Lockstep.Kernel.Conversation (RequestInput (..))
 import Lockstep.Kernel.Decision (decisionRefusalWords)
 import Lockstep.Kernel.EffectView (EffectStatus (..))
 import Lockstep.Kernel.Execution (executionRefusalWords)
-import Lockstep.Kernel.Identity (ProjectId (..), TaskId (..), TransactionId (..), identityText)
+import Lockstep.Kernel.Identity (HumanRequestId (..), ProjectId (..), TaskId (..), TransactionId (..), identityText)
 import Lockstep.Kernel.Policy (checksRefusalWords, lossWords)
 import Lockstep.Kernel.Project (FolderChoice, SetupState (..), parseFolderChoice, refusalWords, setupStateCode)
 import Lockstep.Kernel.Task (Priority, parsePriority, taskRefusalWords)
 import Lockstep.Web.ActivityPage (activityPage)
 import Lockstep.Web.ChecksPages (checksPage, choiceLosses, projectChecksSection)
 import Lockstep.Web.DecisionPages (DecisionChoice, choiceFits, decisionChoiceCode, decisionPage, decisionRequest, decisionsOverview, donePage)
-import Lockstep.Web.ExecutionPages (capsuleSection, projectExecutionSection, taskFixingSection)
+import Lockstep.Web.ExecutionPages (cancellationSection, capsuleSection, effectiveChecksSection, projectExecutionSection, taskFixingSection)
 import Lockstep.Web.Fields
   ( acceptanceField
   , acknowledgeField
   , actionField
   , choiceField
   , confirmFewerField
+  , decisionField
   , dependsOnField
+  , digestField
   , expectedField
   , expectedSetField
   , folderField
@@ -102,7 +114,10 @@ import Lockstep.Web.Fields
   , nameField
   , outcomeField
   , pathField
+  , phaseField
+  , prerequisiteField
   , priorityField
+  , questionField
   , reasonField
   , requestField
   , revisionField
@@ -114,10 +129,13 @@ import Lockstep.Web.Fields
 import Lockstep.Web.Form (Form, FormField, readForm)
 import Lockstep.Web.Fragment (attr, cls, elementId, fragment)
 import Lockstep.Web.Json (SessionBody (..), sessionSchema)
+import Lockstep.Web.PlanPage (planDecisionWords, planPage, signoffRefusalWords)
+import Lockstep.Web.ProgressPage (progressPageWith)
 import Lockstep.Web.RequestGuard (RouteClass (..))
 import Lockstep.Web.Routes.App
   ( ActionRoutes
   , AdmitBug (..)
+  , AskQuestion (..)
   , ChecksFragment (..)
   , ChooseChecks (..)
   , Completion (..)
@@ -125,6 +143,7 @@ import Lockstep.Web.Routes.App
   , CreateProject
   , CreateTask (..)
   , Decide (..)
+  , DecidePlan (..)
   , DecideTask (..)
   , DecisionFragment (..)
   , EditTask (..)
@@ -135,11 +154,14 @@ import Lockstep.Web.Routes.App
   , NewProjectFragment
   , NewTaskFragment (..)
   , ProjectFragment (..)
+  , ProjectPlanFragment (..)
+  , ProjectProgressFragment (..)
   , Routes
   , Section (..)
   , SectionFragment (..)
   , ShellRoutes
   , SignOut
+  , SignoffGate (..)
   , StopCapsuleRun (..)
   , TaskFragment (..)
   , checksLink
@@ -147,6 +169,8 @@ import Lockstep.Web.Routes.App
   , createProjectAction
   , decisionLink
   , newProjectLink
+  , planLink
+  , progressLink
   , projectLink
   , routes
   , sectionLink
@@ -275,6 +299,8 @@ fragmentRoute route ctx =
         . Shrubbery.branch (\(TaskFragment tid) -> taskFragment ctx tid)
         . Shrubbery.branch (\(ChecksFragment pid) -> checksFragment ctx pid)
         . Shrubbery.branch (\(DecisionFragment key) -> withSession ctx $ \_ -> decisionAnswer (ctxDb ctx) key Nothing)
+        . Shrubbery.branch (\(ProjectProgressFragment pid) -> progressFragment ctx pid)
+        . Shrubbery.branch (\(ProjectPlanFragment pid) -> withSession ctx $ \_ -> planAnswer (ctxDb ctx) pid Nothing)
         $ Shrubbery.branchEnd
     )
     route
@@ -295,6 +321,9 @@ actionRoute route ctx =
         . Shrubbery.branch (\(DecideTask tid) -> decideTaskRoute ctx tid)
         . Shrubbery.branch (\(AdmitBug tid) -> admitBugRoute ctx tid)
         . Shrubbery.branch (\(HaltDecision xid) -> haltDecisionRoute ctx xid)
+        . Shrubbery.branch (\(AskQuestion rid) -> askQuestionRoute ctx rid)
+        . Shrubbery.branch (\(DecidePlan pid) -> decidePlanRoute ctx pid)
+        . Shrubbery.branch (\(SignoffGate pid) -> signoffGateRoute ctx pid)
         . Shrubbery.branch (\(Completion xid) -> completionRoute ctx xid)
         . Shrubbery.branch (\(Decide key) -> decideRoute ctx key)
         $ Shrubbery.branchEnd
@@ -412,6 +441,20 @@ taskFragment ctx tid =
       Right (Just task) -> taskAnswer (ctxDb ctx) task Nothing
       Right Nothing -> pure notFound
       Left _ -> pure notReady
+
+-- | C-P6.2: a project's Progress page, read only; its address goes in the page's history.
+progressFragment :: Ctx -> ProjectId -> IO Wai.Response
+progressFragment ctx pid =
+  withSession ctx $ \_ -> do
+    folders <- projectFoldersFromEnvironment
+    found <- loadProgress (ctxDb ctx) folders (identityText pid)
+    -- C-P6.8: what happened, with its evidence, made fresh from the records.
+    summary <- projectSummary (ctxDb ctx) (identityText pid)
+    pure $
+      case (found, summary) of
+        (Right (Just view), Right s) -> pathAnswer (progressLink pid) (progressPageWith view s)
+        (Right Nothing, _) -> notFound
+        _ -> notReady
 
 checksFragment :: Ctx -> ProjectId -> IO Wai.Response
 checksFragment ctx pid =
@@ -597,17 +640,27 @@ decideTaskRoute ctx tid =
     case found of
       Left _ -> pure notReady
       Right Nothing -> pure notFound
-      Right (Just task) ->
+      Right (Just task) -> do
+        let
+          refusedWith code = do
+            latest <- findTask db (identityText tid)
+            taskAnswer db (either (const task) (fromMaybe task) latest) (Just (taskRefusalWords code))
         case V.runValidator ((,) <$> ticketRevisionField `V.required` V.decimalUpTo integerMax <*> taskDecision) fields of
           Left _ -> taskAnswer db task (Just unreadableTryAgain)
+          -- Update 2 R6.3: Cancel of a task whose fix is live stops the fix first, then cancels the task.
+          Right (r, CancelTask) -> do
+            requested <- requestCancel db "application" (identityText tid) r
+            case requested of
+              Left _ -> pure notReady
+              Right (Right (CancelSettled updated)) -> taskAnswer db updated Nothing
+              Right (Right (CancelStopping updated)) -> taskAnswer db updated (Just (taskRefusalWords "cancel-requested"))
+              Right (Left code) -> refusedWith code
           Right (r, d) -> do
             decided <- decideTask db "application" (identityText tid) r d
             case decided of
               Left _ -> pure notReady
               Right (Right updated) -> taskAnswer db updated Nothing
-              Right (Left code) -> do
-                latest <- findTask db (identityText tid)
-                taskAnswer db (either (const task) (fromMaybe task) latest) (Just (taskRefusalWords code))
+              Right (Left code) -> refusedWith code
 
 chooseChecksRoute :: Ctx -> ProjectId -> IO Wai.Response
 chooseChecksRoute ctx pid =
@@ -752,6 +805,118 @@ haltDecisionRoute ctx xid =
                   Right (Left code) -> transactionAnswer db tx (Just (haltAnswerWords code))
           (Right _, Right _) -> transactionAnswer db tx (Just "This is no longer the question Lockstep is waiting on. Here is the fix as it stands now.")
 
+{- | C-P6.3 I3: a person's question about an open request; it decides nothing.
+The answer is the fix's task page, with the refusal in words.
+-}
+askQuestionRoute :: Ctx -> HumanRequestId -> IO Wai.Response
+askQuestionRoute ctx rid =
+  withForm ctx $ \fields -> do
+    let
+      db = ctxDb ctx
+    talk <- conversation db (identityText rid)
+    case talk of
+      Left _ -> pure notReady
+      Right Nothing -> pure notFound
+      Right (Just c) -> do
+        found <- transactionForWorkOrder db (storedWorkOrder (conversationRequest c))
+        case found of
+          Left _ -> pure notReady
+          Right Nothing -> pure notFound
+          Right (Just tx) ->
+            case V.runValidator ((,,) <$> keyField `V.required` idempotencyKey <*> revisionField `V.required` V.decimalUpTo integerMax <*> questionField `V.required` V.text) fields of
+              Left _ -> transactionAnswer db tx (Just unreadableTryAgain)
+              Right (k, revision, question) -> do
+                asked <- Inbox.askQuestion db k (identityText rid) revision question
+                case asked of
+                  Left _ -> pure notReady
+                  Right (Right _) -> transactionAnswer db tx Nothing
+                  Right (Left code) -> transactionAnswer db tx (Just (questionWords code))
+
+{- | C-P6.4 M5: the owner's decision on one plan revision, named by its number
+and digest. The answer is the plan page, with a refusal in words.
+-}
+decidePlanRoute :: Ctx -> ProjectId -> IO Wai.Response
+decidePlanRoute ctx pid =
+  withForm ctx $ \fields -> do
+    let
+      db = ctxDb ctx
+      choice d =
+        case T.unpack d of
+          "approve" -> Just ApprovePlan
+          "reject" -> Just RejectPlan
+          _ -> Nothing
+    case V.runValidator ((,,) <$> revisionField `V.required` V.decimalUpTo integerMax <*> digestField `V.required` V.text <*> decisionField `V.required` (V.text `V.chain` V.maybeValidator choice "Not a decision.")) fields of
+      Left _ -> planAnswer db pid (Just unreadableTryAgain)
+      Right (number, digest, decision) -> do
+        decided <- decidePlan db "application" (identityText pid) (fromInteger number) digest decision
+        case decided of
+          Left _ -> pure notReady
+          Right (Right _) -> planAnswer db pid Nothing
+          Right (Left code) -> planAnswer db pid (Just (planDecisionWords code))
+
+{- | Update 5 (DG08-U4-1): the owner's signoff of one phase gate of the plan
+in effect, named by the revision's number and digest. The answer is the plan
+page, with a refusal in words.
+-}
+signoffGateRoute :: Ctx -> ProjectId -> IO Wai.Response
+signoffGateRoute ctx pid =
+  withForm ctx $ \fields -> do
+    let
+      db = ctxDb ctx
+      values =
+        (,,,,)
+          <$> keyField `V.required` idempotencyKey
+          <*> revisionField `V.required` V.decimalUpTo integerMax
+          <*> digestField `V.required` V.text
+          <*> prerequisiteField `V.required` V.text
+          <*> phaseField `V.required` V.text
+    case V.runValidator values fields of
+      Left _ -> planAnswer db pid (Just unreadableTryAgain)
+      Right (key, number, digest, prerequisite, phase) -> do
+        signed <- signoffPhaseGate db (SenderHuman ApplicationChannel) "application" (SignoffRequest key (identityText pid) (fromInteger number) digest prerequisite phase)
+        case signed of
+          Left _ -> pure notReady
+          Right (Right _) -> planAnswer db pid Nothing
+          Right (Left code) -> planAnswer db pid (Just (signoffRefusalWords code))
+
+-- | The project's plan page, with a notice; 404 for an unknown project.
+planAnswer :: DatabaseRuntime -> ProjectId -> Maybe T.Text -> IO Wai.Response
+planAnswer db pid notice = do
+  project <- findProject db (identityText pid)
+  view <- planView db (identityText pid)
+  -- C-P6.5 S7: what runs next; a database that cannot say is not taken for "nothing".
+  next <- dispatchView db (identityText pid)
+  -- C-P6.6 G3: the project's current checks, for the offer of Lockstep's engineering checks.
+  checks <- projectChecks db (identityText pid)
+  -- Update 5 (DG08-U4-1): the plan's phase gates, and a key for a signoff form.
+  gates <- phaseGatesOf db (identityText pid)
+  -- R-U5-A4: one key per signoff form, so signing off one gate never makes another's form a conflict.
+  signoffKeys <- traverse (const (idempotencyKeyText <$> generateIdempotencyKey)) (either (const []) (fromRight []) gates)
+  pure $
+    case (project, view, next, checks, gates) of
+      (_, _, Left _, _, _) -> notReady
+      (_, _, _, Left _, _) -> notReady
+      (_, _, _, _, Left _) -> notReady
+      (Right (Just p), Right (Right v), Right n, Right c, Right g) ->
+        pathAnswer (planLink pid) (planPage pid (projectName p) v (either (const Nothing) Just n) (currentChecksOf <$> c) (L.zip (fromRight [] g) signoffKeys) notice)
+      (Right Nothing, _, _, _, _) -> notFound
+      (_, Right (Left _), _, _, _) -> notFound
+      _ -> notReady
+ where
+  -- The current choice's id, or "none" when nothing is chosen (the checks form's own expectation).
+  currentChecksOf c = maybe (T.pack "none") choiceId (checksCurrent c)
+
+-- | A refused question in words.
+questionWords :: T.Text -> T.Text
+questionWords code =
+  case T.unpack code of
+    "stale-revision" -> "The question changed since this page was shown. Look at it again."
+    "request-closed" -> "This question was already answered, so nothing more can be asked about it."
+    "text-empty" -> "Write your question first."
+    "text-too-long" -> "Your question is too long (at most 4000 characters)."
+    "key-conflict" -> "This form was already used for a different question. Look at the fix again."
+    _ -> "Lockstep could not record your question. Look at the fix again."
+
 -- | A missing choice is asked for; anything else unreadable is said so.
 haltFormWords :: FormErrors -> T.Text
 haltFormWords errs
@@ -851,13 +1016,19 @@ taskAnswer db task notice = do
         tx <- transactionForWorkOrder db (admissionWorkOrder a)
         case tx of
           Right (Just v) -> do
-            request <- haltRequest db (viewKey v)
-            pure (Just (v, fromRight Nothing request))
+            request <- fromRight Nothing <$> haltRequest db (viewKey v)
+            -- C-P6.3: the open request's questions and the Planner's answers.
+            talk <- maybe (pure (Right Nothing)) (conversation db . storedRequestId) request
+            attempts <- maybe (pure (Right [])) (Inbox.requestAttempts db . storedRequestId) request
+            pure (Just (v, request, maybe [] conversationMessages (fromRight Nothing talk), fromRight [] attempts))
           _ -> pure Nothing
   key <- idempotencyKeyText <$> generateIdempotencyKey
+  -- Update 2 R6.3, R6.4: a pending cancel's standing, and the checks the work runs under.
+  canceling <- fromRight Nothing <$> cancellationOf db (taskId task)
+  effective <- fromRight Nothing <$> effectiveChecksOf db (taskId task)
   case project of
     Right (Just p) ->
-      pure (pathAnswer (taskLink (taskKey task)) (taskPage p siblings task (isJust work) (taskFixingSection task status admission standing work key) notice))
+      pure (pathAnswer (taskLink (taskKey task)) (taskPage p siblings task (isJust work) (cancellationSection canceling <> taskFixingSection task status admission standing work key <> effectiveChecksSection effective) notice))
     Right Nothing -> pure notFound
     Left _ -> pure notReady
 
@@ -935,7 +1106,11 @@ renderSection db section session =
       pure $ case (projects, tasks) of
         (Right ps, Right ts) -> tasksOverview [(p, [t | t <- ts, taskProjectKey t == projectKey p]) | p <- ps] True
         _ -> tasksOverview [] False
-    Decisions -> decisionsOverview . either (const Nothing) Just <$> listDecisions db
+    Decisions -> do
+      decisions <- listDecisions db
+      inbox <- inboxEntries db
+      closed <- recentRequests db
+      pure (decisionsOverview (either (const Nothing) Just decisions) (either (const Nothing) Just inbox) (either (const Nothing) Just closed))
     Activity -> activityPage <$> readActivity db
     Settings -> do
       projects <- fromRight [] <$> listProjects db
@@ -1140,6 +1315,9 @@ projectPage db view notice = do
                  , E.dd [] [E.code [] [E.text (T.pack (show (projectRevision view)))]]
                  ]
              ]
+         , -- C-P6.2 C7.
+           E.p [] [E.a [A.href (progressLink (projectKey view)), A.id (elementId 'p' "roject-progress")] [E.text "Progress: where all of this project's work stands"]]
+         , E.p [] [E.a [A.href (planLink (projectKey view)), A.id (elementId 'p' "roject-plan")] [E.text "Plan: the work you approved, and drafts for you to decide"]]
          , E.p [] [E.a [A.href (sectionLink Projects)] [E.text "Back to Projects"]]
          ]
 

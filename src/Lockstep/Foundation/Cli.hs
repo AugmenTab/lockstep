@@ -10,6 +10,8 @@ module Lockstep.Foundation.Cli
   , EvidenceArgs (..)
   , ExecuteArgs (..)
   , EffectChoice (..)
+  , ProposalArgs (..)
+  , ProposalChoice (..)
   , parseArgs
   , renderCliError
   , usage
@@ -69,6 +71,42 @@ data Command
   | EffectsCarry String Integer Integer Bool
   | SandboxShow
   | ControlServe Port FilePath
+  | -- | C-P6.1 B14: a project, a document file, and the Jira locator when the file is a Jira search response.
+    BacklogImport String FilePath (Maybe String)
+  | BacklogExport String
+  | -- | C-P6.4 M4: a project and a lockstep-plan document file, proposed by the person.
+    PlanPropose String FilePath
+  | -- | C-P6.4 M10: a project, its PRD file and optionally its architecture file, for the Planner to draft from.
+    PlanDraft String FilePath (Maybe FilePath)
+  | -- | C-P6.9: a person's improvement proposal.
+    ProposalPropose ProposalArgs
+  | -- | C-P6.9: the shared proposals, or with @--private@ the owner's private ones.
+    ProposalList Bool
+  | -- | C-P6.9: the owner's decision on a proposal and the current version they looked at.
+    ProposalDecide ProposalChoice String String
+  | -- | Update 8C (R1): the Supervisor's host-boundary decision, exactly as its engine pass takes it.
+    BoundaryCheck
+  deriving (Eq, Show)
+
+-- | @proposal propose@ options (contract C-P6.9 P1).
+data ProposalArgs
+  = ProposalArgs
+  { proposalArgScope :: String
+  , proposalArgTarget :: String
+  , proposalArgCurrent :: String
+  , proposalArgProposed :: String
+  , proposalArgTitle :: String
+  , proposalArgBenefit :: String
+  , proposalArgRisks :: String
+  , proposalArgEvidence :: [String]
+  , proposalArgPrivate :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | The owner's choice on a proposal (contract C-P6.9 P5).
+data ProposalChoice
+  = ChooseApproveProposal
+  | ChooseRejectProposal
   deriving (Eq, Show)
 
 -- | @work-order create@ options (contract C-P2.8 §5).
@@ -198,7 +236,94 @@ parseArgs args =
     "effects" : rest -> parseEffectsCommand rest
     "sandbox" : rest -> parseSandboxCommand rest
     "control" : rest -> parseControlCommand rest
+    "backlog" : rest -> parseBacklogCommand rest
+    "plan" : rest -> parsePlanCommand rest
+    "proposal" : rest -> parseProposalCommand rest
+    "boundary" : rest -> parseBoundaryCommand rest
     command : _ -> Left (UnknownCommand command)
+
+-- | Update 8C (R1): @boundary check@.
+parseBoundaryCommand :: [String] -> Either CliError Command
+parseBoundaryCommand args =
+  case args of
+    [] -> Left (MissingSubcommand "boundary")
+    "check" : rest -> BoundaryCheck <$ noMoreArguments rest
+    command : _ -> Left (UnknownCommand ("boundary " <> command))
+
+{- | Contract C-P6.9: @proposal propose --scope S --target T --current V
+--proposed V --title T --benefit T --risks T --evidence KEY... [--private]@,
+@proposal list [--private]@, @proposal approve|reject ID --current V@.
+-}
+parseProposalCommand :: [String] -> Either CliError Command
+parseProposalCommand args =
+  case args of
+    [] -> Left (MissingSubcommand "proposal")
+    "propose" : options -> do
+      (acc, flags, mbArgument) <- parseWithFlags ["--scope", "--target", "--current", "--proposed", "--title", "--benefit", "--risks", "--evidence"] ["--evidence"] ["--private"] options
+      noArgument mbArgument
+      scope <- required "--scope" acc
+      target <- required "--target" acc
+      current <- required "--current" acc
+      proposed <- required "--proposed" acc
+      title <- required "--title" acc
+      benefit <- required "--benefit" acc
+      risks <- required "--risks" acc
+      pure (ProposalPropose (ProposalArgs scope target current proposed title benefit risks [value | ("--evidence", value) <- acc] ("--private" `L.elem` flags)))
+    "list" : options -> do
+      (_, flags, mbArgument) <- parseWithFlags [] [] ["--private"] options
+      noArgument mbArgument
+      pure (ProposalList ("--private" `L.elem` flags))
+    "approve" : options -> decision ChooseApproveProposal options
+    "reject" : options -> decision ChooseRejectProposal options
+    command : _ -> Left (UnknownCommand ("proposal " <> command))
+ where
+  decision choice options = do
+    (acc, mbId) <- parseOptionsAndArgument ["--current"] [] options
+    proposal <- argument "ID" mbId
+    current <- required "--current" acc
+    pure (ProposalDecide choice proposal current)
+
+-- | Contract C-P6.4: @plan propose --project ID FILE@, @plan draft --project ID --prd FILE [--architecture FILE]@.
+parsePlanCommand :: [String] -> Either CliError Command
+parsePlanCommand args =
+  case args of
+    [] -> Left (MissingSubcommand "plan")
+    "propose" : options -> do
+      (acc, mbFile) <- parseOptionsAndArgument [projectOption] [] options
+      project <- required projectOption acc
+      file <- argument "FILE" mbFile
+      pure (PlanPropose project file)
+    "draft" : options -> do
+      (acc, mbArgument) <- parseOptionsAndArgument [projectOption, "--prd", "--architecture"] [] options
+      noArgument mbArgument
+      project <- required projectOption acc
+      prd <- required "--prd" acc
+      pure (PlanDraft project prd (L.lookup "--architecture" acc))
+    command : _ -> Left (UnknownCommand ("plan " <> command))
+
+-- | Contract C-P6.1 B14: @backlog import --project ID [--jira LOCATOR] FILE@, @backlog export --project ID@.
+parseBacklogCommand :: [String] -> Either CliError Command
+parseBacklogCommand args =
+  case args of
+    [] -> Left (MissingSubcommand "backlog")
+    "import" : options -> do
+      (acc, mbFile) <- parseOptionsAndArgument [projectOption, jiraOption] [] options
+      project <- required projectOption acc
+      file <- argument "FILE" mbFile
+      pure (BacklogImport project file (L.lookup jiraOption acc))
+    "export" : options -> do
+      (acc, mbArgument) <- parseOptionsAndArgument [projectOption] [] options
+      noArgument mbArgument
+      BacklogExport <$> required projectOption acc
+    command : _ -> Left (UnknownCommand ("backlog " <> command))
+
+projectOption :: String
+projectOption =
+  "--project"
+
+jiraOption :: String
+jiraOption =
+  "--jira"
 
 -- | Contract C-P3.1 L10: @control serve [--port N] --state DIR@.
 parseControlCommand :: [String] -> Either CliError Command
@@ -851,6 +976,7 @@ usage =
     [ "usage: lockstep serve [--port N]"
     , "       lockstep db migrate [--backup FILE | --no-backup]"
     , "       lockstep db status"
+    , "       lockstep boundary check"
     , "       lockstep operator sign-in [--port N]"
     , "       lockstep operator sign-out-all"
     , "       lockstep workspace show"
@@ -882,6 +1008,14 @@ usage =
     , "       lockstep effects carry OPERATION --from-activation S --to-activation T [--acknowledge-duplication-risk]"
     , "       lockstep sandbox show"
     , "       lockstep control serve [--port N] --state DIR"
+    , "       lockstep backlog import --project PROJECT [--jira LOCATOR] FILE"
+    , "       lockstep backlog export --project PROJECT"
+    , "       lockstep plan propose --project PROJECT FILE"
+    , "       lockstep plan draft --project PROJECT --prd FILE [--architecture FILE]"
+    , "       lockstep proposal propose --scope SCOPE --target NAME --current VERSION --proposed VERSION"
+    , "                                 --title TEXT --benefit TEXT --risks TEXT --evidence KEY... [--private]"
+    , "       lockstep proposal list [--private]"
+    , "       lockstep proposal approve|reject ID --current VERSION"
     , ""
     , "  serve        run the local service on 127.0.0.1 (default port 8000)"
     , "  --port N     listen on port N (1-65535)"
@@ -907,6 +1041,20 @@ usage =
     , "  profile resolve       print the effective Profile the Engineer's repository would bind for this work"
     , "  ledger show           print the durable ledger: tickets, work orders, effects with their status, refusals"
     , "  ticket, work-order, work-unit, effects   the operator's (Human) decisions on the ledger"
+    , "  backlog import        import a lockstep-backlog document (or, with --jira, a Jira search"
+    , "                        response read from FILE) into a project as proposed tasks; prints"
+    , "                        the decision; nothing is scheduled or run"
+    , "  backlog export        print a project's tasks as a lockstep-backlog document"
+    , "  plan propose          propose a lockstep-plan document as the project's next plan"
+    , "                        revision; only your approval on the plan page makes it work"
+    , "  plan draft            ask Lockstep's Planner to draft a plan from a PRD (and an"
+    , "                        architecture); lockstep serve drafts it; you decide on the plan page"
+    , "  proposal propose      propose an improvement, backed by Lockstep's own records (fix:ID,"
+    , "                        record:ID:N, invalidation:ID, request:ID, commit:SHA); nothing"
+    , "                        changes until you decide, and not even then"
+    , "  proposal list         the proposals and their decisions (--private: only your private ones)"
+    , "  proposal approve      record your decision on the version you looked at; an approval"
+    , "  proposal reject       installs nothing: adopting it is a separate change you make"
     , "  schedule run-once     run the deterministic scheduler once"
     , "  supervisor            run Lockstep's own deterministic supervisor steps once: start a"
     , "                        claimed work order with sandbox effects, execute or recover one"

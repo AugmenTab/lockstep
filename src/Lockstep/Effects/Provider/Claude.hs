@@ -151,6 +151,17 @@ sessionIdOf name =
   T.intercalate (T.pack "-") [T.take 8 name, T.take 4 (T.drop 8 name), T.take 4 (T.drop 12 name), T.take 4 (T.drop 16 name), T.drop 20 name]
 
 -- | What the role is told: where things are, what to answer and how.
+{- | What the Supervisor's scope check compares (Engine implementStage): every
+file of the workspace against the freeze, by exact path, with no .gitignore.
+-}
+scopeRule :: String
+scopeRule =
+  "Lockstep compares every file in the workspace with the frozen tree, path by path, and ignores .gitignore: \
+    \any other file you create or change, including generated files, lock files and build output (for example \
+    \pubspec.lock, .dart_tool/, build/, android/.gradle/, GeneratedPluginRegistrant files), refuses the whole \
+    \attempt as change-outside-scope. Run builds and tools as you need, then delete every file they made that \
+    \allowed_paths does not name before you answer."
+
 roleInstructions :: Role -> View -> T.Text
 roleInstructions role view =
   T.unlines
@@ -190,7 +201,9 @@ roleInstructions role view =
   treeRule =
     T.pack $
       if role == Implementer
-        then "You may change the files the context's allowed_paths name; tests marked protected are read-only."
+        then
+          "You may change the files the context's allowed_paths name; tests marked protected are read-only. "
+            <> scopeRule
         else "They are read-only for you."
   answers =
     fmap T.pack $
@@ -203,7 +216,27 @@ roleInstructions role view =
           , "     \"reproduction\": CHECK (optional: a command that fails because of the bug),"
           , "     \"allowed_paths\": [PATH, ...1 to 50: the files a fix may change]}"
           , ""
+          , "Leave \"reproduction\" out if you have no separate command that shows the bug; the candidate tests"
+          , "will have to show it instead."
+          , ""
           , "If answer.kind is \"candidate\" (the Contract and the tests that show the bug):"
+          , ""
+          , "Before you write any test, learn how this project tests itself, and follow it:"
+          , "- Find its test framework; how its tests are organized, registered and run (a test directory, a"
+          , "  test runner's module list, the package manifest's test section, a script); its fixtures,"
+          , "  helpers and naming. Read the existing tests closest to the behavior you are testing."
+          , "- Put your tests in that suite: extend the existing test file or module that covers this area, or"
+          , "  add a module the suite really registers and runs (include the file that registers it). Never a"
+          , "  standalone script or a runner of your own when the project's suite can hold the test."
+          , "- A test's \"content\" is the whole file: to extend an existing file, give its full current text"
+          , "  with your tests added, everything else unchanged."
+          , "- Test the behavior, not one remembered example: several representative inputs, the boundaries,"
+          , "  a property-based test where the project uses them, positive and negative assertions, and"
+          , "  neighbouring behavior the fix must keep, through the public interface the project's tests use."
+          , "  Ask whether a fix that special-cased your example would pass; if it would, add the case that"
+          , "  catches it. Keep the tests proportionate to the bug: no padding."
+          , "- If context.json's reproduction ran no command (\"command\": null), nothing has shown the bug yet:"
+          , "  your red tests are the proof, so they must fail now, at the basis, because of the bug."
           , ""
           , "    {\"kind\": \"candidate\","
           , "     \"criteria\": [{\"id\": ID, \"text\": TEXT, \"ticket_quote\": TEXT (words from the ticket),"
@@ -213,6 +246,53 @@ roleInstructions role view =
           , "     \"tests\": [{\"path\": PATH (not an allowed path), \"content\": FILE TEXT,"
           , "                \"expect\": \"red\" or \"green\" (red: fails now, because of the bug),"
           , "                \"argv\": [PROGRAM, ARGS...], \"signature\": TEXT (needed for red)}, ...1 to 20]}"
+          , ""
+          , "A red test counts only when, at the basis, it exits non-zero (not 126 or 127) and its output (stdout"
+          , "or stderr) contains both its signature and its own file name without directory or extension"
+          , "(test/dev_scripts_test.sh -> dev_scripts_test). Test runners that do not print the file name: have"
+          , "the test print it on failure (for example \"dev_scripts_test: FAIL: ...\")."
+          , ""
+          , "If answer.kind is \"clarification\" (a person asked about a fix that stopped for their decision):"
+          , ""
+          , "Read context.json's request (its question, its choices and what each would do) and the"
+          , "conversation. Answer the person's last question with information only: what happened and what"
+          , "each choice would do. You cannot decide, approve, choose or resume anything, and nothing you"
+          , "write does; only the person decides, on the task's page. There may be no project files to read."
+          , ""
+          , "    {\"kind\": \"clarification\", \"text\": TEXT}"
+          , ""
+          , "If answer.kind is \"plan\" (a person asked for a Master Plan drafted from their PRD):"
+          , ""
+          , "Read context.json's documents (each with its name and sha256). Propose a lockstep-plan"
+          , "version 1 document: units of work with stable keys, typed edges (technical,"
+          , "human-acceptance, external), acceptance criteria that cite the documents by name, negative"
+          , "cases, checks, and every question or contradiction you found as an uncertainty. Its sources"
+          , "must be exactly the given documents with their given sha256. Your plan is a proposal only:"
+          , "the owner approves it or not, and Lockstep refuses any plan that breaks its rules."
+          , ""
+          , "    {\"kind\": \"plan\", \"plan\": LOCKSTEP-PLAN DOCUMENT}"
+          , ""
+          , "LOCKSTEP-PLAN DOCUMENT (exactly these keys; any other key, a missing key or a value outside"
+          , "the listed ones refuses the whole plan):"
+          , "  {\"format\": \"lockstep-plan\", \"version\": 1, \"title\": TEXT,"
+          , "   \"mode\": \"greenfield\" | \"brownfield\","
+          , "   \"sources\": [{\"name\": NAME, \"sha256\": HEX}, ...]  (exactly context.json's documents),"
+          , "   \"envelope\": {\"external_effects\": false, \"max_units\": N (at least the number of units),"
+          , "                \"token_budget\": N (optional)},"
+          , "   \"units\": [UNIT, ...1 or more], \"edges\": [EDGE, ...], \"uncertainties\": [CITED, ...]}"
+          , "UNIT: {\"key\": KEY (a-z or 0-9 first, then a-z 0-9 - . _, at most 64), \"title\": TEXT,"
+          , "       \"phase\": TEXT, \"subphase\": TEXT,"
+          , "       \"work_kind\": \"feature\" | \"greenfield\" | \"refactor\" | \"documentation\" | \"bug-fix\","
+          , "       \"profile\": \"lockstep-engineering\", \"priority\": \"high\" | \"normal\" | \"low\","
+          , "       \"effect\": \"local-only\", \"risk\": \"low\" | \"normal\" | \"high\", \"provisional\": BOOLEAN,"
+          , "       \"outputs\": [TEXT, ...], \"acceptance\": [CITED, ...1 or more], \"negative\": [TEXT, ...],"
+          , "       \"checks\": [TEXT, ...], \"prerequisites\": [TEXT, ...], \"resources\": [TEXT, ...]}"
+          , "EDGE: {\"dependent\": KEY, \"prerequisite\": KEY, \"kind\": \"technical\" | \"human-acceptance\" | \"external\"}"
+          , "CITED: {\"text\": TEXT, \"cites\": [SOURCE NAME, ...]}"
+          , "Rules: no cycles; every edge names units in the plan; a greenfield plan has no bug-fix unit"
+          , "(a brownfield plan no greenfield unit); effects are local-only. A unit that depends on a unit"
+          , "of an earlier phase waits for the owner's sign-off of that phase. Keep the document compact"
+          , "(short texts, no repetition): it must fit in one answer."
           ]
         Challenger ->
           [ "Look for ways the Contract, the tests or the change could be wrong. Answer:"
@@ -237,10 +317,23 @@ roleInstructions role view =
           , "Lockstep sees what you changed itself; the summary is your account of it."
           ]
         Reviewer ->
-          [ "Review the change against the Contract and the evidence. Answer:"
+          [ "Review the change against the Contract and the evidence."
+          , ""
+          , "- context.json's change.files lists every file the change touches from the basis, the tests"
+          , "  included. Read every one of them in full, as it is now, and compare with the basis where it helps."
+          , "- Judge the tests as well as the code: do they test the behavior or one example; could a fix that"
+          , "  special-cased them pass; do they follow the project's own test conventions; is anything"
+          , "  disabled, skipped or weakened? Say so in your reasons."
+          , "- List in \"inspected\" exactly the files you read. Never list a file you did not read."
+          , "- Approve only if you read every file in change.files. If you could not, say which and why in your"
+          , "  reasons and answer \"needs-human\". Lockstep does not accept an approval that did not read the"
+          , "  whole change."
+          , ""
+          , "Answer:"
           , ""
           , "    {\"kind\": \"review\", \"verdict\": \"approve\" or \"reject\" or \"needs-human\","
-          , "     \"reasons\": [TEXT, ...1 to 20]}"
+          , "     \"reasons\": [TEXT, ...1 to 20],"
+          , "     \"inspected\": [PATH, ...: every file you read]}"
           ]
 
 -- Capsule mode ------------------------------------------------------------------------
@@ -371,7 +464,7 @@ capsuleRoleInstructions role view =
   treeRule =
     T.pack $
       if isImplementer
-        then "You may change the files the context's allowed_paths name; tests marked protected must not change."
+        then "You may change the files the context's allowed_paths name; tests marked protected must not change. " <> scopeRule
         else "Read them; do not change anything."
   engineering =
     fmap T.pack $

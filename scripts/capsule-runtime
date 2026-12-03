@@ -26,11 +26,28 @@
 set -u
 umask 077
 export LC_ALL=C
+# Update 5 (R-U5-B3): until it is known whether this is an installed release, only the system's own tools are found
+# (sudo may pass the caller's PATH through); a runtime from the repository gets the caller's PATH back below.
+caller_path=${PATH:-/usr/bin:/bin}
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+unset BASH_ENV ENV CDPATH
 
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(dirname "$here")
 template=$root/scripts/capsule/lima-capsule.yaml
 guest_exec=$root/scripts/capsule/guest-exec
+
+# Template versions (Phase 6 Update 4, IMG-U3-1). Every version shares the current template's settings (so a new
+# safety setting reaches every capsule, by reconfigure); a version only fixes the base image a capsule's disk was
+# made from, which cannot change after its disk exists. A capsule records the version it was made from; a record
+# without one predates versions and is v1. Only these versions are known; anything else is refused.
+#   v1  Ubuntu 24.04's floating "release" image, unpinned: existing capsules only (it never makes a new disk)
+#   v2  release-20261017, pinned by the digest verified from Ubuntu's signed SHA256SUMS
+#       (docs/gates/P6-U3/image-provenance.md); every new capsule
+template_current=v2
+template_images_v1=$root/scripts/capsule/lima-capsule-images-v1.yaml
+approved_image_digest=sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
 
 re_capsule='^[a-z][a-z0-9-]{2,30}[a-z0-9]$'
 re_project='^[a-z][a-z0-9-]{1,62}$'
@@ -61,11 +78,163 @@ esac
 op=$1
 shift
 
+# ---------------------------------------------------------------- an installed release (Phase 6 Update 5, U5-C)
+#
+# D6-SEC-2 (b): the runtime the boundary user runs is a root-owned copy under /usr/local/libexec/lockstep, laid out
+# as in the repository (scripts/capsule-runtime, scripts/capsule/...), beside a root-owned release-manifest:
+#
+#   lockstep-capsule-runtime-release 1
+#   release ID                    the source revision it was installed from
+#   execution-user USER           the only user it runs as (never root)
+#   file PATH SHA256              one line per file of the release, PATH relative to the release root
+#
+# A runtime beside a manifest is an installed release: before anything else it checks that it is exactly that
+# release (every file listed, root-owned, not writable by anyone else, with its digest; no other file; no link; every
+# directory up to / root-owned and not writable by others), that it was started by its own absolute path, and that
+# it runs as the execution user. Its resources come only from its own release root, each checked again right before
+# use, so an old and a new release never mix within one run. Then it runs with a fixed PATH and its files open to
+# the boundary user's group (the owner's helper exchanges runs through it). A runtime without a manifest (the
+# repository's) is unchanged.
+manifest=$root/release-manifest
+installed=no
+dmode=700
+[ -e "$manifest" ] || [ -L "$manifest" ] && installed=yes
+r_uid() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null; }
+r_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+r_sha() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" | cut -d ' ' -f 1
+  else sha256sum "$1" | cut -d ' ' -f 1
+  fi
+}
+r_protected() { # PATH: root's and not writable by group or others
+  [ "$(r_uid "$1")" = 0 ] || return 1
+  case $(r_mode "$1") in *[2367][0-7] | *[2367]) return 1 ;; esac
+}
+# The digest the manifest lists for a release file (empty when it lists none).
+release_digest() { sed -n "s|^file $1 \([0-9a-f]\{64\}\)\$|\1|p" "$manifest" | head -n 1; }
+verify_release() { # prints the reason the release cannot be trusted, or nothing
+  local d f want listed n=0 line
+  [ -f "$manifest" ] && [ ! -L "$manifest" ] && r_protected "$manifest" || { echo release-manifest-untrusted; return; }
+  [ "$(sed -n '1p' "$manifest")" = "lockstep-capsule-runtime-release 1" ] || { echo release-manifest-malformed; return; }
+  grep -qE '^release [A-Za-z0-9._-]{1,64}$' "$manifest" || { echo release-manifest-malformed; return; }
+  while IFS= read -r line; do
+    n=$((n + 1))
+    case $line in
+      "lockstep-capsule-runtime-release 1" | release\ * | execution-user\ * | file\ *) ;;
+      *) echo release-manifest-malformed; return ;;
+    esac
+    case $line in file\ *) [[ $line =~ ^file\ [A-Za-z0-9._/-]+\ [0-9a-f]{64}$ ]] && [[ $line != *..* ]] || { echo release-manifest-malformed; return; } ;; esac
+  done < "$manifest"
+  [ "$n" -le 64 ] || { echo release-manifest-malformed; return; }
+  # Started as itself: the absolute path of the release's own runtime, through no link.
+  case $0 in /*) ;; *) echo runtime-not-started-by-its-path; return ;; esac
+  [ ! -L "$0" ] && [ "$(dirname "$0")" = "$here" ] && [ "$0" = "$root/scripts/capsule-runtime" ] || { echo runtime-path-redirected; return; }
+  d=$root
+  while :; do
+    [ -d "$d" ] && [ ! -L "$d" ] && r_protected "$d" || { echo "release-directory-untrusted"; return; }
+    [ "$d" = / ] && break
+    d=$(dirname "$d")
+  done
+  [ -n "$(release_digest scripts/capsule-runtime)" ] || { echo release-runtime-unlisted; return; }
+  for f in scripts/capsule-runtime scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml scripts/capsule/guest-exec; do
+    [ -n "$(release_digest "$f")" ] || { echo "release-resource-unlisted-${f##*/}"; return; }
+  done
+  # Every file listed is there, root's, unchanged; every directory in the release is root's; nothing else is in it.
+  listed=$(sed -n 's/^file \([^ ]*\) .*/\1/p' "$manifest" | sort)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$root/$f" ] && [ ! -L "$root/$f" ] || { echo "release-resource-missing-${f##*/}"; return; }
+    r_protected "$root/$f" || { echo "release-resource-untrusted-${f##*/}"; return; }
+    want=$(release_digest "$f")
+    [ "$(r_sha "$root/$f")" = "$want" ] || { echo "release-resource-changed-${f##*/}"; return; }
+  done <<< "$listed"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ ! -L "$d" ] && r_protected "$d" || { echo release-directory-untrusted; return; }
+  done <<< "$(find "$root" -type d 2>/dev/null)"
+  [ "$(find "$root" ! -type d ! -path "$root/release-manifest" 2>/dev/null | sed "s|^$root/||" | sort)" = "$listed" ] || { echo release-has-unlisted-files; return; }
+  # Never root, and only the execution user it was installed for.
+  [ "$(id -u)" != 0 ] || { echo runtime-as-root; return; }
+  [ "$(id -un)" = "$(sed -n 's/^execution-user \([A-Za-z0-9_-]*\)$/\1/p' "$manifest")" ] || { echo runtime-user-wrong; return; }
+}
+# A release file, checked again right before it is used: its digest is still the one the manifest lists, and the
+# manifest is still the one this call started with (R-U5-B5: a release swapped in under a running call refuses).
+resource_ok() { # RELEASE-PATH
+  [ "$installed" = yes ] || return 0
+  [ "$(r_sha "$manifest")" = "$manifest_at_start" ] &&
+    [ -f "$root/$1" ] && [ ! -L "$root/$1" ] && r_protected "$root/$1" && [ "$(r_sha "$root/$1")" = "$(release_digest "$1")" ]
+}
+manifest_at_start=""
+if [ "$installed" = yes ]; then
+  why=$(verify_release)
+  if [ -n "$why" ]; then say "$op" refused "reason=$why"; exit 65; fi
+  manifest_at_start=$(r_sha "$manifest")
+  # Update 8B (B5): the caller's directory is the owner's (often a private repository this user cannot enter, so
+  # every tool's getcwd fails); an installed release works from / and takes only absolute paths.
+  cd / || { say "$op" refused "reason=runtime-cannot-enter-root"; exit 65; }
+  # The system's tools first; Lima where Homebrew (or /usr/local) installs it. Never the caller's PATH.
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin
+  export PATH
+  # The state is the boundary user's; its group (the owner's helper) may read records, bindings and the channel,
+  # never write anything (R-U5-B4); Lima's own directory is the user's alone.
+  umask 027
+  dmode=750
+else
+  PATH=$caller_path
+  export PATH
+fi
+
+if [ "$installed" = yes ]; then
+  # Update 6A: checked before anything is created. The state path is a plain absolute path (sudo joins arguments with
+  # spaces before matching the rule's `*`, so a space or a `.`/`..` component must never be accepted here).
+  case $state in /*) ;; *) say "$op" refused "reason=runtime-state-path-untrusted"; exit 65 ;; esac
+  case $state in *[!A-Za-z0-9._/-]* | */ | *//* | */./* | */. | */../* | */..) say "$op" refused "reason=runtime-state-path-untrusted"; exit 65 ;; esac
+  # (U6-D1): the state lives outside any user's home (/Users/Shared/lockstep/cvm-boundary). Every directory above it
+  # must be root's and not writable by others, or root's and sticky (/Users/Shared, 1777): nobody else can replace
+  # or rename a component of the path.
+  r_ancestor=$(dirname "$state")
+  while :; do
+    [ -d "$r_ancestor" ] && [ ! -L "$r_ancestor" ] && [ "$(r_uid "$r_ancestor")" = 0 ] || { say "$op" refused "reason=runtime-state-path-untrusted"; exit 65; }
+    # Sticky (test -k: macOS stat %Lp does not show the bit) protects root's entries from others' renames.
+    if [ ! -k "$r_ancestor" ]; then
+      case $(r_mode "$r_ancestor") in *[2367][0-7] | *[2367]) say "$op" refused "reason=runtime-state-path-untrusted"; exit 65 ;; esac
+    fi
+    [ "$r_ancestor" = / ] && break
+    r_ancestor=$(dirname "$r_ancestor")
+  done
+  # The state itself exists already (install-boundary-dirs made it); the runtime never creates it.
+  [ -d "$state" ] && [ ! -L "$state" ] || { say "$op" refused "reason=runtime-state-not-owned"; exit 65; }
+fi
 caps=$state/capsules
 for d in "$state" "$caps" "$caps/records" "$caps/invocations" "$caps/snapshots"; do
   [ -L "$d" ] && { echo "capsule-runtime: $d must not be a symlink" >&2; exit 66; }
-  [ -d "$d" ] || mkdir -m 700 "$d" || exit 66
+  [ -d "$d" ] || mkdir -m "$dmode" "$d" || exit 66
 done
+if [ "$installed" = yes ]; then
+  # The boundary user's state: its own, never writable by its group, closed to others.
+  [ "$(r_uid "$state")" = "$(id -u)" ] || { say "$op" refused "reason=runtime-state-not-owned"; exit 65; }
+  case $(r_mode "$state") in *[0-7][0145]0) ;; *) say "$op" refused "reason=runtime-state-open-to-others"; exit 65 ;; esac
+  # The private home sudo -H gives this user (Lima keeps its caches there): its own, 0700, a real directory.
+  { [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ ! -L "$HOME" ] && [ "$(r_uid "$HOME")" = "$(id -u)" ] && [ "$(r_mode "$HOME")" = 700 ]; } ||
+    { say "$op" refused "reason=boundary-home-unusable"; exit 65; }
+fi
+# Update 6A: an installed release takes a run only from its own project's place in the exchange
+# (EXCHANGE/PROJECT/RUN): a run filed under another project is not this capsule's to use. The place is anchored, not
+# only named: PROJECT and EXCHANGE are real directories this user neither owns nor can write (the owner's 0750
+# exchange), and the path resolves to itself (no link anywhere in it). So a directory named PROJECT made somewhere
+# this user can write (e.g. inside a run's .capsule-out) is refused.
+run_in_owner_exchange() { # PATH-OF-A-RUN-DIRECTORY
+  local p x d
+  p=$(dirname "$1") x=$(dirname "$(dirname "$1")")
+  [ "$(cd -P "$1" 2> /dev/null && pwd)" = "$1" ] || return 1
+  for d in "$p" "$x"; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ ! -O "$d" ] && [ ! -w "$d" ] || return 1
+  done
+}
+run_in_project() { # PATH-OF-A-RUN-DIRECTORY PROJECT
+  [ "$installed" = yes ] || return 0
+  [ "$(basename "$(dirname "$1")")" = "$2" ] && run_in_owner_exchange "$1"
+}
 journal() { printf '%s %s\n' "$(date +%s)" "$*" >> "$caps/journal"; }
 
 # Lima's own state lives under the runtime's state, not ~/.lima (the owner's other VMs are never
@@ -78,6 +247,8 @@ export LIMA_HOME=$caps/lima
 # every result it produces says backend=fixture).
 backend=lima
 if [ -f "$caps/fixture-backend" ] && [ ! -L "$caps/fixture-backend" ]; then backend=fixture; fi
+# An installed release runs boundary capsules only: never the Docker stand-in.
+if [ "$installed" = yes ] && [ "$backend" = fixture ]; then say "$op" refused "reason=fixture-backend-not-allowed"; exit 65; fi
 
 vm_of() { printf 'lockstep-%s' "$1"; }
 record_file() { printf '%s/records/%s' "$caps" "$1"; }
@@ -154,19 +325,71 @@ audit_vm() { # CAPSULE -> prints "ok" or a reason
   echo ok
 }
 
-# Whether the capsule was made from today's template (its own resources substituted): current, or stale
-# after a template change (a new base image, a new setting). A stale capsule is reconfigured, never
-# silently used (P5.9; update 1 §5).
+# The template version a capsule was made from (Update 4): its record's, or v1 for a record from before versions.
+template_of() { # CAPSULE
+  local v
+  v=$(record_get "$1" template)
+  printf '%s' "${v:-v1}"
+}
+
+# A version's configuration with these resources: today's template, with that version's base image. Fails for a
+# version this runtime does not know (never a template from anywhere else).
+render_template() { # VERSION CPUS MEMORY-GIB DISK-GIB [SSH-PORT]
+  # An installed release's template, as its manifest lists it (U5-C): a changed one renders nothing.
+  resource_ok scripts/capsule/lima-capsule.yaml || return 1
+  # Update 8B (F-D11-1): the template's ssh.localPort is @SSHPORT@: the record's ssh-port for a boundary capsule (its
+  # fixed control port, 47400-47431), or 0 (Lima chooses) for any capsule without one, which renders byte for byte the
+  # template as it was, so existing capsules stay current (check-capsule-template T6). Nothing else may be added to the
+  # template's lines for this: every rendered line is part of a capsule's "current" comparison. Only digits are ever
+  # substituted.
+  local sp=${5:-0}
+  [[ $sp =~ ^[0-9]{1,5}$ ]] || return 1
+  case $1 in
+    v2) sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" -e "s/@SSHPORT@/$sp/" "$template" ;;
+    v1)
+      [ -f "$template_images_v1" ] || return 1
+      resource_ok scripts/capsule/lima-capsule-images-v1.yaml || return 1
+      sed -e "s/@CPUS@/$2/" -e "s/@MEMORY@/$3/" -e "s/@DISK@/$4/" -e "s/@SSHPORT@/$sp/" "$template" |
+        awk -v f="$template_images_v1" '/^images:/ { while ((getline l < f) > 0) print l; skip = 1; next } skip && /^[^ #-]/ { skip = 0 } !skip { print }'
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether the capsule was made from its template version as it is today (its own resources substituted):
+# current; stale after a template change (a new setting); unknown for a version this runtime does not know. A
+# stale capsule is reconfigured, never silently used (P5.9; update 1 §5). A new base image for new capsules is a
+# new version, so it never makes an existing capsule stale (Update 4, IMG-U3-1).
 template_state() { # CAPSULE
   local want
-  want=$(sed -e "s/@CPUS@/$(record_get "$1" cpus)/" -e "s/@MEMORY@/$(record_get "$1" memory-gib)/" \
-    -e "s/@DISK@/$(record_get "$1" disk-gib)/" "$template")
+  want=$(render_template "$(template_of "$1")" "$(record_get "$1" cpus)" "$(record_get "$1" memory-gib)" "$(record_get "$1" disk-gib)" "$(record_get "$1" ssh-port)") || { echo unknown; return; }
   if [ "$want" = "$(cat "$caps/records/$1.yaml" 2>/dev/null)" ]; then echo current; else echo stale; fi
 }
 
 # The images: block of a configuration (its lines up to the next top-level key).
 images_of() { # CONFIG-FILE
   awk '/^images:/ { inside = 1; print; next } /^[^ #-]/ { inside = 0 } inside { print }' "$1" 2>/dev/null
+}
+
+# Whether the VM's disk exists (Lima 2 "disk", earlier "diffdisk"); Lima makes a missing one at start, from the image.
+disk_made() { # CAPSULE
+  local vm
+  vm=$(vm_of "$1")
+  [ -f "$LIMA_HOME/$vm/disk" ] || [ -f "$LIMA_HOME/$vm/diffdisk" ]
+}
+
+# Update 4 (IMG-U3-1): a disk is made only from a pinned base image: exactly one https image, for the VM's
+# architecture (aarch64), with the approved digest, which Lima verifies after the download. Prints ok or a reason.
+image_check() { # CONFIG-FILE
+  local block digest
+  block=$(images_of "$1")
+  [ "$(printf '%s\n' "$block" | grep -c '^- location: ')" = 1 ] || { echo image-not-single; return; }
+  printf '%s\n' "$block" | grep -q '^- location: "https://' || { echo image-not-https; return; }
+  grep -qx 'arch: aarch64' "$1" && printf '%s\n' "$block" | grep -qx '  arch: aarch64' || { echo image-arch-wrong; return; }
+  digest=$(printf '%s\n' "$block" | sed -n 's/^  digest: "\(.*\)"$/\1/p')
+  [ -n "$digest" ] || { echo image-digest-missing; return; }
+  [ "$digest" = "$approved_image_digest" ] || { echo image-digest-unapproved; return; }
+  echo ok
 }
 
 # networkOpts.hostLoopback: false, and no other hostLoopback anywhere in the file.
@@ -185,10 +408,83 @@ lima_supports_host_loopback() {
   [ "$major" -gt 2 ] || { [ "$major" = 2 ] && [ "$minor" -ge 3 ]; }
 }
 
+# ---- Update 8B (F-D11-1): the control port of a boundary capsule. Lima 2.3.0 reaches the guest only through ssh to
+# 127.0.0.1:<ssh.localPort>, a listener in the capsule's own host agent; the host boundary (D6-SEC v4.2) lets this uid
+# reach exactly the ports 47400-47431 on 127.0.0.1, nothing else on loopback. Each capsule's port is fixed in its
+# record. Before a start the port must be free (a listener someone else put there would receive this user's ssh);
+# after it, the listener must be this capsule's host agent. Lima pins the guest's host key on first contact
+# (StrictHostKeyChecking=yes after), so a listener swapped in later cannot impersonate the guest.
+ssh_port_lo=47400 ssh_port_hi=47431
+# Update 8C (review S8): only capsule RECORDS hold ports (never another file in records/, such as a run's output, which
+# a guest writes); a port is chosen and recorded under one lock, so two provisions cannot take the same one; a port
+# something already answers on is skipped (its start would be refused); and every start checks that exactly one record
+# holds its port. The range is reserved by convention and these checks only: nothing makes the runtime the only
+# process able to bind it (see docs/gates/P6-U8C/residuals.md).
+port_holders() { # PORT -> the number of capsule records that hold it
+  local f n=0
+  for f in "$caps"/records/*; do
+    [[ ${f##*/} =~ ^[a-z][a-z0-9-]{2,30}[a-z0-9]$ ]] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+    grep -qx "ssh-port $1" "$f" 2> /dev/null && n=$((n + 1))
+  done
+  echo "$n"
+}
+port_answers() { # PORT: something listens on 127.0.0.1:PORT
+  if [ "$(uname -s)" = Darwin ]; then nc -z -G 1 127.0.0.1 "$1" > /dev/null 2>&1
+  else bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" > /dev/null 2>&1
+  fi
+}
+free_ssh_port() { # the lowest port of the range no record holds and nothing answers on (call under ssh_port_lock)
+  local p=$ssh_port_lo
+  while [ "$p" -le "$ssh_port_hi" ]; do
+    if [ "$(port_holders "$p")" = 0 ] && ! port_answers "$p"; then echo "$p"; return 0; fi
+    p=$((p + 1))
+  done
+  return 1
+}
+ssh_port_lock() { # the allocation lock (a stale one, whose holder is gone, is taken over)
+  local lock=$caps/locks/ssh-ports holder n=0
+  [ -d "$caps/locks" ] || mkdir -m "$dmode" "$caps/locks"
+  until mkdir "$lock" 2> /dev/null; do
+    holder=$(cat "$lock/pid" 2> /dev/null)
+    if [[ $holder =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2> /dev/null; then rm -rf "$lock"; continue; fi
+    n=$((n + 1))
+    [ $n -lt 300 ] || return 1
+    sleep 0.1
+  done
+  echo $$ > "$lock/pid"
+}
+ssh_port_unlock() { [ "$(cat "$caps/locks/ssh-ports/pid" 2> /dev/null)" = $$ ] && rm -rf "$caps/locks/ssh-ports"; return 0; }
+control_port() { # CAPSULE -> its record's port (installed lima capsules only), or nothing
+  local p
+  p=$(record_get "$1" ssh-port)
+  [[ $p =~ ^[0-9]{5}$ ]] && [ "$p" -ge "$ssh_port_lo" ] && [ "$p" -le "$ssh_port_hi" ] && echo "$p"
+}
+# Prints ok or a reason. before: nothing answers on the port; after: this capsule's host agent listens on it.
+control_port_check() { # CAPSULE before|after
+  [ "$installed" = yes ] && [ "$backend" = lima ] || { echo ok; return; }
+  local p pid
+  p=$(control_port "$1") || { echo ssh-port-unassigned; return; }
+  # (Update 8C, S8) the port is this capsule's alone
+  [ "$(port_holders "$p")" = 1 ] || { echo ssh-port-conflict; return; }
+  if [ "$2" = before ]; then
+    # (macOS nc bounds the connect with -G; elsewhere, the fixtures' Linux, loopback answers at once)
+    if [ "$(uname -s)" = Darwin ]; then nc -z -G 2 127.0.0.1 "$p" > /dev/null 2>&1 && { echo ssh-port-in-use; return; }
+    else bash -c "exec 3<>/dev/tcp/127.0.0.1/$p" > /dev/null 2>&1 && { echo ssh-port-in-use; return; }
+    fi
+  else
+    pid=$(head -n 1 "$LIMA_HOME/$(vm_of "$1")/ha.pid" 2> /dev/null | tr -cd '0-9')
+    [ -n "$pid" ] || { echo ssh-port-no-host-agent; return; }
+    # lsof as this user sees this user's processes only: a listener of anyone else's is not found, so refused
+    [ -n "$(lsof -nP -a -p "$pid" -iTCP:"$p" -sTCP:LISTEN -t 2> /dev/null)" ] || { echo ssh-port-not-the-host-agents; return; }
+  fi
+  echo ok
+}
+
 # The guest side of bridged calls, Lockstep's current copy (it runs in the guest, as guest code).
 install_guest_exec() { # CAPSULE
   local vm
   vm=$(vm_of "$1")
+  resource_ok scripts/capsule/guest-exec || return 1
   if [ "$backend" = fixture ]; then
     docker cp "$guest_exec" "$vm:/opt/lockstep/guest-exec" >/dev/null 2>&1
     return
@@ -198,7 +494,7 @@ install_guest_exec() { # CAPSULE
 }
 
 op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
-  local cap=$1 proj=$2 profile=${3:-standard} owner vals cpus mem disk lim vm tmp st disposable=no
+  local cap=$1 proj=$2 profile=${3:-standard} owner vals cpus mem disk lim vm tmp st img disposable=no
   check_ids provision "$cap" "$proj"
   case $profile in *,disposable) disposable=yes; profile=${profile%,disposable} ;; esac
   vals=$(profile_values "$profile") || refuse provision invalid-profile
@@ -215,10 +511,25 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
       return 0
     fi
   else
+    # Update 8B: a boundary capsule's fixed control port (the host boundary passes only this range for its uid)
+    local sp="" locked=no
+    if [ "$installed" = yes ] && [ "$backend" = lima ]; then
+      # (Update 8C, S8) chosen and recorded under the allocation lock
+      ssh_port_lock || unavailable provision ssh-port-lock-busy
+      locked=yes
+      sp=$(free_ssh_port) || { ssh_port_unlock; refuse provision ssh-ports-exhausted; }
+    fi
     tmp=$(mktemp "$caps/records/.$cap.XXXXXX")
-    printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\nphase creating\n' \
-      "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" > "$tmp"
+    printf 'capsule %s\nproject %s\nbackend %s\nvm %s\nprofile %s\ncpus %s\nmemory-gib %s\ndisk-gib %s\nexec-limit %s\ndisposable %s\ncreated %s\ntemplate %s\n%sphase creating\n' \
+      "$cap" "$proj" "$backend" "$vm" "$profile" "$cpus" "$mem" "$disk" "$lim" "$disposable" "$(date +%s)" "$template_current" "${sp:+ssh-port $sp
+}" > "$tmp"
+    # mktemp makes 0600; an installed release's records are its group's to read (the helper reads the limit).
+    [ "$installed" = yes ] && chmod 640 "$tmp"
     mv "$tmp" "$(record_file "$cap")"
+    if [ "$locked" = yes ]; then
+      ssh_port_unlock
+      [ "$(port_holders "$sp")" = 1 ] || { rm -f "$(record_file "$cap")"; refuse provision ssh-port-conflict; }
+    fi
   fi
   if [ "$backend" = fixture ]; then
     if [ "$(vm_status "$cap")" = absent ]; then
@@ -231,12 +542,18 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     docker cp "$guest_exec" "$vm:/opt/lockstep/guest-exec" >/dev/null || failed provision guest-exec-install-failed
   else
     if [ ! -f "$caps/records/$cap.yaml" ]; then
-      sed -e "s/@CPUS@/$cpus/" -e "s/@MEMORY@/$mem/" -e "s/@DISK@/$disk/" "$template" > "$caps/records/$cap.yaml"
+      render_template "$(template_of "$cap")" "$cpus" "$mem" "$disk" "$(record_get "$cap" ssh-port)" > "$caps/records/$cap.yaml" ||
+        { rm -f "$caps/records/$cap.yaml"; refuse provision template-unknown; }
     fi
     lima_supports_host_loopback || failed provision lima-too-old-for-host-loopback
     if [ "$(vm_status "$cap")" = absent ]; then
-      limactl create --tty=false --name="$vm" "$caps/records/$cap.yaml" > "$caps/records/$cap.create.log" 2>&1 ||
+      # Update 4 (IMG-U3-1): a new disk only from the pinned, approved base image.
+      img=$(image_check "$caps/records/$cap.yaml")
+      [ "$img" = ok ] || refuse provision "$img"
+      if ! limactl create --tty=false --name="$vm" "$caps/records/$cap.yaml" > "$caps/records/$cap.create.log" 2>&1; then
+        grep -qiE 'expected digest|digest mismatch' "$caps/records/$cap.create.log" && failed provision image-digest-mismatch
         failed provision vm-create-failed
+      fi
     fi
     # Lima only warns about a field it does not know; for the isolation setting that is a refusal.
     if grep -qE 'unknown field.*(networkOpts|hostLoopback)' "$caps/records/$cap.create.log" 2>/dev/null; then
@@ -244,8 +561,17 @@ op_provision() { # CAPSULE PROJECT [PROFILE[,disposable]]
     fi
     [ "$(audit_vm "$cap")" = ok ] || failed provision "audit-$(audit_vm "$cap")"
     if [ "$(vm_status "$cap")" != Running ]; then
-      limactl start --tty=false "$vm" > "$caps/records/$cap.start.log" 2>&1 || failed provision vm-start-failed
+      # R-U4-8: a start that would make the disk is a new disk too: only from the pinned image.
+      disk_made "$cap" || { img=$(image_check "$caps/records/$cap.yaml"); [ "$img" = ok ] || refuse provision "$img"; }
+      cp_why=$(control_port_check "$cap" before)
+      [ "$cp_why" = ok ] || refuse provision "$cp_why"
+      if ! limactl start --tty=false "$vm" > "$caps/records/$cap.start.log" 2>&1; then
+        grep -qiE 'expected digest|digest mismatch' "$caps/records/$cap.start.log" && failed provision image-digest-mismatch
+        failed provision vm-start-failed
+      fi
     fi
+    cp_why=$(control_port_check "$cap" after)
+    [ "$cp_why" = ok ] || failed provision "$cp_why"
     install_guest_exec "$cap" || failed provision guest-exec-install-failed
     guest "$cap" sudo install -d -m 0755 -o "$(id -un)" /work || failed provision workspace-failed
     guest "$cap" sudo usermod -aG docker "$(id -un)" || failed provision docker-group-failed
@@ -272,9 +598,13 @@ op_lifecycle() { # OP CAPSULE PROJECT
         "template=$([ "$backend" = lima ] && template_state "$cap" || echo fixture)"
       ;;
     start)
+      # Update 4: a capsule recording a template version this runtime does not know is never started.
+      [ "$backend" = fixture ] || [ "$(template_state "$cap")" != unknown ] || refuse start template-unknown
       if [ "$st" = Running ]; then
         # Running already: still audited (drift since it started is refused, never silently used).
         [ "$backend" = fixture ] || [ "$(audit_vm "$cap")" = ok ] || failed start "audit-$(audit_vm "$cap")"
+        cp_why=$(control_port_check "$cap" after)
+        [ "$cp_why" = ok ] || failed start "$cp_why"
         install_guest_exec "$cap" || failed start guest-exec-install-failed
         say start ok "capsule=$cap" already=yes
         return 0
@@ -283,7 +613,13 @@ op_lifecycle() { # OP CAPSULE PROJECT
       if [ "$backend" = fixture ]; then docker start "$vm" >/dev/null || failed start start-failed
       else
         [ "$(audit_vm "$cap")" = ok ] || failed start "audit-$(audit_vm "$cap")"
+        # R-U4-8: Lima would make a missing disk from the image at start: only from the pinned one.
+        disk_made "$cap" || [ "$(image_check "$caps/records/$cap.yaml")" = ok ] || refuse start "disk-missing-$(image_check "$caps/records/$cap.yaml")"
+        cp_why=$(control_port_check "$cap" before)
+        [ "$cp_why" = ok ] || refuse start "$cp_why"
         limactl start --tty=false "$vm" >> "$caps/records/$cap.start.log" 2>&1 || failed start start-failed
+        cp_why=$(control_port_check "$cap" after)
+        [ "$cp_why" = ok ] || failed start "$cp_why"
       fi
       install_guest_exec "$cap" || failed start guest-exec-install-failed
       say start ok "capsule=$cap" "status=$(vm_status "$cap")"
@@ -323,8 +659,9 @@ op_reconfigure() { # CAPSULE PROJECT
   cfg=$LIMA_HOME/$vm/lima.yaml
   [ -f "$cfg" ] && [ ! -L "$cfg" ] || failed reconfigure config-missing
   new=$caps/records/.$cap.yaml.new
-  sed -e "s/@CPUS@/$(record_get "$cap" cpus)/" -e "s/@MEMORY@/$(record_get "$cap" memory-gib)/" \
-    -e "s/@DISK@/$(record_get "$cap" disk-gib)/" "$template" > "$new"
+  # Update 4: today's settings, with the base image of the version the capsule was made from.
+  render_template "$(template_of "$cap")" "$(record_get "$cap" cpus)" "$(record_get "$cap" memory-gib)" "$(record_get "$cap" disk-gib)" "$(record_get "$cap" ssh-port)" > "$new" ||
+    { rm -f "$new"; refuse reconfigure template-unknown; }
   host_loopback_off "$new" || { rm -f "$new"; failed reconfigure template-without-isolation; }
   # The base image is used only when a disk is made: a template with another image cannot be applied to an
   # existing disk. That needs a new capsule (an operator's decision for a non-disposable one).
@@ -360,7 +697,7 @@ op_snapshot() { # OP CAPSULE PROJECT NAME
   [ -f "$disk" ] || disk=$LIMA_HOME/$vm/diffdisk
   [ -f "$disk" ] && [ ! -L "$disk" ] || failed "$o" vm-disk-missing
   dir=$caps/snapshots/$cap
-  [ -d "$dir" ] || mkdir -m 700 "$dir"
+  [ -d "$dir" ] || mkdir -m "$dmode" "$dir"
   if [ "$o" = snapshot ]; then
     [ -e "$dir/$name.disk" ] && refuse snapshot snapshot-exists
   else
@@ -383,7 +720,11 @@ op_snapshot() { # OP CAPSULE PROJECT NAME
   if [ "$was" = Running ]; then
     # Every start is audited, here too (P5.5 review 3, M2).
     [ "$(audit_vm "$cap")" = ok ] || failed "$o" "audit-$(audit_vm "$cap")"
+    cp_why=$(control_port_check "$cap" before)
+    [ "$cp_why" = ok ] || failed "$o" "$cp_why"
     limactl start --tty=false "$vm" >/dev/null 2>&1 || failed "$o" start-failed
+    cp_why=$(control_port_check "$cap" after)
+    [ "$cp_why" = ok ] || failed "$o" "$cp_why"
   fi
   [ "$copied" = yes ] || failed "$o" copy-failed
   journal "end $o $cap $name ok"
@@ -443,6 +784,8 @@ op_import() { # CAPSULE PROJECT BUNDLE
 run_dir_ok() { # DIR
   case $1 in /*) ;; *) return 1 ;; esac
   case $1 in *[!A-Za-z0-9._/-]*) return 1 ;; esac
+  # Update 6A (review M3): no `.`/`..` component, no empty one, no trailing slash: the path names the run itself.
+  case $1 in */ | *//* | */./* | */. | */../* | */..) return 1 ;; esac
   [ -d "$1" ] && [ ! -L "$1" ] && [ -d "$1/tree" ] && [ ! -L "$1/tree" ] && [ -d "$1/input" ] && [ ! -L "$1/input" ] &&
     [ -d "$1/output" ] && [ ! -L "$1/output" ]
 }
@@ -456,6 +799,7 @@ op_push() { # CAPSULE PROJECT RUN-DIR exact|keep-ignored
   check_ids push "$cap" "$proj"
   owned push "$cap" "$proj"
   run_dir_ok "$dir" || refuse push run-dir-invalid
+  run_in_project "$dir" "$proj" || refuse push run-dir-of-another-project
   case $mode in exact | keep-ignored) ;; *) refuse push invalid-what ;; esac
   [ "$(vm_status "$cap")" = Running ] || unavailable push vm-not-running
   u=$(guest_user)
@@ -486,6 +830,7 @@ op_exec_argv() { # CAPSULE PROJECT ARGV-FILE LIMIT OUT-DIR
   [ -f "$argv" ] && [ ! -L "$argv" ] || refuse exec-argv argv-missing
   [[ $lim =~ ^[0-9]{1,6}$ ]] && [ "$lim" -ge 1 ] && [ "$lim" -le "$(record_get "$cap" exec-limit)" ] || refuse exec-argv invalid-limit
   case $out in /*) ;; *) refuse exec-argv out-dir-invalid ;; esac
+  run_in_project "$(dirname "$out")" "$proj" && run_in_project "$(dirname "$argv")" "$proj" || refuse exec-argv run-dir-of-another-project
   [ -d "$out" ] && [ ! -L "$out" ] || refuse exec-argv out-dir-invalid
   [ "$(vm_status "$cap")" = Running ] || unavailable exec-argv vm-not-running
   u=$(guest_user)
@@ -554,9 +899,16 @@ op_pull() { # CAPSULE PROJECT RUN-DIR output|tree
   check_ids pull "$cap" "$proj"
   owned pull "$cap" "$proj"
   run_dir_ok "$dir" || refuse pull run-dir-invalid
+  run_in_project "$dir" "$proj" || refuse pull run-dir-of-another-project
   [ "$(vm_status "$cap")" = Running ] || unavailable pull vm-not-running
   u=$(guest_user)
   t=$dir/.pull.tar
+  # An installed release (U5-B): the run directory is the owner's and not this user's to write; only its
+  # .capsule-out is. The checked archive is kept there for export (the owner's helper never reads this user's files).
+  if [ "$installed" = yes ]; then
+    [ -d "$dir/.capsule-out" ] && [ ! -L "$dir/.capsule-out" ] || refuse pull out-dir-invalid
+    t=$dir/.capsule-out/.pull-$what.part
+  fi
   rm -f "$t"
   journal "start pull $cap $what"
   case $what in
@@ -573,14 +925,45 @@ op_pull() { # CAPSULE PROJECT RUN-DIR output|tree
   # Capped on the way in (4 GiB + 1): a larger stream is refused, never stored in full.
   [ "$(wc -c < "$t" | tr -d ' ')" -le 4294967296 ] || { rm -f "$t"; refuse pull too-large; }
   tar_safe "$t" || { rm -f "$t"; refuse pull entry-not-allowed; }
+  if [ "$installed" = yes ]; then
+    mv -f "$t" "$dir/.capsule-out/pulled-$what.tar" || { rm -f "$t"; failed pull store-failed; }
+    journal "end pull $cap $what ok"
+    say pull ok "capsule=$cap" "what=$what" "into=export"
+    return 0
+  fi
   rm -rf "$dest"
-  mkdir -m 700 "$dest"
+  mkdir -m "$dmode" "$dest"
   tar -xof "$t" -C "$dest" 2>/dev/null || { rm -rf "$dest" "$t"; failed pull extract-failed; }
   # Modes as the host needs them: readable and writable by this user, never writable by others.
   chmod -R u+rwX,go-w "$dest" 2>/dev/null
   rm -f "$t"
   journal "end pull $cap $what ok"
   say pull ok "capsule=$cap" "what=$what" "into=$dest"
+}
+
+# Update 5 (U5-B, R-U5-B1/B2): an installed release's results go back to the owner's helper as a stream on this
+# call's standard output, read by this user: the helper never opens a path this user can write or link, so nothing
+# it reads can be a file of the owner's that this user could not read itself. NAME: stdout, stderr (the run's
+# program output, exec-argv's OUT-DIR), output, tree (the archive pull checked). Only from the run directory's
+# .capsule-out; only regular files this user owns with a single link. No reply line: the stream is the answer
+# (exit 0); a refusal is said on standard error (exit 65).
+op_export() { # RUN-DIR stdout|stderr|output|tree
+  local dir=$1 name=$2 f
+  [ "$installed" = yes ] || { echo "capsule-runtime 1 export refused reason=not-an-installed-release" >&2; exit 65; }
+  run_dir_ok "$dir" || { echo "capsule-runtime 1 export refused reason=run-dir-invalid" >&2; exit 65; }
+  run_in_owner_exchange "$dir" || { echo "capsule-runtime 1 export refused reason=run-dir-outside-exchange" >&2; exit 65; }
+  [ -d "$dir/.capsule-out" ] && [ ! -L "$dir/.capsule-out" ] || { echo "capsule-runtime 1 export refused reason=out-dir-invalid" >&2; exit 65; }
+  case $name in
+    stdout | stderr) f=$dir/.capsule-out/$name ;;
+    output | tree) f=$dir/.capsule-out/pulled-$name.tar ;;
+    *) echo "capsule-runtime 1 export refused reason=invalid-what" >&2; exit 65 ;;
+  esac
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(r_uid "$f")" = "$(id -u)" ] || { echo "capsule-runtime 1 export refused reason=nothing-to-export" >&2; exit 65; }
+  [ "$(stat -c %h "$f" 2>/dev/null || stat -f %l "$f" 2>/dev/null)" = 1 ] || { echo "capsule-runtime 1 export refused reason=not-a-single-link" >&2; exit 65; }
+  case $name in
+    stdout | stderr) head -c 8388609 "$f" ;;
+    *) head -c 4294967297 "$f" ;;
+  esac
 }
 
 # ---------------------------------------------------------------- invocation channels
@@ -607,7 +990,7 @@ op_bind() { # INVOCATION CAPSULE PROJECT TRANSACTION ROLE LIMIT
   [ -e "$dir" ] && refuse bind invocation-exists
   # Single writer (C-P5.6): at most one live implementer binding per project, checked and made under
   # the project's lock so two binds cannot both pass the check.
-  [ -d "$caps/locks" ] || mkdir -m 700 "$caps/locks"
+  [ -d "$caps/locks" ] || mkdir -m "$dmode" "$caps/locks"
   local lock=$caps/locks/bind-$proj other n=0 holder
   until mkdir "$lock" 2>/dev/null; do
     # A lock whose holder is gone (a runtime killed while binding) is stale.
@@ -629,7 +1012,7 @@ op_bind() { # INVOCATION CAPSULE PROJECT TRANSACTION ROLE LIMIT
   fi
   # requests/ is the only directory the provider's container may write (mounted read-write);
   # results/ is mounted read-only there, so nothing but this runtime writes a result.
-  mkdir -m 700 "$dir" "$dir/channel" "$dir/private"
+  mkdir -m "$dmode" "$dir" "$dir/channel" "$dir/private"
   mkdir -m 777 "$dir/channel/requests"
   mkdir -m 755 "$dir/channel/results"
   chmod 711 "$dir/channel"
@@ -776,6 +1159,7 @@ case $op in
   push) [ $# = 4 ] || exit 64; op_push "$@" ;;
   exec-argv) [ $# = 5 ] || exit 64; op_exec_argv "$@" ;;
   pull) [ $# = 4 ] || exit 64; op_pull "$@" ;;
+  export) [ $# = 2 ] || exit 64; op_export "$@" ;;
   bind) [ $# = 6 ] || exit 64; op_bind "$@" ;;
   serve) [ $# = 1 ] || exit 64; op_serve "$@" ;;
   close) [ $# = 1 ] && [[ $1 =~ $re_hex32 ]] && [ -d "$caps/invocations/$1" ] || exit 64; : > "$caps/invocations/$1/closed"; say close ok "invocation=$1" ;;

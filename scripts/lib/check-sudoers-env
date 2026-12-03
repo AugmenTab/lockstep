@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Phase 6 Update 6A (U6-D3): the D6-SEC sudoers line, qualified against the REAL sudo and visudo (Debian's sudo 1.9,
+# the same 1.9 series macOS ships), with the owner's Mac's global Defaults reproduced exactly (I0, i0-host.log:
+# env_reset and an env_keep list holding HOME MAIL SSH_AUTH_SOCK, no secure_path). Real accounts, a real setuid
+# sudo. The command it runs is an environment probe installed at the runtime's path (what sudo hands the runtime is
+# what is tested; the runtime itself is qualified by check-capsule-boundary).
+#
+# Only in a disposable container, as root, with sudo installable (it is not in the dev image):
+#   docker run --rm --volume REPO:/work:ro --workdir /work debian:bookworm-slim scripts/lib/check-sudoers-env
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+src=$PWD
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+not() { ! "$@"; }
+
+if [ "$(id -u)" != 0 ] || [ ! -e /.dockerenv ]; then echo "NOT_RUN check-sudoers-env: a disposable container, as root"; exit 2; fi
+if ! command -v visudo > /dev/null 2>&1; then
+  apt-get update -qq > /dev/null 2>&1 && apt-get install -y -qq sudo > /dev/null 2>&1 || { echo "NOT_RUN check-sudoers-env: sudo could not be installed"; exit 2; }
+fi
+echo "sudo: $(sudo -V | head -n 1)"
+
+B=_lockstep_capsule
+S=/Users/Shared/lockstep/cvm-boundary
+H=/Users/Shared/lockstep/cvm-boundary-home
+RT=/usr/local/libexec/lockstep/scripts/capsule-runtime
+# Accounts: the boundary user (home in the shared tree), the owner (named tab, as the rule names it), another user.
+printf '%s:x:4499:4499::%s:/usr/sbin/nologin\ntab:x:4501:4501::/home/tab:/bin/bash\nlsother:x:4502:4502::/home/lsother:/bin/bash\n' "$B" "$H" >> /etc/passwd
+printf '%s:x:4499:tab\ntab:x:4501:\nlsother:x:4502:\n' "$B" >> /etc/group
+# PAM's account check needs a shadow entry (no password: '*'; sudo -n never asks for one).
+printf '%s:*:19000:0:99999:7:::\ntab:*:19000:0:99999:7:::\nlsother:*:19000:0:99999:7:::\n' "$B" >> /etc/shadow
+install -d -m 1777 /Users/Shared
+install -d -o 0 -g 0 -m 0755 /Users/Shared/lockstep
+install -d -o 4499 -g 4499 -m 0750 "$S"
+install -d -o 4499 -g 4499 -m 0700 "$H"
+install -d -o 4501 -g 4501 -m 0700 /home/tab
+# The macOS global defaults, as measured (no secure_path; env_keep keeps HOME MAIL SSH_AUTH_SOCK and more).
+cat > /etc/sudoers << 'EOF'
+Defaults	env_reset
+Defaults	env_keep += "BLOCKSIZE"
+Defaults	env_keep += "COLORFGBG COLORTERM"
+Defaults	env_keep += "__CF_USER_TEXT_ENCODING"
+Defaults	env_keep += "CHARSET LANG LANGUAGE LC_ALL LC_COLLATE LC_CTYPE"
+Defaults	env_keep += "LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME"
+Defaults	env_keep += "LINES COLUMNS"
+Defaults	env_keep += "LSCOLORS"
+Defaults	env_keep += "SSH_AUTH_SOCK"
+Defaults	env_keep += "TZ"
+Defaults	env_keep += "DISPLAY XAUTHORIZATION XAUTHORITY"
+Defaults	env_keep += "EDITOR VISUAL"
+Defaults	env_keep += "HOME MAIL"
+Defaults	!log_allowed
+root	ALL = (ALL) ALL
+@includedir /etc/sudoers.d
+EOF
+chmod 0440 /etc/sudoers
+rm -f /etc/sudoers.d/*
+# The probe at the runtime's path: what the command receives.
+install -d -o 0 -g 0 -m 0755 /usr/local/libexec /usr/local/libexec/lockstep /usr/local/libexec/lockstep/scripts
+printf '#!/bin/sh\necho "uid=$(id -u) args=$*"\nenv | sort\n' > "$RT"
+chmod 0755 "$RT"
+mkdir -p /opt/repo/scripts
+cp "$RT" /opt/repo/scripts/capsule-runtime
+pkg=$src/docs/gates/P6-U6A/files/lockstep-capsule.sudoers
+
+# ---- S1 syntax: the package file, and a malformed one
+expect "S1 visudo accepts the package's sudoers file" visudo -cf "$pkg"
+printf 'Defaults!/usr/local/libexec/lockstep/scripts/capsule-runtime env_reset, !env_keep,, secure_path=\n' > /tmp/bad.sudoers
+expect "S1 visudo refuses a malformed one" not visudo -cf /tmp/bad.sudoers
+install -o 0 -g 0 -m 0440 "$pkg" /etc/sudoers.d/lockstep-capsule
+expect "S1 the whole policy parses with the macOS global defaults" visudo -c
+
+as_tab() { setpriv --reuid=4501 --regid=4501 --init-groups env -i HOME=/home/tab MAIL=/var/mail/tab SSH_AUTH_SOCK=/tmp/owner-agent.sock \
+  PATH=/opt/evil:/usr/bin:/bin EDITOR=vi DISPLAY=:0 LC_ALL=C TERM=xterm BASH_ENV=/home/tab/.evil USER=tab LOGNAME=tab "$@"; }
+as_other() { setpriv --reuid=4502 --regid=4502 --init-groups env -i HOME=/home/lsother PATH=/usr/bin:/bin "$@"; }
+
+# ---- S2 the helper's exact call: no password, as the boundary user, a minimal environment
+out=$(as_tab sudo -n -H -u "$B" -- "$RT" --state "$S" inspect cap proj 2>&1)
+echo "$out" > /tmp/env.out
+sed 's/^/  | /' /tmp/env.out
+expect "S2 the approved call runs without a password" grep -q "^uid=4499 args=--state $S inspect cap proj$" /tmp/env.out
+expect "S2 it runs as the boundary user, not root, not the owner" grep -q '^uid=4499 ' /tmp/env.out
+expect "S2 SSH_AUTH_SOCK is not inherited" not grep -q '^SSH_AUTH_SOCK=' /tmp/env.out
+expect "S2 HOME is the boundary user's own home, not the owner's" grep -qx "HOME=$H" /tmp/env.out
+expect "S2 MAIL is not the owner's" not grep -qx 'MAIL=/var/mail/tab' /tmp/env.out
+expect "S2 USER and LOGNAME are the target's" grep -qx "USER=$B" /tmp/env.out
+expect "S2 DISPLAY, EDITOR, XAUTHORITY are not inherited" not grep -q -e '^DISPLAY=' -e '^EDITOR=' -e '^XAUTHORITY=' /tmp/env.out
+# Measured, not asserted away: sudo itself carries the caller's locale (LC_ALL) through even with !env_keep. Harmless
+# here: the runtime sets LC_ALL=C before anything else (its third line).
+echo "MEASURED S2 locale passed by sudo: $(grep -e '^LC_ALL=' -e '^LANG=' /tmp/env.out | tr '\n' ' ')"
+expect "S2 BASH_ENV is not inherited" not grep -q '^BASH_ENV=' /tmp/env.out
+expect "S2 PATH is the fixed secure_path, not the caller's" grep -qx 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' /tmp/env.out
+# ---- S3 refusals by sudo itself
+refused() { grep -q '^sudo: ' <<< "$1" && not grep -q '^uid=' <<< "$1"; }
+expect "S3 an environment override (VAR=value) is refused" refused "$(as_tab sudo -n -H -u "$B" FOO=bar -- "$RT" --state "$S" inspect cap proj 2>&1)"
+expect "S3 preserving the environment (-E) is refused" refused "$(as_tab sudo -n -E -H -u "$B" -- "$RT" --state "$S" inspect cap proj 2>&1)"
+expect "S3 the repository's copy is refused" refused "$(as_tab sudo -n -H -u "$B" -- /opt/repo/scripts/capsule-runtime --state "$S" inspect cap proj 2>&1)"
+expect "S3 the runtime on another state is refused" refused "$(as_tab sudo -n -H -u "$B" -- "$RT" --state /tmp/other inspect cap proj 2>&1)"
+expect "S3 the runtime with no state argument is refused" refused "$(as_tab sudo -n -H -u "$B" -- "$RT" inspect cap proj 2>&1)"
+expect "S3 an unrelated executable is refused" refused "$(as_tab sudo -n -H -u "$B" -- /bin/sh -c id 2>&1)"
+expect "S3 another target user (root) is refused" refused "$(as_tab sudo -n -H -u root -- "$RT" --state "$S" inspect cap proj 2>&1)"
+expect "S3 another target user (lsother) is refused" refused "$(as_tab sudo -n -H -u lsother -- "$RT" --state "$S" inspect cap proj 2>&1)"
+expect "S3 another invoking user is refused" refused "$(as_other sudo -n -H -u "$B" -- "$RT" --state "$S" inspect cap proj 2>&1)"
+expect "S3 a shell for the boundary user is refused" refused "$(as_tab sudo -n -i -u "$B" 2>&1)"
+# ---- S4 control: the same rule WITHOUT the command's Defaults line leaks the owner's variables (what it prevents)
+sed '/^Defaults!/d' "$pkg" > /etc/sudoers.d/lockstep-capsule
+chmod 0440 /etc/sudoers.d/lockstep-capsule
+out=$(as_tab sudo -n -H -u "$B" -- "$RT" --state "$S" inspect cap proj 2>&1)
+expect "S4 control: without the line, SSH_AUTH_SOCK reaches the command (the macOS default)" grep -q '^SSH_AUTH_SOCK=/tmp/owner-agent.sock' <<< "$out"
+expect "S4 control: without the line, the caller's PATH reaches it" grep -q '^PATH=/opt/evil:' <<< "$out"
+install -o 0 -g 0 -m 0440 "$pkg" /etc/sudoers.d/lockstep-capsule
+
+echo "check-sudoers-env: $failures failure(s)"
+[ "$failures" = 0 ]

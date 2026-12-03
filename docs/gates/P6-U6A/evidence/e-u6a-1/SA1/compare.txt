@@ -1,0 +1,481 @@
+== status
+Status: Enabled Debug: Urgent
+== hostid, checksum
+Hostid:   0x816b9305
+Checksum: 0xd41d8cd98f00b204e9800998ecf8427e
+== references (holders; tokens and ages removed)
+pfd
+== main translation
+nat-anchor "com.apple/*" all
+nat-anchor "com.apple.internet-sharing" all
+rdr-anchor "com.apple/*" all
+rdr-anchor "com.apple.internet-sharing" all
+== main filter
+scrub-anchor "com.apple/*" all fragment reassemble
+scrub-anchor "com.apple.internet-sharing" all fragment reassemble
+anchor "com.apple/*" all
+anchor "com.apple.internet-sharing" all
+== main tables
+== all anchors, recursively
+com.apple
+com.apple.internet-sharing
+com.apple.internet-sharing/network_isolation
+com.apple/100.lockstep-probe
+com.apple/200.AirDrop
+com.apple/250.ApplicationFirewall
+== rules com.apple
+anchor "200.AirDrop/*" all
+anchor "250.ApplicationFirewall/*" all
+== nat com.apple
+== tables com.apple
+== rules com.apple.internet-sharing
+scrub-anchor "network_isolation" all fragment reassemble
+anchor "network_isolation" all
+== nat com.apple.internet-sharing
+nat-anchor "network_isolation" all
+rdr-anchor "network_isolation" all
+== tables com.apple.internet-sharing
+== rules com.apple.internet-sharing/network_isolation
+pass quick on bridge103 inet from 192.168.228.0/24 to 192.168.228.0/24 flags any keep state
+pass quick on bridge101 inet from 192.168.223.0/24 to 192.168.223.0/24 flags any keep state
+pass quick on bridge100 inet from 192.168.138.0/23 to 192.168.138.0/23 flags any keep state
+pass quick on bridge103 inet6 from fd6d:cf63:94fe:c1c6::/64 to fd6d:cf63:94fe:c1c6::/64 flags any keep state
+pass quick on bridge101 inet6 from fd6d:5edc:43bd:a702::/64 to fd6d:5edc:43bd:a702::/64 flags any keep state
+pass quick on bridge100 inet6 from fd70:10f4:493e:781c::/64 to fd70:10f4:493e:781c::/64 flags any keep state
+block drop quick inet from <network_isolation_table_v4> to <network_isolation_table_v4>
+block drop quick inet6 from <network_isolation_table_v6> to <network_isolation_table_v6>
+== nat com.apple.internet-sharing/network_isolation
+== tables com.apple.internet-sharing/network_isolation
+-- table com.apple.internet-sharing/network_isolation/network_isolation_table_v4
+   10.213.6.0/24
+   10.213.8.0/24
+   10.213.17.0/24
+   10.213.20.0/24
+   10.213.57.0/24
+   10.213.62.0/24
+   10.213.104.0/24
+   10.213.119.0/24
+   10.213.159.0/24
+   10.213.173.0/24
+   10.213.199.0/24
+   10.213.203.0/24
+   10.213.216.0/24
+   192.168.97.0/24
+   192.168.138.0/23
+   192.168.166.0/24
+   192.168.215.0/24
+   192.168.223.0/24
+   192.168.228.0/24
+   192.168.229.0/24
+   192.168.242.0/24
+   192.168.247.0/24
+-- table com.apple.internet-sharing/network_isolation/network_isolation_table_v6
+   fd07:87ec:c767:3550::/64
+   fd08:2eae:26b0:21c9::/64
+   fd13:52e:de1d:da55::/64
+   fd16:1e02:b8d8:5eeb::/64
+   fd17:b95b:1c93:2791::/64
+   fd19:cca8:d739:798e::/64
+   fd24:a5e7:d960:2465::/64
+   fd3e:dec7:71c8:3df9::/64
+   fd50:77bb:739b:6668::/64
+   fd6d:5edc:43bd:a702::/64
+   fd6d:cf63:94fe:c1c6::/64
+   fd70:10f4:493e:781c::/64
+   fd73:70d7:dac7:5ec9::/64
+   fd83:b8bf:a998:f69d::/64
+   fd84:33ab:2a2:a272::/64
+   fda8:cca1:672a:858d::/64
+   fdba:6e08:f6ce:7cf6::/64
+   fdde:fa94:2a33:f793::/64
+   fde0:9f4b:51aa:1a82::/64
+   fde8:c411:dd78:80ae::/64
+   fdef:957c:991b:5b77::/64
+   fdf3:e3d0:5a58:e1db::/64
+== rules com.apple/100.lockstep-probe
+block drop out quick inet proto tcp from any to 192.0.2.1 port = 9
+== nat com.apple/100.lockstep-probe
+== tables com.apple/100.lockstep-probe
+== rules com.apple/200.AirDrop
+== nat com.apple/200.AirDrop
+== tables com.apple/200.AirDrop
+== rules com.apple/250.ApplicationFirewall
+== nat com.apple/250.ApplicationFirewall
+== tables com.apple/250.ApplicationFirewall
+== dummynet
+dummynet-anchor "com.apple/*" all
+== os fingerprints
+Class	Version	Subtype(subversion)
+-----	-------	-------------------
+AIX	
+AIX	4.3	
+AIX	4.3	2	
+AIX	4.3	2-3	
+AIX	4.3	3	
+AIX	5.1	
+AIX	5.1-5.2	
+AIX	5.2	
+AIX	5.3	
+AIX	5.3	ML1	
+Alteon	
+Alteon	ACEswitch	
+AMIGAOS	
+AMIGAOS	3.9	
+AOL	
+AOL	web cache	
+AXIS	
+AXIS	5600	
+AXIS	5600	v5.64	
+BeOS	
+BeOS	5.0	
+BeOS	5.0-5.1	
+BeOS	5.1	
+BSD/OS	
+BSD/OS	3.1	
+BSD/OS	4.0	
+BSD/OS	4.0-4.3	
+BSD/OS	4.1	
+BSD/OS	4.2	
+BSD/OS	4.3	
+CacheFlow	
+CacheFlow	1.1	
+CacheFlow	4.1	
+Checkpoint	
+Cisco	
+Cisco	12008	
+Cisco	Content Engine	
+Contiki	
+Contiki	1.1	
+Contiki	1.1	rc0	
+Dell	
+Dell	PowerApp cache	
+DOS	
+DOS	WATTCP	
+DOS	WATTCP	1.05	
+DOS	WATTCP	1.05Arachne	
+Eagle	
+ExtremeWare	
+ExtremeWare	4.x	
+FortiNet	
+FortiNet	FortiGate	
+FortiNet	FortiGate	50	
+FreeBSD	
+FreeBSD	2.0	
+FreeBSD	2.0-2.2	
+FreeBSD	2.1	
+FreeBSD	2.2	
+FreeBSD	3.0	
+FreeBSD	3.0-3.5	
+FreeBSD	3.1	
+FreeBSD	3.2	
+FreeBSD	3.3	
+FreeBSD	3.4	
+FreeBSD	3.5	
+FreeBSD	4.0	
+FreeBSD	4.0-4.2	
+FreeBSD	4.1	
+FreeBSD	4.10	
+FreeBSD	4.11	
+FreeBSD	4.2	
+FreeBSD	4.4	
+FreeBSD	4.6	
+FreeBSD	4.6	noRFC1323	
+FreeBSD	4.6-4.8	
+FreeBSD	4.6-4.8	noRFC1323	
+FreeBSD	4.6-4.9	
+FreeBSD	4.7	
+FreeBSD	4.7	noRFC1323	
+FreeBSD	4.7-4.11	
+FreeBSD	4.8	
+FreeBSD	4.8	noRFC1323	
+FreeBSD	4.8-4.11	
+FreeBSD	4.9	
+FreeBSD	5.0	
+FreeBSD	5.0-5.1	
+FreeBSD	5.0-5.2	
+FreeBSD	5.1	
+FreeBSD	5.2	
+FreeMiNT	
+FreeMiNT	1	
+FreeMiNT	1	16A	
+HP-UX	
+HP-UX	11.0	
+HP-UX	11.10	
+HP-UX	11.11	
+HP-UX	B.10.20	
+HP-UX	B.11.00	
+HP-UX	B.11.00	A	
+Inktomi	
+Inktomi	crawler	
+IRIX	
+IRIX	6.2	
+IRIX	6.2-6.5	
+IRIX	6.3	
+IRIX	6.4	
+IRIX	6.5	
+IRIX	6.5	12	
+IRIX	6.5	12-21	
+IRIX	6.5	13	
+IRIX	6.5	14	
+IRIX	6.5	15	
+IRIX	6.5	15-21	
+IRIX	6.5	16	
+IRIX	6.5	17	
+IRIX	6.5	18	
+IRIX	6.5	19	
+IRIX	6.5	20	
+IRIX	6.5	21	
+IRIX	6.5	IP27	
+IRIX	6.5	RFC1323	
+LinkSys	
+LinkSys	WRV54G	
+Linux	
+Linux	2.0	
+Linux	2.0	3x	
+Linux	2.2	
+Linux	2.2	20	
+Linux	2.2	20-25	
+Linux	2.2	21	
+Linux	2.2	22	
+Linux	2.2	23	
+Linux	2.2	24	
+Linux	2.2	25	
+Linux	2.2	lo0	
+Linux	2.2	Opera	
+Linux	2.2	ts	
+Linux	2.4	
+Linux	2.4	.18-21	
+Linux	2.4	cluster	
+Linux	2.4	lo0	
+Linux	2.4	Opera	
+Linux	2.4	ts	
+Linux	2.5	
+Linux	2.5-2.6	
+Linux	2.6	
+Linux	2.6	.1-7	
+Linux	2.6	8	
+Linux	google	
+LookSmart	
+LookSmart	ZyBorg	
+MacOS	
+MacOS	7.3	
+MacOS	7.3	OTTCP	
+MacOS	7.3-7.6	
+MacOS	7.3-7.6	OTTCP	
+MacOS	7.4	
+MacOS	7.4	OTTCP	
+MacOS	7.5	
+MacOS	7.5	OTTCP	
+MacOS	7.6	
+MacOS	7.6	OTTCP	
+MacOS	8.0	
+MacOS	8.0	OTTCP	
+MacOS	8.0-8.6	
+MacOS	8.0-8.6	OTTCP	
+MacOS	8.1	
+MacOS	8.1	OTTCP	
+MacOS	8.1-8.6	
+MacOS	8.1-8.6	OTTCP	
+MacOS	8.2	
+MacOS	8.2	OTTCP	
+MacOS	8.3	
+MacOS	8.3	OTTCP	
+MacOS	8.4	
+MacOS	8.4	OTTCP	
+MacOS	8.5	
+MacOS	8.5	OTTCP	
+MacOS	8.6	
+MacOS	8.6	OTTCP	
+MacOS	9.0	
+MacOS	9.0-9.2	
+MacOS	9.1	
+MacOS	9.2	
+NAST	
+NetApp	
+NetApp	4.1	
+NetApp	5.2	
+NetApp	5.2	1	
+NetApp	5.3	
+NetApp	5.3	1	
+NetApp	5.3-5.5	
+NetApp	5.4	
+NetApp	5.5	
+NetApp	5.x	
+NetApp	CacheFlow	
+NetBSD	
+NetBSD	1.3	
+NetBSD	1.6	
+NetBSD	1.6	df	
+NetBSD	1.6	opera	
+NetBSD	1.6	randomization	
+NewtonOS	
+NewtonOS	2.1	
+NeXTSTEP	
+NeXTSTEP	3.3	
+NMAP	
+NMAP	OS	
+NMAP	OS	1	
+NMAP	OS	2	
+NMAP	OS	3	
+NMAP	OS	4	
+NMAP	syn scan	
+NMAP	syn scan	1	
+NMAP	syn scan	2	
+NMAP	syn scan	3	
+NMAP	syn scan	4	
+Nortel	
+Nortel	Contivity Client	
+Novell	
+Novell	BorderManager	
+Novell	IntranetWare	
+Novell	IntranetWare	4.11	
+Novell	NetWare	
+Novell	NetWare	5.0	
+Novell	NetWare	6	
+OpenBSD	
+OpenBSD	2.6	
+OpenBSD	3.0-4.0	
+OpenBSD	3.0-4.0	no-df	
+OpenBSD	3.0-4.0	opera	
+OpenBSD	3.3-4.0	
+OpenBSD	3.3-4.0	no-df	
+OpenVMS	
+OpenVMS	7.2	
+OS/2	
+OS/2	4	
+OS/400	
+OS/400	V4R5	
+OS/400	V4R5	CF67032	
+OS/400	VR4	
+OS/400	VR5	
+PalmOS	
+PalmOS	3	
+PalmOS	3	5	
+PalmOS	4	
+PalmOS	5	
+PalmOS	5.2	
+PalmOS	5.2	Clie	
+PalmOS	5.2	Treo	
+PalmOS	Tungsten	
+PalmOS	Tungsten	C	
+Plan9	
+Plan9	4	
+PocketPC	
+PocketPC	2002	
+Proxyblocker	
+QNX	
+Redline	
+RISC OS	
+RISC OS	3.70	
+RISC OS	3.70	4.10	
+SCO	
+SCO	OpenServer	
+SCO	OpenServer	5.0	
+SCO	UnixWare	
+SCO	UnixWare	7.1	
+Sega	
+Sega	Dreamcast	
+Sega	Dreamcast	3.0	
+Sega	Dreamcast	HKT-3020	
+Solaris	
+Solaris	10	
+Solaris	10	beta	
+Solaris	2.5	
+Solaris	2.5	1	
+Solaris	2.5-2.7	
+Solaris	2.6	
+Solaris	2.6-2.7	
+Solaris	2.7	
+Solaris	2.9	
+Solaris	8	
+Solaris	8	RFC1323	
+Sony	
+Sony	PS2	
+Spirent	
+Spirent	Avalanche	
+SunOS	
+SunOS	4.1	
+SymbianOS	
+SymbianOS	6048	
+SymbianOS	6600	
+SymbianOS	7	
+SymbianOS	9210	
+SymbianOS	P800	
+TOPS-20	
+TOPS-20	7	
+Tru64	
+Tru64	4.0	
+Tru64	5.0	
+Tru64	5.1	
+Tru64	5.1	noRFC1323	
+Tru64	5.1a	
+Tru64	5.1a	JP4	
+ULTRIX	
+ULTRIX	4.5	
+Windows	
+Windows	.NET	
+Windows	2000	
+Windows	2000	cisco	
+Windows	2000	RFC1323	
+Windows	2000	SP2	
+Windows	2000	SP2+	
+Windows	2000	SP3	
+Windows	2000	SP4	
+Windows	2000	ZoneAlarm	
+Windows	2003	
+Windows	2003	AS	
+Windows	3.11	
+Windows	95	
+Windows	95	b	
+Windows	95	winsock2	
+Windows	98	
+Windows	98	lowTTL	
+Windows	98	noSack	
+Windows	98	RFC1323	
+Windows	CE	
+Windows	CE	2.0	
+Windows	ME	
+Windows	NT	
+Windows	NT	4.0	
+Windows	XP	
+Windows	XP	cisco	
+Windows	XP	RFC1323	
+Windows	XP	SP1	
+Windows	XP	SP3	
+Zaurus	
+Zaurus	3.10	
+== skipped interfaces
+lo0 (skip)
+== timeouts
+tcp.first                   120s
+tcp.opening                  30s
+tcp.established           86400s
+tcp.closing                 900s
+tcp.finwait                  45s
+tcp.closed                   90s
+tcp.tsdiff                   60s
+udp.first                    60s
+udp.single                   30s
+udp.multiple                120s
+icmp.first                   20s
+icmp.error                   10s
+grev1.first                 120s
+grev1.initiating             30s
+grev1.estblished           1800s
+esp.first                   120s
+esp.estblished              900s
+other.first                  60s
+other.single                 30s
+other.multiple              120s
+frag                         30s
+interval                     10s
+adaptive.start             6000 states
+adaptive.end              12000 states
+src.track                     0s
+== limits
+states        hard limit    10000
+app-states    hard limit    10000
+src-nodes     hard limit    10000
+frags         hard limit     5000
+tables        hard limit     1000
+table-entries hard limit   200000

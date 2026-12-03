@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Update 11 (O5): the Dev Capsule egress proxy's address check, driven through the proxy's own public_target()
+# with resolutions stubbed (the host's real resolver strips private answers, so rebinding to RFC1918 cannot be
+# produced end to end on every network). Every protected class must be refused; a public answer is pinned.
+set -u
+here=$(cd "$(dirname "$0")" && pwd -P)
+proxy=$here/../runner/provider/egress-proxy
+python3 -B - "$proxy" <<'EOF'
+import importlib.machinery, importlib.util, socket, sys
+loader = importlib.machinery.SourceFileLoader("egress_proxy", sys.argv[1])
+spec = importlib.util.spec_from_loader("egress_proxy", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+answers = {}
+def fake(host, port, family=0, type=0, proto=0, flags=0):
+    if host not in answers:
+        raise OSError("unresolvable")
+    out = []
+    for a in answers[host]:
+        fam = socket.AF_INET6 if ":" in a else socket.AF_INET
+        out.append((fam, socket.SOCK_STREAM, 6, "", (a, port) if fam == socket.AF_INET else (a, port, 0, 0)))
+    return out
+m.socket.getaddrinfo = fake
+m.own_addresses = lambda: {"192.168.1.236", "127.0.0.1", "::1"}
+cases = [
+    ("rfc1918-10", ["10.0.0.1"], "address-refused"),
+    ("rfc1918-172", ["172.16.5.5"], "address-refused"),
+    ("rfc1918-192", ["192.168.1.1"], "address-refused"),
+    ("host-lan", ["192.168.1.236"], "address-refused"),
+    ("loopback", ["127.0.0.1"], "address-refused"),
+    ("link-local", ["169.254.169.254"], "address-refused"),
+    ("cgnat", ["100.64.0.1"], "address-refused"),
+    ("unspecified", ["0.0.0.0"], "address-refused"),
+    ("multicast", ["224.0.0.251"], "address-refused"),
+    ("v6-loopback", ["::1"], "address-refused"),
+    ("v6-ula", ["fd00::1"], "address-refused"),
+    ("v6-link-local", ["fe80::1"], "address-refused"),
+    ("v4-mapped-private", ["::ffff:10.0.0.1"], "address-refused"),
+    ("mixed-public-private", ["93.184.215.14", "10.0.0.1"], "address-refused"),
+    ("unresolvable", None, "unresolvable"),
+]
+failed = 0
+for name, addrs, want in cases:
+    host = name + ".example"
+    if addrs is not None:
+        answers[host] = addrs
+    got = m.public_target(host, 443)
+    ok = got == want
+    failed += not ok
+    print("%s %s -> %s" % ("PASS" if ok else "FAIL", name, got))
+for literal in ("10.0.0.1", "1.1.1.1", "::1"):
+    got = m.public_target(literal, 443)
+    ok = got == "ip-literal-refused"
+    failed += not ok
+    print("%s literal %s -> %s" % ("PASS" if ok else "FAIL", literal, got))
+answers["public.example"] = ["93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"]
+got = m.public_target("public.example", 443)
+ok = got == ("93.184.215.14", socket.AF_INET)
+failed += not ok
+print("%s public pinned to its checked IPv4 address -> %s" % ("PASS" if ok else "FAIL", got))
+print("check-egress-address: %s (%d failed)" % ("PASS" if failed == 0 else "FAIL", failed))
+sys.exit(1 if failed else 0)
+EOF

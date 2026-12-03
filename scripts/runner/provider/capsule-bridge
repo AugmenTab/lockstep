@@ -18,6 +18,7 @@
 #  "stderr":...,"truncated":bool,"detail":...}.
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -152,6 +153,42 @@ class Bridge:
                 count = int(args.get("limit") or 2000)
                 text = "".join("%6d\t%s" % (start + i, ln) for i, ln in enumerate(lines[start - 1:start - 1 + count]))
                 return {"content": [{"type": "text", "text": "stdout:\n" + text}], "isError": False}
+        # list and search of /input too: the guest has no /input, and a search sent there walks the guest's disk.
+        if name in ("list", "search") and self.input_dir is not None:
+            p = args.get("path") or ("/input" if name == "list" else None)
+            if isinstance(p, str) and (p == "/input" or p.startswith("/input/")):
+                rel = os.path.normpath(p[len("/input"):].lstrip("/"))
+                if rel.startswith("..") or os.path.isabs(rel):
+                    return error_result("lockstep: not in /input")
+                base = self.input_dir if rel == "." else os.path.join(self.input_dir, rel)
+                files = []
+                if os.path.isfile(base) and not os.path.islink(base):
+                    files = [base]
+                elif os.path.isdir(base) and not os.path.islink(base):
+                    for d, dirs, names in os.walk(base):
+                        dirs[:] = sorted(x for x in dirs if not os.path.islink(os.path.join(d, x)))
+                        files += [os.path.join(d, n) for n in sorted(names) if not os.path.islink(os.path.join(d, n))]
+                else:
+                    return error_result("lockstep: %s does not exist" % p)
+                shown = lambda f: "/input/" + os.path.relpath(f, self.input_dir)
+                if name == "list":
+                    rows = ["%s %s" % ("dir" if os.path.isdir(os.path.join(base, n)) else "file", n)
+                            for n in sorted(os.listdir(base))] if os.path.isdir(base) else ["file " + os.path.basename(base)]
+                    return {"content": [{"type": "text", "text": "stdout:\n" + "\n".join(rows)}], "isError": False}
+                pat = args.get("pattern")
+                try:
+                    rx = re.compile(pat if isinstance(pat, str) and pat else "(?!)")
+                except re.error as e:
+                    return error_result("lockstep: bad pattern (%s)" % e)
+                hits = []
+                for f in files:
+                    try:
+                        with open(f, "rb") as h:
+                            text = h.read(4194304).decode("utf-8", "replace")
+                    except OSError:
+                        continue
+                    hits += ["%s:%d:%s" % (shown(f), i, ln) for i, ln in enumerate(text.splitlines(), 1) if rx.search(ln)]
+                return {"content": [{"type": "text", "text": "stdout:\n" + "\n".join(hits[:2000])}], "isError": False}
         return None
 
     def call(self, name, args, rpc_id):

@@ -120,6 +120,32 @@ runner_args() {
     *" --user "*) ;;
     *) args+=(--user "$(id -u):$(id -g)") ;;
   esac
+  boundary_args "$d"
+}
+
+# Update 8C (review R1): a version 2 capsule configuration (boundary-user execution; scripts/capsule/boundary-lib.sh) in
+# the helper's state (the runner channel's parent) makes the boundary REQUIRED for the Supervisor: it asks the helper
+# over the runner channel (LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner) for the decision the helper's per-run gate takes,
+# bound to this configuration's digest. Decided from the owner's configuration, not from what the helper announces:
+# a helper whose capsule mode is unavailable still leaves the Supervisor holding (never attended by default). A
+# configuration that cannot be read is required too, with no digest the helper can match.
+boundary_args() { # RUNNER-DIR
+  local config digest
+  config=$(dirname "$1")/capsule/config
+  # (review A1) the owner asked for capsule mode (DIR/capsule exists) but its configuration is missing: required, as
+  # the helper makes capsule mode unavailable then; never attended
+  if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+    [ -e "$(dirname "$config")" ] || [ -L "$(dirname "$config")" ] || return 0
+    args+=(--env "LOCKSTEP_UNATTENDED_HELPER_STATE=$1" --env LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner --env LOCKSTEP_HOST_BOUNDARY_CONFIG=missing)
+    return 0
+  fi
+  if [ "$(sed -n '1p' "$config" 2>/dev/null)" = "lockstep-capsule 1" ]; then return 0; fi
+  digest=unreadable
+  if [ -f "$config" ] && [ ! -L "$config" ]; then
+    digest=sha256:$(shasum -a 256 "$config" 2>/dev/null | cut -d ' ' -f 1 || sha256sum "$config" | cut -d ' ' -f 1)
+  fi
+  args+=(--env "LOCKSTEP_UNATTENDED_HELPER_STATE=$1" --env LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner
+    --env "LOCKSTEP_HOST_BOUNDARY_CONFIG=$digest")
 }
 
 # C-P3.5 J5: the folders named by LOCKSTEP_SERVICE_FOLDERS (the helper's list), each
@@ -129,8 +155,14 @@ runner_args() {
 # (C-C.R1 R6), checked again here right before mounting. With no folder mounted the
 # container runs exactly as before.
 folder_args() {
-  local file=${LOCKSTEP_SERVICE_FOLDERS:-} line mode p real n=0 root="" added="" mounted=0
+  local file=${LOCKSTEP_SERVICE_FOLDERS:-} line mode p real n=0 root="" added="" mounted=0 cfg writable=""
   [ -n "$file" ] && [ -f "$file" ] || return 0
+  # (Caesura launch amendment) a version 3 capsule configuration in the helper's state may name one added folder as
+  # the project folder Lockstep writes its work branches into: that "ro" line is mounted read-write instead.
+  cfg=$(dirname "$(dirname "$file")")/capsule/config
+  if [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ "$(sed -n '1p' "$cfg" 2>/dev/null)" = "lockstep-capsule 3" ]; then
+    writable=$(sed -n 's/^project-folder //p' "$cfg" | head -n 1)
+  fi
   while IFS= read -r line; do
     n=$((n + 1))
     mode=${line%% *}
@@ -148,6 +180,9 @@ folder_args() {
     if [ "$mode" = rw ] && [ $n = 1 ]; then
       args+=(--volume "$p:$p")
       root=$p
+    elif [ "$mode" = ro ] && [ -n "$writable" ] && [ "$p" = "$writable" ]; then
+      args+=(--volume "$p:$p")
+      added="$added:$p"
     elif [ "$mode" = ro ]; then
       args+=(--volume "$p:$p:ro")
       added="$added:$p"

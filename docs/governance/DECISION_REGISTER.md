@@ -36,7 +36,7 @@ storage: one ADR per gate under the chosen `docs/adr/` (DG-01b decides the repo)
 | DG-05 | Profile schema, precedence, exceptions, scheduling order | Human owner | P2.2 | Effective Profile binding/admission | P2.3–P2.4 | **ACCEPTED** 2026-10-18 by the owner: D-5.1a–D-5.11 as recommended, with clarifications 1–4 (execution prerequisites vs later gates; unprovable strengthening refused; queued ≠ reserved; non-behavioural classification cannot evade mandatory tests). See `docs/gates/P2.3/dg-05-decision-request.md` (Human decision) |
 | DG-06 | Test-candidate baseline/RED policy; source-grounded acceptance | Human owner | P3.3–P3.6 | Frozen-test implementation | P3.7 | **ACCEPTED WITH CLARIFICATION** 2026-10-28 by the owner: D-6.1–D-6.6 (`.local/plans/phase-04_update1.md`; request `docs/gates/C-EXEC/design-gates-decision-request.md`) |
 | DG-07 | Semantic challenger independence, budget, disposition, escalation | Human owner | P3.4–P3.5 | Freeze and acceptance in Bug Profile | P3.6 | **ACCEPTED WITH CLARIFICATION** 2026-10-28 by the owner: D-7.1–D-7.4 (same) |
-| DG-08 | Plan import/creation freeze and local Phase signoff | Human owner | P3.5, P4.3 | Plan-driven engine parity | P4.4 | OPEN |
+| DG-08 | Plan import/creation freeze and local Phase signoff | Human owner | P3.5, P4.3 | Plan-driven engine parity | P4.4 | DECIDED 2026-11-14 by the owner (`.local/plans/phase-06_update1.md` §3, §4): Option 2 — an immutable approved Master Plan outline with bounded just-in-time Contract elaboration; amendment A-P6.4-1 authorized. Record and reconciliation with the packet: `docs/gates/DG-08/decision.md`. The local Phase signoff half stays OPEN (no signoff authority is implemented; Human Done stays per task). |
 | DG-09 | Git branch/PR granularity, protected merge, status mapping | Human owner | P5.5 | External push / PR | P6.1 | OPEN — PRD §8 proposes PR-per-Ticket first |
 | DG-10 | Shortcut field ownership, priority, blocker, Done mapping | Human owner | P6.9, P4.1 | External tracker mutation | P7.1 | OPEN |
 | DG-11 | Skill sharing trust/signature, evaluation thresholds, IP | Human owner | P8.2 | Share/export/install | P8.3 | OPEN |
@@ -243,6 +243,70 @@ Phase 4 live-provider integration, offline, 2026-10-29 (the owner's instruction 
   listed in its §6, including that the desired "no avoidable operational intervention" result was not met.
 - **Not done by it.** Nothing was pushed or merged; Brigid's `main` and the owner's checkout are unchanged. The
   LAN exception stays attended-only and expires 2026-11-13T23:00Z.
+
+Post-Phase-5 operational stabilization, 2026-11-13 (the owner's instruction in the session, "Read
+@.local/plans/phase-05_update4.md and implement"; handoff sha256
+`622eb5d51c179f50fc87c2e16f0fb5952d166dc186e6f5d50752f8e2f18471cb`; recorded by the writing agent; contract
+`docs/gates/stabilization-1/contract.md`, branch `stabilization-1`):
+
+- **Authorized**: S1 native sign-in diagnostics and renewal path, S2 reproduction and retry semantics, S3 Planner and
+  Reviewer requirements, S4 attended-session continuity; the frozen-test amendments the S2 correction needs
+  (`docs/gates/stabilization-1/amendments.md`).
+- **Superseded in part (S2):** DG-06 D-6.6 / C-P4.6 E7, "no command … → halted `reproduction-missing`". Now: a
+  discovery without a separate reproduction command is recorded as not reproduced and goes on to the candidate
+  tests, which must still be RED at the basis. A supplied command that does not reproduce still halts; there the
+  choices are accept-non-reproduction, replan, stop (no retry of the same command).
+- **Requested, not decided (S1-SD1):** allow the exact host `platform.claude.com` (the pinned CLI's OAuth token
+  endpoint) in the owner's `provider/egress-hosts`, so an expired subscription access token can renew itself
+  (`docs/architecture/provider-auth-renewal.md` §4). Until the owner decides, nothing changes in the owner's
+  configuration; an expired token fails with the named diagnostic `provider-auth-rejected`.
+- **Not authorized by it**: real-provider traffic; a change to the credential-provisioning model (`setup-token`
+  evaluated, not adopted); extending the LAN exception; Phase 6, V3 restructuring, integrations, a Verifier role,
+  push or merge; acceptance of the milestone (the owner's).
+
+**Stabilization S1–S4 and S1-SD1, 2026-11-14** (the owner's instruction in the session, "Read
+@.local/plans/phase-05_update5.md and implement"; handoff sha256
+`c008d4c41ddc01b5cae3051fa7b08df32189a18d1e1b333f63137ae781120554`; recorded by the writing agent; record
+`docs/gates/stabilization-1/s1-sd1.md`):
+
+- **S1–S4: offline qualification ACCEPTED** (the handoff's Planner disposition, delivered by the owner). This
+  accepts the implementation and its model-free qualification only, not real-provider renewal.
+- **S1-SD1: APPROVED** (the handoff recommends it; the owner's instruction to implement the handoff is recorded as
+  the owner's approval). The owner's `provider/egress-hosts` now holds exactly `api.anthropic.com` and
+  `platform.claude.com`, nothing else: no wildcard, no unrestricted egress, no API key, no credential substitution;
+  native subscription sign-in and end-to-end TLS unchanged. Applied and the helper restarted 2026-11-14T02:41Z.
+- **Not authorized by it**: the attended real-provider renewal check ("when separately authorized"); V3 or broad
+  infrastructure changes; repeating the Brigid fix or the calculator smoke; extending the LAN exception; push.
+- **Then authorized separately** by the owner, in session: "Perform the attended real OAuth-renewal validation once the
+  token has naturally expired." Run 2026-11-14T03:05Z: two one-word CLI sessions on the helper's launch path. In
+  session 1 the CLI contacted `platform.claude.com` and succeeded; session 2 contacted `api.anthropic.com` only.
+  Nothing was refused, and about 3,400 tokens were used in all (`s1-sd1.md` §4).
+
+**Governing documents v2.3 / v0.4, ratified 2026-11-13** (the owner's ratification as stated in the documents
+themselves; supplied by the owner in session and recorded by the writing agent 2026-11-14; records
+`docs/PROJECT_BIBLE.md` §3 and `SOURCE_REGISTER.md` §2):
+
+- **RATIFIED / APPROVED by the owner:** Project Bible v2.3, `LS-BIBLE-2.3-01` (consolidated PDF sha256
+  `f29fe7f3…a6f6c3`; amendment text `4a14dfee…590d`); Implementation PRD v0.4 (PDF `70e08228…45ff`; text
+  `a69558b1…4522`); Dependency-Aware Plan v0.4 (text `7e478504…5c50`). v2.3 is an interpretive overlay on Bible
+  v2.2 + LS-BIBLE-2.2-ALIGN-01; it qualifies or supersedes only the clauses it names (B23-01 – B23-20) and
+  governs prospectively.
+- **D6 policy directions APPROVED** (Bible v2.3 §8): **D6-AUTH** (one approved plan and authority envelope permits
+  automatic local dependency-ready progression; provisional unlocking of descendants; final human Done stays
+  distinct; consequential external effects stay human-gated), **D6-SOURCE** (Phase 6 minimum external-source
+  capability), **D6-GATE** (Gate D = model-free multi-Work-Unit execution plus a separately authorized real
+  Caesura milestone), **D6-SEC** (a durable host-enforced LAN boundary and capsule concurrency/restart
+  qualification before *unrestricted unattended* execution; unattended Caesura must not use the expired Brigid
+  LAN exception).
+- **Phase renumbering** (v2.3 §7): old plan P5.1–P5.10 become P6.1–P6.10, and each later phase moves up one
+  (through P12). Persistent Contract IDs, recorded events, gate receipts and migration history are not renamed.
+- **Recorded status** (v2.3 §6): VM-1 accepted 2026-11-13; stabilization S1–S4 accepted offline, with the
+  installed build and the real-provider renewal evidenced separately; D / P6 and later milestones future.
+- **Not authorized by it:** Phase 6 execution, external effects, provider spending, host administration, remote
+  publication; self-acceptance of any gate or change to an accepted Contract; V3 domain-model rewrite; multiple
+  code-writing agents in one repository; simulated AI managers; automatic remote Git publication; broad cloud
+  hosting; unsupported credential handling; unqualified network exemptions; automatic Skills promotion; a change
+  to the F3 metrics. Implementation Contracts and named gates still need their own authorization.
 
 DG-02 does **not** block P1.1 (it blocks P1.2). DG-03…DG-13 block later phases
 only; they remain `OPEN` by design and must not be guessed now.

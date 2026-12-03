@@ -1,0 +1,33 @@
+00:47:46 pre-flight (nothing changes): evidence .local/evals/phase-06-u6a-e1b, window 10 min, every 30 s
+00:47:47 pre-flight passed: state == S1, holders: pfd, workload: http://127.0.0.1:8080/ http://127.0.0.1:8082/; lo0 counters pass 7320 block 0
+00:47:52 B2 START: pfctl -O -f .local/evals/phase-06-u6a-e1b/S1-opts/lo0-unskip.pf
+-- diff S1 SB2a
+472d471
+< lo0 (skip)
+00:47:52 SB2a: the only difference from S1 is lo0's skip flag
+00:48:22 t+30s lo0 unskipped; pf on lo0: pass +12 block +0 packets
+00:48:52 t+60s lo0 unskipped; pf on lo0: pass +72 block +0 packets
+00:49:23 t+91s lo0 unskipped; pf on lo0: pass +144 block +0 packets
+00:49:53 t+121s lo0 unskipped; pf on lo0: pass +276 block +0 packets
+00:50:24 t+152s lo0 unskipped; pf on lo0: pass +368 block +0 packets
+00:50:55 t+183s lo0 unskipped; pf on lo0: pass +442 block +0 packets
+00:51:25 t+213s lo0 unskipped; pf on lo0: pass +514 block +0 packets
+00:51:56 t+244s lo0 unskipped; pf on lo0: pass +584 block +0 packets
+00:52:27 t+274s lo0 unskipped; pf on lo0: pass +656 block +0 packets
+00:52:57 t+305s lo0 unskipped; pf on lo0: pass +764 block +0 packets
+00:53:27 t+335s lo0 unskipped; pf on lo0: pass +832 block +0 packets
+00:53:58 t+366s lo0 unskipped; pf on lo0: pass +896 block +0 packets
+00:54:28 t+396s lo0 unskipped; pf on lo0: pass +968 block +0 packets
+00:54:58 t+426s lo0 unskipped; pf on lo0: pass +1028 block +0 packets
+00:55:29 t+457s lo0 unskipped; pf on lo0: pass +1100 block +0 packets
+00:55:59 t+487s lo0 unskipped; pf on lo0: pass +1174 block +0 packets
+00:56:30 t+518s lo0 unskipped; pf on lo0: pass +1250 block +0 packets
+00:57:00 t+548s lo0 unskipped; pf on lo0: pass +1310 block +0 packets
+00:57:31 t+579s lo0 unskipped; pf on lo0: pass +1402 block +0 packets
+00:57:31 VM network check FAILED (personal-site-preview-1): wget: bad address 'www.apple.com'
+00:57:31 STOP: loopback workload or VM network check failed
+00:57:31 RESTORE (loopback workload or VM network check failed): pfctl -O -f .local/evals/phase-06-u6a-e1b/S1-opts/lo0-reskip.pf
+00:57:31 lo0 is skipped again
+00:57:31 RESTORED: SB-restored is identical to S1
+00:57:32 VM network check FAILED (personal-site-preview-1): wget: bad address 'www.apple.com'
+00:57:32 !!! after the restore: the loopback workload or the VM network check fails

@@ -672,4 +672,389 @@ END $$;
 CREATE UNIQUE INDEX lockstep_transactions_one_writer ON lockstep_transactions (engineer_name) WHERE state IN ('running', 'halted');
 |]
       )
+    ,
+      ( [Interpolate.i|C-P6.1: backlog sources, the provenance of imported tasks, and import records|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_backlog_sources (
+  id uuid PRIMARY KEY,
+  project_id uuid NOT NULL REFERENCES lockstep_projects (id),
+  provider text NOT NULL CHECK (provider IN ('canonical', 'jira', 'shortcut')),
+  locator text NOT NULL CHECK (char_length(locator) BETWEEN 1 AND 200 AND locator !~ '[[:space:][:cntrl:]]'),
+  source_revision bigint NOT NULL CHECK (source_revision >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (provider, locator)
+);
+CREATE FUNCTION lockstep_refuse_backlog_source_identity_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (OLD.id, OLD.project_id, OLD.provider, OLD.locator, OLD.created_at)
+     IS DISTINCT FROM (NEW.id, NEW.project_id, NEW.provider, NEW.locator, NEW.created_at)
+     OR NEW.source_revision < OLD.source_revision THEN
+    RAISE EXCEPTION 'lockstep: % rows are immutable (identity, owner and revision order)', TG_TABLE_NAME;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER lockstep_backlog_sources_identity BEFORE UPDATE ON lockstep_backlog_sources FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_backlog_source_identity_change();
+CREATE TRIGGER lockstep_backlog_sources_no_delete BEFORE DELETE ON lockstep_backlog_sources FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_backlog_sources_no_truncate BEFORE TRUNCATE ON lockstep_backlog_sources FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_task_sources (
+  task_id uuid PRIMARY KEY REFERENCES lockstep_project_tasks (ticket_id),
+  source_id uuid NOT NULL REFERENCES lockstep_backlog_sources (id),
+  source_key text NOT NULL CHECK (char_length(source_key) BETWEEN 1 AND 100 AND source_key ~ '^[A-Za-z0-9._:/\#-]+$'),
+  item_revision bigint NOT NULL CHECK (item_revision >= 0),
+  content_digest text NOT NULL CHECK (content_digest ~ '^[0-9a-f]{64}$'),
+  blockers text NOT NULL,
+  criteria text NOT NULL,
+  task_revision bigint NOT NULL CHECK (task_revision >= 1),
+  imported_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (source_id, source_key)
+);
+CREATE FUNCTION lockstep_refuse_task_source_identity_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (OLD.task_id, OLD.source_id, OLD.source_key, OLD.imported_at)
+     IS DISTINCT FROM (NEW.task_id, NEW.source_id, NEW.source_key, NEW.imported_at)
+     OR NEW.item_revision < OLD.item_revision THEN
+    RAISE EXCEPTION 'lockstep: % rows are immutable (identity and revision order)', TG_TABLE_NAME;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER lockstep_task_sources_identity BEFORE UPDATE ON lockstep_task_sources FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_task_source_identity_change();
+CREATE FUNCTION lockstep_refuse_task_source_other_project() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (SELECT project_id FROM lockstep_project_tasks WHERE ticket_id = NEW.task_id)
+     IS DISTINCT FROM (SELECT project_id FROM lockstep_backlog_sources WHERE id = NEW.source_id) THEN
+    RAISE EXCEPTION 'lockstep: a task''s source must belong to the task''s project';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER lockstep_task_sources_same_project BEFORE INSERT ON lockstep_task_sources FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_task_source_other_project();
+CREATE TRIGGER lockstep_task_sources_no_delete BEFORE DELETE ON lockstep_task_sources FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_task_sources_no_truncate BEFORE TRUNCATE ON lockstep_task_sources FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_backlog_imports (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  source_id uuid NOT NULL REFERENCES lockstep_backlog_sources (id),
+  document_digest text NOT NULL CHECK (document_digest ~ '^[0-9a-f]{64}$'),
+  source_revision bigint NOT NULL CHECK (source_revision >= 0),
+  created integer NOT NULL CHECK (created >= 0),
+  updated integer NOT NULL CHECK (updated >= 0),
+  unchanged integer NOT NULL CHECK (unchanged >= 0),
+  refused integer NOT NULL CHECK (refused >= 0),
+  decision text NOT NULL,
+  imported_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER lockstep_backlog_imports_immutable BEFORE UPDATE OR DELETE ON lockstep_backlog_imports FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_backlog_imports_no_truncate BEFORE TRUNCATE ON lockstep_backlog_imports FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
+    ,
+      ( [Interpolate.i|C-P6.3: the Planner's attempts to answer a person's questions|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_clarifications (
+  id uuid PRIMARY KEY,
+  request_id uuid NOT NULL REFERENCES lockstep_human_requests (id),
+  message_sequence integer NOT NULL CHECK (message_sequence >= 1),
+  request_revision integer NOT NULL CHECK (request_revision >= 1),
+  started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  finished_at timestamptz,
+  outcome text CHECK (outcome IN ('answered', 'failed', 'no-helper', 'uncertain')),
+  code text CHECK (code IS NULL OR char_length(code) BETWEEN 1 AND 200),
+  answer_digest text CHECK (answer_digest IS NULL OR answer_digest ~ '^[0-9a-f]{64}$'),
+  UNIQUE (request_id, message_sequence),
+  CHECK ((finished_at IS NULL) = (outcome IS NULL)),
+  CHECK ((outcome = 'answered') = (answer_digest IS NOT NULL))
+);
+CREATE FUNCTION lockstep_clarification_finish_once() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.finished_at IS NOT NULL
+     OR (NEW.id, NEW.request_id, NEW.message_sequence, NEW.request_revision, NEW.started_at)
+        IS DISTINCT FROM (OLD.id, OLD.request_id, OLD.message_sequence, OLD.request_revision, OLD.started_at) THEN
+    RAISE EXCEPTION 'lockstep: % rows are immutable (a clarification is finished exactly once)', TG_TABLE_NAME;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER lockstep_clarifications_finish_once BEFORE UPDATE ON lockstep_clarifications FOR EACH ROW EXECUTE FUNCTION lockstep_clarification_finish_once();
+CREATE TRIGGER lockstep_clarifications_no_delete BEFORE DELETE ON lockstep_clarifications FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_clarifications_no_truncate BEFORE TRUNCATE ON lockstep_clarifications FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
+    ,
+      ( [Interpolate.i|C-P6.4: Master Plans, their immutable revisions, the owner's decisions, units, edges, reconciliations and Planner drafts|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_plans (
+  id uuid PRIMARY KEY,
+  project_id uuid NOT NULL UNIQUE REFERENCES lockstep_projects (id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER lockstep_plans_immutable BEFORE UPDATE OR DELETE ON lockstep_plans FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plans_no_truncate BEFORE TRUNCATE ON lockstep_plans FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_plan_drafts (
+  id uuid PRIMARY KEY,
+  project_id uuid NOT NULL REFERENCES lockstep_projects (id),
+  idempotency_key text NOT NULL UNIQUE CHECK (char_length(idempotency_key) BETWEEN 1 AND 200),
+  request_digest text NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$'),
+  prd_text text NOT NULL CHECK (char_length(prd_text) BETWEEN 1 AND 200000),
+  prd_digest text NOT NULL CHECK (prd_digest ~ '^[0-9a-f]{64}$'),
+  architecture_text text CHECK (architecture_text IS NULL OR char_length(architecture_text) BETWEEN 1 AND 200000),
+  architecture_digest text CHECK (architecture_digest IS NULL OR architecture_digest ~ '^[0-9a-f]{64}$'),
+  requested_by text NOT NULL CHECK (char_length(requested_by) BETWEEN 1 AND 200),
+  requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  started_at timestamptz,
+  finished_at timestamptz,
+  outcome text CHECK (outcome IN ('proposed', 'refused', 'failed', 'no-helper', 'uncertain')),
+  code text CHECK (code IS NULL OR char_length(code) BETWEEN 1 AND 4000),
+  CHECK ((architecture_text IS NULL) = (architecture_digest IS NULL)),
+  CHECK ((finished_at IS NULL) = (outcome IS NULL)),
+  CHECK (finished_at IS NULL OR started_at IS NOT NULL)
+);
+CREATE FUNCTION lockstep_plan_draft_progress() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.finished_at IS NOT NULL
+     OR (OLD.started_at IS NOT NULL AND NEW.started_at IS DISTINCT FROM OLD.started_at)
+     OR (NEW.id, NEW.project_id, NEW.idempotency_key, NEW.request_digest, NEW.prd_text, NEW.prd_digest, NEW.architecture_text, NEW.architecture_digest, NEW.requested_by, NEW.requested_at)
+        IS DISTINCT FROM (OLD.id, OLD.project_id, OLD.idempotency_key, OLD.request_digest, OLD.prd_text, OLD.prd_digest, OLD.architecture_text, OLD.architecture_digest, OLD.requested_by, OLD.requested_at) THEN
+    RAISE EXCEPTION 'lockstep: % rows are immutable (a draft starts once and finishes once)', TG_TABLE_NAME;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER lockstep_plan_drafts_progress BEFORE UPDATE ON lockstep_plan_drafts FOR EACH ROW EXECUTE FUNCTION lockstep_plan_draft_progress();
+CREATE TRIGGER lockstep_plan_drafts_no_delete BEFORE DELETE ON lockstep_plan_drafts FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_drafts_no_truncate BEFORE TRUNCATE ON lockstep_plan_drafts FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_plan_revisions (
+  id uuid PRIMARY KEY,
+  plan_id uuid NOT NULL REFERENCES lockstep_plans (id),
+  revision_number integer NOT NULL CHECK (revision_number >= 1),
+  digest text NOT NULL CHECK (digest ~ '^[0-9a-f]{64}$'),
+  document text NOT NULL,
+  proposed_by text NOT NULL CHECK (proposed_by IN ('Human', 'Planner')),
+  proposer text NOT NULL CHECK (char_length(proposer) BETWEEN 1 AND 200),
+  draft_id uuid REFERENCES lockstep_plan_drafts (id),
+  idempotency_key text NOT NULL UNIQUE CHECK (char_length(idempotency_key) BETWEEN 1 AND 200),
+  uncertainties integer NOT NULL CHECK (uncertainties >= 0),
+  proposed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE (plan_id, revision_number),
+  UNIQUE (plan_id, digest),
+  CHECK ((proposed_by = 'Planner') = (draft_id IS NOT NULL))
+);
+CREATE TRIGGER lockstep_plan_revisions_immutable BEFORE UPDATE OR DELETE ON lockstep_plan_revisions FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_revisions_no_truncate BEFORE TRUNCATE ON lockstep_plan_revisions FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_plan_decisions (
+  revision_id uuid PRIMARY KEY REFERENCES lockstep_plan_revisions (id),
+  decision text NOT NULL CHECK (decision IN ('approved', 'rejected')),
+  digest text NOT NULL CHECK (digest ~ '^[0-9a-f]{64}$'),
+  actor text NOT NULL CHECK (char_length(actor) BETWEEN 1 AND 200),
+  decided_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE FUNCTION lockstep_refuse_plan_decision_digest() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (SELECT digest FROM lockstep_plan_revisions WHERE id = NEW.revision_id) IS DISTINCT FROM NEW.digest THEN
+    RAISE EXCEPTION 'lockstep: a plan decision must name its revision''s digest';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER lockstep_plan_decisions_digest BEFORE INSERT ON lockstep_plan_decisions FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_plan_decision_digest();
+CREATE TRIGGER lockstep_plan_decisions_immutable BEFORE UPDATE OR DELETE ON lockstep_plan_decisions FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_decisions_no_truncate BEFORE TRUNCATE ON lockstep_plan_decisions FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_plan_units (
+  revision_id uuid NOT NULL REFERENCES lockstep_plan_decisions (revision_id),
+  unit_key text NOT NULL CHECK (char_length(unit_key) BETWEEN 1 AND 64),
+  task_id uuid NOT NULL REFERENCES lockstep_project_tasks (ticket_id),
+  unit_digest text NOT NULL CHECK (unit_digest ~ '^[0-9a-f]{64}$'),
+  work_kind text NOT NULL,
+  profile_id text NOT NULL,
+  provisional boolean NOT NULL,
+  priority integer NOT NULL,
+  ordinal integer NOT NULL CHECK (ordinal >= 0),
+  PRIMARY KEY (revision_id, unit_key),
+  UNIQUE (revision_id, task_id)
+);
+CREATE TRIGGER lockstep_plan_units_immutable BEFORE UPDATE OR DELETE ON lockstep_plan_units FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_units_no_truncate BEFORE TRUNCATE ON lockstep_plan_units FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_plan_edges (
+  revision_id uuid NOT NULL,
+  dependent_key text NOT NULL,
+  prerequisite_key text NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('technical', 'human-acceptance', 'external')),
+  PRIMARY KEY (revision_id, dependent_key, prerequisite_key),
+  FOREIGN KEY (revision_id, dependent_key) REFERENCES lockstep_plan_units (revision_id, unit_key),
+  FOREIGN KEY (revision_id, prerequisite_key) REFERENCES lockstep_plan_units (revision_id, unit_key)
+);
+CREATE TRIGGER lockstep_plan_edges_immutable BEFORE UPDATE OR DELETE ON lockstep_plan_edges FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_edges_no_truncate BEFORE TRUNCATE ON lockstep_plan_edges FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_plan_reconciliations (
+  revision_id uuid NOT NULL REFERENCES lockstep_plan_decisions (revision_id),
+  unit_key text NOT NULL CHECK (char_length(unit_key) BETWEEN 1 AND 64),
+  outcome text NOT NULL CHECK (outcome IN ('added', 'kept', 'changed', 'invalidated', 'withdrawn')),
+  previous_revision_id uuid REFERENCES lockstep_plan_revisions (id),
+  PRIMARY KEY (revision_id, unit_key)
+);
+CREATE TRIGGER lockstep_plan_reconciliations_immutable BEFORE UPDATE OR DELETE ON lockstep_plan_reconciliations FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_reconciliations_no_truncate BEFORE TRUNCATE ON lockstep_plan_reconciliations FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
+    ,
+      ( [Interpolate.i|R-P6.4-4: a rejected or superseded plan may be proposed again as a new revision|]
+      , [Interpolate.i|
+ALTER TABLE lockstep_plan_revisions DROP CONSTRAINT lockstep_plan_revisions_plan_id_digest_key;
+CREATE INDEX lockstep_plan_revisions_digest ON lockstep_plan_revisions (plan_id, digest);
+|]
+      )
+    ,
+      ( [Interpolate.i|C-P6.5: the scheduler's hand-overs of plan units, and the accepted fixes a fix was built on|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_plan_dispatches (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  revision_id uuid NOT NULL REFERENCES lockstep_plan_decisions (revision_id),
+  unit_key text NOT NULL,
+  task_id uuid NOT NULL UNIQUE REFERENCES lockstep_project_tasks (ticket_id),
+  work_order_id uuid NOT NULL UNIQUE REFERENCES lockstep_work_orders (id),
+  idempotency_key text NOT NULL UNIQUE,
+  dispatched_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  FOREIGN KEY (revision_id, unit_key) REFERENCES lockstep_plan_units (revision_id, unit_key)
+);
+CREATE TRIGGER lockstep_plan_dispatches_immutable BEFORE UPDATE OR DELETE ON lockstep_plan_dispatches FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_dispatches_no_truncate BEFORE TRUNCATE ON lockstep_plan_dispatches FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_fix_bases (
+  transaction_id uuid NOT NULL REFERENCES lockstep_transactions (id),
+  ancestor_transaction_id uuid NOT NULL REFERENCES lockstep_transactions (id),
+  accepted_commit text NOT NULL CHECK (accepted_commit ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (transaction_id, ancestor_transaction_id),
+  CHECK (transaction_id <> ancestor_transaction_id)
+);
+CREATE TRIGGER lockstep_fix_bases_immutable BEFORE UPDATE OR DELETE ON lockstep_fix_bases FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_fix_bases_no_truncate BEFORE TRUNCATE ON lockstep_fix_bases FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
+    ,
+      ( [Interpolate.i|R-P6.5-6: the scheduler's refused hand-overs, each recorded when it differs from the last for its unit|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_plan_dispatch_refusals (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  revision_id uuid NOT NULL REFERENCES lockstep_plan_decisions (revision_id),
+  unit_key text NOT NULL,
+  code text NOT NULL CHECK (char_length(code) BETWEEN 1 AND 200),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  FOREIGN KEY (revision_id, unit_key) REFERENCES lockstep_plan_units (revision_id, unit_key)
+);
+CREATE INDEX lockstep_plan_dispatch_refusals_unit ON lockstep_plan_dispatch_refusals (revision_id, unit_key, id);
+CREATE TRIGGER lockstep_plan_dispatch_refusals_immutable BEFORE UPDATE OR DELETE ON lockstep_plan_dispatch_refusals FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_plan_dispatch_refusals_no_truncate BEFORE TRUNCATE ON lockstep_plan_dispatch_refusals FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
+    ,
+      ( [Interpolate.i|C-P6.6: the kind of work each hand-over is (every earlier one a bug fix)|]
+      , [Interpolate.i|
+ALTER TABLE lockstep_bug_admissions ADD COLUMN work_kind text NOT NULL DEFAULT 'bug-fix' CHECK (work_kind IN ('bug-fix', 'feature', 'greenfield', 'refactor', 'documentation'));
+|]
+      )
+    ,
+      ( [Interpolate.i|C-P6.7: fixes that stopped counting, and a task handed over again once its fix has stopped|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_fix_invalidations (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  transaction_id uuid NOT NULL REFERENCES lockstep_transactions (id),
+  code text NOT NULL CHECK (code IN ('ancestor-rejected', 'plan-changed')),
+  cause_transaction_id uuid REFERENCES lockstep_transactions (id),
+  cause_revision_id uuid REFERENCES lockstep_plan_decisions (revision_id),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK ((code = 'ancestor-rejected' AND cause_transaction_id IS NOT NULL AND cause_revision_id IS NULL)
+      OR (code = 'plan-changed' AND cause_revision_id IS NOT NULL AND cause_transaction_id IS NULL))
+);
+CREATE INDEX lockstep_fix_invalidations_transaction ON lockstep_fix_invalidations (transaction_id);
+CREATE TRIGGER lockstep_fix_invalidations_immutable BEFORE UPDATE OR DELETE ON lockstep_fix_invalidations FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_fix_invalidations_no_truncate BEFORE TRUNCATE ON lockstep_fix_invalidations FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+ALTER TABLE lockstep_bug_admissions DROP CONSTRAINT lockstep_bug_admissions_task_id_key;
+CREATE INDEX lockstep_bug_admissions_task ON lockstep_bug_admissions (task_id, id);
+|]
+      )
+    ,
+      ( [Interpolate.i|R-P6.7-7: at most one invalidation per fix|]
+      , [Interpolate.i|
+CREATE UNIQUE INDEX lockstep_fix_invalidations_one ON lockstep_fix_invalidations (transaction_id);
+|]
+      )
+    ,
+      ( [Interpolate.i|C-P6.9: improvement proposals and the owner's decisions on them, never installed|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_improvement_proposals (
+  id text PRIMARY KEY,
+  idempotency_key text NOT NULL UNIQUE,
+  digest text NOT NULL UNIQUE,
+  scope text NOT NULL CHECK (scope IN ('engineering-practice', 'profile-rule', 'test-adequacy', 'review-instructions', 'skill')),
+  target text NOT NULL CHECK (length(target) BETWEEN 1 AND 200),
+  current_version text NOT NULL CHECK (length(current_version) BETWEEN 1 AND 100),
+  proposed_version text NOT NULL CHECK (length(proposed_version) BETWEEN 1 AND 100),
+  title text NOT NULL CHECK (length(title) BETWEEN 1 AND 200),
+  benefit text NOT NULL CHECK (length(benefit) BETWEEN 1 AND 4000),
+  risks text NOT NULL CHECK (length(risks) BETWEEN 1 AND 4000),
+  evidence text NOT NULL CHECK (length(evidence) > 0),
+  support integer NOT NULL CHECK (support > 0),
+  private boolean NOT NULL,
+  proposed_by text NOT NULL CHECK (proposed_by IN ('person', 'fix')),
+  proposer text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK (current_version <> proposed_version),
+  CHECK (NOT (private AND proposed_by = 'fix'))
+);
+CREATE TRIGGER lockstep_improvement_proposals_immutable BEFORE UPDATE OR DELETE ON lockstep_improvement_proposals FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_improvement_proposals_no_truncate BEFORE TRUNCATE ON lockstep_improvement_proposals FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_improvement_decisions (
+  proposal_id text PRIMARY KEY REFERENCES lockstep_improvement_proposals (id),
+  decision text NOT NULL CHECK (decision IN ('approved', 'rejected')),
+  version_seen text NOT NULL,
+  actor text NOT NULL CHECK (actor = 'person'),
+  decided_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TRIGGER lockstep_improvement_decisions_immutable BEFORE UPDATE OR DELETE ON lockstep_improvement_decisions FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_improvement_decisions_no_truncate BEFORE TRUNCATE ON lockstep_improvement_decisions FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
+    ,
+      ( [Interpolate.i|Update 2 R6.3: a person's cancel of a task whose fix is live, and how it was settled once the fix stopped|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_task_cancellations (
+  work_order_id uuid PRIMARY KEY REFERENCES lockstep_work_orders (id),
+  task_id uuid NOT NULL REFERENCES lockstep_project_tasks (ticket_id),
+  session text NOT NULL CHECK (char_length(session) BETWEEN 1 AND 200),
+  requested_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX lockstep_task_cancellations_task ON lockstep_task_cancellations (task_id, requested_at);
+CREATE TRIGGER lockstep_task_cancellations_immutable BEFORE UPDATE OR DELETE ON lockstep_task_cancellations FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_task_cancellations_no_truncate BEFORE TRUNCATE ON lockstep_task_cancellations FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TABLE lockstep_task_cancellation_settlements (
+  work_order_id uuid PRIMARY KEY REFERENCES lockstep_task_cancellations (work_order_id),
+  outcome text NOT NULL CHECK (outcome IN ('canceled', 'not-canceled')),
+  reason text NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 200),
+  settled_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TRIGGER lockstep_task_cancellation_settlements_immutable BEFORE UPDATE OR DELETE ON lockstep_task_cancellation_settlements FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_task_cancellation_settlements_no_truncate BEFORE TRUNCATE ON lockstep_task_cancellation_settlements FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
+    ,
+      ( [Interpolate.i|Update 5 DG08-U4-1: phase-gate signoffs, each bound to the gate prerequisite's approved content digest (no foreign key to the projects or tasks tables, which writers lock EXCLUSIVE: a key check there would order a Done's lock after lockTasks; the unit is pinned by revision and key)|]
+      , [Interpolate.i|
+CREATE TABLE lockstep_phase_signoffs (
+  id uuid PRIMARY KEY,
+  idempotency_key text NOT NULL UNIQUE CHECK (char_length(idempotency_key) BETWEEN 1 AND 300),
+  request_digest text NOT NULL CHECK (char_length(request_digest) BETWEEN 1 AND 200),
+  project_id uuid NOT NULL,
+  revision_id uuid NOT NULL REFERENCES lockstep_plan_decisions (revision_id),
+  prerequisite_key text NOT NULL CHECK (char_length(prerequisite_key) BETWEEN 1 AND 200),
+  prerequisite_task_id uuid NOT NULL,
+  gated_phase text NOT NULL CHECK (char_length(gated_phase) BETWEEN 1 AND 200),
+  prerequisite_digest text NOT NULL CHECK (char_length(prerequisite_digest) BETWEEN 1 AND 200),
+  source text NOT NULL CHECK (source IN ('done', 'signoff')),
+  transaction_id uuid REFERENCES lockstep_transactions (id),
+  actor text NOT NULL CHECK (char_length(actor) BETWEEN 1 AND 200),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK ((source = 'done' AND transaction_id IS NOT NULL) OR (source = 'signoff' AND transaction_id IS NULL)),
+  FOREIGN KEY (revision_id, prerequisite_key) REFERENCES lockstep_plan_units (revision_id, unit_key)
+);
+CREATE UNIQUE INDEX lockstep_phase_signoffs_one ON lockstep_phase_signoffs (project_id, prerequisite_key, gated_phase, prerequisite_digest);
+CREATE TRIGGER lockstep_phase_signoffs_immutable BEFORE UPDATE OR DELETE ON lockstep_phase_signoffs FOR EACH ROW EXECUTE FUNCTION lockstep_refuse_change();
+CREATE TRIGGER lockstep_phase_signoffs_no_truncate BEFORE TRUNCATE ON lockstep_phase_signoffs FOR EACH STATEMENT EXECUTE FUNCTION lockstep_refuse_change();
+|]
+      )
     ]

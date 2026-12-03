@@ -30,6 +30,7 @@ module Lockstep.Application.Engine
   , projectStarted
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Exception (IOException, onException, try)
 import Control.Monad (unless, (>=>))
 import Crypto.Hash (SHA256 (SHA256), hashWith)
@@ -38,7 +39,7 @@ import Data.ByteString qualified as BS
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -49,7 +50,7 @@ import System.IO (FilePath)
 import Text.Show (Show, show)
 
 import Lockstep.Application.Command (IdempotencyKey, mkIdempotencyKey)
-import Lockstep.Application.Conversation (RequestDetails (..), Sender (..), StoredRequest (..), openRequestAbout, requestByKey, senderChannel, senderEvidence)
+import Lockstep.Application.Conversation (RequestDetails (..), Sender (..), StoredRequest (..), openRequestAbout, requestByKey, senderChannel, senderEvidence, withdrawOpenIn)
 import Lockstep.Application.Database (DatabaseRuntime, LockFailure (..), NotReadyReason (DatabaseCorrupt), Readiness (..), SessionLock (..), checkReadiness, withDatabase, withSessionLock)
 import Lockstep.Application.EngineCandidate (baselineJson, candidateJson, findingJson, frozenContract, recordedCandidate, testFiles, unchangedAtBasis)
 import Lockstep.Application.EngineRecords
@@ -89,9 +90,11 @@ import Lockstep.Application.EngineRecords
   )
 import Lockstep.Application.EngineRecords qualified as Records
 import Lockstep.Application.Identity (newIdentity)
+import Lockstep.Application.Invalidations (invalidationOf, rejectedIn)
+import Lockstep.Application.PhaseSignoffs (recordDoneSignoffsIn)
 import Lockstep.Application.Repositories (ownershipHolds)
-import Lockstep.Application.Tasks (TaskView (..), findTaskIn)
-import Lockstep.Effects.GitSupervisor (Basis (..), CommitMeta (..), advanceBranch, branchHead, commitChanges, commitTime, createWorkBranch, observeBasis, snapshotChanges, writeSnapshot)
+import Lockstep.Application.Tasks (TaskView (..), basisCandidates, findTaskIn)
+import Lockstep.Effects.GitSupervisor (Basis (..), CommitMeta (..), advanceBranch, branchHead, commitBasis, commitChanges, commitTime, createWorkBranch, isAncestor, observeBasis, snapshotChanges, treeEntries, writeSnapshot)
 import Lockstep.Effects.Process (RunResult (..))
 import Lockstep.Effects.Roles (Adapter (..), Runner (..), RunnerFailure (..), Workspace (..), decodeAnswer, prepareRole, readAnswer, runPrepared)
 import Lockstep.Effects.Roles qualified as Roles
@@ -100,8 +103,13 @@ import Lockstep.Foundation.Fleece (decodeText)
 import Lockstep.Foundation.Json (Json (..), renderJson, string, strings)
 import Lockstep.Foundation.RunnerProtocol (RunProfile (..))
 import Lockstep.Kernel.Candidate (MutantRun (..), classifyTest, disposeFinding, quoteGrounded)
-import Lockstep.Kernel.GitBasis (Change (..), TreeEntry (..), TreeMode (..), protectedPathValid, treePathValid, workBranch)
-import Lockstep.Kernel.Identity (InvocationId (..), ProjectId (..), TaskId (..), TransactionId (..), WorkOrderId (..), identityText, parseIdentity)
+import Lockstep.Kernel.Dispatch (chooseBasis)
+import Lockstep.Kernel.GitBasis (Change (..), TreeEntry (..), TreeMode (..), protectedPathValid, treeModeText, treePathValid, workBranch)
+import Lockstep.Kernel.Identity (HumanRequestId (..), InvocationId (..), ProjectId (..), TaskId (..), TransactionId (..), WorkOrderId (..), identityText, parseIdentity)
+import Lockstep.Kernel.Inbox (WithdrawalReason (..))
+import Lockstep.Kernel.Invalidation (stopOnlyCodes)
+import Lockstep.Kernel.Plan (WorkKind)
+import Lockstep.Kernel.Profile (PathClass (PathDocs, PathTests))
 import Lockstep.Kernel.Roles
   ( Candidate (..)
   , CandidateTest (..)
@@ -117,7 +125,9 @@ import Lockstep.Kernel.Roles
   , Role (..)
   , RoleAnswer (..)
   , Verdict (..)
+  , changedPaths
   , checkAnswer
+  , reviewScopeGap
   , roleName
   )
 import Lockstep.Kernel.Runner
@@ -146,6 +156,7 @@ import Lockstep.Kernel.Transaction
   , noCodingAgent
   , recordKindText
   , reproduces
+  , retryOperation
   , stageName
   , stateColumns
   , stateNameOf
@@ -153,8 +164,12 @@ import Lockstep.Kernel.Transaction
   , stepTransaction
   , txInputName
   , txStateName
+  , uncertainOutstanding
   )
 import Lockstep.Kernel.Transition (Principal (..), principalLabel)
+import Lockstep.Kernel.WorkPolicy (TestFirst (GreenOnly), WorkPolicy (..), pathClassOf, workPolicy)
+import Lockstep.Persistence.Cancellations (SettlementRow (..), pendingCancellation, settlementFor)
+import Lockstep.Persistence.Dispatch qualified as Dispatches
 import Lockstep.Persistence.Transactions qualified as Store
 
 -- | What the engine runs roles with: the runner, and the adapter for a role's nth invocation.
@@ -334,18 +349,26 @@ projectStarted :: DatabaseRuntime -> ProjectId -> IO (Either NotReadyReason Bool
 projectStarted runtime project =
   whenReady runtime (withDatabase runtime (Store.projectStarted project))
 
--- | C-P4.15 W1: the handed-over bug Work Orders with no transaction yet, in hand-over order.
+{- | C-P4.15 W1: the handed-over bug Work Orders with no transaction yet, in
+hand-over order. R-U2-8 (Update 3): a hand-over whose cancel was settled
+before it started is never started, so it is not listed.
+-}
 pendingWorkOrders :: DatabaseRuntime -> IO (Either NotReadyReason [WorkOrderId])
 pendingWorkOrders runtime =
-  whenReady runtime (withDatabase runtime Store.pendingAdmissions)
+  whenReady runtime . withDatabase runtime $ do
+    pending <- Store.pendingAdmissions
+    settled <- traverse settlementFor pending
+    pure [w | (w, Nothing) <- L.zip pending settled]
 
 -- Starting -----------------------------------------------------------------------------
 
 {- | E1: the transaction for an admitted bug Work Order (C-P4.1), at the basis
 stage. Again for the same Work Order: the same transaction. Refused:
 @unknown-work-order@, @not-admitted@, @engineer-busy@ (the Engineer's one
-writer holds another running or halted transaction). The text is parsed here;
-'startTransactionFor' is the same for a Work Order identity.
+writer holds another running or halted transaction), @cancel-settled@ (R-U2-8:
+a person's cancel of this hand-over was settled before it started; it never
+starts). The text is parsed here; 'startTransactionFor' is the same for a
+Work Order identity.
 -}
 startTransaction :: DatabaseRuntime -> T.Text -> IO (Either NotReadyReason (Either T.Text TransactionView))
 startTransaction runtime raw =
@@ -356,10 +379,17 @@ startTransactionFor runtime workOrder =
   whenReady runtime $ do
     txId <- newIdentity
     withDatabase runtime . O.withTransaction $ do
+      -- R-U2-8: a start and the settlement of a cancel of this hand-over happen one after the other.
+      Store.lockWorkOrder workOrder
       existing <- Store.findTransactionByWorkOrder workOrder
-      case existing of
-        Just row -> maybe (Left (T.pack "transaction-unreadable")) Right <$> loadView (Store.txRowId row)
-        Nothing -> do
+      settledCancel <- settlementFor workOrder
+      case (existing, settledCancel) of
+        (Just row, _) -> maybe (Left (T.pack "transaction-unreadable")) Right <$> loadView (Store.txRowId row)
+        -- R-U3-7: a hand-over whose cancel settled never starts; the code says how it settled.
+        (Nothing, Just s)
+          | settlementOutcome s == T.pack "canceled" -> pure (Left (T.pack "cancel-settled"))
+          | otherwise -> pure (Left (T.pack "hand-over-superseded"))
+        (Nothing, Nothing) -> do
           facts <- Store.admissionFacts workOrder
           case facts of
             Nothing -> pure (Left (T.pack "not-admitted"))
@@ -419,13 +449,33 @@ started from (@stale-step@ otherwise), with its records; a halt adds a
 -}
 applyInput :: DatabaseRuntime -> TransactionId -> Int32 -> Principal -> TxInput -> [(RecordKind, Json)] -> (Store.TransactionRow -> Store.TransactionRow) -> IO (Either T.Text Store.TransactionRow)
 applyInput runtime txId revision principal input records change =
+  applyInputWith runtime txId revision principal input records change (pure ())
+
+-- | 'applyInput' with further writes made in the same database transaction once the input is applied.
+applyInputWith :: DatabaseRuntime -> TransactionId -> Int32 -> Principal -> TxInput -> [(RecordKind, Json)] -> (Store.TransactionRow -> Store.TransactionRow) -> O.Orville () -> IO (Either T.Text Store.TransactionRow)
+applyInputWith runtime txId revision principal input records change also =
+  applyInputGuarded runtime txId revision principal input records change also (pure Nothing)
+
+{- | 'applyInputWith' with a check made under the row lock before anything is
+applied: a refusal code from it is the step's refusal, and nothing is written
+(R-P6.7-1, R-P6.7-2: what was read before the lock may have changed since).
+-}
+applyInputGuarded :: DatabaseRuntime -> TransactionId -> Int32 -> Principal -> TxInput -> [(RecordKind, Json)] -> (Store.TransactionRow -> Store.TransactionRow) -> O.Orville () -> O.Orville (Maybe T.Text) -> IO (Either T.Text Store.TransactionRow)
+applyInputGuarded runtime txId revision principal input records change also guard =
   db runtime . O.withTransaction $ do
     locked <- Store.lockTransaction txId
     case locked of
       Nothing -> pure (Left (T.pack "unknown-transaction"))
       Just row
         | Store.txRowRevision row /= revision -> pure (Left (T.pack "stale-step"))
-        | otherwise -> applyLocked row principal input records change
+        | otherwise -> do
+            refused <- guard
+            case refused of
+              Just code -> pure (Left code)
+              Nothing -> do
+                applied <- applyLocked row principal input records change
+                traverse_ (const also) applied
+                pure applied
 
 {- | 'applyInput' on a row already locked at the right revision, inside the
 caller's database transaction. A refusal ('Left') writes nothing.
@@ -497,10 +547,22 @@ advanceRow runtime engine row =
   case Store.txRowState row of
     Running stage -> do
       settled <- settleUnfinished runtime row stage
-      case settled of
-        Left code -> pure (Left code)
-        Right (Just input) -> report input
-        Right Nothing -> do
+      -- C-P6.7 V4: an invalidated fix runs no further stage; it halts here (after an unfinished run is settled).
+      -- R-P6.7-5: so does one whose recorded bases no longer count, however that came about.
+      cause <-
+        db runtime . fmap Right $ do
+          invalid <- invalidationOf (Store.txRowId row)
+          stale <- staleBasis (Store.txRowId row)
+          canceled <- pendingCancellation (Store.txRowWorkOrder row)
+          pure (invalid <|> (if stale then Just (T.pack "basis-stale") else Nothing), canceled)
+      case (settled, cause) of
+        (Left code, _) -> pure (Left code)
+        (Right (Just input), _) -> report input
+        (_, Left code) -> pure (Left code)
+        (Right Nothing, Right (Just code, _)) -> invalidate code
+        -- Update 2 R6.3: the person canceled the task; the fix stops here, between stages, before anything else runs.
+        (Right Nothing, Right (Nothing, Just session)) -> stopForCancel session
+        (Right Nothing, Right (Nothing, Nothing)) -> do
           -- C-P4.R1 R-K1: every workspace made for the stage, removed once it has ended
           -- (a stage cut short by an exception keeps them: they may still be in use).
           -- C-P4.R2 R2-K: so does a stage in which any run's outcome is not known.
@@ -531,22 +593,57 @@ advanceRow runtime engine row =
             Left code -> pure (Left code)
             Right input -> report input
     Halted stage code -> do
-      opened <- ensureRequest runtime row stage code
-      case fmap resumeOf opened of
-        -- The halt's request could not be opened or read: its code, never "idle".
+      -- C-P6.7 V4: halted for something else, it halts again for the invalidation, so no answer runs a stage on it.
+      cause <-
+        db runtime . fmap Right $ do
+          invalid <- invalidationOf (Store.txRowId row)
+          canceled <- pendingCancellation (Store.txRowWorkOrder row)
+          records <- Store.transactionRecords (Store.txRowId row)
+          pure (invalid, canceled, uncertainOutstanding (fmap Store.recordRowKind records))
+      case cause of
         Left c -> pure (Left c)
-        Right Nothing -> idle (T.pack "halted")
-        Right (Just (request, choice, input)) -> do
-          let
-            body = record resumeSchema (Resume (storedRequestId request) choice (fromIntegral (storedRevision request)))
-          applied <- applyInput runtime (Store.txRowId row) (Store.txRowRevision row) Human input [(RecordResume, body)] id
-          case applied of
-            Left c -> pure (Left c)
-            Right _ -> report input
+        Right (Just invalid, _, _) | invalid /= code -> invalidate invalid
+        {- Update 2 R6.3, R-U2-1: a cancel stops a fix waiting for a person, unless a helper's outcome is still
+        uncertain (read from the records, whatever the halt code now says): that waits for the person. -}
+        Right (_, Just session, False) -> stopForCancel session
+        _ -> resumeHalted stage code
     Accepted -> idle (T.pack "accepted")
     Done -> idle (T.pack "done")
     Stopped _ -> idle (T.pack "stopped")
  where
+  invalidate code = do
+    applied <- applyInput runtime (Store.txRowId row) (Store.txRowRevision row) Supervisor (Invalidated code) [] id
+    case applied of
+      Left c -> pure (Left c)
+      Right _ -> report (Invalidated code)
+  -- The person's cancel is their Stop, recorded as such; the fix's open requests are withdrawn in the same transaction.
+  stopForCancel session = do
+    applied <-
+      applyInputWith
+        runtime
+        (Store.txRowId row)
+        (Store.txRowRevision row)
+        Human
+        HumanStop
+        [(RecordCancellation, record completionSchema (Completion (T.pack "cancel") (T.pack "application") session))]
+        id
+        (void (withdrawOpenIn (Store.txRowWorkOrder row) Nothing Nothing WithdrawnCanceled))
+    case applied of
+      Left c -> pure (Left c)
+      Right _ -> report HumanStop
+  resumeHalted stage code = do
+    opened <- ensureRequest runtime row stage code
+    case fmap resumeOf opened of
+      -- The halt's request could not be opened or read: its code, never "idle".
+      Left c -> pure (Left c)
+      Right Nothing -> idle (T.pack "halted")
+      Right (Just (request, choice, input)) -> do
+        let
+          body = record resumeSchema (Resume (storedRequestId request) choice (fromIntegral (storedRevision request)))
+        applied <- applyInput runtime (Store.txRowId row) (Store.txRowRevision row) Human input [(RecordResume, body)] id
+        case applied of
+          Left c -> pure (Left c)
+          Right _ -> report input
   current =
     db runtime (maybe (Left (T.pack "unknown-transaction")) Right <$> loadView (Store.txRowId row))
   idle why = fmap (Idle why) <$> current
@@ -602,7 +699,26 @@ decideCompletion runtime raw sender choice =
           Accepted -> do
             let
               body = record completionSchema (Completion choice (senderChannel sender) (senderEvidence sender))
-            applied <- applyInput runtime txId (Store.txRowRevision row) Human input [(RecordCompletion, body)] id
+              -- C-P6.7 V3, R-P6.7-1, R-P6.7-9, under the row lock: an acceptance that no longer counts cannot be the
+              -- person's Done, nor one built on a fix that is not Done yet. Not done stays theirs.
+              doneGuard
+                | input == HumanDone = do
+                    invalid <- invalidationOf txId
+                    pending <- ancestorsNotDone txId
+                    pure $
+                      case (invalid, pending) of
+                        (Just _, _) -> Just (T.pack "acceptance-invalidated")
+                        (_, True) -> Just (T.pack "ancestor-not-done")
+                        _ -> Nothing
+                | otherwise = pure Nothing
+            -- C-P6.7 V2: Not done rejects this fix; every fix built on it stops counting, in the same transaction.
+            -- Update 5 (DG08-U4-1): Done signs off the gates the effective plan has on this fix's unit, as it states it now.
+            let
+              settled
+                | input == HumanStop = rejectedIn txId
+                | input == HumanDone = recordDoneSignoffsIn txId
+                | otherwise = pure ()
+            applied <- applyInputGuarded runtime txId (Store.txRowRevision row) Human input [(RecordCompletion, body)] id settled doneGuard
             case applied of
               Left code -> pure (Right (Left code))
               Right _ -> Right <$> db runtime (maybe (Left (T.pack "unknown-transaction")) Right <$> loadView txId)
@@ -692,13 +808,15 @@ settle runtime row input records change =
 
 {- | E5: the Engineer still owns the repository (C-P4.1), its main worktree is
 clean and @HEAD@ is a commit; that commit is the basis, and the Work Order's
-branch is created at it.
+branch is created at it. C-P6.5 S8 (R-P6.5-1): every prerequisite must still be
+satisfied (@prerequisite-unsatisfied@ otherwise); a fix with prerequisites
+reached by technical plan edges whose fixes have accepted commits is built on
+the one of those commits that contains the others (@basis-ambiguous@ if none
+does), whatever the checkout holds, and records them in the same database
+transaction as its basis.
 -}
 basisStage :: DatabaseRuntime -> Store.TransactionRow -> IO (Either T.Text TxInput)
 basisStage runtime row = do
-  let
-    folder = T.unpack (Store.txRowFolder row)
-    refuse code = settle runtime row (BasisRefused code) [(RecordBasisRefused, record refusalSchema (Refusal code))] id
   owned <-
     db runtime $ do
       facts <- Store.admissionFacts (Store.txRowWorkOrder row)
@@ -709,26 +827,57 @@ basisStage runtime row = do
     Left code -> pure (Left code)
     Right (Left code) -> refuse code
     Right (Right ()) -> do
-      observed <- observeBasis folder
-      case observed of
-        Left code -> refuse code
-        Right basis -> do
+      inherited <- db runtime (basisCandidates (Store.txRowTask row))
+      case inherited of
+        Left code -> pure (Left code)
+        -- R-P6.5-1: a prerequisite that no longer holds (its fix marked Not done, say) stops this fix here.
+        Right (Left code) -> refuse code
+        Right (Right []) -> observeBasis folder >>= either refuse (begin [])
+        Right (Right bases) -> do
+          -- C-P6.5 S8: built on the accepted commit that contains every other accepted prerequisite.
           let
-            branch = workBranch (identityText (Store.txRowWorkOrder row))
-          made <- createWorkBranch folder branch (basisCommit basis)
-          case made of
+            commits = L.nub (fmap snd bases)
+          -- Update 2 R6.1: a predecessor's accepted commit that is not in the repository refuses, never the checkout.
+          present <- traverse (commitBasis folder) commits
+          related <- traverse (\(a, b) -> fmap (\r -> ((a, b), r)) <$> isAncestor folder a b) [(a, b) | L.all isRight present, a <- commits, b <- commits, a /= b]
+          case sequenceA related of
+            _ | not (L.all isRight present) -> refuse (T.pack "prerequisite-basis-missing")
             Left code -> refuse code
-            Right () ->
-              settle
-                runtime
-                row
-                BasisReady
-                [
-                  ( RecordBasis
-                  , record basisSchema (BasisRecord (basisCommit basis) (basisTree basis) branch)
-                  )
-                ]
-                (\r -> r {Store.txRowBasis = Just (basisCommit basis), Store.txRowBranch = Just branch})
+            Right pairs ->
+              case chooseBasis (\a b -> a == b || L.lookup (a, b) pairs == Just True) commits of
+                Left code -> refuse code
+                Right Nothing -> observeBasis folder >>= either refuse (begin [])
+                Right (Just commit) -> commitBasis folder commit >>= either refuse (begin bases)
+ where
+  folder = T.unpack (Store.txRowFolder row)
+  refuse code = settle runtime row (BasisRefused code) [(RecordBasisRefused, record refusalSchema (Refusal code))] id
+  begin bases basis = do
+    let
+      branch = workBranch (identityText (Store.txRowWorkOrder row))
+    made <- createWorkBranch folder branch (basisCommit basis)
+    case made of
+      Left code -> refuse code
+      Right () ->
+        -- R-P6.5-10: each accepted fix this one builds on is recorded in the same database transaction as the basis.
+        (BasisReady <$)
+          <$> applyInputWith
+            runtime
+            (Store.txRowId row)
+            (Store.txRowRevision row)
+            Supervisor
+            BasisReady
+            [
+              ( RecordBasis
+              , record basisSchema (BasisRecord (basisCommit basis) (basisTree basis) branch)
+              )
+            ]
+            (\r -> r {Store.txRowBasis = Just (basisCommit basis), Store.txRowBranch = Just branch})
+            (traverse_ (\(ancestor, commit) -> Dispatches.insertFixBase (Dispatches.FixBaseRow (Store.txRowId row) ancestor commit)) bases)
+
+-- | C-P6.6: the kind of work the transaction's hand-over is.
+workKindOf :: DatabaseRuntime -> Store.TransactionRow -> IO (Either T.Text WorkKind)
+workKindOf runtime row =
+  db runtime (maybe (Left (T.pack "not-admitted")) (Right . Store.factWorkKind) <$> Store.admissionFacts (Store.txRowWorkOrder row))
 
 -- Workspaces ---------------------------------------------------------------------------
 
@@ -796,17 +945,24 @@ discoveryStage runtime engine row =
                   , (T.pack "basis", string basis)
                   , (T.pack "answer", JObject [(T.pack "file", string (T.pack "result.json")), (T.pack "kind", string (T.pack "discovery"))])
                   ]
-          invoked <- invokeRecorded runtime engine row Planner StageDiscovery basis [] [] context
-          case invoked of
-            Left code -> pure (Left code)
-            Right (Left input) -> settle runtime row input [] id
-            Right (Right (answer, entries, workspace, _)) ->
+          -- R-P6.6-9: the kind is read before the Planner runs.
+          kind <- workKindOf runtime row
+          invoked <- either (pure . Left) (const (invokeRecorded runtime engine row Planner StageDiscovery basis [] [] context)) kind
+          case (invoked, kind) of
+            (Left code, _) -> pure (Left code)
+            (_, Left code) -> pure (Left code)
+            (Right (Left input), _) -> settle runtime row input [] id
+            (Right (Right (answer, entries, workspace, _)), Right k) ->
               case answer of
                 AnswerDiscovery d -> do
                   cited <- citationsHold (workspaceTree workspace) entries (discoveryCitations d)
-                  if not cited
-                    then settle runtime row (RoleFailed (T.pack "citation-outside-source")) [] id
-                    else settle runtime row DiscoveryAnswered [(RecordDiscovery, discoveryJson d)] id
+                  case () of
+                    _
+                      | not cited -> settle runtime row (RoleFailed (T.pack "citation-outside-source")) [] id
+                      -- C-P6.6 G5 a: nothing is broken in a refactor or a documentation change, so there is nothing to reproduce.
+                      | isJust (discoveryReproduction d) && not (policyReproduction (workPolicy k)) ->
+                          settle runtime row (RoleFailed (T.pack "reproduction-not-expected")) [] id
+                      | otherwise -> settle runtime row DiscoveryAnswered [(RecordDiscovery, discoveryJson d)] id
                 _ -> settle runtime row (RoleFailed (T.pack "answer-invalid wrong-stage")) [] id
 
 -- | Every citation names a file of the snapshot and lines it has.
@@ -968,9 +1124,14 @@ invocationRow row invocation stage what runner adapter argv =
 
 {- | E7: the discovery's reproduction command, run at the basis by the
 Supervisor (a fresh snapshot, the runner's verification profile). It
-reproduces only if it fails with its signature ('reproduces'); without a
-command, or when it does not reproduce, the transaction halts with
-@reproduction-missing@ (only a person may accept non-reproduction).
+reproduces only if it fails with its signature ('reproduces'); when it does
+not reproduce, the transaction halts with @reproduction-missing@ (a person
+accepts non-reproduction, replans or stops).
+
+Stabilization S2: a discovery without a command is not a halt. The record says
+nothing ran and nothing was reproduced (@command@ null, @reproduced@ false),
+and the transaction goes on to the candidate tests, which must still show the
+bug RED at the basis.
 -}
 reproductionStage :: DatabaseRuntime -> Engine -> Store.TransactionRow -> IO (Either T.Text TxInput)
 reproductionStage runtime engine row = do
@@ -983,7 +1144,7 @@ reproductionStage runtime engine row = do
         [] -> settle runtime row (SupervisorFailed (T.pack "discovery-missing")) [] id
         d : _ ->
           case discoveryReproduction d of
-            Nothing -> settle runtime row NotReproduced [(RecordReproduction, record reproductionSchema (Reproduction Nothing Nothing Nothing Nothing False Nothing Nothing Nothing))] id
+            Nothing -> settle runtime row ReproductionOmitted [(RecordReproduction, record reproductionSchema (Reproduction Nothing Nothing Nothing Nothing False Nothing Nothing Nothing))] id
             Just check -> runCheck basis check
  where
   runCheck basis check = do
@@ -1153,9 +1314,12 @@ candidateStage runtime engine row =
     Nothing -> settle runtime row (SupervisorFailed (T.pack "basis-missing")) [] id
     Just basis -> do
       g <- gathered runtime row
-      case g of
-        Left code -> settle runtime row (SupervisorFailed code) [] id
-        Right ((title, acceptance), discovery, reproduction, feedback, _) -> do
+      -- R-P6.6-9: the kind is read before anything runs.
+      kindRead <- workKindOf runtime row
+      case (g, kindRead) of
+        (Left code, _) -> settle runtime row (SupervisorFailed code) [] id
+        (_, Left code) -> pure (Left code)
+        (Right ((title, acceptance), discovery, reproduction, feedback, _), Right kind) -> do
           let
             context =
               renderJson $
@@ -1173,10 +1337,10 @@ candidateStage runtime engine row =
           case invoked of
             Left code -> pure (Left code)
             Right (Left input) -> settle runtime row input [] id
-            Right (Right (AnswerCandidate c, entries, workspace, _)) -> examine basis (title, acceptance) c entries workspace
+            Right (Right (AnswerCandidate c, entries, workspace, _)) -> examine kind basis (title, acceptance) c entries workspace
             Right (Right _) -> settle runtime row (RoleFailed (T.pack "answer-invalid wrong-stage")) [] id
  where
-  examine basis (title, acceptance) c entries workspace = do
+  examine kind basis (title, acceptance) c entries workspace = do
     cited <- citationsHold (workspaceTree workspace) entries (L.concatMap criterionCitations (candidateCriteria c))
     unusable <- traverse (unusablePath (workspaceTree workspace) entries . testPath) (candidateTests c)
     let
@@ -1189,8 +1353,10 @@ candidateStage runtime engine row =
         | not cited -> rejected (T.pack "citation-outside-source")
         | not (L.all protectedPathValid paths) -> rejected (T.pack "test-path-unsupported")
         | L.or unusable || L.any (foldsOnto entries paths) paths -> rejected (T.pack "test-path-unusable")
-        | otherwise -> baseline basis c entries [candidateRecord]
-  baseline basis c entries records = do
+        -- R-P6.6-1: a non-behavioural change's frozen tests are tests, never a program file brought in through the freeze.
+        | policyNonBehavioural (workPolicy kind) && not (L.all ((== PathTests) . pathClassOf) paths) -> rejected (T.pack "test-path-not-test")
+        | otherwise -> baseline kind basis c entries [candidateRecord]
+  baseline kind basis c entries records = do
     runs <- traverse (baselineRun basis c) (candidateTests c)
     let
       missing = L.any programMissing runs
@@ -1207,9 +1373,13 @@ candidateStage runtime engine row =
                   bodies = records <> [(RecordBaseline, body) | (_, _, body) <- classified]
                   existingFailed =
                     L.or [cls == GreenCandidateFailed && unchangedAtBasis entries t | (t, (cls, _, _)) <- L.zip (candidateTests c) classified]
-                if existingFailed
-                  then settle runtime row RegressionFailed bodies id
-                  else settle runtime row (CandidateClassified [cls | (cls, _, _) <- classified]) bodies id
+                  classes = [cls | (cls, _, _) <- classified]
+                case () of
+                  _
+                    | existingFailed -> settle runtime row RegressionFailed bodies id
+                    -- C-P6.6 G5 b: a refactor or a documentation change keeps behaviour; its tests are all green.
+                    | policyTestFirst (workPolicy kind) == GreenOnly -> settle runtime row (CandidateCharacterized classes) bodies id
+                    | otherwise -> settle runtime row (CandidateClassified classes) bodies id
   baselineRun basis c t = do
     ws <- workspaceAt engine row basis (testFiles c)
     case ws of
@@ -1607,33 +1777,72 @@ reviewStage runtime engine row = do
     (_, Left code, _) -> settle runtime row (SupervisorFailed code) [] id
     (_, _, Nothing) -> settle runtime row (SupervisorFailed (T.pack "candidate-commit-missing")) [] id
     (Right rs, Right (title, acceptance), Just candidate) -> do
-      let
-        kinds = [RecordVerification, RecordVerificationSummary, RecordFinding, RecordPostFinding]
-        context =
-          renderJson $
-            JObject
-              [ (T.pack "role", string (roleName Reviewer))
-              , (T.pack "stage", string (stageName StageReview))
-              , (T.pack "ticket", JObject [(T.pack "title", string title), (T.pack "what_done_looks_like", string acceptance)])
-              , (T.pack "contract", JRaw (fromMaybe (T.pack "null") (latestRecord RecordContract rs)))
-              , (T.pack "candidate", string candidate)
-              , (T.pack "freeze", string (fromMaybe T.empty (Store.txRowFreeze row)))
-              , (T.pack "evidence", JArray [JObject [(T.pack "kind", string (recordKindText (Store.recordRowKind r))), (T.pack "body", JRaw (Store.recordRowBody r))] | r <- rs, Store.recordRowKind r `L.elem` kinds])
-              , (T.pack "answer", JObject [(T.pack "file", string (T.pack "result.json")), (T.pack "kind", string (T.pack "review"))])
-              ]
-      invoked <- invokeRecorded runtime engine row Reviewer StageReview candidate [] [] context
-      case invoked of
-        Left code -> pure (Left code)
-        Right (Left input) -> settle runtime row input [] id
-        Right (Right (AnswerReview r, _, _, invocation)) -> do
+      scope <- changeScope (Store.txRowFolder row) (Store.txRowBasis row) candidate
+      case scope of
+        Left code -> settle runtime row (SupervisorFailed code) [] id
+        Right (changed, tree) -> do
           let
-            input =
-              case reviewVerdict r of
-                Approve -> ReviewApproved
-                Reject -> ReviewRejected
-                NeedsHuman -> ReviewNeedsHuman
-          settle runtime row input [(RecordReview, record reviewSchema (ReviewRecord candidate (reviewVerdict r) (reviewReasons r) (Just (identityText invocation))))] id
-        Right (Right _) -> settle runtime row (RoleFailed (T.pack "answer-invalid wrong-stage")) [] id
+            kinds = [RecordVerification, RecordVerificationSummary, RecordFinding, RecordPostFinding]
+            context =
+              renderJson $
+                JObject
+                  [ (T.pack "role", string (roleName Reviewer))
+                  , (T.pack "stage", string (stageName StageReview))
+                  , (T.pack "ticket", JObject [(T.pack "title", string title), (T.pack "what_done_looks_like", string acceptance)])
+                  , (T.pack "contract", JRaw (fromMaybe (T.pack "null") (latestRecord RecordContract rs)))
+                  , (T.pack "candidate", string candidate)
+                  , (T.pack "freeze", string (fromMaybe T.empty (Store.txRowFreeze row)))
+                  , -- S3: every file the change touches, tests included; the Reviewer reads them all.
+                    (T.pack "change", JObject [(T.pack "basis", string (fromMaybe T.empty (Store.txRowBasis row))), (T.pack "files", strings changed)])
+                  , (T.pack "evidence", JArray [JObject [(T.pack "kind", string (recordKindText (Store.recordRowKind r))), (T.pack "body", JRaw (Store.recordRowBody r))] | r <- rs, Store.recordRowKind r `L.elem` kinds])
+                  , (T.pack "answer", JObject [(T.pack "file", string (T.pack "result.json")), (T.pack "kind", string (T.pack "review"))])
+                  ]
+          invoked <- invokeRecorded runtime engine row Reviewer StageReview candidate [] [] context
+          case invoked of
+            Left code -> pure (Left code)
+            Right (Left input) -> settle runtime row input [] id
+            Right (Right (AnswerReview r, _, _, invocation)) -> do
+              stored <- db runtime (Right . L.find ((== invocation) . Store.invocationRowId) <$> Store.transactionInvocations (Store.txRowId row))
+              case stored of
+                Left code -> pure (Left code)
+                Right found -> do
+                  let
+                    -- A provider-backed Reviewer must say what it read; the scripted test double need not.
+                    required = maybe True ((/= T.pack "scripted") . Store.invocationRowAdapter) found
+                    inspected = found >>= Store.invocationRowAnswer >>= fromRight Nothing . Roles.reviewInspected . TE.encodeUtf8
+                    gap =
+                      case reviewVerdict r of
+                        Approve -> reviewScopeGap required changed tree inspected
+                        _ -> Nothing
+                    (verdict, reasons) =
+                      case gap of
+                        -- Within the answer's own limits: at most 20 reasons of at most 4000 characters.
+                        Just g -> (NeedsHuman, L.take 19 (reviewReasons r) <> [T.take 4000 (T.pack "Lockstep: " <> g)])
+                        Nothing -> (reviewVerdict r, reviewReasons r)
+                    input =
+                      case verdict of
+                        Approve -> ReviewApproved
+                        Reject -> ReviewRejected
+                        NeedsHuman -> ReviewNeedsHuman
+                  settle runtime row input [(RecordReview, record reviewSchema (ReviewRecord candidate verdict reasons (Just (identityText invocation))))] id
+            Right (Right _) -> settle runtime row (RoleFailed (T.pack "answer-invalid wrong-stage")) [] id
+
+{- | S3: the files the change touches from the basis to the candidate (added,
+changed in bytes or mode, removed), and the files of the candidate tree.
+-}
+changeScope :: T.Text -> Maybe T.Text -> T.Text -> IO (Either T.Text ([T.Text], [T.Text]))
+changeScope folder basis candidate =
+  case basis of
+    Nothing -> pure (Left (T.pack "basis-missing"))
+    Just b -> do
+      before <- treeEntries (T.unpack folder) b
+      after <- treeEntries (T.unpack folder) candidate
+      pure $ do
+        (bs, _) <- before
+        (as, _) <- after
+        let
+          keyed e = (entryPath e, entryBlob e <> T.pack " " <> treeModeText (entryMode e))
+        Right (changedPaths (fmap keyed bs) (fmap keyed as), fmap entryPath as)
 
 -- Acceptance (C-P4.10-14 A1) ------------------------------------------------------------------------
 
@@ -1645,6 +1854,38 @@ compare-and-swap. Anything else halts with its reason; nothing is pushed.
 -}
 acceptStage :: DatabaseRuntime -> Store.TransactionRow -> IO (Either T.Text TxInput)
 acceptStage runtime row = do
+  -- C-P6.7 V4: every accepted fix this one was built on must still count, or its basis is stale.
+  stale <- db runtime (Right <$> staleBasis (Store.txRowId row))
+  case stale of
+    Left code -> pure (Left code)
+    Right True -> settle runtime row (Invalidated (T.pack "basis-stale")) [] id
+    Right False -> acceptChecked runtime row
+
+-- | R-P6.7-9: whether a fix this one was built on is not yet the person's Done.
+ancestorsNotDone :: TransactionId -> O.Orville Bool
+ancestorsNotDone tx = do
+  bases <- Dispatches.fixBasesOf tx
+  L.or <$> traverse (fmap ((/= Just Done) . fmap Store.txRowState) . Store.findTransaction . Dispatches.fixBaseAncestor) bases
+
+-- | Whether a recorded ancestor of the fix no longer counts (not accepted or done, or invalidated).
+staleBasis :: TransactionId -> O.Orville Bool
+staleBasis tx = do
+  bases <- Dispatches.fixBasesOf tx
+  L.or
+    <$> traverse
+      ( \b -> do
+          ancestor <- Store.findTransaction (Dispatches.fixBaseAncestor b)
+          invalid <- invalidationOf (Dispatches.fixBaseAncestor b)
+          pure $
+            case fmap Store.txRowState ancestor of
+              Just Accepted -> isJust invalid
+              Just Done -> False
+              _ -> True
+      )
+      bases
+
+acceptChecked :: DatabaseRuntime -> Store.TransactionRow -> IO (Either T.Text TxInput)
+acceptChecked runtime row = do
   records <- db runtime (Right <$> Store.transactionRecords (Store.txRowId row))
   owned <-
     db runtime $ do
@@ -1671,16 +1912,48 @@ acceptStage runtime row = do
           | not (passedOn summary) -> settle runtime row (SupervisorFailed (T.pack "verification-not-passed")) [] id
           | not (approvedOn review) -> settle runtime row (SupervisorFailed (T.pack "review-not-approved")) [] id
           | otherwise -> do
-              moved <- advanceBranch (T.unpack (Store.txRowFolder row)) branch freeze candidate
+              -- C-P6.6 G5 c: a documentation change is accepted only when its implementation changed documentation alone.
+              kind <- workKindOf runtime row
+              behaviour <-
+                case kind of
+                  Right k
+                    -- R-P6.6-1: judged from the basis, so nothing comes in through the freeze; the frozen tests are at test paths.
+                    | policyNonBehavioural (workPolicy k) ->
+                        fmap (\(changed, _) -> if L.all (\p -> pathClassOf p `L.elem` [PathDocs, PathTests]) changed then Nothing else Just (T.pack "behaviour-in-documentation"))
+                          <$> changeScope (Store.txRowFolder row) (Store.txRowBasis row) candidate
+                  Right _ -> pure (Right Nothing)
+                  Left code -> pure (Left code)
+              moved <-
+                case behaviour of
+                  Left code -> pure (Left code)
+                  Right (Just code) -> pure (Left code)
+                  Right Nothing -> advanceBranch (T.unpack (Store.txRowFolder row)) branch freeze candidate
               case moved of
                 Left code -> settle runtime row (SupervisorFailed code) [] id
-                Right () ->
-                  settle
-                    runtime
-                    row
-                    CommitAccepted
-                    [(RecordAcceptance, record acceptanceSchema (AcceptanceRecord candidate branch freeze))]
-                    (\r -> r {Store.txRowAccepted = Just candidate})
+                Right () -> do
+                  -- R-P6.7-2: under the row lock, the fix and everything it was built on must still count.
+                  let
+                    stillValid = do
+                      invalid <- invalidationOf (Store.txRowId row)
+                      stale <- staleBasis (Store.txRowId row)
+                      pure (invalid <|> (if stale then Just (T.pack "basis-stale") else Nothing))
+                  accepted <-
+                    applyInputGuarded
+                      runtime
+                      (Store.txRowId row)
+                      (Store.txRowRevision row)
+                      Supervisor
+                      CommitAccepted
+                      [(RecordAcceptance, record acceptanceSchema (AcceptanceRecord candidate branch freeze))]
+                      (\r -> r {Store.txRowAccepted = Just candidate})
+                      (pure ())
+                      stillValid
+                  case accepted of
+                    Right _ -> pure (Right CommitAccepted)
+                    -- The work branch already points at the candidate; that ref stays, and the fix is not accepted.
+                    Left code
+                      | code `L.elem` stopOnlyCodes -> settle runtime row (Invalidated code) [] id
+                      | otherwise -> pure (Left code)
     _ -> settle runtime row (SupervisorFailed (T.pack "acceptance-inputs-missing")) [] id
 
 -- Halts (E3) ---------------------------------------------------------------------------
@@ -1712,10 +1985,14 @@ ensureRequest runtime row stage code = do
                 , detailsEvidence = T.pack "Transaction " <> identityText (Store.txRowId row) <> T.pack ", record " <> T.pack (show (Store.recordRowSequence h)) <> T.pack ": " <> code
                 , detailsAuthority = T.pack "Whether Lockstep tries this step again, accepts it as it is, or stops this bug fix."
                 }
-          pure $ case opened of
-            Left _ -> Left (T.pack "database-unavailable")
-            Right (Left c) -> Left c
-            Right (Right request) -> Right request
+          case opened of
+            Left _ -> pure (Left (T.pack "database-unavailable"))
+            Right (Left c) -> pure (Left c)
+            Right (Right request) ->
+              -- Update 2 R6.3: any older request about this fix still open is superseded by this halt (kept, withdrawn).
+              case parseIdentity (storedRequestId request) of
+                Nothing -> pure (Right request)
+                Just kept -> (request <$) <$> db runtime (Right <$> withdrawOpenIn (Store.txRowWorkOrder row) (Just kept) (Just (haltKeyPrefix row)) (WithdrawnSuperseded code))
 
 -- | The key of the request for the latest halt record, and that record.
 haltKey :: Store.TransactionRow -> [Store.RecordRow] -> Either T.Text (IdempotencyKey, Store.RecordRow)
@@ -1726,7 +2003,12 @@ haltKey row rs =
       either
         (const (Left (T.pack "halt-key-invalid")))
         (\key -> Right (key, h))
-        (mkIdempotencyKey (T.pack "halt-" <> T.filter (/= '-') (identityText (Store.txRowId row)) <> T.pack "-" <> T.pack (show (Store.recordRowSequence h))))
+        (mkIdempotencyKey (haltKeyPrefix row <> T.pack (show (Store.recordRowSequence h))))
+
+-- | The start of the key of every halt request of this transaction.
+haltKeyPrefix :: Store.TransactionRow -> T.Text
+haltKeyPrefix row =
+  T.pack "halt-" <> T.filter (/= '-') (identityText (Store.txRowId row)) <> T.pack "-"
 
 {- | C-P4.16: the request for a halted transaction's current halt, as it
 stands (open or answered); Nothing when the transaction is not halted or
@@ -1757,8 +2039,23 @@ resumeOf request =
     ("answered", Just "retry") -> Just (request, T.pack "retry", HumanRetry)
     ("answered", Just "stop") -> Just (request, T.pack "stop", HumanStop)
     ("answered", Just "accept-non-reproduction") -> Just (request, T.pack "accept-non-reproduction", HumanAcceptNonReproduction)
+    ("answered", Just "replan") -> Just (request, T.pack "replan", HumanReplan)
     _ -> Nothing
 
+-- | The halt's question; S2: it names what each offered choice executes.
 haltQuestion :: Stage -> T.Text -> T.Text
 haltQuestion stage code =
-  T.pack "Lockstep stopped this bug fix at the " <> stageName stage <> T.pack " step (" <> code <> T.pack "). What should happen next?"
+  T.pack "Lockstep stopped this bug fix at the "
+    <> stageName stage
+    <> T.pack " step ("
+    <> code
+    <> T.pack "). What should happen next? "
+    <> choicesExplained
+ where
+  choices = haltChoices stage code
+  choicesExplained
+    | T.pack "retry" `L.elem` choices = retryOperation stage
+    | T.pack "replan" `L.elem` choices =
+        T.pack "The reproduction did not show the bug; running the same command again would not change that. "
+          <> T.pack "Replan runs the Planner's search for the cause again; going on without reproducing it still needs tests that fail because of the bug."
+    | otherwise = T.pack "Running this step again could not change the outcome, so only stopping is offered."

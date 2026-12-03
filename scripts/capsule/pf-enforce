@@ -1,0 +1,383 @@
+#!/bin/bash
+# D6-SEC v4 Part 2 (Phase 6 Update 7): applies and keeps Lockstep's host boundary in pf WITHOUT reloading the main
+# ruleset. NOT INSTALLED by Lockstep. The owner installs a copy as /usr/local/libexec/lockstep-pf-enforce (root:wheel
+# 0755); the LaunchDaemon com.lockstep.pf-enforce runs `--apply` at boot and every 30 s. It takes no input from
+# Lockstep: its configuration is root-owned.
+#
+#   lockstep-pf-enforce --apply | --check | --remove  [--conf FILE] [--pfctl PATH] [--ifconfig PATH] [--state-dir DIR]
+#                                                     [--log FILE]
+#     defaults: /etc/lockstep/pf-enforce.conf, /sbin/pfctl, /sbin/ifconfig, /var/db/lockstep,
+#               /var/log/lockstep-pf-enforce.log
+#
+# State directory (Update 8A): /var/db/lockstep, shared with the attestation helper's snapshot. macOS's /var/run
+# (root:daemon 0775, not sticky) fails the trust rule below, so the state lives in /var/db (root:wheel 0755). /var/db
+# survives a reboot, /var/run did not; so the state is BOOT-SCOPED: STATE-DIR/pf-enforce.boot names the boot session
+# (kern.bootsessionuuid; Linux: /proc/sys/kernel/random/boot_id; never the clock) the latch, the pending marker, the
+# lock and the status belong to. The first --apply or --remove of a new boot session discards the previous one's
+# (pf is rebuilt at boot: v4 §A.1 "a reboot ... tries once more"), and --check reports a latch of this boot only. The
+# status file is a log of the last result, never evidence that the boundary is in force: --check and the attestation
+# read pf itself.
+#
+# Configuration (root-owned, not group/other-writable, not a link, no ACL; every directory above it likewise):
+#   lockstep-pf-enforce 1
+#   anchor com.apple/100.lockstep
+#   rules-file /etc/pf.anchors/com.lockstep.capsule
+#   rules-sha256 <the child's rules as `pfctl -a ANCHOR -s rules` prints them; the owner's host-boundary record's>
+#   table-sha256 <the child's table as `pfctl -a ANCHOR -t lockstep_private -T show` prints it>
+# Both digests are taken at installation after the first load (pf prints its own forms, e.g. of ::ffff:0:0/96), over
+# the output with trailing blanks and empty lines removed (and, for the table, leading blanks; sorted).
+#
+# --apply (idempotent; only reads when the boundary is in force):
+#   0. a LATCH (STATE-DIR/pf-enforce.latched, written by an earlier anomaly) stops everything until the owner has
+#      looked: exit 4, nothing changed. An interrupted earlier options load (STATE-DIR/pf-enforce.pending) is checked
+#      first: if it left options other than lo0's changed, that latches.
+#   1. pf must be enabled; it is NEVER enabled here (no -E: pfd holds pf's enable reference)        -> exit 2
+#   2. view V0 of the effective state (status, holders, main translation and filter rules, every anchor with its
+#      rules, translation and table contents, skipped interfaces, timeouts, limits, hostid, loginterface)
+#   3. the child: if its rules or table are not the recorded digests: parse-check, then load the rules file INTO THE
+#      CHILD ONLY (pfctl -a ANCHOR -f FILE); still wrong after it                                    -> latch, exit 5
+#   4. lo0: if skipped, an options-only file generated from V0 restating EVERY timeout, limit, the hostid, the debug
+#      level, the loginterface and every other skipped interface, without lo0 (E-U6A-1 stage B: such a load changed
+#      exactly lo0's flag); parse-checked (pfctl -n -O -f), then loaded (pfctl -O -f)                -> latch, exit 6
+#   5. view V1: options other than lo0's flag that differ from V0 are the options load's: restored from V0, checked
+#      again, and latched                                                                             -> exit 4
+#      A difference elsewhere (InternetSharing changing a VM network meanwhile, E-U6A-1 D1) is logged, not undone.
+#   6. after the CHILD was recovered (boot, a flush): states from each of the host's own addresses to each private
+#      range are killed (R-U4-9: the boundary uid's traffic leaves from the host's addresses; a connection it made
+#      while the child was absent may live on another rule's state, e.g. InternetSharing's `pass on en0 keep state`).
+#      A re-skipped lo0 alone kills nothing: pf keeps no state on a skipped interface.
+# --check: read-only; exit 0 when the child holds the recorded rules and table, lo0 is filtered and nothing latched.
+# --remove (attended rollback; refuses while com.lockstep.pf-enforce is loaded): empties the child (rules, tables;
+#   the empty anchor stays listed, E-U6A-1 D2) and re-skips lo0 by the same full-restating options method.
+# Never: a main-ruleset load, pfctl -E/-d, a flush outside the child, an edit of /etc/pf.conf.
+# Signals: INT/TERM are ignored while a pfctl write runs (launchd's bootout must not cut an options load in half).
+# Status: STATE-DIR/pf-enforce.status (the last result). Log: one line per action; nothing when in force.
+set -u
+export LC_ALL=C
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+
+mode="" conf=/etc/lockstep/pf-enforce.conf pfctl=/sbin/pfctl ifconfig=/sbin/ifconfig sdir=/var/db/lockstep
+log=/var/log/lockstep-pf-enforce.log
+while [ $# -gt 0 ]; do
+  case $1 in
+    --apply | --check | --remove) [ -z "$mode" ] || exit 64; mode=${1#--}; shift ;;
+    --conf) [ $# -ge 2 ] || exit 64; conf=$2; shift 2 ;;
+    --pfctl) [ $# -ge 2 ] || exit 64; pfctl=$2; shift 2 ;;
+    --ifconfig) [ $# -ge 2 ] || exit 64; ifconfig=$2; shift 2 ;;
+    --state-dir) [ $# -ge 2 ] || exit 64; sdir=$2; shift 2 ;;
+    --log) [ $# -ge 2 ] || exit 64; log=$2; shift 2 ;;
+    *) mode=""; break ;;
+  esac
+done
+[ -n "$mode" ] || { echo "usage: lockstep-pf-enforce --apply|--check|--remove [--conf FILE] [--pfctl PATH] [--ifconfig PATH] [--state-dir DIR] [--log FILE]" >&2; exit 64; }
+
+say() { printf '%s %s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$mode" "$*" >> "$log" 2> /dev/null; printf '%s\n' "$*"; }
+status() { printf '%s %s %s (boot %s)\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2" "${boot:-unknown}" > "$sdir/pf-enforce.status.tmp" 2> /dev/null && mv -f "$sdir/pf-enforce.status.tmp" "$sdir/pf-enforce.status"; }
+die() { say "ERROR $2"; [ "$mode" = check ] || status error "$2"; exit "$1"; }
+latch() { # CODE REASON: stop re-applying until the owner has looked (sudo rm STATE-DIR/pf-enforce.latched)
+  printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$2" > "$sdir/pf-enforce.latched"
+  say "LATCHED $2 (enforcement stops until $sdir/pf-enforce.latched is removed by the owner)"
+  status latched "$2"
+  exit "$1"
+}
+
+# ---- trust: the configuration, the rules file, the state directory and every directory above them are ours (root's
+# when installed) or root's, not group/other-writable unless sticky, not links, without ACLs
+me=$(id -u)
+mode_of() { stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1"; }
+uid_of() { stat -c %u "$1" 2> /dev/null || stat -f %u "$1"; }
+has_acl() { # macOS: ls -lde lists each ACL entry on a line of its own (the mode column shows "@", not "+", when there
+  # are extended attributes too: Update 8A review M1); elsewhere ls -ld's "+". An unreadable listing counts as an ACL.
+  local l
+  l=$(ls -lde "$1" 2> /dev/null) || l=$(ls -ld "$1" 2> /dev/null) || return 0
+  [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" -gt 1 ] && return 0
+  case $(printf '%s\n' "$l" | awk 'NR == 1 { print $1 }') in *+) return 0 ;; esac
+  return 1
+}
+owner_ok() { # PATH: ours, not group/other-writable, not a link, no ACL
+  [ -e "$1" ] && [ ! -L "$1" ] && [ "$(uid_of "$1")" = "$me" ] && ! has_acl "$1" || return 1
+  case $(mode_of "$1") in *[2367][0-7] | *[2367]) return 1 ;; esac
+}
+ancestors_ok() { # DIR: every directory from DIR's physical path up to /: ours or root's, not writable unless sticky
+  local d o
+  d=$(cd -P "$1" 2> /dev/null && pwd -P) || return 1
+  while :; do
+    o=$(uid_of "$d")
+    { [ "$o" = "$me" ] || [ "$o" = 0 ]; } && ! has_acl "$d" || return 1
+    case $(mode_of "$d") in *[2367][0-7] | *[2367]) [ -k "$d" ] || return 1 ;; esac
+    [ "$d" = / ] && return 0
+    d=$(dirname "$d")
+  done
+}
+trusted_file() { owner_ok "$1" && [ -f "$1" ] && ancestors_ok "$(dirname "$1")"; }
+[ -e "$sdir" ] || mkdir -m 755 "$sdir" || exit 70
+[ -d "$sdir" ] && owner_ok "$sdir" && ancestors_ok "$sdir" || { echo "lockstep-pf-enforce: $sdir is not a private directory of uid $me" >&2; exit 70; }
+trusted_file "$conf" || die 70 "$conf is missing, or it or a directory above it is not trusted (owner, mode, link, ACL)"
+[ "$(sed -n 1p "$conf")" = "lockstep-pf-enforce 1" ] || die 70 "$conf is not a lockstep-pf-enforce 1 configuration"
+anchor=$(sed -n 's/^anchor //p' "$conf")
+rfile=$(sed -n 's/^rules-file //p' "$conf")
+want=$(sed -n 's/^rules-sha256 //p' "$conf")
+twant=$(sed -n 's/^table-sha256 //p' "$conf")
+[ "$anchor" = com.apple/100.lockstep ] || die 70 "$conf: anchor must be com.apple/100.lockstep"
+case $want in *[!0-9a-f]*) want="" ;; esac
+case $twant in *[!0-9a-f]*) twant="" ;; esac
+[ ${#want} = 64 ] && [ ${#twant} = 64 ] || die 70 "$conf: rules-sha256 and table-sha256 must be 64 hex digits"
+case $rfile in /*) ;; *) die 70 "$conf: rules-file must be absolute" ;; esac
+trusted_file "$rfile" || die 70 "$rfile is missing, or it or a directory above it is not trusted"
+[ ! -L "$sdir/pf-enforce.boot" ] && { [ ! -e "$sdir/pf-enforce.boot" ] || [ -f "$sdir/pf-enforce.boot" ]; } ||
+  die 70 "$sdir/pf-enforce.boot is not a regular file"
+
+# ---- the boot session the state belongs to (Update 8A: /var/db survives a reboot). A session id, not a time: a clock
+# step must never make an old latch look like another boot's.
+boot=$( { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null || cat /proc/sys/kernel/random/boot_id 2> /dev/null; } | head -n 1 | tr -d '[:space:]')
+[[ $boot =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || die 70 "this boot's session id cannot be read"
+same_boot() { [ "$(cat "$sdir/pf-enforce.boot" 2> /dev/null)" = "$boot" ]; }
+
+# ---- one run at a time (launchd never overlaps a job's runs; this guards manual runs). A lock older than 5 min, or
+# whose pid is gone, is stale.
+lock=$sdir/pf-enforce.lock
+if ! mkdir "$lock" 2> /dev/null; then
+  holder=$(cat "$lock/pid" 2> /dev/null)
+  fresh=$([ -z "$(find "$lock" -maxdepth 0 -mmin +5 2> /dev/null)" ] && echo yes)
+  # a lock of another boot session is stale whatever its age: its pid number may be anyone's now (Update 8A)
+  lboot=$(cat "$lock/boot" 2> /dev/null)
+  [ -z "$lboot" ] || [ "$lboot" = "$boot" ] || fresh=no
+  # busy: a recent lock whose pid lives, or whose pid is not written yet (the holder is between mkdir and echo)
+  if [ "$fresh" = yes ] && { [ -z "$holder" ] || kill -0 "$holder" 2> /dev/null; }; then
+    say "busy (lock held by pid ${holder:-not yet written}); nothing done"; exit 75
+  fi
+  say "taking over a stale lock (pid ${holder:-none})"
+  rm -rf "$lock"; mkdir "$lock" || exit 75
+fi
+echo "$boot" > "$lock/boot"
+echo $$ > "$lock/pid"
+# ---- a new boot session (Update 8A): the previous boot's latch, pending marker, status and work directories are
+# discarded by the first writer of this boot; pf was rebuilt from Apple's configuration, so they describe nothing now
+if [ "$mode" != check ] && ! same_boot; then
+  if [ -f "$sdir/pf-enforce.latched" ]; then say "new boot session: discarding the previous boot's latch: $(cat "$sdir/pf-enforce.latched")"; fi
+  if [ -f "$sdir/pf-enforce.pending" ]; then say "new boot session: discarding the previous boot's pending options marker"; fi
+  rm -f "$sdir/pf-enforce.latched" "$sdir/pf-enforce.pending" "$sdir/pf-enforce.status"
+  rm -rf "$sdir"/.pf-enforce.??????
+  { echo "$boot" > "$sdir/pf-enforce.boot.tmp" && mv -f "$sdir/pf-enforce.boot.tmp" "$sdir/pf-enforce.boot"; } || exit 70
+  say "boot session $boot: state directory $sdir reset (latch, pending marker, status)"
+fi
+work=$(mktemp -d "$sdir/.pf-enforce.XXXXXX") || exit 70
+trap 'rm -rf "$work" "$lock"' EXIT
+
+# ---- pfctl: reads (rd) and the only writes (wr); a write is logged and not interruptible
+noise='^No ALTQ support in kernel|^ALTQ related functions disabled|^pfctl: Use of -f option|^present in the main ruleset|^See /etc/pf.conf|^$'
+rd() { "$pfctl" "$@" 2>&1 | grep -v -E "$noise"; }
+rd_ok() { # ARGS: like rd, but fails when pfctl fails
+  local out rc
+  out=$("$pfctl" "$@" 2>&1); rc=$?
+  printf '%s\n' "$out" | grep -v -E "$noise"
+  return $rc
+}
+wr() {
+  local out rc
+  trap '' INT TERM
+  out=$("$pfctl" "$@" 2>&1); rc=$?
+  trap - INT TERM
+  say "pfctl $* -> exit $rc $(printf '%s\n' "$out" | grep -v -E "$noise" | head -n 2 | tr '\n' ' ')"
+  return $rc
+}
+digest() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1; else sha256sum | cut -d ' ' -f 1; fi; }
+norm() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d'; }
+
+anchors() { rd -v -s Anchors | norm | sort -u; }
+tables() { local a=$1 t; for t in $(rd -a "$a" -s Tables); do echo "-- table $t"; rd -a "$a" -t "$t" -T show; done; }
+view() { # the effective state, without counters and ages
+  local a
+  echo "== status"; rd -s info | sed -n 's/^\(Status: [A-Za-z]*\) .*\(Debug: .*\)$/\1 \2/p'
+  echo "== hostid"; rd -v -s info | grep -e '^Hostid'
+  echo "== loginterface"; rd -v -s info | sed -n 's/^Interface Stats for \([^[:space:]]*\).*/\1/p'
+  echo "== references"; rd -s References | awk 'NR > 2 { print $2 }' | sort
+  echo "== nat"; rd -s nat
+  echo "== rules"; rd -s rules
+  echo "== anchors"; anchors
+  for a in $(anchors); do
+    echo "== rules $a"; rd -a "$a" -s rules
+    echo "== nat $a"; rd -a "$a" -s nat
+    echo "== tables $a"; tables "$a"
+  done
+  echo "== skips"; rd -v -s Interfaces | grep -F '(skip)' | awk '{ print $1 }' | sort
+  echo "== timeouts"; rd -s timeouts
+  echo "== limits"; rd -s memory
+}
+mask() { # VIEW without Lockstep's child and lo0's skip flag (the two things this script changes)
+  awk -v a="$anchor" '
+    /^== / { drop = ($0 == "== rules " a || $0 == "== nat " a || $0 == "== tables " a) }
+    drop { next }
+    $0 == a { next }
+    inskips && $0 == "lo0" { next }
+    /^== / { inskips = ($0 == "== skips") }
+    { print }' "$1"
+}
+optpart() { # the options of VIEW, lo0's skip flag left out
+  awk '/^== / { on = ($0 == "== status" || $0 == "== hostid" || $0 == "== loginterface" || $0 == "== skips" ||
+    $0 == "== timeouts" || $0 == "== limits") ; skips = ($0 == "== skips") }
+    on && !(skips && $0 == "lo0") { print }' "$1"
+}
+sect() { awk -v want="== $1" '/^== / { on = ($0 == want); next } on' "$2"; }
+
+# options FILE VIEW SKIP-LO0(yes|no): an options-only file restating every option VIEW holds, lo0's skip as asked
+options() {
+  local out=$1 v=$2 want_lo0=$3 name value hard limit rest skips dbg hid lif nt=0 nl=0
+  : > "$out"
+  while read -r name value rest; do
+    [ -n "$name" ] || continue
+    value=${value%s}
+    case $value in '' | *[!0-9]*) say "cannot restate timeout: $name $value"; return 1 ;; esac
+    echo "set timeout $name $value" >> "$out"; nt=$((nt + 1))
+  done << EOF
+$(sect timeouts "$v")
+EOF
+  while read -r name hard limit value rest; do
+    [ -n "$name" ] || continue
+    { [ "$hard" = hard ] && [ "$limit" = limit ]; } || { say "cannot restate limit: $name $hard $limit"; return 1; }
+    case $value in '' | *[!0-9]*) say "cannot restate limit: $name $value"; return 1 ;; esac
+    echo "set limit $name $value" >> "$out"; nl=$((nl + 1))
+  done << EOF
+$(sect limits "$v")
+EOF
+  # an empty read would make the load reset every omitted value to its default
+  # (this Mac prints 25 timeouts and 6 limits; names differ between macOS releases, so a floor, not a list)
+  [ "$nt" -ge 20 ] && [ "$nl" -ge 5 ] || { say "the view holds $nt timeouts and $nl limits; refusing to restate so little"; return 1; }
+  hid=$(sect hostid "$v" | sed -n 's/^Hostid:[[:space:]]*\(0x[0-9a-fA-F]*\).*/\1/p')
+  [ -n "$hid" ] || { say "cannot restate the hostid"; return 1; }
+  echo "set hostid $hid" >> "$out"
+  dbg=$(sect status "$v" | sed -n 's/.*Debug:[[:space:]]*\([A-Za-z]*\).*/\1/p' | tr 'A-Z' 'a-z')
+  case $dbg in none | urgent | misc | loud) echo "set debug $dbg" >> "$out" ;; *) say "cannot restate the debug level '$dbg'"; return 1 ;; esac
+  lif=$(sect loginterface "$v" | head -n 1)
+  [ -z "$lif" ] || echo "set loginterface $lif" >> "$out"
+  skips=$(sect skips "$v" | grep -v -x lo0 | tr '\n' ' ')
+  [ "$want_lo0" = no ] || skips="lo0 $skips"
+  skips=$(printf '%s' "$skips" | sed 's/[[:space:]]*$//')
+  [ -z "$skips" ] || echo "set skip on { $skips }" >> "$out"
+  return 0
+}
+load_options() { # FILE: parse-check, then load (options only)
+  wr -n -O -f "$1" || { say "the options file does not parse; nothing loaded"; return 1; }
+  wr -O -f "$1"
+}
+
+# ---- what is in force
+child_ok() {
+  local rules
+  rules=$(rd_ok -a "$anchor" -s rules) || return 1
+  rules=$(printf '%s\n' "$rules" | sed -e 's/[[:space:]]*$//' -e '/^$/d')
+  [ -n "$rules" ] && [ "$(printf '%s\n' "$rules" | digest)" = "$want" ] || return 1
+  [ "$(rd -a "$anchor" -t lockstep_private -T show | norm | sort | digest)" = "$twant" ]
+}
+lo0_state() { # filtered | skipped | unknown (a failed read is never "filtered")
+  local out
+  out=$(rd_ok -s Interfaces -i lo0 -v) || { echo unknown; return; }
+  case $(printf '%s\n' "$out" | head -n 1) in "lo0 (skip)") echo skipped ;; lo0) echo filtered ;; *) echo unknown ;; esac
+}
+latched() { same_boot && [ -f "$sdir/pf-enforce.latched" ]; } # a latch of this boot session only (Update 8A)
+ranges() { # the rules file's <lockstep_private> members (as written there; valid pfctl -k arguments)
+  tr '\n' ' ' < "$rfile" | sed 's/\\ / /g' | sed -n 's/.*table[[:space:]]*<lockstep_private>[^{]*{\([^}]*\)}.*/\1/p' | tr ',' '\n' | norm
+}
+selfaddrs() { # the host's own addresses (scope suffixes dropped)
+  "$ifconfig" -a 2> /dev/null | awk '$1 == "inet" || $1 == "inet6" { print $2 }' | sed 's/%.*//' | sort -u
+}
+[ -n "$(ranges)" ] || die 70 "$rfile has no <lockstep_private> table"
+
+case $mode in
+  check)
+    r=0
+    if latched; then echo "LATCHED: $(cat "$sdir/pf-enforce.latched")"; r=3; fi
+    rd -s info | grep -q '^Status: Enabled' || { echo "pf disabled"; exit 3; }
+    if child_ok; then echo "child $anchor: recorded rules and table"; else echo "child $anchor: NOT the recorded rules/table"; r=3; fi
+    s=$(lo0_state); echo "lo0: $s"; [ "$s" = filtered ] || r=3
+    exit $r
+    ;;
+  remove)
+    if launchctl print system/com.lockstep.pf-enforce > /dev/null 2>&1; then
+      die 64 "com.lockstep.pf-enforce is loaded; boot it out first (launchctl bootout system/com.lockstep.pf-enforce)"
+    fi
+    view > "$work/v0"
+    wr -a "$anchor" -F rules
+    wr -a "$anchor" -F Tables
+    if [ "$(lo0_state)" != skipped ]; then
+      options "$work/reskip.pf" "$work/v0" yes || die 6 "cannot generate the re-skip options"
+      load_options "$work/reskip.pf" || die 6 "the re-skip options did not load"
+    fi
+    view > "$work/v1"
+    [ "$(lo0_state)" = skipped ] || die 6 "lo0 is still not skipped"
+    [ -z "$(rd -a "$anchor" -s rules)" ] || die 5 "the child still has rules"
+    if ! diff <(optpart "$work/v0") <(optpart "$work/v1") > "$work/d" 2>&1; then
+      say "WARNING options other than lo0's flag changed: $(tr '\n' ' ' < "$work/d")"
+    fi
+    rm -f "$sdir/pf-enforce.latched" "$sdir/pf-enforce.pending"
+    say "removed: child emptied (its empty listing stays, E-U6A-1 D2), lo0 skipped"
+    status removed "child emptied, lo0 skipped"
+    exit 0
+    ;;
+esac
+
+# ---- --apply
+if latched; then status latched "$(cat "$sdir/pf-enforce.latched")"; exit 4; fi
+if [ -f "$sdir/pf-enforce.pending" ]; then # an options load that did not finish (killed, power loss)
+  view > "$work/now"
+  if diff <(optpart "$sdir/pf-enforce.pending") <(optpart "$work/now") > "$work/d" 2>&1; then rm -f "$sdir/pf-enforce.pending"
+  else latch 4 "an interrupted options load left options other than lo0's changed: $(head -n 6 "$work/d" | tr '\n' ' ')"; fi
+fi
+rd -s info | grep -q '^Status: Enabled' || die 2 "pf is not enabled; not enabling it (pfd holds pf's enable reference); the attestation refuses"
+c_ok=yes
+child_ok || c_ok=no
+l0=$(lo0_state)
+[ "$l0" != unknown ] || die 7 "lo0's state cannot be read"
+if [ "$c_ok" = yes ] && [ "$l0" = filtered ]; then status enforced "child and lo0 in force"; exit 0; fi
+view > "$work/v0"
+recovered=""
+if [ "$c_ok" = no ]; then
+  wr -n -a "$anchor" -f "$rfile" || latch 5 "$rfile does not parse for $anchor; nothing loaded"
+  wr -a "$anchor" -f "$rfile" || latch 5 "loading $rfile into $anchor failed"
+  child_ok || latch 5 "after loading, $anchor does not hold the recorded rules and table (rules-sha256, table-sha256)"
+  recovered=child
+fi
+if [ "$l0" = skipped ]; then
+  options "$work/unskip.pf" "$work/v0" no || latch 6 "cannot generate the options file from the current state"
+  cp "$work/v0" "$sdir/pf-enforce.pending"
+  load_options "$work/unskip.pf" || latch 6 "the options load failed"
+  recovered="$recovered lo0"
+fi
+view > "$work/v1"
+if ! diff <(optpart "$work/v0") <(optpart "$work/v1") > "$work/d" 2>&1; then
+  say "ERROR the options load changed more than lo0's flag: $(head -n 12 "$work/d" | tr '\n' ' ')"
+  options "$work/restore.pf" "$work/v0" "$(sect skips "$work/v0" | grep -q -x lo0 && echo yes || echo no)" && load_options "$work/restore.pf"
+  view > "$work/v2"
+  if diff <(optpart "$work/v0") <(optpart "$work/v2") > /dev/null 2>&1; then rm -f "$sdir/pf-enforce.pending"
+    latch 4 "an options load changed more than lo0's flag; the options were restored from V0 and verified"
+  else latch 4 "an options load changed more than lo0's flag and the restore did NOT bring V0's options back"; fi
+fi
+rm -f "$sdir/pf-enforce.pending"
+if ! diff <(mask "$work/v0") <(mask "$work/v1") > "$work/d" 2>&1; then
+  say "NOTE the effective state changed elsewhere during the run (not by this script; e.g. a VM network): $(head -n 6 "$work/d" | tr '\n' ' ')"
+fi
+[ "$(lo0_state)" = filtered ] || latch 6 "lo0 is not filtered after the options load"
+if [ "$c_ok" = no ]; then
+  # R-U4-9: states the boundary uid may have opened while the child was absent; it sends from the host's addresses
+  nk=0
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    while IFS= read -r r; do
+      [ -n "$r" ] || continue
+      case $s in *:*) sf=6 ;; *) sf=4 ;; esac
+      case $r in *:*) rf=6 ;; *) rf=4 ;; esac
+      [ "$sf" = "$rf" ] || continue # one address family per kill
+      wr -k "$s" -k "$r" > /dev/null; nk=$((nk + 1))
+    done << EOF
+$(ranges)
+EOF
+  done << EOF
+$(selfaddrs)
+EOF
+  say "applied: $recovered; killed states from the host's addresses to the private ranges ($nk pairs)"
+else
+  say "applied: $recovered (lo0 only; no state to kill)"
+fi
+status applied "recovered: $recovered"
+exit 0

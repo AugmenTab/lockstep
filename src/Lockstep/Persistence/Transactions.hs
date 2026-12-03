@@ -14,9 +14,12 @@ module Lockstep.Persistence.Transactions
   , Finish (..)
   , insertTransaction
   , findTransaction
+  , commitRecorded
   , lockTransaction
   , findTransactionByWorkOrder
+  , transactionsForWorkOrders
   , lockEngineer
+  , lockWorkOrder
   , busyTransactions
   , runningTransactions
   , activeTransactions
@@ -35,6 +38,7 @@ module Lockstep.Persistence.Transactions
 
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Flipstone.Prelude
@@ -42,7 +46,8 @@ import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Raw.SqlValue qualified as SqlValue
 
-import Lockstep.Kernel.Identity (InvocationId (..), ProjectId, RepositoryId, TaskId, TransactionId (..), WorkOrderId)
+import Lockstep.Kernel.Identity (InvocationId (..), ProjectId, RepositoryId, TaskId, TransactionId (..), WorkOrderId (..), identityText)
+import Lockstep.Kernel.Plan (WorkKind)
 import Lockstep.Kernel.Transaction
   ( RecordKind
   , Stage
@@ -64,6 +69,7 @@ import Lockstep.Persistence.Execution
   , admissionProjectField
   , admissionTable
   , admissionTaskField
+  , admissionWorkKindField
   , admissionWorkOrderField
   , enablementEngineerField
   , enablementFolderField
@@ -322,6 +328,20 @@ findTransaction :: O.MonadOrville m => TransactionId -> m (Maybe TransactionRow)
 findTransaction =
   O.findEntity transactionTable
 
+-- | Update 2 R6.6: whether a fix recorded this commit, as its basis, freeze, candidate or accepted commit.
+commitRecorded :: O.MonadOrville m => T.Text -> m Bool
+commitRecorded commit =
+  isJust
+    <$> O.findFirstEntityBy
+      transactionTable
+      ( O.where_
+          ( O.fieldEquals txBasisField (Just commit)
+              `O.orExpr` O.fieldEquals txFreezeField (Just commit)
+              `O.orExpr` O.fieldEquals txCandidateField (Just commit)
+              `O.orExpr` O.fieldEquals txAcceptedField (Just commit)
+          )
+      )
+
 -- | The transaction row, locked until the database transaction ends.
 lockTransaction :: O.MonadOrville m => TransactionId -> m (Maybe TransactionRow)
 lockTransaction txId =
@@ -330,6 +350,13 @@ lockTransaction txId =
 findTransactionByWorkOrder :: O.MonadOrville m => WorkOrderId -> m (Maybe TransactionRow)
 findTransactionByWorkOrder workOrder =
   O.findFirstEntityBy transactionTable (O.where_ (O.fieldEquals txWorkOrderField workOrder))
+
+-- | C-P6.2 R-P6.2 D5: the transactions of these Work Orders, in one query.
+transactionsForWorkOrders :: O.MonadOrville m => [WorkOrderId] -> m [TransactionRow]
+transactionsForWorkOrders workOrders =
+  case workOrders of
+    [] -> pure []
+    w : ws -> O.findEntitiesBy transactionTable (O.where_ (O.fieldIn txWorkOrderField (w :| ws)))
 
 {- | C-P4.R1 R-O1: holds the Engineer's start lock until the database
 transaction ends, so two starts for one Engineer check and insert one after
@@ -347,6 +374,27 @@ lockEngineer engineer =
               (Expr.functionName "hashtextextended")
               [ Expr.cast (Expr.valueExpression (SqlValue.fromText engineer)) Expr.text
               , Expr.cast (Expr.valueExpression (SqlValue.fromInt64 7371)) Expr.bigInt
+              ]
+          ]
+      )
+      (O.unboundedTextField "v")
+
+{- | R-U2-8 (Update 3): holds one hand-over's start lock until the database
+transaction ends, so the start of a Work Order's transaction and the
+settlement of a cancel of a hand-over that never started happen one after the
+other (never a transaction started behind a task canceled as never started).
+@pg_advisory_xact_lock(hashtextextended(work order, 7373))@.
+-}
+lockWorkOrder :: O.MonadOrville m => WorkOrderId -> m ()
+lockWorkOrder workOrder =
+  void $
+    selectValue
+      ( Expr.functionCall
+          (Expr.functionName "pg_advisory_xact_lock")
+          [ Expr.functionCall
+              (Expr.functionName "hashtextextended")
+              [ Expr.cast (Expr.valueExpression (SqlValue.fromText (identityText workOrder))) Expr.text
+              , Expr.cast (Expr.valueExpression (SqlValue.fromInt64 7373)) Expr.bigInt
               ]
           ]
       )
@@ -584,6 +632,8 @@ data AdmissionFacts
   , factRepository :: RepositoryId
   , factEngineer :: T.Text
   , factFolder :: T.Text
+  , factWorkKind :: WorkKind
+  -- ^ C-P6.6: the kind of work handed over.
   }
   deriving (Eq)
 
@@ -606,6 +656,7 @@ admissionFacts workOrder =
           <*> enablementColumn enablementRepositoryField
           <*> enablementColumn enablementEngineerField
           <*> enablementColumn enablementFolderField
+          <*> admissionColumn admissionWorkKindField
       )
       ( joinedOn
           admissionTable

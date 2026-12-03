@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# Effective host-boundary attestation (Phase 6 Update 3 §5.2; docs/gates/P6-U3/d6-sec-package.md §3, §11).
+# Read-only and unprivileged. It never runs pfctl: M7 measured that the owner's user cannot open /dev/pf. It reads
+# the snapshot that the root-owned helper com.lockstep.pf-attest writes (D6-SEC), and checks that the EFFECTIVE
+# policy protects, not only that an anchor with the recorded text exists:
+#
+#   scripts/capsule/host-boundary-effective --helper-state DIR [--snapshot FILE] [--max-age SECONDS] [--now UNIX]
+#                                           [--uptime SECONDS] [--unattended]
+#
+#   snapshot  default /var/db/lockstep/pf-attestation (Update 8A; the helper's and lockstep-pf-enforce's state
+#             directory); root-owned, not group/other-writable, a regular file; every directory above it root's,
+#             not group/other-writable unless sticky, without an ACL     -> snapshot-missing, snapshot-untrusted
+#   fresh     written-at no older than --max-age (default 60) seconds        -> snapshot-stale
+#   this boot written-at not before the host's last boot (now - uptime): /var/db survives a reboot, so a snapshot
+#             of the previous boot must not attest this one (Update 8A)  -> snapshot-stale
+#             (--now and --uptime are the fixtures'; by default both are the host's); and a "boot-session" line
+#             (the packaged helper always writes one) must name this boot's session -> snapshot-stale
+#   readable  every section present; nothing the helper could not read      -> policy-unreadable
+#   enabled   "Status: Enabled"                                               -> pf-disabled
+#   reached   the main ruleset loads the anchor; no "pass ... quick" rule
+#             before it (which would decide first and bypass it)              -> anchor-unreachable, anchor-bypassed
+#   earlier   every filter anchor called before it is in the snapshot
+#             ("== anchor-contents NAME", flattened), and no rule in it
+#             decides first (A-U3-2, R-U3-2)                                  -> anchor-uninspected, anchor-bypassed
+#   translate no "nat/rdr/binat pass" rule, in the main ruleset or in any
+#             translation anchor ("== nat-contents NAME"): it skips filtering -> translation-bypass, anchor-uninspected
+#   placement (Update 7, D6-SEC v4 §D) the record names one of two placements:
+#             com.lockstep.capsule    called by the main ruleset itself (U3-U5 design; needs a main reload)
+#             com.apple/100.lockstep  a child of Apple's anchor, reached through the main ruleset's
+#                                     unconditioned `anchor "com.apple/*" all`; pf evaluates com.apple's
+#                                     children in the order `pfctl -a com.apple -s Anchors` lists them, and
+#                                     it must be FIRST there (the snapshot's "== apple-children")
+#                                                                                -> anchor-unreachable, anchor-not-first,
+#                                                                                   anchor-absent, policy-unreadable
+#   no skip   lo0 is listed and neither it nor any other interface is "(skip)": pf filters nothing on a
+#             skipped interface, and M1 measured guest -> host-LAN traffic on lo0 -> interface-skipped,
+#                                                                                   interface-unverified
+#   rules     the anchor's rules are the recorded ones (digest, as host-boundary), and every rule
+#             names the capsule user's uid                                    -> anchor-absent, anchor-altered,
+#                                                                                 rule-uid-wrong
+#   table     <lockstep_private> holds every required range                   -> table-incomplete
+#
+# Output: one line, PASS / FAIL (unattended, exit 1) / WARN (attended, exit 0), "host-boundary-effective: CODE: detail".
+# The expectation is the same record host-boundary reads (DIR/capsule/host-boundary, mode 0600).
+set -u
+export LC_ALL=C
+
+hstate="" snapshot=/var/db/lockstep/pf-attestation maxage=60 now="" uptime="" unattended=no
+while [ $# -gt 0 ]; do
+  case $1 in
+    --helper-state) [ $# -ge 2 ] || exit 64; hstate=$2; shift 2 ;;
+    --snapshot) [ $# -ge 2 ] || exit 64; snapshot=$2; shift 2 ;;
+    --max-age) [ $# -ge 2 ] || exit 64; maxage=$2; shift 2 ;;
+    --now) [ $# -ge 2 ] || exit 64; now=$2; shift 2 ;;
+    --uptime) [ $# -ge 2 ] || exit 64; uptime=$2; shift 2 ;;
+    --unattended) unattended=yes; shift ;;
+    *) echo "usage: scripts/capsule/host-boundary-effective --helper-state DIR [--snapshot FILE] [--max-age S] [--now UNIX] [--uptime S] [--unattended]" >&2; exit 64 ;;
+  esac
+done
+[ -n "$hstate" ] || { echo "host-boundary-effective: --helper-state is required" >&2; exit 64; }
+case $maxage in "" | *[!0-9]*) echo "host-boundary-effective: --max-age must be a number" >&2; exit 64 ;; esac
+[ -n "$now" ] || now=$(date +%s)
+case $now in *[!0-9]*) echo "host-boundary-effective: --now must be a number" >&2; exit 64 ;; esac
+if [ -z "$uptime" ]; then # the host's: macOS kern.boottime, Linux /proc/uptime (an empty result is refused below)
+  bt=$(/usr/sbin/sysctl -n kern.boottime 2> /dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
+  if [ -n "$bt" ]; then uptime=$(($(date +%s) - bt)); else uptime=$(sed -n 's/^\([0-9][0-9]*\).*/\1/p' /proc/uptime 2> /dev/null); fi
+fi
+case $uptime in *[!0-9]*) echo "host-boundary-effective: --uptime must be a number" >&2; exit 64 ;; esac
+
+refuse() {
+  if [ "$unattended" = yes ]; then
+    printf 'FAIL host-boundary-effective: %s: %s\n' "$1" "$2"
+    exit 1
+  fi
+  printf 'WARN host-boundary-effective: %s: %s (an unattended run would not start)\n' "$1" "$2"
+  exit 0
+}
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+uid_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
+has_acl() { # as lockstep-pf-enforce's: macOS ls -lde lists ACL entries on lines of their own ("@" hides "+")
+  local l
+  l=$(ls -lde "$1" 2> /dev/null) || l=$(ls -ld "$1" 2> /dev/null) || return 0
+  [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" -gt 1 ] && return 0
+  case $(printf '%s\n' "$l" | awk 'NR == 1 { print $1 }') in *+) return 0 ;; esac
+  return 1
+}
+trusted_uid() { # UID: root, or the fixtures' snapshot owner; an empty or non-numeric lookup never matches (review L10)
+  case $1 in "" | *[!0-9]*) return 1 ;; esac
+  [ "$1" = 0 ] || [ "${LOCKSTEP_TEST_SNAPSHOT_OWNER:-x}" = "$1" ]
+}
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+
+# ---- the owner's expectation (as host-boundary)
+exp=$hstate/capsule/host-boundary
+{ [ -f "$exp" ] && [ ! -L "$exp" ]; } || refuse boundary-expected-missing "no $exp (D6-SEC not installed)"
+[ "$(mode_of "$exp")" = 600 ] || refuse boundary-expected-not-private "$exp must be mode 0600"
+anchor=$(sed -n 's/^anchor //p' "$exp")
+cuser=$(sed -n 's/^capsule-user //p' "$exp")
+want=$(sed -n 's/^rules-sha256 //p' "$exp")
+case $anchor in
+  com.lockstep.capsule) placement=main call="anchor \"$anchor\" all" ;;
+  com.apple/100.lockstep) placement=child call='anchor "com.apple/*" all' ;;
+  *) placement="" call="" ;;
+esac
+if [ "$(sed -n '1p' "$exp")" != "lockstep-host-boundary 1" ] || [ -z "$placement" ] || [ -z "$cuser" ] || [ ${#want} != 64 ]; then
+  refuse boundary-expected-malformed "$exp is not a lockstep-host-boundary 1 record (anchor com.lockstep.capsule or com.apple/100.lockstep)"
+fi
+cuid=$(id -u "$cuser" 2>/dev/null)
+[ -n "$cuid" ] || refuse rule-uid-wrong "there is no user $cuser on this host"
+
+# ---- the snapshot: root's, not writable by anyone else, fresh
+{ [ -f "$snapshot" ] && [ ! -L "$snapshot" ]; } || refuse snapshot-missing "no attestation snapshot $snapshot (the root helper is not running)"
+owner=$(uid_of "$snapshot")
+trusted_uid "$owner" || refuse snapshot-untrusted "$snapshot is owned by uid $owner, not root"
+case $(mode_of "$snapshot") in *[2367][0-7] | *[2367]) refuse snapshot-untrusted "$snapshot is writable by group or others" ;; esac
+# Update 8A: the directory holding it and every one above it (as the helper and lockstep-pf-enforce require): root's
+# (or the fixtures' snapshot owner), no ACL, not group/other-writable unless sticky; nobody else can swap the file
+[ ! -L "$(dirname "$snapshot")" ] || refuse snapshot-untrusted "$(dirname "$snapshot") (holding the snapshot) is a link"
+d=$(cd -P "$(dirname "$snapshot")" 2> /dev/null && pwd -P) || refuse snapshot-untrusted "$(dirname "$snapshot") cannot be resolved"
+# the directory holding it is writable by nobody else at all, sticky or not (as the helper requires; review Info 12)
+case $(mode_of "$d") in *[2367][0-7] | *[2367]) refuse snapshot-untrusted "$d (holding the snapshot) is writable by group or others" ;; esac
+while :; do
+  o=$(uid_of "$d")
+  trusted_uid "$o" || refuse snapshot-untrusted "$d (holding the snapshot) is owned by uid $o, not root"
+  ! has_acl "$d" || refuse snapshot-untrusted "$d (holding the snapshot) has an ACL"
+  case $(mode_of "$d") in *[2367][0-7] | *[2367]) [ -k "$d" ] || refuse snapshot-untrusted "$d (holding the snapshot) is writable by group or others and not sticky" ;; esac
+  [ "$d" = / ] && break
+  d=$(dirname "$d")
+done
+[ "$(sed -n '1p' "$snapshot")" = "lockstep-pf-attestation 1" ] || refuse snapshot-malformed "$snapshot is not a lockstep-pf-attestation 1 snapshot"
+written=$(sed -n 's/^written-at //p' "$snapshot")
+case $written in "" | *[!0-9]*) refuse snapshot-malformed "no written-at" ;; esac
+[ $((now - written)) -le "$maxage" ] && [ "$written" -le $((now + 5)) ] || refuse snapshot-stale "written $((now - written)) s ago (at most $maxage)"
+[ -n "$uptime" ] || refuse snapshot-stale "the host's uptime cannot be read (a snapshot of an earlier boot cannot be told apart)"
+[ "$written" -ge $((now - uptime)) ] || refuse snapshot-stale "written $((now - uptime - written)) s before the host's last boot (Update 8A: an earlier boot's snapshot attests nothing now)"
+# The helper names its boot session (review L2: the clock rule above cannot see an early-boot clock step back). A
+# snapshot naming another session than this boot's is refused, whatever its clock says.
+sboot=$(sed -n 's/^boot-session //p' "$snapshot" | head -n 1)
+if [ -n "$sboot" ]; then
+  cboot=$( { /usr/sbin/sysctl -n kern.bootsessionuuid 2> /dev/null || cat /proc/sys/kernel/random/boot_id 2> /dev/null; } | head -n 1 | tr -d '[:space:]')
+  [ -n "$cboot" ] && [ "$sboot" = "$cboot" ] || refuse snapshot-stale "written in boot session $sboot, not this one (${cboot:-unreadable})"
+fi
+
+section() { # NAME -> the section's lines
+  awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$snapshot"
+}
+
+# ---- a policy the root helper could not read, or a partial snapshot, establishes nothing (Update 4 §3.3)
+unreadable=$(sed -n 's/^== unreadable //p' "$snapshot" | head -n 1)
+[ -z "$unreadable" ] || refuse policy-unreadable "the root helper could not read $unreadable"
+for s in info main-rules anchor-rules 'table lockstep_private' interfaces; do
+  grep -q -x -F "== $s" "$snapshot" || refuse policy-unreadable "the snapshot has no \"$s\" section (partial)"
+done
+[ "$placement" = main ] || grep -q -x -F "== apple-children" "$snapshot" ||
+  refuse policy-unreadable "the snapshot has no \"apple-children\" section (a helper without --anchor $anchor?)"
+# The snapshot must describe the anchor the record names (a helper configured for the other placement).
+sanchor=$(sed -n 's/^anchor-name //p' "$snapshot")
+[ -z "$sanchor" ] || [ "$sanchor" = "$anchor" ] || refuse snapshot-malformed "the snapshot describes anchor $sanchor, the record $anchor"
+
+# ---- pf enabled
+section info | grep -q '^Status: Enabled' || refuse pf-disabled "pf is not enabled"
+
+# ---- the anchor is reached, and nothing decides before it
+main=$(section main-rules)
+# R-U3-3: the filter anchor's own line, unconditioned (not a scrub-, nat- or rdr-anchor, not "anchor ... on en0").
+apos=$(printf '%s\n' "$main" | grep -n -x -F "$call" | head -n 1 | cut -d : -f 1)
+[ -n "$apos" ] || refuse anchor-unreachable "the main ruleset does not call $call (unconditioned, for all traffic)"
+if [ "$placement" = child ]; then
+  # Update 7: the child is reached through Apple's wildcard call, before anything else in it. Children are
+  # evaluated in the listed (name) order; a child before Lockstep's is not inspected, so it must not exist.
+  # (E-U6A-1 stage A: a com.apple/100.* child was listed, reached and left alone by pfd and InternetSharing.)
+  children=$(section apple-children | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d')
+  printf '%s\n' "$children" | grep -q -x -F "$anchor" || refuse anchor-absent "$anchor is not among com.apple's children (not loaded)"
+  first=$(printf '%s\n' "$children" | head -n 1)
+  [ "$first" = "$anchor" ] || refuse anchor-not-first "com.apple's first child is $first, evaluated before $anchor"
+fi
+earlier=""
+[ "$apos" -le 1 ] || earlier=$(printf '%s\n' "$main" | head -n $((apos - 1)))
+# R-U3-1: any pass rule with quick decides first, whatever comes between "pass" and "quick".
+quick_pass() { grep -E '^pass([[:space:]]|$)' | grep -E '(^|[[:space:]])quick([[:space:]]|$)' | head -n 1; }
+before=$(printf '%s\n' "$earlier" | quick_pass)
+[ -z "$before" ] || refuse anchor-bypassed "a rule before the anchor decides first: $before"
+# R-U3-2 (A-U3-2): a rule INSIDE a filter anchor called before Lockstep's decides first too. The root helper writes
+# each such anchor, flattened with its sub-anchors, as "== anchor-contents NAME" (NAME as called, e.g. com.apple/*).
+# An anchor it could not expand, a nested call left in, or a pass that decides first refuses. An anchor called with
+# "quick" makes any pass rule in it final.
+nested='^[a-z-]*anchor[[:space:]]'
+while IFS= read -r call; do
+  [ -n "$call" ] || continue
+  name=$(printf '%s\n' "$call" | sed -n 's/^anchor "\([^"]*\)".*/\1/p')
+  grep -q -x -F "== anchor-contents $name" "$snapshot" || refuse anchor-uninspected "the earlier anchor \"$name\" is not in the snapshot, so a rule in it may decide first"
+  inner=$(section "anchor-contents $name")
+  if printf '%s\n' "$inner" | grep -q -E "$nested"; then
+    refuse anchor-uninspected "the earlier anchor \"$name\" calls another anchor the snapshot did not expand"
+  fi
+  hit=$(printf '%s\n' "$inner" | quick_pass)
+  [ -z "$hit" ] || refuse anchor-bypassed "a rule in the earlier anchor \"$name\" decides first: $hit"
+  if printf '%s\n' "$call" | grep -q -E '(^|[[:space:]])quick([[:space:]]|$)'; then
+    hit=$(printf '%s\n' "$inner" | grep -E '^pass([[:space:]]|$)' | head -n 1)
+    [ -z "$hit" ] || refuse anchor-bypassed "the earlier anchor \"$name\" is called quick, so its rule decides first: $hit"
+  fi
+done << EOF
+$(printf '%s\n' "$earlier" | grep -E '^anchor "')
+EOF
+
+# ---- translation: a "pass" nat/rdr/binat rule skips the filter rules altogether (pf.conf(5)), wherever it is. The
+# helper writes the translation rules (pfctl -s nat) at the head of main-rules, and each translation anchor as
+# "== nat-contents NAME".
+tpass='^(no[[:space:]]+)?(nat|rdr|binat)[[:space:]]+pass([[:space:]]|$)'
+hit=$(printf '%s\n' "$main" | grep -E "$tpass" | head -n 1)
+[ -z "$hit" ] || refuse translation-bypass "a translation rule passes without filtering: $hit"
+# Update 8C (review S5): a translation rule that acts on loopback or translates TO it (an address in 127/8, ::1, or
+# lo0's own) changes what the child's filter rules see on lo0: the control-channel passes match the translated packet,
+# so a redirection into 47400-47431 would make another destination look like the control channel. Refused wherever it
+# is (the main ruleset or a translation anchor); the Mac's own translation rules are for its bridges, never lo0.
+# (review A4, A5) a translating rule (not a "no ..." exemption) is refused when it: names lo0 as its interface; names
+# no interface at all (it then applies on lo0 too); or translates to loopback (127/8, ::1, ::ffff:127/104, lo0's own)
+# or to a pool or table (whose members the snapshot does not show). "on ! lo0" without a loopback target is allowed.
+tloop_hit() { # RULES on standard input -> the first refused rule
+  awk '
+    /^[[:space:]]*(nat|rdr|binat)[[:space:]]/ {
+      r = $0
+      if (r ~ /[[:space:]]on[[:space:]]+lo0?([[:space:]]|$)/) { print; exit }
+      if (r !~ /[[:space:]]on[[:space:]]/) { print; exit }
+      if (r ~ /->[[:space:]]*(\(?lo0|127\.|::1([^0-9a-f:]|$)|::ffff:127\.|<|\{)/) { print; exit }
+    }'
+}
+hit=$(printf '%s\n' "$main" | tloop_hit)
+[ -z "$hit" ] || refuse translation-loopback "a translation rule acts on or redirects to loopback, or its target is not shown: $hit"
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  grep -q -x -F "== nat-contents $name" "$snapshot" || refuse anchor-uninspected "the translation anchor \"$name\" is not in the snapshot"
+  inner=$(section "nat-contents $name")
+  if printf '%s\n' "$inner" | grep -q -E "$nested"; then
+    refuse anchor-uninspected "the translation anchor \"$name\" calls another anchor the snapshot did not expand"
+  fi
+  hit=$(printf '%s\n' "$inner" | grep -E "$tpass" | head -n 1)
+  [ -z "$hit" ] || refuse translation-bypass "a rule in the translation anchor \"$name\" passes without filtering: $hit"
+  hit=$(printf '%s\n' "$inner" | tloop_hit)
+  [ -z "$hit" ] || refuse translation-loopback "a rule in the translation anchor \"$name\" acts on or redirects to loopback: $hit"
+done << EOF
+$(printf '%s\n' "$main" | sed -n -E 's/^(nat|rdr|binat)-anchor "([^"]*)".*/\2/p' | sort -u)
+EOF
+
+# ---- no skipped interface (lo0 carries guest -> host-LAN traffic, M1)
+skipped=$(section interfaces | grep -F '(skip)' | awk '{ print $1 }' | tr '\n' ' ')
+[ -z "$skipped" ] || refuse interface-skipped "pf skips $skipped(nothing is filtered there)"
+# Update 7: lo0 must be positively seen as filtered, not merely absent from the skipped ones.
+section interfaces | awk '{ print $1 }' | grep -q -x lo0 || refuse interface-unverified "lo0 is not in pf's interface list, so its filtering is not shown"
+
+# ---- the anchor's rules: recorded, and each one for the capsule uid
+# R-U3-4: held in memory, never in a shared temporary file another user could swap.
+rules=$(section anchor-rules | sed -e 's/[[:space:]]*$//' -e '/^$/d')
+[ -n "$rules" ] || refuse anchor-absent "the anchor $anchor has no rules loaded"
+[ "$(printf '%s\n' "$rules" | digest)" = "$want" ] || refuse anchor-altered "the anchor's rules differ from the recorded ones"
+# Update 8B: "user = UID" as a whole word (pfctl prints a pass rule's state after it: "... user = 401 no state")
+wrong=$(printf '%s\n' "$rules" | grep -v -E "[[:space:]]user = $cuid([[:space:]]|\$)" | head -n 1)
+[ -z "$wrong" ] || refuse rule-uid-wrong "a rule does not match only uid $cuid: $wrong"
+# Update 8B (D6-SEC v4.2, F-D11-1): the only pass rules allowed in Lockstep's anchor are the boundary user's Lima
+# control channel, exactly: on lo0, TCP, 127.0.0.1 to 127.0.0.1, the reserved control ports (47400-47431) as the
+# destination (the ssh client) or as the source (the host agent's replies: ACK-bearing packets only, flags A/A, so no
+# connection can be opened FROM the range), stateless. Any other pass rule (another port, interface, protocol, address,
+# flags or a general pass) would open the host to this uid and is refused, whatever the record says.
+cp_to="pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $cuid no state"
+cp_from="pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $cuid flags A/A no state"
+broad=$(printf '%s\n' "$rules" | grep -E '^pass([[:space:]]|$)' | grep -v -x -F -e "$cp_to" -e "$cp_from" | head -n 1)
+[ -z "$broad" ] || refuse anchor-pass-too-broad "a pass rule in $anchor is not the narrow control channel: $broad"
+
+# ---- the table holds every required range, and no exception (R-U3-8: a negated entry punches a hole)
+table=$(section 'table lockstep_private' | tr -d ' \t')
+negated=$(printf '%s\n' "$table" | grep -F '!' | head -n 1)
+[ -z "$negated" ] || refuse table-incomplete "<lockstep_private> has an exception: $negated"
+missing=""
+for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 ::1 fc00::/7 fe80::/10; do
+  printf '%s\n' "$table" | grep -qx -F "$r" || missing="$missing $r"
+done
+[ -z "$missing" ] || refuse table-incomplete "<lockstep_private> lacks$missing"
+
+# ---- the capsules run as the boundary's user, through the installed runtime (Update 5, E-U4-1). The rules match
+# only that uid, so an unattended run is protected only if the helper runs the Capsule Runtime as that user: a
+# version 2 capsule configuration (scripts/capsule/boundary-lib.sh) naming the same user and policy, the
+# root-owned release it names, the state that user's, every host agent of its capsules that user's, and the helper
+# having announced exactly this configuration. A version 1 configuration (the runtime as the owner) never passes.
+# With no capsule configuration no capsule runs at all, so there is nothing to bind.
+cfg=$hstate/capsule/config
+if [ -e "$cfg" ] || [ -L "$cfg" ]; then
+  libdir=$(cd "$(dirname "$0")" && pwd -P)
+  [ -f "$libdir/boundary-lib.sh" ] || refuse runtime-binding-unverified "scripts/capsule/boundary-lib.sh is missing"
+  # shellcheck source=scripts/capsule/boundary-lib.sh
+  . "$libdir/boundary-lib.sh"
+  [ "$(bl_version "$cfg")" = 2 ] || refuse runtime-user-wrong "the capsule configuration runs the Capsule Runtime as the owner (version 1); unattended capsules need boundary-user execution (version 2)"
+  why=$(bl_config "$cfg") || refuse runtime-binding-malformed "$why"
+  bl_config "$cfg" > /dev/null
+  [ "$bl_user" = "$cuser" ] || refuse runtime-binding-stale "the capsule configuration's boundary user $bl_user is not the host boundary's $cuser"
+  [ "$bl_rules" = "$want" ] || refuse runtime-binding-stale "the capsule configuration names another host-boundary policy than the one recorded"
+  why=$(bl_runtime_trusted "$bl_runtime" "$bl_release")
+  [ -z "$why" ] || refuse runtime-untrusted "$why"
+  why=$(bl_state_ok "$bl_state" "$cuid")
+  [ -z "$why" ] || refuse runtime-user-wrong "$why"
+  why=$(bl_hostagents "$cuid" "$bl_state" "$bl_capsule" "$bl_verify")
+  [ -z "$why" ] || refuse runtime-user-wrong "$why"
+  why=$(bl_exchange_ok "$bl_exchange" "$(id -g "$cuser" 2> /dev/null)")
+  [ -z "$why" ] || refuse runtime-binding-unsafe "$why"
+  ann=$hstate/runner/capsule-boundary
+  { [ -f "$ann" ] && [ ! -L "$ann" ] && grep -qx "config-sha256 $(bl_sha256 "$cfg")" "$ann" && grep -qx "uid $cuid" "$ann"; } ||
+    refuse runtime-binding-stale "the helper has not announced boundary-user execution for this configuration (restart it)"
+  # Update 8B (re-review 9): the announcement counts only while the helper that made it runs (its lock names it); a
+  # helper killed without its exit trap (SIGKILL, a crash) leaves the file behind
+  hpid=$(head -n 1 "$hstate/helper/lock/pid" 2> /dev/null | tr -cd '0-9')
+  [ -n "$hpid" ] && ps -ww -o args= -p "$hpid" 2> /dev/null | grep -q 'control-helper' ||
+    refuse runtime-binding-stale "the helper that announced boundary-user execution is not running (restart it)"
+fi
+
+printf 'PASS host-boundary-effective\n'
+exit 0

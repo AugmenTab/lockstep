@@ -9,6 +9,11 @@ module Lockstep.Web.ExecutionPages
   ( projectExecutionSection
   , capsuleSection
   , taskFixingSection
+  , effectiveChecksSection
+  , cancellationSection
+  , stepWords
+  , haltWords
+  , stoppedWords
   ) where
 
 import Brigid.HTML.Attributes qualified as A
@@ -21,25 +26,29 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
 
+import Lockstep.Application.Cancellation (CancellationView (..))
 import Lockstep.Application.CapsuleStatus (CapsuleStatus (..))
-import Lockstep.Application.Conversation (StoredRequest (..))
+import Lockstep.Application.Conversation (StoredMessage (..), StoredRequest (..))
+import Lockstep.Application.EffectiveChecks (EffectiveChecks (..))
 import Lockstep.Application.Engine (InvocationView (..), TransactionView (..))
 import Lockstep.Application.EngineEvidence (CheckRun (..), Evidence (..), FindingTime (..), FindingView (..), ReviewView (..), transactionEvidence)
 import Lockstep.Application.Execution (Admission (..), Enablement (..), ExecutionStatus (..))
+import Lockstep.Application.Inbox (AttemptView (..))
 import Lockstep.Application.ProjectChecks (Standing (..))
 import Lockstep.Application.Projects (ProjectView (..))
 import Lockstep.Application.Tasks (TaskView (..))
 import Lockstep.Kernel.Execution (executionRefusalWords)
-import Lockstep.Kernel.Identity (InvocationId (..), ProjectId, RepositoryId (..), identityText)
+import Lockstep.Kernel.Identity (HumanRequestId (..), InvocationId (..), ProjectId, RepositoryId (..), identityText, parseIdentity)
+import Lockstep.Kernel.Inbox (maxClarifications)
 import Lockstep.Kernel.Policy (ineligibilityWords)
 import Lockstep.Kernel.Profile (profileIdText)
 import Lockstep.Kernel.Roles (CandidateTest (..), Criterion (..), Verdict (..))
 import Lockstep.Kernel.Runner (OutcomeKind (..))
 import Lockstep.Kernel.Task (TaskReadiness (..))
-import Lockstep.Kernel.Transaction (Disposition (..), FixedHalt (..), HaltCode (..), Stage (..), StateName (..), haltCodeFromText, noCodingAgent, parseStage, parseStateName)
-import Lockstep.Web.Fields (choiceField, expectedField, expectedSetField, keyField, requestField, revisionField, runField, ticketRevisionField)
+import Lockstep.Kernel.Transaction (Disposition (..), FixedHalt (..), HaltCode (..), Stage (..), StateName (..), haltCodeFromText, noCodingAgent, parseStage, parseStateName, providerAuthRejectedCode, retryOperation)
+import Lockstep.Web.Fields (choiceField, expectedField, expectedSetField, keyField, questionField, requestField, revisionField, runField, ticketRevisionField)
 import Lockstep.Web.Fragment (attr, cls, elementId)
-import Lockstep.Web.Routes.App (admitBugAction, completionAction, enableExecutionAction, haltDecisionAction, stopCapsuleRunAction)
+import Lockstep.Web.Routes.App (admitBugAction, askQuestionAction, completionAction, enableExecutionAction, haltDecisionAction, stopCapsuleRunAction)
 
 heading :: T.Text -> T.Text -> E.ChildHTML E.Division E.Body
 heading sectionId title =
@@ -169,10 +178,10 @@ standingWords standing =
     Nothing -> "Its place in line is not known right now."
 
 -- | The task page's Fixing it section: only for a task of a project Lockstep may work in.
-taskFixingSection :: TaskView -> Maybe ExecutionStatus -> Maybe Admission -> Maybe Standing -> Maybe (TransactionView, Maybe StoredRequest) -> T.Text -> [E.ChildHTML E.Division E.Body]
+taskFixingSection :: TaskView -> Maybe ExecutionStatus -> Maybe Admission -> Maybe Standing -> Maybe (TransactionView, Maybe StoredRequest, [StoredMessage], [AttemptView]) -> T.Text -> [E.ChildHTML E.Division E.Body]
 taskFixingSection task status admission standing work key =
   case (status, admission, work) of
-    (_, Just a, Just (tx, request)) -> transactionSection a tx request key
+    (_, Just a, Just (tx, request, messages, attempts)) -> transactionSection a tx request messages attempts key
     (_, Just a, Nothing) ->
       [ heading "fixing" "Fixing it"
       , E.p [cls "ls-good-text"] [E.text "Lockstep has this bug in line to fix."]
@@ -211,8 +220,8 @@ taskFixingSection task status admission standing work key =
 checks showed, what was found and the review; what Lockstep could not tell;
 a person's decision when it stopped; Done or not when it is committed.
 -}
-transactionSection :: Admission -> TransactionView -> Maybe StoredRequest -> T.Text -> [E.ChildHTML E.Division E.Body]
-transactionSection a tx request key =
+transactionSection :: Admission -> TransactionView -> Maybe StoredRequest -> [StoredMessage] -> [AttemptView] -> T.Text -> [E.ChildHTML E.Division E.Body]
+transactionSection a tx request messages attempts key =
   [heading "fixing" "Fixing it"]
     <> standingNow
     <> earlier
@@ -266,15 +275,64 @@ transactionSection a tx request key =
                 , E.button [A.id (elementId 'a' "nswer-halt"), attr "type" "submit", cls "ls-primary"] [E.text "Record my decision"]
                 ]
             ]
+              <> conversationPart r
         | otherwise -> [E.p [cls "ls-muted"] [E.text "Your decision is recorded; Lockstep acts on it shortly."]]
       Nothing -> [E.p [cls "ls-muted"] [E.text "Lockstep is preparing the question for you. Look again shortly."]]
+  {- C-P6.3 I3–I6: the questions asked about this request, Lockstep's answers
+  (information only), what became of a question no answer came for, and a way
+  to ask until the limit (R-P6.3-6). Plain words only (C-P4.16). -}
+  tried = L.length [t | t <- attempts, attemptOutcome t /= Just "no-helper"]
+  conversationPart r =
+    [ E.h3 [] [E.text "Questions about this"]
+    , case [m | m <- messages, messageKind m `L.elem` ["human", "planner"]] of
+        [] -> E.p [cls "ls-muted"] [E.text "You can ask what a choice would do before you decide. Lockstep answers with information only: its answer decides nothing, and only your decision above moves the fix."]
+        said -> E.ul [cls "ls-conversation"] (L.concatMap saidItems said)
+    ]
+      <> case (parseIdentity (storedRequestId r), tried >= maxClarifications) of
+        (_, True) -> [E.p [cls "ls-muted", attr "id" "questions-limit"] [E.text "Lockstep has tried to answer as many of your questions about this as it may. Decide above."]]
+        (Nothing, _) -> []
+        (Just rid, False) ->
+          [ E.form
+              [A.id (elementId 'a' "sk-form"), A.method B.FormPOST, A.action (askQuestionAction rid)]
+              [ hidden keyField (key <> "-q")
+              , hidden revisionField (T.pack (show (storedRevision r)))
+              , E.label [A.for (elementId 'q' "uestion-text")] [E.text "Your question (it decides nothing)"]
+              , E.textarea [A.id (elementId 'q' "uestion-text"), A.name questionField, attr "rows" "3", attr "maxlength" "4000"] ""
+              , E.button [A.id (elementId 'a' "sk-question"), attr "type" "submit"] [E.text "Ask"]
+              ]
+          ]
+  saidItems m =
+    E.li
+      []
+      [ E.text
+          ( if messageKind m == "planner"
+              then "Lockstep answered (information only; it decides nothing): " <> messageBody m
+              else "You asked: " <> messageBody m
+          )
+      ]
+      : [ E.li [cls "ls-muted"] [E.text note]
+        | messageKind m == "human"
+        , Just note <- [L.find ((== messageSequence m) . attemptQuestion) attempts >>= noAnswerWords . attemptOutcome]
+        ]
+  noAnswerWords outcome =
+    case outcome of
+      Just "no-helper" -> Just "Lockstep could not answer this question: no coding helper is set up."
+      Just "failed" -> Just "Lockstep could not answer this question: its attempt failed. You can ask again."
+      Just "uncertain" -> Just "Lockstep could not answer this question: it was cut off. You can ask again."
+      Nothing -> Just "Lockstep is looking at this question."
+      _ -> Nothing
   choice name =
     E.div
       [cls "ls-choice"]
       [ -- The choices are the stored request's text: their ids stay escaped attributes.
         E.input [A.type_ HTML.InputRadio, attr "id" ("halt-" <> name), A.name choiceField, attr "value" name]
-      , E.label [attr "for" ("halt-" <> name)] [E.text (choiceWords name)]
+      , E.label [attr "for" ("halt-" <> name)] [E.text (choiceWords name <> retryWords name)]
       ]
+  -- S2: a retry says what it actually runs again.
+  retryWords name =
+    case (T.unpack name, stage) of
+      ("retry", Just s) -> " (" <> retryOperation s <> ")"
+      _ -> ""
   doneId = elementId 'c' "ompletion-done"
   notDoneId = elementId 'c' "ompletion-not-done"
   completionForm =
@@ -410,6 +468,9 @@ haltWords code =
   case code of
     HaltRoleFailed c
       | c == noCodingAgent -> "No coding helper is set up for Lockstep."
+      | c == providerAuthRejectedCode ->
+          "Anthropic did not accept your Claude subscription sign-in (HTTP 401): its access token has most likely expired and could not be renewed. "
+            <> "Sign in again with the helper's --provider-auth-login, or allow the renewal host it names in its log (docs/architecture/provider-auth-renewal.md), then try this step again."
       | otherwise -> "One of Lockstep's helpers failed."
     HaltUncertainInvocation _ -> "Lockstep could not tell whether one of its helpers finished. It will not run it again by itself."
     HaltSupervisorFailed _ -> couldNotFinish
@@ -418,7 +479,7 @@ haltWords code =
         FixedRepositoryDirty -> "The project's folder has changes that are not committed. Commit or remove them, then try again."
         FixedRepositoryMissing -> "The project's folder is not there any more."
         FixedNotARepository -> "The project's folder is not a Git folder."
-        FixedReproductionMissing -> "Lockstep could not make the bug happen. You can go on without reproducing it, try again, or stop."
+        FixedReproductionMissing -> "Lockstep could not show the bug with a separate command. You can have the Planner look for the cause again, go on without reproducing it (the tests must still fail because of the bug), or stop."
         FixedVerificationEnvironmentMissing -> "A program the checks need is not installed where the checks run."
         FixedVerificationRunFailed -> "The checks did not finish normally."
         FixedProtectedTestChanged -> "A test that was fixed in place was changed."
@@ -457,7 +518,8 @@ choiceWords name =
   case T.unpack name of
     "retry" -> "Try this step again"
     "stop" -> "Stop fixing this bug"
-    "accept-non-reproduction" -> "Go on without reproducing it"
+    "accept-non-reproduction" -> "Go on without reproducing it (the tests must still fail because of the bug)"
+    "replan" -> "Have the Planner look for the cause again"
     _ -> name
 
 outcomeWords :: OutcomeKind -> Maybe Integer -> T.Text
@@ -489,3 +551,35 @@ verdictWords verdict =
     Approve -> "The reviewer approved the change."
     Reject -> "The reviewer rejected the change."
     NeedsHuman -> "The reviewer asked for a person to look at the change."
+
+{- | Update 2 R6.4: the checks the task's latest fix runs under, as they are:
+the Profile and version its Work Order is bound to, the kind of work, each
+floor check and how it is held, exceptions and budgets. Nothing to submit.
+-}
+effectiveChecksSection :: Maybe EffectiveChecks -> [E.ChildHTML E.Division E.Body]
+effectiveChecksSection effective =
+  case effective of
+    Nothing -> []
+    Just c ->
+      [ E.h3 [A.id (elementId 'e' "ffective-checks")] [E.text "Checks this work runs under"]
+      , E.p [] [E.text (checksProfile c <> ", version " <> T.pack (show (checksVersion c)) <> ", for " <> checksKind c <> " work" <> (if checksNonBehavioural c then " that changes no behaviour." else "."))]
+      , E.ul [] [E.li [] [E.text (gate <> ": " <> floorWords standing)] | (gate, standing) <- checksFloor c]
+      , E.p [cls "ls-muted"] [E.text (exceptionWords (checksExceptions c) <> " At most " <> T.pack (show (checksCorrections c)) <> " correction rounds and " <> T.pack (show (checksAttempts c)) <> " implementation attempts.")]
+      ]
+ where
+  floorWords s =
+    case T.unpack s of
+      "as-required" -> "held as required"
+      "stronger" -> "held more strictly than required"
+      "weaker" -> "weaker than required"
+      "incomparable" -> "cannot be compared with what is required"
+      _ -> "missing"
+  exceptionWords es =
+    if L.null es then "No exception applies." else "Exceptions: " <> T.intercalate ", " es <> "."
+
+-- | Update 2 R6.3: where a person's cancel of this task stands, while its fix is stopped first.
+cancellationSection :: Maybe CancellationView -> [E.ChildHTML E.Division E.Body]
+cancellationSection cancel =
+  case cancel of
+    Nothing -> []
+    Just c -> [E.p [cls "ls-notice", A.id (elementId 'c' "ancel-standing")] [E.text (cancellationWords c)]]

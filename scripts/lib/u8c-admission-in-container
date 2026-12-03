@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Update 8C (F-U8B-3): runs, inside the dev container as the host's user with the runner channel at its own path (as
+# scripts/service runs the service), either the built lockstep-u8c-admission suite (admission) or the built Supervisor's
+# own boundary check (check: `lockstep boundary check`, the function every engine pass calls). Started by
+# scripts/capsule/u8c-admission; the binaries are built by `scripts/lib/check-step build`, and their digests are
+# printed first so that the evidence names what ran.
+set -euo pipefail
+cd /work
+# the most recently built (several install roots can exist; the lifecycle compares the digest printed below with
+# the one it recorded at its build: review L7/P7)
+exe=$(ls -1t /work/.stack-work/install/*/*/*/bin/lockstep 2> /dev/null | head -n 1)
+[ -n "$exe" ] && [ -x "$exe" ] || { echo "u8c-admission: no built lockstep binary under .stack-work/install" >&2; exit 2; }
+bin=$(dirname "$exe")
+export PATH="$bin:/usr/local/bin:/usr/bin:/bin"
+export HOME=/tmp
+case ${1:-} in
+  check)
+    echo "binary-sha256 $(sha256sum "$bin/lockstep" | cut -d ' ' -f 1)"
+    exec "$bin/lockstep" boundary check ;;
+  admission)
+    suite=$(ls -1t /work/.stack-work/dist/*/*/build/lockstep-u8c-admission/lockstep-u8c-admission 2> /dev/null | head -n 1)
+    [ -n "$suite" ] && [ -x "$suite" ] || { echo "u8c-admission: the suite is not built" >&2; exit 2; }
+    echo "suite-sha256 $(sha256sum "$suite" | cut -d ' ' -f 1)"
+    exec "$suite" ;;
+  *) echo "usage: u8c-admission-in-container check|admission" >&2; exit 64 ;;
+esac

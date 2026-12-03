@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Update 8B (D4): the owner's ONE command. It runs, in order, and stops at the first step that does not pass:
+#   1. scripts/capsule/d6-sec-update8b-prepare            unprivileged checks and the package against its manifest
+#   2. sudo scripts/capsule/d6-sec-update8b-install       THE privileged step (v4.2), verified, smoke-tested, reverted on
+#                                                         any failure. sudo asks for the administrator password (D-11
+#                                                         asks again: its sudo -k test and expired timestamps; Update
+#                                                         8C corrected "one authentication"); nothing keeps it alive
+# Update 8C: superseded for the owner by scripts/capsule/d6-sec-qualify (one record from start to final verdict).
+#   3. scripts/capsule/d6-sec-update8b-qualify            the staged D-11, attended; it asks for sudo again only if
+#                                                         the timestamp has expired by a stage that reads pf
+#   4. one evidence index of the three, with SHA256SUMS
+# The reboot (V10) stays a separate, deliberate step: after it, run d6-sec-update8b-qualify --post-reboot.
+#
+#   scripts/capsule/d6-sec-update8b-run [--plan] [--skip-install]
+#
+#   --plan           steps 1 and the installer's --plan (sudo, but nothing changed); no D-11
+#   --skip-install   the installation was already done (its evidence is found); steps 1, 3, 4
+# Exit 0 only when every step passed (D-11 VERDICT PASS, or INCOMPLETE with only the reboot outstanding: exit 3).
+set -u
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+plan=no skip=no
+while [ $# -gt 0 ]; do
+  case $1 in
+    --plan) plan=yes; shift ;;
+    --skip-install) skip=yes; shift ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: $0 [--plan] [--skip-install]" >&2; exit 64 ;;
+  esac
+done
+[ "$(id -u)" != 0 ] || { echo "d6-sec-update8b-run: run it as the owner; it uses sudo for the one privileged step only" >&2; exit 64; }
+ev=$repo/.local/evals/phase-06-u8b
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+idx=$ev/run-$stamp
+mkdir -p "$idx" || exit 70
+say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$idx/run.log"; }
+
+say "1/4 preparation"
+"$repo/scripts/capsule/d6-sec-update8b-prepare" --out "$idx/prepare" || { say "STOP: the preparation did not pass ($idx/prepare). Nothing privileged was run."; exit 1; }
+if [ "$plan" = yes ]; then
+  say "2/4 the installation PLAN (sudo; nothing is changed)"
+  sudo "$repo/scripts/capsule/d6-sec-update8b-install" --plan --out "$idx/install-plan"
+  rc=$?
+  say "plan exit $rc ($idx/install-plan/plan.txt). Nothing was changed."
+  exit $rc
+fi
+if [ "$skip" = no ]; then
+  say "2/4 the installation (sudo asks for the administrator password)"
+  sudo "$repo/scripts/capsule/d6-sec-update8b-install" --out "$idx/install"
+  rc=$?
+  case $rc in
+    0) say "installed and verified ($idx/install)" ;;
+    1) say "STOP: not installed; the Update 8 installation was restored and verified ($idx/install/install.log)"; exit 1 ;;
+    2) say "STOP: not installed and the restore did NOT verify: see $idx/install/install.log for the next step"; exit 2 ;;
+    *) say "STOP: the installer refused or failed before any change (exit $rc; $idx/install/install.log)"; exit "$rc" ;;
+  esac
+else
+  say "2/4 skipped: the installation was done earlier"
+fi
+say "3/4 D-11 (attended)"
+"$repo/scripts/capsule/d6-sec-update8b-qualify" --out "$idx/d11"
+qrc=$?
+# (review U8B-H2) D-11's own verdict file and exit status, never the last "VERDICT" text in a log (the smoke test's
+# lines carry one too)
+summary=$(grep '^check-d11-host: VERDICT ' "$idx/d11/verdict.txt" 2> /dev/null | tail -n 1)
+say "D-11: ${summary:-NO VERDICT (check-d11-host did not finish)} (exit $qrc)"
+case $qrc:$summary in
+  0:*"VERDICT PASS "*) rc=0 ;;
+  *:*"VERDICT INCOMPLETE "*) rc=3 ;;
+  *) rc=1 ;;
+esac
+say "4/4 evidence: $idx (sealed last). Update 8C: the lifecycle (scripts/capsule/d6-sec-qualify) gives the next step"
+# Update 8C (F-U8B-4): every log line above is written; the evidence is sealed LAST and verified, nested manifests
+# included; nothing is written under $idx afterwards.
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$repo/scripts/lib/evidence-seal.sh"
+evidence_seal "$idx" || { echo "d6-sec-update8b-run: the evidence could not be sealed and verified ($idx)" >&2; exit 1; }
+exit "$rc"

@@ -1,0 +1,326 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8: scripts/capsule/d6-sec-install-part2 against stand-ins under --test-root. The stand-ins:
+# - pfctl, with state: the child's rules and table, skipped interfaces;
+# - the snapshot;
+# - lockstep-pf-enforce (--check/--apply over that state);
+# - launchctl, host-boundary-effective, git, ps, docker, curl, install, dscl, and the rollback (records its call).
+# Model-free: no real pfctl or launchctl write runs, and nothing is installed outside the temporary directory. The
+# real enforcement script is check-pf-enforce's; the real rollback is check-d6-sec-rollback's.
+#
+#   scripts/lib/check-d6-sec-install-part2
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+p2=$root/scripts/capsule/d6-sec-install-part2
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-p2.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0 total=0
+record() { printf '%s %s\n' "$1" "$2"; total=$((total + 1)); [ "$1" = PASS ] || failures=$((failures + 1)); }
+sha() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" | cut -d ' ' -f 1; else sha256sum "$1" | cut -d ' ' -f 1; fi; }
+pkgfiles="docs/gates/P6-U7/files/com.lockstep.capsule docs/gates/P6-U7/files/pf-enforce.conf.template
+docs/gates/P6-U7/files/com.lockstep.pf-enforce.plist docs/gates/P6-U7/files/com.lockstep.pf-attest.plist
+docs/gates/P6-U7/files/lockstep-pf-enforce.newsyslog.conf scripts/capsule/pf-enforce scripts/capsule/pf-attest-helper
+scripts/capsule/host-boundary-effective docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh docs/gates/P6-U6A/files/e-u6a-1-options.sh
+scripts/capsule/d6-sec-rollback docs/gates/P6-U6A/files/lockstep-capsule.sudoers"
+
+stand_ins() { # T: the test root; F=T/st the stand-ins' state
+  local T=$1 F=$1/st S=$1/bin/src
+  mkdir -p "$T/bin" "$F" "$T/etc/pf.anchors" "$T/etc/newsyslog.d" "$T/etc/sudoers.d" "$T/Library/LaunchDaemons" \
+    "$T/usr/local/libexec/lockstep" "$T/Users/Shared/lockstep/cvm-boundary" "$T/P0" "$T/d11-helper" \
+    "$S/docs/gates/P6-U7/files" "$S/docs/gates/P6-U6A/files" "$S/scripts/capsule"
+  mkdir -p "$T/var/db" && chmod 0755 "$T/var/db"
+  chmod 0700 "$T/d11-helper"
+  # Part 1 as installed and recorded (Update 8A §6): the release (manifest naming every file), the sudoers drop-in, the
+  # shared tree, and the evidence directory part1-<time>
+  mkdir -p "$T/usr/local/libexec/lockstep/scripts/capsule" "$T/Users/Shared/lockstep/cvm-boundary-home" "$T/Users/Shared/lockstep/cvm-exchange" "$T/p1"
+  echo '#!/bin/bash' > "$T/usr/local/libexec/lockstep/scripts/capsule-runtime"; echo 'guest' > "$T/usr/local/libexec/lockstep/scripts/capsule/guest-exec"
+  { echo 'lockstep-capsule-runtime-release 1'; echo 'release 9f17d9d'; echo 'execution-user _lockstep_capsule'
+    echo "file scripts/capsule-runtime $(sha "$T/usr/local/libexec/lockstep/scripts/capsule-runtime")"
+    echo "file scripts/capsule/guest-exec $(sha "$T/usr/local/libexec/lockstep/scripts/capsule/guest-exec")"; } > "$T/usr/local/libexec/lockstep/release-manifest"
+  chmod 0444 "$T/usr/local/libexec/lockstep/release-manifest"
+  echo 'tab ALL=(_lockstep_capsule) NOPASSWD: x' > "$S/docs/gates/P6-U6A/files/lockstep-capsule.sudoers"
+  cp "$S/docs/gates/P6-U6A/files/lockstep-capsule.sudoers" "$T/etc/sudoers.d/lockstep-capsule"; chmod 0440 "$T/etc/sudoers.d/lockstep-capsule"
+  chmod 0755 "$T/Users/Shared/lockstep"; chmod 0750 "$T/Users/Shared/lockstep/cvm-boundary" "$T/Users/Shared/lockstep/cvm-exchange"
+  chmod 0700 "$T/Users/Shared/lockstep/cvm-boundary-home"
+  echo "03:46:19Z d6-sec-install-part1: owner=tab id=401 out=$T/p1" > "$T/p1/part1.log"
+  echo "03:46:23Z RESULT: Part 1 installed and verified. runtime-release sha256:x" >> "$T/p1/part1.log"
+  echo "sha256:$(sha "$T/usr/local/libexec/lockstep/release-manifest")" > "$T/p1/runtime-release.txt"
+  echo lo0 > "$F/skips"
+  # package files (stand-ins at their repository paths)
+  echo 'table <lockstep_private> const { 10.0.0.0/8 }' > "$S/docs/gates/P6-U7/files/com.lockstep.capsule"
+  printf '%s\n' 'lockstep-pf-enforce 1' 'anchor com.apple/100.lockstep' 'rules-file /etc/pf.anchors/com.lockstep.capsule' \
+    'rules-sha256 RULES_SHA256' 'table-sha256 TABLE_SHA256' > "$S/docs/gates/P6-U7/files/pf-enforce.conf.template"
+  echo '<plist>enforce</plist>' > "$S/docs/gates/P6-U7/files/com.lockstep.pf-enforce.plist"
+  echo '<plist>attest</plist>' > "$S/docs/gates/P6-U7/files/com.lockstep.pf-attest.plist"
+  echo '/var/log/lockstep-pf-enforce.log 644 5 1000 * J' > "$S/docs/gates/P6-U7/files/lockstep-pf-enforce.newsyslog.conf"
+  echo '# options stand-in' > "$S/docs/gates/P6-U6A/files/e-u6a-1-options.sh"
+  printf '%s\n' '#!/usr/bin/env bash' '# attest helper stand-in' > "$S/scripts/capsule/pf-attest-helper"
+  cat > "$S/scripts/capsule/pf-enforce" << 'EOF'
+#!/usr/bin/env bash
+F=$PART2_ROOT/st
+echo "enforce $*" >> "$F/calls"
+child=no; [ -s "$F/child-rules" ] && child=yes
+case $1 in
+  --check) r=0; [ -f "$F/mode-check0-wrong" ] && [ ! -f "$F/applied" ] && { echo "child com.apple/100.lockstep: NOT the recorded rules/table"; exit 3; }
+    if [ $child = yes ]; then echo "child com.apple/100.lockstep: recorded rules and table"; else echo "child com.apple/100.lockstep: NOT the recorded rules/table"; r=3; fi
+    if grep -qx lo0 "$F/skips"; then echo "lo0: skipped"; r=3; else echo "lo0: filtered"; fi
+    exit $r ;;
+  --apply) [ -f "$F/mode-apply-fail" ] && { echo "ERROR options"; exit 6; }; : > "$F/skips"; touch "$F/applied"
+    [ -f "$F/mode-p2-drift" ] && echo 'pass quick all' > "$F/extra-main"; exit 0 ;;
+esac
+exit 9
+EOF
+  cat > "$S/scripts/capsule/host-boundary-effective" << 'EOF'
+#!/usr/bin/env bash
+F=$PART2_ROOT/st
+echo "hbe $*" >> "$F/calls"
+[ -f "$F/mode-hbe-fail" ] && { echo "FAIL host-boundary-effective: snapshot-stale: x"; exit 1; }
+[ -f "$F/loaded-com.lockstep.pf-attest" ] && [ -f "$2/capsule/host-boundary" ] && [ ! -s "$F/skips" ] || { echo "FAIL host-boundary-effective: anchor-absent: x"; exit 1; }
+echo "PASS host-boundary-effective"
+EOF
+  cat > "$S/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh" << 'EOF'
+#!/usr/bin/env bash
+F=$PART2_ROOT/st
+o=$1; [ ! -e "$o" ] || exit 64; mkdir "$o" || exit 1
+[ -f "$F/mode-snapshot-fails" ] && exit 1
+{
+  echo "== status"; echo "Status: $(cat "$F/disabled" 2> /dev/null || echo Enabled) Debug: Urgent"
+  echo "== main filter"; echo 'anchor "com.apple/*" all'; cat "$F/extra-main" 2> /dev/null
+  echo "== all anchors, recursively"
+  { echo com.apple; [ -s "$F/child-rules" ] && echo com.apple/100.lockstep; echo com.apple/100.lockstep-probe
+    echo com.apple.internet-sharing; echo com.apple.internet-sharing/network_isolation; } | sort
+  if [ -s "$F/child-rules" ]; then
+    echo "== rules com.apple/100.lockstep"; cat "$F/child-rules"
+    echo "== nat com.apple/100.lockstep"
+    echo "== tables com.apple/100.lockstep"; echo "-- table com.apple/100.lockstep/lockstep_private"; sed 's/^/   /' "$F/child-table"
+  fi
+  echo "== rules com.apple.internet-sharing/network_isolation"; cat "$F/sharing" 2> /dev/null
+  echo "== rules com.apple/100.lockstep-probe"
+  echo "== skipped interfaces"; sed 's/$/ (skip)/' "$F/skips"
+  echo "== timeouts"; echo "tcp.first 120s"
+} > "$o/compare.txt"
+EOF
+  cat > "$T/bin/pfctl" << 'EOF'
+#!/usr/bin/env bash
+F=$PART2_ROOT/st
+echo "pfctl $*" >> "$F/calls"
+case "$*" in
+  "-n -a com.apple/100.lockstep -f "*) [ -f "$F/mode-parse-fail" ] && { echo "syntax error" >&2; exit 1; }; exit 0 ;;
+  "-a com.apple/100.lockstep -f "*) [ -f "$F/mode-load-fail" ] && exit 1
+    u=401; [ -f "$F/mode-wrong-uid" ] && u=402
+    n=4; [ -f "$F/mode-3-rules" ] && n=3
+    for i in 1 2 3 4; do [ $i -le $n ] && echo "block return out quick proto tcp from any to rule$i user = $u  "; done > "$F/child-rules"
+    m=16; [ -f "$F/mode-15-entries" ] && m=15
+    for i in $(seq 1 $m); do echo "10.$i.0.0/16"; done > "$F/child-table" ;;
+  "-a com.apple/100.lockstep -s rules") echo "No ALTQ support in kernel" >&2; cat "$F/child-rules" 2> /dev/null ;;
+  "-a com.apple/100.lockstep -t lockstep_private -T show") sed 's/^/   /' "$F/child-table" 2> /dev/null ;;
+  *) echo "stand-in pfctl: unexpected call: $*" >&2; exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/launchctl" << 'EOF'
+#!/usr/bin/env bash
+F=$PART2_ROOT/st
+echo "launchctl $*" >> "$F/calls"
+case $1 in
+  print) [ -f "$F/loaded-${2#system/}" ] ;;
+  bootstrap) l=$(basename "$3" .plist); [ -f "$F/disabled-$l" ] && exit 5; [ -f "$F/mode-bootstrap-fail" ] && exit 5; touch "$F/loaded-$l" ;;
+  enable) rm -f "$F/disabled-${2#system/}" ;;
+  print-disabled) echo 'disabled services = {'; for d in "$F"/disabled-*; do [ -f "$d" ] && echo "	\"${d##*/disabled-}\" => disabled"; done; echo '}' ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/git" << 'EOF'
+#!/usr/bin/env bash
+F=$PART2_ROOT/st
+while [ $# -gt 0 ]; do case $1 in -c | -C) shift 2 ;; *) break ;; esac; done
+pkg=9f17d9de662362a984c3c4891cfb038041911893
+case $1 in
+  log) echo $pkg ;;
+  rev-parse) [ "${4%%:*}" = $pkg ] || exit 9; echo "blob:${4#*:}" ;;
+  hash-object) if [ -f "$F/dirty" ] && grep -qx "$4" "$F/dirty"; then echo "blob:$4:edited"; else echo "blob:$4"; fi ;;
+  *) exit 9 ;;
+esac
+EOF
+  printf '%s\n' '#!/usr/bin/env bash' 'F=$PART2_ROOT/st' \
+    'case "$*" in *uid=*) cat "$F/ps-uids" 2> /dev/null; echo 501 ;; *) cat "$F/ps" 2> /dev/null; echo "/usr/sbin/cfprefsd agent" ;; esac' > "$T/bin/ps"
+  printf '%s\n' '#!/usr/bin/env bash' 'F=$PART2_ROOT/st' 'echo "docker $*" >> "$F/calls"' \
+    '[ -f "$F/mode-net-fail" ] && exit 1' '[ -f "$F/mode-net-after-fail" ] && [ -f "$F/loaded-com.lockstep.pf-attest" ] && exit 1' 'exit 0' > "$T/bin/docker"
+  printf '%s\n' '#!/usr/bin/env bash' 'printf 200' > "$T/bin/curl"
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "install $*" >> "$PART2_ROOT/st/calls"' \
+    '[ "$1 $2 $3 $4 $5" = "-o root -g wheel -m" ] || exit 9' 'cp "$7" "$8" && chmod "$6" "$8"' > "$T/bin/install"
+  # dscl as the real one prints: IsHidden as dsAttrTypeNative:IsHidden, a long home on the next line
+  cat > "$T/bin/dscl" << 'EOF'
+#!/usr/bin/env bash
+S=$PART2_ROOT/st
+[ -f "$S/no-account" ] && exit 56
+v() { [ -f "$S/attr-$1" ] && cat "$S/attr-$1" || echo "$2"; }
+case "$3 $4" in
+  "/Users/_lockstep_capsule UniqueID") echo "UniqueID: $(v uid 401)" ;;
+  "/Users/_lockstep_capsule PrimaryGroupID") echo "PrimaryGroupID: 401" ;;
+  "/Groups/_lockstep_capsule PrimaryGroupID") echo "PrimaryGroupID: $(v gid 401)" ;;
+  "/Users/_lockstep_capsule UserShell") echo "UserShell: $(v shell /usr/bin/false)" ;;
+  "/Users/_lockstep_capsule NFSHomeDirectory") printf 'NFSHomeDirectory:\n /Users/Shared/lockstep/cvm-boundary-home\n' ;;
+  "/Users/_lockstep_capsule IsHidden") echo "dsAttrTypeNative:IsHidden: 1" ;;
+  "/Groups/_lockstep_capsule GroupMembership") echo "GroupMembership: $(v members tab)" ;;
+  *) exit 181 ;;
+esac
+EOF
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "rollback $*" >> "$PART2_ROOT/st/calls"' 'echo "d6-sec-rollback: RESULT: restored and verified"' > "$S/scripts/capsule/d6-sec-rollback"
+  chmod +x "$S/scripts/capsule/d6-sec-rollback"
+  chmod +x "$T"/bin/* "$S/scripts/capsule/pf-enforce" "$S/scripts/capsule/host-boundary-effective" "$S/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh"
+  write_manifest "$T"
+  PART2_ROOT=$T "$S/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh" "$T/P0x" && mv "$T/P0x/compare.txt" "$T/P0/compare.txt"
+}
+write_manifest() {
+  local T=$1 f
+  { echo '| SHA-256 | File | Installed as / used for |'; echo '|---|---|---|'
+    for f in $pkgfiles; do echo "| \`$(sha "$T/bin/src/$f")\` | \`$f\` | x |"; done; } > "$T/bin/package-manifest.md"
+}
+n=0
+fresh() { n=$((n + 1)); T=$work/t$n; stand_ins "$T"; }
+run() { o=$(env -u SUDO_USER PART2_ROOT="$T" "$p2" --test-root "$T" --part1 "$T/p1" --out "$T/out" "$@" 2>&1); rc=$?; }
+calls() { cat "$T/st/calls" 2> /dev/null; }
+no_change() { ! calls | grep -q -E '^(install |pfctl -a com.apple/100.lockstep -f|enforce --apply|launchctl (bootstrap|enable)|rollback)'; }
+rolled_back() { calls | grep -q '^rollback --out'; }
+
+# P1 fresh install: every step, verified
+fresh; run
+rec=$T/d11-helper/capsule/host-boundary
+if [ "$rc" = 0 ] && cmp -s "$T/bin/src/docs/gates/P6-U7/files/com.lockstep.capsule" "$T/etc/pf.anchors/com.lockstep.capsule" &&
+  [ -x "$T/usr/local/libexec/lockstep-pf-enforce" ] && [ -x "$T/usr/local/libexec/lockstep-pf-attest" ] &&
+  [ -f "$T/etc/newsyslog.d/lockstep-pf-enforce.conf" ] && [ -f "$T/Library/LaunchDaemons/com.lockstep.pf-attest.plist" ] &&
+  grep -q '^rules-sha256 [0-9a-f]\{64\}$' "$T/etc/lockstep/pf-enforce.conf" && grep -q '^table-sha256 [0-9a-f]\{64\}$' "$T/etc/lockstep/pf-enforce.conf" &&
+  [ "$(sed -n 4p "$rec")" = "$(sed -n 4p "$T/etc/lockstep/pf-enforce.conf")" ] && [ "$(sed -n 1,3p "$rec" | tr '\n' ' ')" = 'lockstep-host-boundary 1 anchor com.apple/100.lockstep capsule-user _lockstep_capsule ' ] &&
+  [ -f "$T/st/loaded-com.lockstep.pf-enforce" ] && [ -f "$T/st/loaded-com.lockstep.pf-attest" ] && ! rolled_back &&
+  [ -s "$T/out/P2-vs-P0.diff" ] && [ ! -s "$T/out/P2-unexpected.diff" ] && printf '%s' "$o" | grep -q 'RESULT: Part 2 installed and verified'; then
+  record PASS "P1 fresh install: child, digests, conf, enforce, P2 exact, record, daemons, attestation PASS"
+else record FAIL "P1 fresh install (rc=$rc): $o"; fi
+# the digests are those of the rules and table as printed (trailing blanks and empty lines removed; table sorted)
+want=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$T/st/child-rules" | { shasum -a 256 2> /dev/null || sha256sum; } | cut -d ' ' -f 1)
+if grep -qx "rules-sha256 $want" "$T/etc/lockstep/pf-enforce.conf"; then record PASS "P2 the rules digest is the runbook's pipeline over pfctl's output"
+else record FAIL "P2 rules digest: want $want; $(cat "$T/etc/lockstep/pf-enforce.conf")"; fi
+# order: parse, load, --check, --apply, --check, record, bootstrap, attestation
+line() { calls | grep -n -m 1 -e "$1" | cut -d : -f 1; }
+a=$(line '^pfctl -n -a') b=$(line '^pfctl -a com.apple/100.lockstep -f') c=$(line '^enforce --check') d=$(line '^enforce --apply')
+e=$(line '^launchctl bootstrap') f=$(line '^hbe ')
+if [ -n "$a" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] && [ "$d" -lt "$e" ] && [ "$e" -lt "$f" ]; then
+  record PASS "P3 runbook order: parse, child load, --check, --apply, bootstrap, attestation"
+else record FAIL "P3 order: $a $b $c $d $e $f"; fi
+
+# refusals before any change (exit 65)
+refusal() { # NAME SETUP
+  fresh; "$2"; run
+  if [ "$rc" = 65 ] && no_change && printf '%s' "$o" | grep -q REFUSED; then record PASS "$1"; else record FAIL "$1 (rc=$rc): $o"; fi
+}
+r_digest() { echo '# edited' >> "$T/bin/src/docs/gates/P6-U7/files/com.lockstep.capsule"; }
+r_dirty() { echo scripts/capsule/pf-enforce > "$T/st/dirty"; }
+r_noacct() { touch "$T/st/no-account"; }
+r_nopart1() { rm -f "$T/etc/sudoers.d/lockstep-capsule"; }
+r_exists() { echo x > "$T/etc/pf.anchors/com.lockstep.capsule"; }
+r_rundir() { mkdir -p "$T/var/db/lockstep"; }
+r_record() { mkdir -p "$T/d11-helper/capsule"; echo x > "$T/d11-helper/capsule/host-boundary"; }
+r_loaded() { touch "$T/st/loaded-com.lockstep.pf-enforce"; }
+r_helper() { echo "bash /Users/tab/personal/lockstep/scripts/control-helper --state x" > "$T/st/ps"; }
+r_bproc() { echo 401 > "$T/st/ps-uids"; }
+r_nop0() { rm -f "$T/P0/compare.txt"; }
+r_drift() { echo 'pass quick all' > "$T/st/extra-main"; }
+r_noskip() { : > "$T/st/skips"; }
+r_otherskip() { echo en5 >> "$T/st/skips"; }
+r_child() { echo 'block all' > "$T/st/child-rules"; echo 10.0.0.0/8 > "$T/st/child-table"; }
+r_net() { touch "$T/st/mode-net-fail"; }
+r_disabled() { echo Disabled > "$T/st/disabled"; }
+refusal "R1 a package file without its manifest digest: refused" r_digest
+refusal "R2 a package file not the package commit's: refused" r_dirty
+refusal "R3 no boundary account (Part 1 missing): refused" r_noacct
+refusal "R4 Part 1's sudoers drop-in missing: refused" r_nopart1
+refusal "R5 a Part 2 file exists already: refused" r_exists
+refusal "R6 /var/db/lockstep exists already: refused" r_rundir
+refusal "R7 the owner's record exists already: refused" r_record
+refusal "R8 a daemon is loaded already: refused" r_loaded
+refusal "R9 a Lockstep helper is running: refused" r_helper
+refusal "R10 a boundary-user process is running: refused" r_bproc
+refusal "R11 P0 missing: refused" r_nop0
+# P0 is the state before the drift: the drift is made after P0 is taken
+refusal "R12 pf now differs from P0 beyond InternetSharing: refused" r_drift
+refusal "R13 lo0 not skipped now: refused" r_noskip
+refusal "R14 another interface skipped now: refused" r_otherskip
+refusal "R15 the child holds rules now: refused" r_child
+refusal "R16 the network checks fail before any change: refused" r_net
+refusal "R17 pf disabled: refused" r_disabled
+r_varrun() { chmod 0775 "$T/var/db"; }
+r_hstate() { chmod 0755 "$T/d11-helper"; }
+refusal "R19 the state directory's parent is group-writable, not sticky (as macOS /var/run, root:daemon 0775): refused (review-part2 H1)" r_varrun
+refusal "R20 the helper state exists and is not 0700: refused (review-part2 M2)" r_hstate
+# R21..R28 Update 8A §6: the installed Part 1 must be exactly what its run recorded (never recreated)
+r_p1log() { sed -i.bak '/RESULT: Part 1 installed and verified/d' "$T/p1/part1.log"; }
+r_p1rel() { echo "sha256:$(printf '%064d' 0)" > "$T/p1/runtime-release.txt"; }
+r_relfile() { chmod u+w "$T/usr/local/libexec/lockstep/scripts/capsule/guest-exec"; echo edited >> "$T/usr/local/libexec/lockstep/scripts/capsule/guest-exec"; }
+r_sudoers() { chmod u+w "$T/etc/sudoers.d/lockstep-capsule"; echo 'tab ALL=(ALL) NOPASSWD: ALL' >> "$T/etc/sudoers.d/lockstep-capsule"; chmod 0440 "$T/etc/sudoers.d/lockstep-capsule"; }
+r_sudmode() { chmod 0644 "$T/etc/sudoers.d/lockstep-capsule"; }
+r_tree() { chmod 0770 "$T/Users/Shared/lockstep/cvm-boundary"; }
+r_shell() { echo /bin/sh > "$T/st/attr-shell"; }
+r_member() { echo 'tab bob' > "$T/st/attr-members"; }
+r_gid() { echo 402 > "$T/st/attr-gid"; }
+refusal "R21 Part 1's evidence does not record a verified run: refused" r_p1log
+refusal "R22 the installed release is not the recorded runtime-release digest: refused" r_p1rel
+refusal "R23 a file of the installed release differs from its manifest: refused" r_relfile
+refusal "R24 the sudoers drop-in is not the package's file: refused" r_sudoers
+refusal "R25 the sudoers drop-in is not 0440: refused" r_sudmode
+refusal "R26 the shared tree's state directory is not 0750: refused" r_tree
+refusal "R27 the boundary account's shell is not /usr/bin/false: refused" r_shell
+refusal "R28 the boundary group has another member: refused" r_member
+refusal "R29 the boundary group's id is not the recorded one: refused" r_gid
+# R18 only InternetSharing changed since P0 (D1): accepted
+fresh; echo 'pass quick on bridge104 inet from 192.168.9.0/24 to 192.168.9.0/24' > "$T/st/sharing"; run
+if [ "$rc" = 0 ]; then record PASS "R18 InternetSharing changed since P0 (D1): accepted"
+else record FAIL "R18 (rc=$rc): $o"; fi
+
+# stops after pf changed: the rollback runs at once, exit 1
+stops() { # NAME SETUP PATTERN
+  fresh; "$2"; run
+  if [ "$rc" = 1 ] && rolled_back && printf '%s' "$o" | grep -q "STOP: .*$3" && printf '%s' "$o" | grep -q 'Part 2 NOT installed'; then record PASS "$1"
+  else record FAIL "$1 (rc=$rc): $o"; fi
+}
+s_load() { touch "$T/st/mode-load-fail"; }
+s_3() { touch "$T/st/mode-3-rules"; }
+s_uid() { touch "$T/st/mode-wrong-uid"; }
+s_15() { touch "$T/st/mode-15-entries"; }
+s_check0() { touch "$T/st/mode-check0-wrong"; }
+s_apply() { touch "$T/st/mode-apply-fail"; }
+s_p2() { touch "$T/st/mode-p2-drift"; }
+s_boot() { touch "$T/st/mode-bootstrap-fail"; }
+s_hbe() { touch "$T/st/mode-hbe-fail"; }
+s_netafter() { touch "$T/st/mode-net-after-fail"; }
+stops "S1 the child load fails: rolled back" s_load 'loading the child failed'
+stops "S2 the child has 3 rules: rolled back" s_3 'not 4'
+stops "S3 a rule names another uid: rolled back" s_uid 'user = 401'
+stops "S4 the table has 15 entries: rolled back" s_15 'not 16'
+stops "S5 --check before --apply is not 'recorded child, lo0 skipped, exit 3': rolled back" s_check0 'before --apply'
+stops "S6 --apply fails: rolled back" s_apply 'apply exited 6'
+stops "S7 P2 differs beyond the expected lines: rolled back" s_p2 'beyond the expected'
+stops "S8 a bootstrap fails: rolled back" s_boot 'bootstrap'
+stops "S9 the attestation does not pass: rolled back" s_hbe 'did not pass'
+stops "S10 the VM network fails after the install: rolled back" s_netafter 'network check fails after'
+# S11 the parse check fails: stop BEFORE pf changed, no rollback needed
+fresh; touch "$T/st/mode-parse-fail"; run
+if [ "$rc" = 1 ] && ! rolled_back && ! calls | grep -q '^pfctl -a com.apple/100.lockstep -f' && printf '%s' "$o" | grep -q 'pf was not changed'; then
+  record PASS "S11 the parse check fails: stopped before pf changed, no rollback"
+else record FAIL "S11 (rc=$rc): $o"; fi
+
+# E1 daemons disabled by an earlier rollback: enabled again, then bootstrapped
+fresh; touch "$T/st/disabled-com.lockstep.pf-enforce" "$T/st/disabled-com.lockstep.pf-attest"; run
+if [ "$rc" = 0 ] && calls | grep -q '^launchctl enable system/com.lockstep.pf-attest'; then record PASS "E1 disabled daemons are enabled again before bootstrap"
+else record FAIL "E1 (rc=$rc): $o"; fi
+# E2 --test-root under sudo; usage
+fresh; o=$(SUDO_USER=tab PART2_ROOT="$T" "$p2" --test-root "$T" --part1 "$T/p1" 2>&1); r1=$?; o=$("$p2" --bogus 2>&1); r2=$?
+o=$(env -u SUDO_USER PART2_ROOT="$T" "$p2" --test-root "$T" --out "$T/o3" 2>&1); r3=$?
+if [ "$r1" = 64 ] && [ "$r2" = 64 ] && [ "$r3" = 64 ] && no_change; then record PASS "E2 --test-root under sudo, unknown option, no --part1: usage"; else record FAIL "E2 ($r1 $r2 $r3)"; fi
+# E4 Update 8A: the state directory is /var/db/lockstep and the package manifest is P6-U8A's
+grep -q '^run_dir=$R/var/db/lockstep$' "$p2" && grep -q '^f_man=docs/gates/P6-U8A/package-manifest.md$' "$p2" &&
+  record PASS "E4 the installer's state directory is /var/db/lockstep and its manifest P6-U8A's" || record FAIL "E4 installer paths"
+# E3 no forbidden pf operation in the script: -E, -d, a flush, a main load, /etc/pf.conf
+if ! grep -v -E '^[[:space:]]*#' "$p2" | grep -q -E 'pf -(E|d|F)|pf .*-F |-f /etc/pf\.conf|/etc/pf\.conf'; then record PASS "E3 no pfctl -E/-d/-F, no main load, no /etc/pf.conf"
+else record FAIL "E3 forbidden operation found"; fi
+
+echo "check-d6-sec-install-part2: $((total - failures))/$total passed"
+[ "$failures" = 0 ]

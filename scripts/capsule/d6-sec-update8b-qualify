@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Update 8B (D3): the whole D-11 qualification as one attended command, after scripts/capsule/d6-sec-update8b-install.
+# It works out every argument from the host as it is now (never copied from an earlier run), makes a FRESH dedicated
+# helper state for D-11 (the owner's record copied in), runs scripts/lib/check-d11-host (staged: it stops dependent
+# work when a prerequisite fails, and starts the full suite only after the capsule-control smoke test passed), and
+# packs the evidence with SHA256SUMS. It cleans up only what it made. The owner's sudo is asked by the ordinary prompt
+# when D-11 needs it (pf reads, the authorized V11/V11b fault); nothing is installed.
+#
+#   scripts/capsule/d6-sec-update8b-qualify [--plan] [--out DIR]
+#   scripts/capsule/d6-sec-update8b-qualify --post-reboot --helper-state DIR [--out DIR]   after the reboot (V10)
+#   (Update 8C: the owner runs scripts/capsule/d6-sec-qualify, which calls this with the arguments its record names;
+#   --new-helper-state DIR names the attended run's fresh helper state; Update 9C: --control-state DIR the V3c control
+#   capsule's short private state, allocated by the lifecycle with q_control_alloc.)
+#
+# Exit: check-d11-host's (0 only for VERDICT PASS; INCOMPLETE until --post-reboot has passed); 64 usage; 65 refused.
+set -u
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+plan=no post=no out="" hs_given="" hs_new="" oc_given="" cs_given=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --plan) plan=yes; shift ;;
+    --post-reboot) post=yes; shift ;;
+    --out) [ $# -ge 2 ] || { echo "usage: $0 [--plan|--post-reboot] [--out DIR]" >&2; exit 64; }; out=$2; shift 2 ;;
+    --helper-state) [ $# -ge 2 ] || { echo "usage: $0 --helper-state DIR" >&2; exit 64; }; hs_given=$2; shift 2 ;;
+    --new-helper-state) [ $# -ge 2 ] || { echo "usage: $0 --new-helper-state DIR" >&2; exit 64; }; hs_new=$2; shift 2 ;;
+    --owner-container) [ $# -ge 2 ] || { echo "usage: $0 --owner-container NAME" >&2; exit 64; }; oc_given=$2; shift 2 ;;
+    --control-state) [ $# -ge 2 ] || { echo "usage: $0 --control-state DIR" >&2; exit 64; }; cs_given=$2; shift 2 ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: $0 [--plan|--post-reboot] [--out DIR]" >&2; exit 64 ;;
+  esac
+done
+[ "$(id -u)" != 0 ] || { echo "d6-sec-update8b-qualify: run it as the owner (D-11 asks for sudo itself where it needs it)" >&2; exit 64; }
+cd "$repo" || exit 70
+ev=$repo/.local/evals/phase-06-u8b
+[ -n "$out" ] || out=$ev/qualify-$([ "$post" = yes ] && echo post-reboot- || true)$(date -u +%Y%m%dT%H%M%SZ)
+refuse() { echo "d6-sec-update8b-qualify: refused: $*" >&2; exit 65; }
+
+p0=$repo/.local/evals/d6-sec-v4/P0
+[ -f "$p0/compare.txt" ] || refuse "the pre-install snapshot P0 is missing ($p0)."
+rec_src=$repo/.local/u8b-helper/capsule/host-boundary
+[ -f "$rec_src" ] || refuse "the owner's record $rec_src is missing (written by d6-sec-update8b-install)."
+if cmp -s /etc/pf.anchors/com.lockstep.capsule "$repo/docs/gates/P6-U8B/files/com.lockstep.capsule"; then :; else
+  refuse "the installed rules file is not the v4.2 package's: run scripts/capsule/d6-sec-update8b-install first."
+fi
+att=$(scripts/capsule/host-boundary-effective --helper-state "$repo/.local/u8b-helper" --unattended 2>&1)
+# (after a reboot a failing attestation is V10's result to record, not a reason to skip V10: review U8B-H20)
+[ "$att" = "PASS host-boundary-effective" ] || [ "$post" = yes ] || refuse "the installed policy does not attest: $att"
+
+if [ "$post" = yes ]; then
+  # Update 8C (F-U8B-2): the run is named, never the lexically latest directory (scripts/capsule/d6-sec-qualify resume
+  # passes the one its qualification record names).
+  [ -n "$hs_given" ] && [ -d "$hs_given" ] || refuse "--post-reboot needs --helper-state DIR, the D-11 run's own (scripts/capsule/d6-sec-qualify resume passes it)."
+  hs=$hs_given
+  cmd=(scripts/lib/check-d11-host --post-reboot --helper-state "$hs" --pre-install-snapshot "$p0" --out "$out")
+else
+  release=$(shasum -a 256 /usr/local/libexec/lockstep/release-manifest | cut -d ' ' -f 1)
+  grep -q '^release u8b-' /usr/local/libexec/lockstep/release-manifest || refuse "the installed runtime release is not Update 8B's."
+  lan=$(ipconfig getifaddr en0 2> /dev/null)
+  gw=$(route -n get default 2> /dev/null | awk '$1 == "gateway:" { print $2 }')
+  [ -n "$lan" ] && [ -n "$gw" ] || refuse "the current LAN address or gateway cannot be read (en0: ${lan:-none}, gateway: ${gw:-none})."
+  oc=""
+  [ "$(docker container inspect --format '{{.State.Running}}' "${oc_given:-personal-site-preview-1}" 2> /dev/null)" = true ] && oc=${oc_given:-personal-site-preview-1}
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  hs=$ev/d11-helper-$stamp
+  # Update 8C: the lifecycle names the helper state it records (and resumes with after the reboot)
+  if [ -n "$hs_new" ]; then [ ! -e "$hs_new" ] || refuse "$hs_new exists"; hs=$hs_new; fi
+  # (Update 9C, F-U9B-2) the V3c control capsule's state: a SHORT private directory (Lima's socket paths must stay
+  # under macOS's 104 bytes; under .local/qualification-state they were 154 and V3c could never run). The lifecycle
+  # allocates it and passes it (and releases it after D-11); run on its own, this script allocates and releases one.
+  # shellcheck source=scripts/lib/qualification-lib.sh
+  . "$repo/scripts/lib/qualification-lib.sh"
+  cs_own=""
+  if [ -n "$cs_given" ]; then cs=$cs_given
+    q_owner_private_dir "$cs" && [ -f "$cs/.lockstep-qualification" ] || refuse "--control-state $cs is not a private control state made by q_control_alloc"
+  elif [ "$plan" = yes ]; then cs="(allocated at the run: $(q_control_base)/XXXXXX)"
+  else
+    cs_own=q-$(date -u +%Y%m%dt%H%M%Sz)-$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    cs=$(q_control_alloc "$cs_own") || refuse "the control capsule's state cannot be allocated: $cs"
+  fi
+  if [ "$plan" != yes ]; then why=$(q_control_sock_refusal "$cs"); [ -z "$why" ] || refuse "$why"; fi
+  # (Update 9C, F-U9B-3) the host's own IPv6 address (a global or unique-local one of en0), when it has one: V6b
+  # probes it as the most relevant protected IPv6 destination
+  lan6=$(ifconfig en0 inet6 2> /dev/null | awk '$1 == "inet6" && $2 !~ /^fe80/ && !/deprecated|detached|tentative/ { print $2; exit }')
+  cmd=(scripts/lib/check-d11-host --attended --release "$release" --exchange /Users/Shared/lockstep/cvm-exchange
+    --boundary-state /Users/Shared/lockstep/cvm-boundary --helper-state "$hs" --lan-address "$lan" --gateway "$gw"
+    --icmp-policy residual --control-state "$cs" --pre-install-snapshot "$p0" --out "$out")
+  [ -z "$oc" ] || cmd+=(--owner-container "$oc")
+  [ -z "$lan6" ] || cmd+=(--lan6-address "$lan6")
+fi
+echo "d6-sec-update8b-qualify: the D-11 command:"
+printf '  %q' "${cmd[@]}"; echo
+if [ "$plan" = yes ]; then echo "PLAN only: nothing was run."; exit 0; fi
+if [ "$post" = no ]; then
+  # a fresh helper state dedicated to D-11 (B3), with only the owner's record; an unconfined control state for V3c
+  ( umask 077 && mkdir -p "$hs/capsule" "$cs" ) || refuse "could not make $hs"
+  chmod 700 "$hs" "$hs/capsule" "$cs"
+  cp -p "$rec_src" "$hs/capsule/host-boundary" && chmod 600 "$hs/capsule/host-boundary" || refuse "could not copy the record"
+fi
+"${cmd[@]}"
+rc=$?
+# (Update 9C) a control state this script allocated is released here (one the lifecycle passed, by the lifecycle)
+[ -z "${cs_own:-}" ] || echo "d6-sec-update8b-qualify: the control state $cs: $(q_control_release "$cs" "$cs_own")"
+# Update 8C (F-U8B-4): D-11's log is written through a tee that may still be finishing; it settles first, then the
+# evidence is sealed LAST and verified. A seal that fails is a failed qualification, whatever D-11 said.
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$repo/scripts/lib/evidence-seal.sh"
+sealed=no
+if [ -d "$out" ]; then
+  [ ! -f "$out/d11.log" ] || evidence_settle "$out/d11.log"
+  evidence_seal "$out" && sealed=yes
+fi
+echo "d6-sec-update8b-qualify: exit $rc; evidence $out (SHA256SUMS: $sealed); verdict: $(cat "$out/verdict.txt" 2> /dev/null || echo 'none (check-d11-host did not finish)')"
+if [ "$sealed" != yes ]; then echo "d6-sec-update8b-qualify: the evidence could not be sealed and verified: this run qualifies nothing" >&2; exit 1; fi
+exit $rc

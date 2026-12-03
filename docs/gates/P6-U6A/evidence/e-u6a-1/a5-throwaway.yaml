@@ -1,0 +1,15 @@
+# E-U6A-1 A5: one throwaway VM whose vzNAT network makes InternetSharing add (and on delete remove) a bridge.
+# Uses the already-cached pinned Ubuntu image; no mounts; nothing from the host is shared.
+vmType: vz
+images:
+  - location: https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+cpus: 1
+memory: 1GiB
+disk: 8GiB
+mounts: []
+networks:
+  - vzNAT: true
+containerd:
+  system: false
+  user: false

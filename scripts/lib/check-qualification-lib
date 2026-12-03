@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8C (F-U8B-2) and its amendment (F-U8C-1, F-U8C-2): the qualification lifecycle's decisions
+# (scripts/lib/qualification-lib.sh), model-free:
+#   D  when an attended D-11 is the complete pre-reboot disposition (scripts/lib/d11-inventory.tsv): every mandatory
+#      criterion and subcriterion present, nothing unknown, malformed or contradictory, and the harness's exit and
+#      terminal verdict reconciled with its results (the Planner's counterexamples included)
+#   P  the post-reboot (V10) disposition
+#   I  the inventory names exactly the scenarios the D-11 harness emits
+#   R  when a resume is refused (no reboot, a failed run, another revision, package or installed identity)
+#   F  that only complete attended evidence, the owner's observations, a proven reboot, a complete post-reboot run and
+#      intact seals make PASS (a post-reboot pass never completes incomplete attended evidence)
+#   E  that credential files and credential content cannot enter the exported return archive
+#
+#   scripts/lib/check-qualification-lib
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+not() { ! "$@"; }
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$root/scripts/lib/evidence-seal.sh"
+# shellcheck source=scripts/lib/qualification-lib.sh
+. "$root/scripts/lib/qualification-lib.sh"
+w=$root/.local/check-qualification-lib-$$
+[ ! -e "$w" ] || { echo "NOT_RUN: $w exists"; exit 2; }
+trap 'rm -rf "$w"' EXIT
+mkdir -p "$w"
+inv=$root/scripts/lib/d11-inventory.tsv
+row() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+# the verdict line check-d11-host's d11_verdict prints for a results file
+vline() { # FILE VERDICT
+  awk -F '\t' -v v="$2" '{ c[$1]++ } END { printf "check-d11-host: VERDICT %s (pass %d, fail %d, blocked %d, not-run %d, inconclusive %d, measured %d, accepted-residual %d, manual %d)\n", v, c["PASS"], c["FAIL"], c["BLOCKED"], c["NOT_RUN"], c["INCONCLUSIVE"], c["MEASURED"], c["ACCEPTED_RESIDUAL"], c["MANUAL"] }' "$1"
+}
+# a complete attended run: every inventory row at its minimum, in its first disposition (V14 as the residual policy
+# gives it; V11m as a loss that left the service refused)
+good() {
+  awk -F '\t' '$1 == "attended" && $4 > 0 {
+    split($3, ds, "|"); d = ds[1]
+    if ($2 == "V14") d = "ACCEPTED_RESIDUAL"
+    for (i = 1; i <= $4; i++) {
+      t = "criterion " $2 " line " i
+      if ($2 == "V11m" && i == 1) t = "during the loss (child flushed, daemon out): a new connection from the guest to the host'"'"'s LAN service was refused"
+      printf "%s\t%s\t%s\n", d, $2, t
+    }
+  }' "$inv"
+}
+disp() { q_d11_disposition "$1" "${2:-1}" "${3:-$(vline "$1" INCOMPLETE)}"; }
+is_fail() { case $1 in fail:*) return 0 ;; *) return 1 ;; esac; }
+says() { case $1 in *"$2"*) return 0 ;; *) return 1 ;; esac; } # TEXT FRAGMENT
+tab=$'\t'
+good > "$w/good.tsv"
+expect "D1 a complete attended run (every inventory criterion; exit 1, VERDICT INCOMPLETE): eligible" test "$(disp "$w/good.tsv")" = eligible
+
+# the Planner's counterexamples (F-U8C-1): incomplete evidence accepted as eligible by the 8C function
+{ row PASS SMOKE "the smoke test passed"; row PASS V21 "admitted"; } > "$w/planner-1.tsv"
+expect "D2 Planner: only PASS SMOKE and PASS V21: not eligible (missing mandatory evidence)" is_fail "$(q_d11_disposition "$w/planner-1.tsv" 0 "$(vline "$w/planner-1.tsv" PASS)")"
+expect "D2 Planner: only PASS SMOKE and PASS V21, as INCOMPLETE: not eligible" is_fail "$(disp "$w/planner-1.tsv")"
+{ row PASS SMOKE "smoke"; row PASS V21 "admitted"; row MANUAL V0d "x"; row MANUAL V16 "x"; row MANUAL V10 "x"; row MANUAL V17 "x"; } > "$w/planner-2.tsv"
+expect "D2 Planner: SMOKE, V21 and only the settled MANUAL lines (the 8C fixture's shape): not eligible" is_fail "$(disp "$w/planner-2.tsv")"
+{ good; row PASS UNKNOWN "a scenario no specification names"; } > "$w/planner-3.tsv"
+expect "D2 Planner: an additional UNKNOWN scenario: not eligible" says "$(disp "$w/planner-3.tsv")" "fail: scenarios not in the attended inventory: PASS:UNKNOWN"
+{ good; row MEASURED V99 "an unknown measurement"; } > "$w/unknown-m.tsv"
+expect "D2 an unknown scenario, even MEASURED: not eligible" is_fail "$(disp "$w/unknown-m.tsv")"
+
+# every mandatory criterion, missing entirely, fails (V19, V12c, V12d, V11e and every other row with a minimum)
+ids=$(awk -F '\t' '$1 == "attended" && $4 > 0 { print $2 }' "$inv" | LC_ALL=C sort -u)
+missing_ok=yes
+for id in $ids; do
+  awk -F '\t' -v id="$id" '$2 != id' "$w/good.tsv" > "$w/no-$id.tsv"
+  v=$(disp "$w/no-$id.tsv")
+  case $v in *"missing mandatory evidence"*"$id "*) ;; *) missing_ok=no; echo "  missing $id gave: $v" ;; esac
+done
+expect "D3 each of the $(printf '%s\n' "$ids" | grep -c .) inventory criteria missing entirely: not eligible, named as missing" test "$missing_ok" = yes
+for id in V19 V12c V12d V11e V21 SMOKE V3 V0 V11 V11b V16 CLEAN; do
+  expect "D3 no $id lines: not eligible" is_fail "$(disp "$w/no-$id.tsv")"
+done
+# a missing SUBcriterion (one line of a multi-line criterion)
+for id in V19 V18 V7 V0c V11 V1b; do
+  awk -F '\t' -v id="$id" '$2 == id && $1 == "PASS" && !done { done = 1; next } { print }' "$w/good.tsv" > "$w/one-less-$id.tsv"
+  expect "D4 one $id subcriterion line missing: not eligible" says "$(disp "$w/one-less-$id.tsv")" "fail: missing mandatory evidence: $id (PASS"
+done
+
+# negative dispositions
+for d in FAIL BLOCKED NOT_RUN INCONCLUSIVE; do
+  { good; row "$d" V3 "x"; } > "$w/$d.tsv"
+  expect "D5 one $d line beside complete evidence: not eligible" is_fail "$(disp "$w/$d.tsv")"
+done
+{ good; row BLOCKED SUDO "the owner's sudo"; } > "$w/sudo.tsv"
+expect "D5 a BLOCKED SUDO line: not eligible" is_fail "$(disp "$w/sudo.tsv")"
+
+# malformed and unknown dispositions fail closed
+{ good; printf 'PASS\tV3\n'; } > "$w/mal-1.tsv"
+expect "D6 a line with two fields: not eligible" says "$(disp "$w/mal-1.tsv")" "fail: malformed result lines"
+{ good; printf 'PASS\tV3\tx\textra\n'; } > "$w/mal-2.tsv"
+expect "D6 a line with four fields: not eligible" is_fail "$(disp "$w/mal-2.tsv")"
+{ good; printf 'PASS\tV 3\tx\n'; } > "$w/mal-3.tsv"
+expect "D6 an id with a space: not eligible" is_fail "$(disp "$w/mal-3.tsv")"
+{ good; printf 'PASS\tV3\t\n'; } > "$w/mal-4.tsv"
+expect "D6 an empty text: not eligible" is_fail "$(disp "$w/mal-4.tsv")"
+{ good; printf '\n'; } > "$w/mal-5.tsv"
+expect "D6 an empty line: not eligible" is_fail "$(disp "$w/mal-5.tsv")"
+{ good; row PASSED V3 "x"; } > "$w/unk-d.tsv"
+expect "D6 an unknown disposition (PASSED): not eligible" says "$(disp "$w/unk-d.tsv")" "fail: unknown dispositions: PASSED"
+{ good; row UNKNOWN V3 "x"; } > "$w/unk-d2.tsv"
+expect "D6 an UNKNOWN disposition: not eligible" is_fail "$(disp "$w/unk-d2.tsv")"
+
+# dispositions the criterion's class does not allow
+{ good; row MANUAL V99 "a new manual check"; } > "$w/manual-unknown.tsv"
+expect "D7 an unreconciled MANUAL line: not eligible (never silently optional)" is_fail "$(disp "$w/manual-unknown.tsv")"
+{ good; row MANUAL V3 "by hand"; } > "$w/manual-v3.tsv"
+expect "D7 a MANUAL line for an automated criterion (V3): not eligible" says "$(disp "$w/manual-v3.tsv")" "fail: dispositions the inventory does not allow: MANUAL:V3"
+awk -F '\t' 'BEGIN { OFS = "\t" } $2 == "V21" { $1 = "MEASURED" } { print }' "$w/good.tsv" > "$w/v21-measured.tsv"
+expect "D7 V21 MEASURED instead of PASS: not eligible" is_fail "$(disp "$w/v21-measured.tsv")"
+{ good; row ACCEPTED_RESIDUAL V3 "x"; } > "$w/residual-v3.tsv"
+expect "D7 an ACCEPTED_RESIDUAL outside V14: not eligible" is_fail "$(disp "$w/residual-v3.tsv")"
+{ good; row PASS V11m "x"; } > "$w/pass-v11m.tsv"
+expect "D7 a PASS for the diagnostic V11m: not eligible" is_fail "$(disp "$w/pass-v11m.tsv")"
+awk -F '\t' 'BEGIN { OFS = "\t" } $2 == "V12c" { $1 = "MEASURED" } { print }' "$w/good.tsv" > "$w/v12c-measured.tsv"
+expect "D7 V12c MEASURED instead of PASS: not eligible" is_fail "$(disp "$w/v12c-measured.tsv")"
+
+# contradictions
+awk -F '\t' 'BEGIN { OFS = "\t" } $2 == "V14" && !d { $1 = "PASS"; d = 1 } { print }' "$w/good.tsv" > "$w/v14-mixed.tsv"
+expect "D8 V14 one PASS and one ACCEPTED_RESIDUAL (two ICMP policies): not eligible" says "$(disp "$w/v14-mixed.tsv")" "fail: contradictory outcomes for one criterion: V14"
+{ good; row MEASURED V9 "the same address"; } > "$w/v9-both.tsv"
+expect "D8 V9 both PASS and MEASURED: not eligible" is_fail "$(disp "$w/v9-both.tsv")"
+{ good; row PASS V21 "admitted again"; } > "$w/v21-twice.tsv"
+expect "D8 two V21 PASS lines: not eligible" says "$(disp "$w/v21-twice.tsv")" "fail: contradictory evidence (more lines than the criterion has): V21"
+awk -F '\t' 'BEGIN { OFS = "\t" } $2 == "V11e" { $1 = "MEASURED" } { print }' "$w/good.tsv" > "$w/v11e-m.tsv"
+awk -F '\t' 'BEGIN { OFS = "\t" } $2 == "V18" && $3 ~ / line 2$/ { $3 = "criterion V18 line 1" } { print }' "$w/good.tsv" > "$w/v18-dup.tsv"
+expect "D8 (review 3) one V18 subcriterion replaced by a copy of another (the count still 10): not eligible" says "$(disp "$w/v18-dup.tsv")" "fail: duplicated result lines (one subcriterion counted twice): V18"
+{ good; row PASS V3 "a third V3 line"; } > "$w/v3-extra.tsv"
+expect "D8 (review 3) a criterion with more lines than the harness emits (V3: 3 of exactly 2): not eligible" says "$(disp "$w/v3-extra.tsv")" "fail: contradictory evidence (more lines than the criterion has): V3"
+awk -F '\t' '$2 != "V19" || $1 != "MEASURED"' "$w/good.tsv" > "$w/no-v19m.tsv"
+expect "D8 (review 3) an always-recorded measurement missing (V19's range note): not eligible" says "$(disp "$w/no-v19m.tsv")" "fail: missing mandatory evidence: V19 (MEASURED"
+expect "D8 V11e MEASURED beside a V11m that found the service refused: eligible (its documented semantics)" test "$(disp "$w/v11e-m.tsv")" = eligible
+sed 's/LAN service was refused$/LAN service was open/' "$w/v11e-m.tsv" > "$w/v11e-m-open.tsv"
+expect "D8 V11e MEASURED while V11m found the service open: not eligible" test "$(disp "$w/v11e-m-open.tsv")" = "fail: V11e is MEASURED, but V11m did not find the service unreachable"
+
+# the harness's exit status and terminal verdict, reconciled with its results
+expect "D9 exit 0 with complete attended results: not eligible (an attended run exits 1, INCOMPLETE)" is_fail "$(disp "$w/good.tsv" 0)"
+expect "D9 no exit status recorded: not eligible" is_fail "$(q_d11_disposition "$w/good.tsv" "" "$(vline "$w/good.tsv" INCOMPLETE)")"
+expect "D9 the verdict line says PASS: not eligible" is_fail "$(disp "$w/good.tsv" 1 "$(vline "$w/good.tsv" PASS)")"
+expect "D9 the verdict line says FAIL: not eligible" is_fail "$(disp "$w/good.tsv" 1 "$(vline "$w/good.tsv" FAIL)")"
+expect "D9 no verdict line: not eligible" is_fail "$(q_d11_disposition "$w/good.tsv" 1 "")"
+head -n 3 "$w/good.tsv" > "$w/head3.tsv"
+expect "D9 a verdict line whose counts are not the results' (truncated results): not eligible" is_fail "$(disp "$w/good.tsv" 1 "$(vline "$w/head3.tsv" INCOMPLETE)")"
+awk -F '\t' '$1 != "MANUAL"' "$w/good.tsv" > "$w/no-manual.tsv"
+expect "D9 an attended run without its settled MANUAL lines (a PASS verdict): not eligible" is_fail "$(q_d11_disposition "$w/no-manual.tsv" 0 "$(vline "$w/no-manual.tsv" PASS)")"
+
+# missing files and the inventory itself
+: > "$w/empty.tsv"
+expect "D10 no results: not eligible" test "$(disp "$w/empty.tsv")" = "fail: no D-11 results"
+expect "D10 a results file that does not exist: not eligible" test "$(disp "$w/none.tsv" 1 x)" = "fail: no D-11 results"
+ln -s "$w/good.tsv" "$w/good-link.tsv"
+expect "D10 a results file that is a link: not eligible" is_fail "$(disp "$w/good-link.tsv" 1 "$(vline "$w/good.tsv" INCOMPLETE)")"
+expect "D10 no inventory: not eligible" says "$(q_inventory=$w/nope.tsv disp "$w/good.tsv")" "fail: the mandatory inventory"
+{ cat "$inv"; printf 'attended\tVX\tPASS\tone\t-\tmandatory\n'; } > "$w/bad-inv.tsv"
+expect "D10 a malformed inventory: not eligible" says "$(q_inventory=$w/bad-inv.tsv disp "$w/good.tsv")" "fail: the inventory is malformed"
+awk -F '\t' 'BEGIN { OFS = "\t" } $1 == "attended" && $2 == "V21" { $1 = "atended" } { print }' "$inv" > "$w/bad-phase.tsv"
+expect "D10 (review 3) a misspelled phase in the inventory: not eligible (never a silently dropped row)" says "$(q_inventory=$w/bad-phase.tsv disp "$w/good.tsv")" "fail: the inventory is malformed"
+awk -F '\t' 'BEGIN { OFS = "\t" } $2 == "V3" && $6 == "mandatory" { $6 = "optional" } { print }' "$inv" > "$w/bad-class.tsv"
+expect "D10 (review 3) an unknown class in the inventory: not eligible" says "$(q_inventory=$w/bad-class.tsv disp "$w/good.tsv")" "fail: the inventory is malformed"
+expect "D10 the real inventory is used again afterwards" test "$(disp "$w/good.tsv")" = eligible
+
+# post-reboot (V10)
+awk -F '\t' '$1 == "post-reboot" && $4 > 0 { for (i = 1; i <= $4; i++) printf "PASS\t%s\tpost-reboot check %d\n", $2, i }' "$inv" > "$w/post.tsv"
+post() { q_check_results post-reboot "$1" "${2:-0}" "${3:-$(vline "$1" PASS)}"; }
+expect "P1 a complete post-reboot run (11 V10 checks, exit 0, VERDICT PASS): ok" test "$(post "$w/post.tsv")" = ok
+sed '1d' "$w/post.tsv" > "$w/post-10.tsv"
+expect "P2 a post-reboot run missing one V10 check: not ok" is_fail "$(post "$w/post-10.tsv")"
+{ cat "$w/post.tsv"; row MANUAL V10 "x"; } > "$w/post-manual.tsv"
+expect "P2 a post-reboot MANUAL line: not ok" is_fail "$(post "$w/post-manual.tsv" 1 "$(vline "$w/post-manual.tsv" INCOMPLETE)")"
+{ cat "$w/post.tsv"; row PASS V3 "x"; } > "$w/post-v3.tsv"
+expect "P2 an attended scenario in the post-reboot results: not ok" is_fail "$(post "$w/post-v3.tsv")"
+expect "P2 exit 1 with complete post-reboot results: not ok" is_fail "$(post "$w/post.tsv" 1)"
+expect "P2 the attended results as post-reboot results: not ok" is_fail "$(post "$w/good.tsv" 1 "$(vline "$w/good.tsv" INCOMPLETE)")"
+
+# the inventory and the authoritative harness name the same scenarios (F-U8C-1: derived, not invented)
+harness=$root/scripts/lib/check-d11-host
+h_ids=$(grep -o -E '(result|d11_deny|d11_allow|d11_guest_check|d11_expect_refusal|delivery_probe|deny_lan) +((PASS|FAIL|BLOCKED|NOT_RUN|INCONCLUSIVE|MEASURED|ACCEPTED_RESIDUAL|MANUAL) +)?"?[A-Z][A-Za-z0-9]*' "$harness" |
+  awk '{ id = $NF; gsub(/"/, "", id); print id }' | grep -v -x -e SUDO -e PASS -e FAIL -e BLOCKED -e NOT_RUN -e INCONCLUSIVE -e MEASURED -e ACCEPTED_RESIDUAL -e MANUAL | LC_ALL=C sort -u)
+s_ids=$(grep -o -E '"V[0-9][A-Za-z0-9]*:' "$harness" | tr -d '":')
+h_ids=$(printf '%s\n%s\n' "$h_ids" "$s_ids" | grep . | LC_ALL=C sort -u)
+i_ids=$(awk -F '\t' '!/^#/ && NF == 6 { print $2 }' "$inv" | LC_ALL=C sort -u)
+expect "I1 every scenario the D-11 harness emits is in the inventory (SUDO is BLOCKED-only)" test -z "$(comm -23 <(printf '%s\n' "$h_ids") <(printf '%s\n' "$i_ids"))"
+expect "I1 every inventory scenario is one the D-11 harness emits" test -z "$(comm -13 <(printf '%s\n' "$h_ids") <(printf '%s\n' "$i_ids"))"
+expect "I2 no criterion has two rows sharing a disposition" test -z "$(awk -F '\t' '!/^#/ && NF == 6 { n = split($3, ds, "|"); for (i = 1; i <= n; i++) { k = $1 " " $2 " " ds[i]; if (k in s) print k; s[k] = 1 } }' "$inv")"
+expect "I3 the four settled MANUAL lines are the only ones the inventory allows" test "$(awk -F '\t' '$1 == "attended" && $3 == "MANUAL" { print $2 }' "$inv" | LC_ALL=C sort | tr '\n' ' ')" = "V0d V10 V16 V17 "
+expect "I4 the lifecycle passes the harness's exit and verdict to the disposition" grep -q 'q_d11_disposition "$qdir/d11/results-final.tsv" "$qrc" "$(rec_get d11-verdict)"' "$root/scripts/capsule/d6-sec-qualify"
+
+# resume
+mkrec() { # STAGE
+  printf 'lockstep-qualification 1\nid q-test\nstage %s\nrevision %s\npackage-manifest-sha256 %s\nboot-session %s\nruntime-release-sha256 %s\nrules-file-sha256 %s\n' \
+    "$1" r1 m1 boot-a rel1 rules1 > "$w/record"
+}
+printf 'runtime-release-sha256 rel1\nrules-file-sha256 rules1\n' > "$w/ident"
+refusal() { q_resume_refusal "$w/record" "$@"; }
+mkrec awaiting-reboot
+expect "R1 rebooted, same revision (clean), package and installation: resume admitted" test -z "$(refusal boot-b r1 yes m1 "$w/ident")"
+expect "R2 not rebooted (the same boot session): refused" test -n "$(refusal boot-a r1 yes m1 "$w/ident")"
+expect "R2 the boot session unreadable: refused" test -n "$(refusal "" r1 yes m1 "$w/ident")"
+expect "R3 another revision: refused" test -n "$(refusal boot-b r2 yes m1 "$w/ident")"
+expect "R3 the same revision with a dirty tree: refused" test -n "$(refusal boot-b r1 no m1 "$w/ident")"
+expect "R3 another package manifest: refused" test -n "$(refusal boot-b r1 yes m2 "$w/ident")"
+printf 'runtime-release-sha256 rel2\nrules-file-sha256 rules1\n' > "$w/ident2"
+expect "R4 another installed runtime: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident2")"
+printf 'runtime-release-sha256 rel1\nrules-file-sha256 rules1\nenforce-conf-sha256 e1\n' > "$w/ident3"
+expect "R4 an installed identity the record does not hold: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident3")"
+: > "$w/ident4"
+expect "R4 no installed identity: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident4")"
+for st in started installed failed final post-reboot refused; do
+  mkrec "$st"
+  expect "R5 a record in stage $st never resumes (a post-reboot pass cannot convert it)" test -n "$(refusal boot-b r1 yes m1 "$w/ident")"
+done
+rm -f "$w/record"
+expect "R6 no record: refused" test -n "$(refusal boot-b r1 yes m1 "$w/ident")"
+mkrec awaiting-reboot
+ln -s "$w/record" "$w/link"
+expect "R6 a record that is a link: refused" test -n "$(q_resume_refusal "$w/link" boot-b r1 yes m1 "$w/ident")"
+
+# final: decided again from the evidence
+frec() { # ATTENDED-RESULTS [KEY VALUE]... : a record as resume leaves it before q_final
+  local att=$1
+  shift
+  {
+    printf 'lockstep-qualification 1\nid q-test\nstage post-reboot\nboot-session boot-a\npost-reboot-boot-session boot-b\n'
+    printf 'd11-exit 1\nd11-verdict %s\nd11-disposition eligible\n' "$(vline "$att" INCOMPLETE)"
+    printf 'obligation-V16-owner-vms observed\nobligation-V0d-ssh-auth-sock observed\n'
+    while [ $# -gt 1 ]; do printf '%s %s\n' "$1" "$2"; shift 2; done
+  } > "$w/frecord"
+  vline "$att" INCOMPLETE > "$(dirname "$att")/verdict.txt" # the sealed verdict beside the attended results
+}
+fin() { q_final "$w/frecord" "$1" "$w/post.tsv" "${2:-0}" "${3:-$(vline "$w/post.tsv" PASS)}" "${4:-yes}"; }
+frec "$w/good.tsv"
+expect "F1 complete attended evidence, observations, a reboot, a complete post-reboot run, seals: PASS" test "$(fin "$w/good.tsv")" = PASS
+frec "$w/planner-2.tsv"
+expect "F2 Planner: incomplete attended evidence with a record that says eligible, then a post-reboot PASS: FAIL" says "$(fin "$w/planner-2.tsv")" "FAIL (attended D-11: missing mandatory evidence"
+frec "$w/no-V19.tsv"
+expect "F2 attended evidence without V19, then a post-reboot PASS: FAIL" says "$(fin "$w/no-V19.tsv")" "FAIL (attended D-11: missing mandatory evidence: V19"
+frec "$w/good.tsv" d11-exit 0
+expect "F2 the recorded attended exit is not INCOMPLETE's: FAIL" test "$(fin "$w/good.tsv" | cut -c 1-4)" = FAIL
+frec "$w/good.tsv" d11-disposition "fail: x"
+expect "F3 the record's attended disposition is not eligible: FAIL" test "$(fin "$w/good.tsv" | cut -c 1-4)" = FAIL
+frec "$w/good.tsv" obligation-V0d-ssh-auth-sock unanswered
+expect "F3 an owner observation unanswered: FAIL" test "$(fin "$w/good.tsv" | cut -c 1-4)" = FAIL
+frec "$w/good.tsv" post-reboot-boot-session boot-a
+expect "F3 the boot session did not change: FAIL" test "$(fin "$w/good.tsv" | cut -c 1-4)" = FAIL
+frec "$w/good.tsv"
+vline "$w/head3.tsv" INCOMPLETE > "$w/verdict.txt"
+expect "F3 (review 7) the sealed attended verdict differs from the recorded one: FAIL" says "$(fin "$w/good.tsv")" "FAIL (the attended verdict in the evidence is not the recorded one)"
+rm -f "$w/verdict.txt"
+expect "F3 (review 7) no sealed attended verdict: FAIL" says "$(fin "$w/good.tsv")" "FAIL (the attended verdict in the evidence"
+frec "$w/good.tsv"
+expect "F4 a post-reboot INCOMPLETE: FAIL" test "$(fin "$w/good.tsv" 1 "$(vline "$w/post.tsv" INCOMPLETE)" | cut -c 1-4)" = FAIL
+expect "F4 a broken seal: FAIL whatever the verdicts" test "$(fin "$w/good.tsv" 0 "$(vline "$w/post.tsv" PASS)" no | cut -c 1-4)" = FAIL
+expect "F4 no post-reboot verdict: FAIL" test "$(q_final "$w/frecord" "$w/good.tsv" "$w/post.tsv" 0 "" yes | cut -c 1-4)" = FAIL
+expect "F4 post-reboot results missing a V10 check: FAIL" test "$(q_final "$w/frecord" "$w/good.tsv" "$w/post-10.tsv" 0 "$(vline "$w/post-10.tsv" PASS)" yes | cut -c 1-4)" = FAIL
+# the lifecycle uses these and never selects a run by directory name
+expect "S d6-sec-qualify decides through this library" grep -q 'q_resume_refusal ' "$root/scripts/capsule/d6-sec-qualify"
+expect "S d6-sec-qualify's final verdict is q_final over the evidence" grep -q 'final=$(q_final "$rec" "$qdir/d11/results-final.tsv" "$qdir/post-reboot/results.tsv"' "$root/scripts/capsule/d6-sec-qualify"
+expect "S no lexical-latest selection of evidence in the lifecycle or qualify" test -z "$(grep -n -E 'ls -d .*\| *tail -n 1' "$root/scripts/capsule/d6-sec-qualify" "$root/scripts/capsule/d6-sec-update8b-qualify")"
+
+# export (F-U8C-2): a qualification as the lifecycle leaves it, with representative credential files planted in the
+# evidence, in an old-layout helper state under it, and in its operational state
+q=$w/evals/q-20991231t000000z-abcdef
+ost=$w/state/q-20991231t000000z-abcdef
+mkdir -p "$q/d11/work" "$q/d11/smoke" "$q/d11/admission" "$q/prepare" "$q/post-reboot" "$q/d11-helper/runner" "$q/d11-helper/helper" \
+  "$ost/d11-helper/runner" "$ost/d11-helper/helper" "$ost/d11-helper/pane" "$ost/d11-helper-control/capsules/lima/_config" "$q/stray"
+rk=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n') hk=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s' "$rk" > "$ost/d11-helper/runner/channel.key"
+printf '%s' "$hk" > "$ost/d11-helper/helper/channel.key"
+printf '%s' "$hk" > "$ost/d11-helper/pane/channel.key"
+printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ%s\n-----END OPENSSH PRIVATE KEY-----\n' "$rk" > "$ost/d11-helper-control/capsules/lima/_config/user"
+printf 'lockstep-qualification 1\nid q-20991231t000000z-abcdef\nstage final\nfinal PASS\nrevision r1\npackage-commit p1\noperational-state %s\n' "$ost" > "$q/record"
+good > "$q/d11/results-final.tsv"
+printf 'check-d11-host: VERDICT INCOMPLETE\n' > "$q/d11/verdict.txt"
+printf 'started\n' > "$q/d11/d11.log"
+printf 'S5 ok\n' > "$q/d11/smoke/smoke.log"
+printf 'u8c-admission: PASS\n' > "$q/d11/admission/summary.txt"
+printf 'prepare ok\n' > "$q/prepare/prepare.log"
+cp "$w/post.tsv" "$q/post-reboot/results.tsv"
+printf 'lifecycle\n' > "$q/lifecycle.log"
+# planted: by name, by path, by content (a private-key block, a provider token, the literal runner and helper keys)
+printf '%s' "$rk" > "$q/d11/work/channel.key"
+printf '%s' "$rk" > "$q/d11-helper/runner/channel.key"
+printf 'k\n' > "$q/d11/work/id_ed25519"
+printf 'k\n' > "$q/d11/work/auth-token.txt"
+printf -- '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n' > "$q/d11/work/notes.txt"
+printf 'env: ANTHROPIC_API_KEY=sk-ant-api03-abcdefghijklmnop\n' > "$q/d11/work/env-dump.out"
+printf 'line before\nthe runner key leaked: %s\n' "$rk" > "$q/d11/admission/helper-since.log"
+printf 'pane %s\n' "$hk" > "$q/d11/work/pane.out"
+ln -s "$ost/d11-helper/runner/channel.key" "$q/d11/work/runner-key-link"
+printf 'not evidence\n' > "$q/stray/data.txt"
+printf 'owner data\n' > "$q/unrelated.txt"
+# (review 1) a tab in a decoy's name must not smuggle in the link next to it (an out-of-tree credentials file)
+mkdir -p "$w/outside"
+printf '[default]\naws_secret_access_key = wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY\n' > "$w/outside/credentials"
+ln -s "$w/outside/credentials" "$q/d11/work/aws"
+printf 'decoy\n' > "$q/d11/work/aws${tab}x"
+# (review 4) the owner's host data
+printf 'tcp4 0 0 127.0.0.1.631 *.* LISTEN cupsd\n' > "$q/d11/smoke/s6-netstat.txt"
+printf 'User tab may run the following commands\n' > "$q/d11/work/sudo-l"
+evidence_seal "$q/d11" > /dev/null 2>&1
+ed=$w/evals/exports
+a=$(q_export "$q" "$ed")
+expect "E1 the export is made (exit 0, an archive)" test -f "$a"
+mkdir -p "$w/unpacked"
+tar -xzf "$a" -C "$w/unpacked" 2> /dev/null
+u=$w/unpacked/q-20991231t000000z-abcdef-evidence
+expect "E1 the archive unpacks to <ID>-evidence/ with its README, manifest and exclusion list" test -f "$u/EXPORT-README.txt" -a -f "$u/EXPORT-MANIFEST" -a -f "$u/EXPORT-EXCLUDED.txt"
+# every negative below means something only if the archive is there (its precondition)
+[ -f "$u/EXPORT-MANIFEST" ] || { echo "E: the export was not made; the archive checks cannot run"; failures=$((failures + 1)); }
+for f in d11/work/channel.key d11-helper/runner/channel.key d11/work/id_ed25519 d11/work/auth-token.txt d11/work/notes.txt d11/work/env-dump.out \
+  d11/admission/helper-since.log d11/work/pane.out d11/work/runner-key-link stray/data.txt unrelated.txt d11/work/aws \
+  d11/smoke/s6-netstat.txt d11/work/sudo-l; do
+  expect "E2 planted $f is not in the archive" test ! -e "$u/$f"
+  expect "E2 planted $f is named in EXPORT-EXCLUDED.txt" grep -q -F "$f$tab" "$u/EXPORT-EXCLUDED.txt"
+done
+expect "E3 no runner key value anywhere in the archive" test -z "$(grep -r -l -F -e "$rk" "$u")"
+expect "E3 no helper or pane key value anywhere in the archive" test -z "$(grep -r -l -F -e "$hk" "$u")"
+expect "E3 no private-key block anywhere in the archive" test -z "$(grep -r -l -e 'PRIVATE KEY-----' "$u")"
+expect "E3 no provider token anywhere in the archive" test -z "$(grep -r -l -e 'sk-ant-' "$u")"
+expect "E3 (review 1) the linked credentials file did not come in through the tab-named decoy" test -z "$(grep -r -l -e 'aws_secret_access_key' "$u")"
+expect "E3 (review 1) no file name with a control character in the archive" test -z "$(cd "$u" && find . -name "*${tab}*")"
+expect "E3 (review 1) the decoy is excluded as an unsafe name" grep -q -F "(a name with a control character)${tab}unsafe file name" "$u/EXPORT-EXCLUDED.txt"
+expect "E3 no operational state in the archive (no helper, runner, pane or Lima directory)" test -z "$(cd "$u" && find . -path '*helper*' -o -path '*runner*' -o -path '*pane*' -o -path '*lima*' -o -path '*_config*')"
+expect "E3 no file of the archive is a link or a key file" test -z "$(cd "$u" && find . -type l -o -name '*.key' -o -name 'id_*')"
+for f in record lifecycle.log d11/results-final.tsv d11/verdict.txt d11/d11.log d11/smoke/smoke.log d11/admission/summary.txt prepare/prepare.log post-reboot/results.tsv; do
+  expect "E4 the evidence $f is in the archive, unchanged" cmp -s "$q/$f" "$u/$f"
+done
+expect "E4 EXPORT-MANIFEST verifies every exported file" sh -c "cd '$u' && if command -v shasum > /dev/null 2>&1; then shasum -a 256 -c EXPORT-MANIFEST > /dev/null; else sha256sum -c EXPORT-MANIFEST > /dev/null; fi"
+expect "E4 EXPORT-README.txt names the qualification and its final verdict" grep -q '^stage final; final PASS$' "$u/EXPORT-README.txt"
+expect "E5 the operational state is untouched (the resume can still use it)" test "$(cat "$ost/d11-helper/runner/channel.key")" = "$rk"
+expect "E5 the qualification's own evidence is untouched (its seal verifies)" evidence_verify "$q/d11"
+expect "E5 the planted files are still where they were (nothing deleted to sanitize)" test -f "$q/d11/work/channel.key"
+expect "E5 the export's private pattern file is removed" test -z "$(find "$ost" "$ed" -name '.export-patterns.*' -o -name '.patterns.*')"
+expect "E5 the archive is private (0600)" test -z "$(find "$a" -perm -004 -o -perm -040)"
+a2=$(q_export "$q" "$ed")
+expect "E6 a second export gives the same file selection (deterministic)" test "$(cd "$u" && find . -type f ! -name EXPORT-README.txt ! -name EXPORT-MANIFEST | LC_ALL=C sort)" = "$(cd "$ed/q-20991231t000000z-abcdef-evidence" && find . -type f ! -name EXPORT-README.txt ! -name EXPORT-MANIFEST | LC_ALL=C sort)"
+expect "E6 the second export replaced the first archive" test "$a2" = "$a"
+expect "E7 an export directory inside the qualification is refused" says "$(q_export "$q" "$q/exports" 2>&1)" "the export directory must be outside"
+expect "E7 a directory without a record is refused" says "$(q_export "$w/state" "$ed" 2>&1)" "is not a qualification directory"
+# (review 2) the owner removed the operational state after the qualification was final: the export still works
+mv "$ost" "$w/state-removed"
+a3=$(q_export "$q" "$ed")
+expect "E9 (review 2) with the operational state removed, the export is still made" test -f "$a3"
+expect "E9 (review 2) and its own key files' values are still kept out" test -z "$(grep -r -l -F -e "$rk" "$ed/q-20991231t000000z-abcdef-evidence")"
+mv "$w/state-removed" "$ost"
+
+# the disposable-capsule restriction (amendment §4): u8c-admission refuses before it runs anything
+hs=$w/adm-helper bst=$w/adm-boundary
+mkdir -p "$hs/capsule" "$hs/runner" "$bst/capsules/records"
+printf 'k%.0s' 1 2 3 > "$hs/runner/channel.key"
+printf 'lockstep-capsule 2\nruntime-state %s\ncapsule capa\nproject p\nverify-capsule capb\n' "$bst" > "$hs/capsule/config"
+printf 'capsule capa\ndisposable no\n' > "$bst/capsules/records/capa"
+printf 'capsule capb\ndisposable yes\n' > "$bst/capsules/records/capb"
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-1" > /dev/null 2>&1
+arc=$?
+expect "A1 a persistent capsule (disposable no) is refused: exit 1" test "$arc" = 1
+expect "A1 and the summary names it" grep -q 'FAIL the capsule capa is not a disposable capsule' "$w/adm-1/summary.txt"
+printf 'capsule capa\ndisposable yes\n' > "$bst/capsules/records/capa"
+printf 'capsule capb\ndisposable no\n' > "$bst/capsules/records/capb"
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-2" > /dev/null 2>&1
+expect "A2 a persistent verification capsule is refused" grep -q 'FAIL the capsule capb is not a disposable capsule' "$w/adm-2/summary.txt"
+rm -f "$bst/capsules/records/capb"
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-3" > /dev/null 2>&1
+expect "A3 a capsule without a record is refused" grep -q 'FAIL the capsule capb is not a disposable capsule' "$w/adm-3/summary.txt"
+expect "E8 the lifecycle's export is q_export, and resume makes it after the final seal" grep -q 'do_export() { q_export "$base/$1" "$base/exports"; }' "$root/scripts/capsule/d6-sec-qualify"
+expect "E8 the lifecycle keeps the D-11 helper state outside the evidence" grep -q -e '--new-helper-state "$sbase/$qid/d11-helper"' "$root/scripts/capsule/d6-sec-qualify"
+
+# ---- (Update 9C, F-U9B-2) the V3c control capsule's short private state
+qa=q-20261201t020842z-cc2d86 qb=q-20261201t030000z-0000ab
+sb=$(mktemp -d /private/tmp/lq.XXXXXX)
+expect "C1 a malformed qualification id is refused" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_alloc 'q-x')" "not a qualification id"
+long=$w/a-directory-long-enough-to-push-lima-past-the-limit
+expect "C2 a base whose Lima socket paths would be too long is refused before anything is made" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$long q_control_alloc "$qa")" "socket path would be"
+c1=$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_alloc "$qa")
+c2=$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_alloc "$qa")
+expect "C3 a short base: a new private directory (0700, the owner's)" q_owner_private_dir "$c1"
+expect "C3 the base itself is private (0700)" q_owner_private_dir "$sb/q"
+expect "C3 bound to its qualification by a marker" grep -qx "qualification $qa" "$c1/.lockstep-qualification"
+expect "C3 its Lima socket path keeps the headroom" test -z "$(q_control_sock_refusal "$c1")"
+expect "C4 two allocations never share a directory" test -n "$c1" -a -n "$c2" -a "$c1" != "$c2"
+ln -s "$sb/q" "$sb/link"
+expect "C5 a base that is a link is refused" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/link q_control_alloc "$qa")" "not this user's private directory"
+mkdir -m 770 "$sb/open"
+expect "C5 a group-writable base is refused" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/open q_control_alloc "$qa")" "not this user's private directory"
+expect "C6 release refuses another qualification's state" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qb")" "not marked for $qb"
+expect "C6 release refuses a directory not directly under the base" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$sb/open" "$qa")" "not directly under"
+mkdir -m 700 "$c2/sub"
+expect "C6 release refuses a nested directory" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2/sub" "$qa")" "not directly under"
+bash -c 'sleep 20; :' "$c2/in-use" > /dev/null 2>&1 &
+ip=$!
+sleep 1
+expect "C7 release refuses while a process names the state" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2" "$qa")" "a process still uses it"
+kill "$ip" 2> /dev/null; wait "$ip" 2> /dev/null
+bash -c 'sleep 20; :' --state "$c2" provision > /dev/null 2>&1 &
+ip=$!
+sleep 1
+expect "C7 (review L1) release refuses a process naming the state followed by a space" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2" "$qa")" "a process still uses it"
+kill "$ip" 2> /dev/null; wait "$ip" 2> /dev/null
+mkdir -p "$c1/capsules/records" && : > "$c1/capsules/records/d11c"
+expect "C7 (review L1) release keeps the state while the control capsule's record remains" says "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qa")" "control capsule d11c remains"
+rm -rf "$c1/capsules"
+expect "C8 release removes this qualification's own state" test "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qa")" = released -a ! -e "$c1"
+expect "C8 and an absent one is absent" test "$(LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c1" "$qa")" = absent
+LOCKSTEP_QSTATE_SHORT_BASE=$sb/q q_control_release "$c2" "$qa" > /dev/null
+rm -rf "$sb"
+expect "C9 the lifecycle allocates, passes and releases the control state on the attended path" \
+  test "$(grep -c -e 'cstate=$(q_control_alloc "$qid")' -e '--control-state "$cstate"' -e 'rec_set control-state-release "$(q_control_release "$cstate" "$qid")"' "$root/scripts/capsule/d6-sec-qualify")" -ge 6
+expect "C9 d6-sec-update8b-qualify checks the socket path before D-11" grep -q -F 'why=$(q_control_sock_refusal "$cs")' "$root/scripts/capsule/d6-sec-update8b-qualify"
+expect "C9 the control state is never under the evidence or the qualification state" not grep -q -F 'cs=$hs_new-control' "$root/scripts/capsule/d6-sec-update8b-qualify"
+
+# ---- (Update 9C §8) what a failed qualification needs next, from its own results
+printf 'PASS\tV1\ta\nFAIL\tV3\tthe boundary capsule cannot reach x: the connection was OPEN\n' > "$w/fk-exp.tsv"
+printf 'PASS\tV1\ta\nFAIL\tV11\tno new daemon log line\nBLOCKED\tV3c\tx\nINCONCLUSIVE\tV19\ty\n' > "$w/fk-mix.tsv"
+printf 'FAIL\tV11\tRECOVERY REQUIRED: the policy is not shown restored\n' > "$w/fk-rec.tsv"
+expect "N1 an open connection is an exposure finding" test "$(q_failure_kinds "$w/fk-exp.tsv" | tr '\n' ' ')" = "exposure "
+expect "N2 other FAIL, BLOCKED and INCONCLUSIVE are told apart" test "$(q_failure_kinds "$w/fk-mix.tsv" | tr '\n' ' ')" = "other missing uncertain "
+expect "N3 a recovery line comes first" test "$(q_failure_kinds "$w/fk-rec.tsv" | head -n 1)" = recovery
+expect "N4 without results the lifecycle's record is named" says "$(q_failure_next "$w/no-such.tsv")" "no D-11 results"
+expect "N5 a harness or evidence failure keeps the installed package (no new package, no rollback)" says "$(q_failure_next "$w/fk-mix.tsv")" "the installed package stays"
+expect "N5 and never says to roll back" not says "$(q_failure_next "$w/fk-mix.tsv") $(q_failure_next "$w/fk-exp.tsv")" "then roll back"
+printf 'FAIL\tV19\tguest root cannot reach x: the target'"'"'s sshd refused one more non-SSH connection across the probe (delivered)\nFAIL\tV12b\ta run during the loss: outcome exited\nFAIL\tV11\tthe loss is detected by the attestation: the attestation still passed 40 s after the fault (the loss was not detected)\n' > "$w/fk-rev.tsv"
+expect "N7 (review M2) a delivered probe, a run during the loss and an undetected loss are exposures, not 'other'" test "$(q_failure_kinds "$w/fk-rev.tsv" | tr '\n' ' ')" = "exposure "
+expect "N8 (review M1) the post-reboot NEXT reads the post-reboot run's own results.tsv" grep -q -F 'q_failure_next "$qdir/post-reboot/results.tsv"' "$root/scripts/capsule/d6-sec-qualify"
+expect "N6 the lifecycle no longer tells every failure it needs a new package" not grep -q -e 'a fix needs a new package (then roll back' -e 'a fix needs a new package or revision, then a new start' "$root/scripts/capsule/d6-sec-qualify"
+
+# ---- (Update 9C, F-U9B-1) u8c-admission's --expect alternatives are validated before anything runs
+printf 'capsule capa\ndisposable yes\n' > "$bst/capsules/records/capa"
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-x1" --check-only --expect 'held:host-boundary-lost anchor-absent|bogus' > /dev/null 2>&1
+expect "X1 an alternative that is not proceed or held:CODE is refused (64)" test $? = 64
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-x2" --check-only --expect 'held:a||held:b' > /dev/null 2>&1
+expect "X1 an empty alternative is refused (64)" test $? = 64
+"$root/scripts/capsule/u8c-admission" --helper-state "$hs" --out "$w/adm-x3" --check-only --expect 'proceed|' > /dev/null 2>&1
+expect "X1 (review L8) a trailing empty alternative is refused (64)" test $? = 64
+
+echo "check-qualification-lib: $failures failure(s)"
+[ "$failures" = 0 ]

@@ -1,0 +1,7 @@
+# Lockstep capsule boundary (D6-SEC §3). Owner-installed at /etc/pf.anchors/com.lockstep.capsule, root:wheel 0644.
+# Lockstep never edits it. Matches only uid _lockstep_capsule (TCP/UDP: pf matches "user" for those only).
+table <lockstep_private> const { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
+                                 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, \
+                                 240.0.0.0/4, ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 }
+block return out quick proto { tcp udp } from any to (self) user _lockstep_capsule
+block return out quick proto { tcp udp } from any to <lockstep_private> user _lockstep_capsule

@@ -24,9 +24,14 @@ module Lockstep.Web.Fields
   , confirmFewerField
   , choiceField
   , requestField
+  , questionField
+  , digestField
+  , decisionField
   , runField
   , textField
   , acknowledgeField
+  , prerequisiteField
+  , phaseField
 
     -- * Operator forms
   , tokenField
@@ -94,6 +99,26 @@ choiceField = B.Name (NET.new 'c' "hoice")
 
 requestField :: B.Name
 requestField = B.Name (NET.new 'r' "equest")
+
+-- | C-P6.3 I3: a person's question about an open request.
+questionField :: B.Name
+questionField = B.Name (NET.new 'q' "uestion")
+
+-- | C-P6.4 M5: the digest a plan decision names.
+digestField :: B.Name
+digestField = B.Name (NET.new 'd' "igest")
+
+-- | C-P6.4 M5: @approve@ or @reject@.
+decisionField :: B.Name
+decisionField = B.Name (NET.new 'd' "ecision")
+
+-- | Update 5 (DG08-U4-1): the gate prerequisite's unit key a phase signoff names.
+prerequisiteField :: B.Name
+prerequisiteField = B.Name (NET.new 'p' "rerequisite")
+
+-- | Update 5 (DG08-U4-1): the gated phase a phase signoff names.
+phaseField :: B.Name
+phaseField = B.Name (NET.new 'p' "hase")
 
 -- | Phase 5: the run a stop names (the run under way in the project's Dev Capsule).
 runField :: B.Name

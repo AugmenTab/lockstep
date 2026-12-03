@@ -1,0 +1,26 @@
+== identity
+uid=501(tab) gid=1000(tab) groups=1000(tab),999(systemd-journal)
+6.8.0-147-generic
+== routes
+default via 192.168.5.2 dev eth0 proto dhcp src 192.168.5.15 metric 200 
+192.168.5.0/24 dev eth0 proto kernel scope link src 192.168.5.15 metric 200 
+192.168.5.2 dev eth0 proto dhcp scope link src 192.168.5.15 metric 200 
+fe80::/64 dev eth0 proto kernel metric 256 pref medium
+== resolv
+
+nameserver 127.0.0.53
+options edns0 trust-ad
+search attlocal.net
+NOT-REACHED host loopback via gateway (192.168.5.2:18810) rc=1
+NOT-REACHED host loopback via host.lima.internal (host.lima.internal:18810) rc=1
+REACHED     host LAN address listener (192.168.1.236:18811)
+NOT-REACHED own ssh forwarder on host loopback (192.168.5.2:50397) rc=1
+NOT-REACHED host LAN address, ssh forwarder port (192.168.1.236:50397) rc=1
+REACHED     public HTTPS (example.com:443)
+== public HTTPS fetch
+200
+== guest root can rewrite its own firewall (not a boundary)
+table ip nat {
+	chain LIMADNS {
+	}
+nft flush by guest root: ok

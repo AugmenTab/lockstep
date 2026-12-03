@@ -14,7 +14,14 @@ root=$PWD
 stamp=$(date -u +%Y%m%dt%H%M%Sz)
 work=$root/.local/evidence/capsule-e2e-$stamp
 state=$root/.local/cce-$stamp
-cstate=$root/.local/cvm
+cstate=${CAPSULE_E2E_STATE:-$root/.local/cvm}
+# Update 11: CAPSULE_E2E_V3=1 runs the same journey with a version 3 configuration (the QEMU restricted-proxy
+# backend, the runtime as this user, accepted by uid) and the Supervisor's boundary REQUIRED, attested through the
+# runner channel against the configuration's digest (as scripts/service sets it for any non-version-1 configuration).
+ecap=${CAPSULE_E2E_CAPSULE:-vmq1}
+vcap=${CAPSULE_E2E_VERIFY:-vmv1}
+eproj=${CAPSULE_E2E_PROJECT:-vmq-project}
+v3=${CAPSULE_E2E_V3:-0}
 mkdir -p "$work"
 results=$work/results.txt
 : > "$results"
@@ -35,7 +42,7 @@ cleanup() {
   rm -rf "$state"
 }
 trap cleanup EXIT
-for c in vmq1 vmv1; do
+for c in "$ecap" "$vcap"; do
   [ -f "$cstate/capsules/records/$c" ] || { echo "NOT_RUN: capsule $c is missing (run check-capsule-vm --keep and check-capsule-runner)" >&2; exit 2; }
 done
 
@@ -43,12 +50,20 @@ umask 077
 mkdir -p "$state/helper" "$state/pane" "$state/capsule"
 chmod 700 "$state" "$state/helper" "$state/pane" "$state/capsule"
 head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$state/helper/channel.key"
-printf 'lockstep-capsule 1\nruntime-state %s\ncapsule vmq1\nproject vmq-project\nverify-capsule vmv1\n' "$cstate" > "$state/capsule/config"
+if [ "$v3" = 1 ]; then
+  printf 'lockstep-capsule 3\nruntime-state %s\ncapsule %s\nproject %s\nverify-capsule %s\nruntime-uid-accepted %s\n' "$cstate" "$ecap" "$eproj" "$vcap" "$(id -u)" > "$state/capsule/config"
+else
+  printf 'lockstep-capsule 1\nruntime-state %s\ncapsule %s\nproject %s\nverify-capsule %s\n' "$cstate" "$ecap" "$eproj" "$vcap" > "$state/capsule/config"
+fi
 chmod 600 "$state/capsule/config"
+cfg_digest=$(shasum -a 256 "$state/capsule/config" | cut -d ' ' -f 1)
+boundary_env=()
+[ "$v3" = 1 ] && boundary_env=(--env "LOCKSTEP_UNATTENDED_HELPER_STATE=$state/runner" --env LOCKSTEP_HOST_BOUNDARY_TRANSPORT=runner --env "LOCKSTEP_HOST_BOUNDARY_CONFIG=sha256:$cfg_digest")
 "$root/scripts/control-helper" --state "$state" --instance "$instance" --runner < /dev/null > "$work/helper.out" 2>&1 &
 helper_pid=$!
 for _ in $(seq 1 1200); do grep -q "started (pid $helper_pid" "$state/helper/helper.log" 2>/dev/null && break; sleep 0.1; done
-expect "the helper is in capsule mode with the verification capsule" grep -q 'capsule mode on: capsule vmq1, project vmq-project, verification vmv1' "$state/helper/helper.log"
+expect "the helper is in capsule mode with the verification capsule" grep -q "capsule mode on: capsule $ecap, project $eproj, verification $vcap" "$state/helper/helper.log"
+[ "$v3" = 1 ] && expect "version 3: the QEMU restricted-proxy boundary, the runtime's uid owner-accepted" grep -q "uid $(id -u), owner-accepted), QEMU restricted-proxy boundary" "$state/helper/helper.log"
 
 # A disposable PostgreSQL, as scripts/check makes one.
 password=$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')
@@ -61,7 +76,7 @@ docker run --rm --network "$net" --user "$(id -u):$(id -g)" \
   --volume "$root:/work" --volume "$state/runner:$state/runner" --workdir /work \
   --env "LOCKSTEP_E2E_RUNNER_DIR=$state/runner" \
   --env "LOCKSTEP_TEST_PG_HOST=$pg" --env LOCKSTEP_TEST_PG_PORT=5432 --env LOCKSTEP_TEST_PG_USER=postgres \
-  --env "LOCKSTEP_TEST_PG_PASSWORD=$password" \
+  --env "LOCKSTEP_TEST_PG_PASSWORD=$password" ${boundary_env[@]+"${boundary_env[@]}"} \
   lockstep-dev:p1 scripts/lib/capsule-e2e-in-container > "$work/suite.log" 2>&1
 rc=$?
 t1=$(date +%s)
@@ -71,9 +86,13 @@ expect "the transaction went from hand-over to Done through the real service ($(
 # The helper's side: every run of the transaction ran in a capsule; verification never in the Engineer's.
 log=$state/helper/helper.log
 grep -E ': (exited|timed-out|cancelled|launch-failed|output-limit|refused)' "$log" > "$work/runs.txt" 2>/dev/null
-expect "runs were executed in the Engineer's capsule ($(grep -c 'capsule vmq1' "$work/runs.txt"))" test "$(grep -c 'capsule vmq1' "$work/runs.txt")" -ge 4
-expect "verification ran in the verification capsule ($(grep -c '^.*run-verify .*capsule vmv1' "$work/runs.txt"))" test "$(grep -c 'run-verify .*capsule vmv1' "$work/runs.txt")" -ge 1
-expect "no verification ran in the Engineer's capsule" test "$(grep -c 'run-verify .*capsule vmq1' "$work/runs.txt")" = 0
+expect "runs were executed in the Engineer's capsule ($(grep -c "capsule $ecap" "$work/runs.txt"))" test "$(grep -c "capsule $ecap" "$work/runs.txt")" -ge 4
+expect "verification ran in the verification capsule ($(grep -c "run-verify .*capsule $vcap" "$work/runs.txt"))" test "$(grep -c "run-verify .*capsule $vcap" "$work/runs.txt")" -ge 1
+expect "no verification ran in the Engineer's capsule" test "$(grep -c "run-verify .*capsule $ecap" "$work/runs.txt")" = 0
+if [ "$v3" = 1 ]; then
+  expect "the Supervisor asked attest-boundary and the helper answered pass" grep -q 'attest-boundary [0-9a-f]*: pass' "$log"
+  expect "no run was refused at the boundary" test "$(grep -c 'capsule-boundary-refused\|boundary-user path does not hold' "$log")" = 0
+fi
 expect "no run fell back to a container" test "$(grep -cE '^[^ ]+ run-(readonly|write|verify) [0-9a-f]+: [a-z-]+ \(exit [0-9]+\)$' "$log")" = 0
 
 echo "check-capsule-e2e: $failures failure(s); results in $results"

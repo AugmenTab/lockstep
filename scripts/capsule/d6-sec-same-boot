@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Phase 6 Update 9 (§8): SAME-BOOT verification of the installed D6-SEC v4.2: the V10 checks that can mean something
+# during the boot session in which v4.2 was installed, recorded as V10S. It NEVER satisfies the mandatory reboot
+# requirement: its results go to their own file (never results.tsv of the post-reboot run, never the inventory's V10
+# rows), it never writes or changes a boot identity, and the qualification record keeps V10 pending an actual reboot.
+#
+#   scripts/capsule/d6-sec-same-boot --helper-state DIR --pre-install-snapshot DIR --out DIR
+#
+# Root reads use `sudo -n` only (they fail at once, never prompt); a check that needs root without it is BLOCKED.
+# The one restart it makes is of a Lockstep-owned component: the attestation daemon (launchctl kickstart -k
+# system/com.lockstep.pf-attest), and only with root. The disposable capsule u8csame (project u8c-same) is provisioned
+# and destroyed by scripts/capsule/capsule-control-smoke, and only when the policy attests.
+#
+# Lines (V10S, 11, the post-reboot V10 list one for one): boot marker, the daemon's boot-session log line, --check,
+# attestation, main filter = P0, lo0 filtered, release, sudoers file, capsule operability, guest networking, attestation
+# daemon restart. Exit: 0 every line PASS; 1 otherwise; 64 usage; 65 refused (not this package's v4.2).
+set -uo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+cd "$repo" || exit 70
+hstate="" s0="" out=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --helper-state | --pre-install-snapshot | --out)
+      [ $# -ge 2 ] || { echo "d6-sec-same-boot: $1 needs a value" >&2; exit 64; }
+      case $1 in --helper-state) hstate=$2 ;; --pre-install-snapshot) s0=$2 ;; --out) out=$2 ;; esac
+      shift 2 ;;
+    -h | --help) sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "d6-sec-same-boot: unknown argument $1 (see --help)" >&2; exit 64 ;;
+  esac
+done
+[ "$(id -u)" != 0 ] || { echo "d6-sec-same-boot: run it as the owner" >&2; exit 64; }
+[ -n "$hstate" ] && [ -d "$hstate" ] && [ -f "$s0/compare.txt" ] && [ -n "$out" ] || { echo "d6-sec-same-boot: --helper-state DIR, --pre-install-snapshot DIR (with compare.txt) and --out DIR are required" >&2; exit 64; }
+cmp -s /etc/pf.anchors/com.lockstep.capsule docs/gates/P6-U8B/files/com.lockstep.capsule ||
+  { echo "d6-sec-same-boot: refused: the installed rules file is not the v4.2 package's" >&2; exit 65; }
+[ ! -e "$out" ] || { echo "d6-sec-same-boot: $out exists" >&2; exit 64; }
+mkdir -p "$out/work" || exit 70
+export D11_RESULTS=$out/results.tsv D11_LOG=$out/same-boot.log
+# shellcheck source=scripts/lib/d11-lib.sh
+. "$repo/scripts/lib/d11-lib.sh"
+bounded=$repo/scripts/lib/bounded
+snapshot_tool=$repo/docs/gates/P6-U6A/files/e-u6a-1-snapshot.sh
+section() { awk -v want="== $1" '$0 == want { on = 1; next } /^== / { on = 0 } on' "$2"; }
+r() { d11_result "$1" V10S "same-boot (not the reboot requirement): $2" > /dev/null; }
+rootok=no
+"$bounded" 20 sudo -n -k /usr/bin/true < /dev/null > /dev/null 2>&1 && rootok=yes # (review M3) never a cached credential
+rs() { "$bounded" 60 sudo -n "$@" < /dev/null; } # a root read: never a prompt
+attest() { "$repo/scripts/capsule/host-boundary-effective" --helper-state "$hstate" --unattended 2>&1; }
+boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+printf 'same-boot verification in boot session %s at %s (root without a prompt: %s)\n' "$boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rootok" > "$out/header.txt"
+need_root() { [ "$rootok" = yes ] || { r BLOCKED "$1: needs root, which is not available without a prompt"; return 1; }; }
+
+if need_root "the boot marker"; then
+  [ "$(rs cat /var/db/lockstep/pf-enforce.boot 2> /dev/null)" = "$boot" ] && r PASS "pf-enforce's boot marker is this boot's session ($boot)" || r FAIL "pf-enforce's boot marker is not this boot's session"
+fi
+if need_root "the enforcement log"; then
+  rs grep -e 'boot session' -e 'applied' /var/log/lockstep-pf-enforce.log 2> /dev/null | tail -n 4 > "$out/work/enforce-log.txt"
+  grep -q "boot session $boot" "$out/work/enforce-log.txt" && r PASS "the daemon's boot-scoped state names this boot session" || r FAIL "no 'boot session $boot' line in the enforcement log"
+fi
+if need_root "lockstep-pf-enforce --check"; then
+  rs /usr/local/libexec/lockstep-pf-enforce --check > "$out/work/check.txt" 2>&1 && r PASS "lockstep-pf-enforce --check: child and lo0 in force" || r FAIL "lockstep-pf-enforce --check: $(tr '\n' ' ' < "$out/work/check.txt")"
+fi
+ok=no
+for _ in 1 2 3 4; do a=$(attest); [ "$a" = "PASS host-boundary-effective" ] && { ok=yes; break; }; sleep 15; done
+[ "$ok" = yes ] && r PASS "host-boundary-effective PASS within 60 s" || r FAIL "the attestation: $a"
+if need_root "the main filter against P0"; then
+  if rs "$snapshot_tool" "$out/work/s-same" > /dev/null 2>&1; then
+    [ "$(section 'main filter' "$s0/compare.txt")" = "$(section 'main filter' "$out/work/s-same/compare.txt")" ] &&
+      r PASS "the main filter ruleset is the pre-install one" || r FAIL "the main filter ruleset differs from P0"
+  else r FAIL "the snapshot could not be taken"; fi
+fi
+if need_root "lo0's filter state"; then
+  l=$(rs /sbin/pfctl -s Interfaces -i lo0 -v 2> /dev/null | grep -E '^lo0( |$)' | head -n 1)
+  case $l in "lo0 (skip)"*) r FAIL "lo0 is skipped" ;; lo0*) r PASS "lo0 is filtered" ;; *) r BLOCKED "pf's interface list could not be read" ;; esac
+fi
+[ "$(sed -n 's/^release //p' /usr/local/libexec/lockstep/release-manifest 2> /dev/null | cut -c 1-4)" = u8b- ] &&
+  r PASS "the installed runtime release is Update 8B's ($(shasum -a 256 /usr/local/libexec/lockstep/release-manifest | cut -c 1-12)...)" || r FAIL "the installed runtime release is not Update 8B's"
+if need_root "the sudoers file"; then
+  [ "$(rs /usr/bin/shasum -a 256 /etc/sudoers.d/lockstep-capsule 2> /dev/null | cut -d ' ' -f 1)" = "$(shasum -a 256 docs/gates/P6-U6A/files/lockstep-capsule.sudoers | cut -d ' ' -f 1)" ] &&
+    r PASS "the sudoers file is the package's" || r FAIL "the sudoers file is not the package's"
+fi
+# capsule operability and guest networking: a disposable capsule, only against a policy that attests (never an
+# extensive run against an inoperable or unenforced boundary)
+if [ "$ok" = yes ]; then
+  "$bounded" 2400 "$repo/scripts/capsule/capsule-control-smoke" --helper-state "$hstate" --capsule u8csame --project u8c-same --out "$out/smoke" < /dev/null > /dev/null 2>&1
+  src=$?
+  [ "$src" = 0 ] && r PASS "a disposable capsule is operable (capsule-control-smoke: $(tail -n 1 "$out/smoke/summary.txt" 2> /dev/null))" ||
+    r FAIL "capsule operability (capsule-control-smoke exit $src: $(tail -n 1 "$out/smoke/summary.txt" 2> /dev/null))"
+  s7=$(awk -F '\t' '$2 == "S7" { print $3 }' "$out/smoke/results.tsv" 2> /dev/null | tail -n 1)
+  case $s7 in
+    *dns-ok*ip-ok*) r PASS "guest networking: DNS and public IP work ($s7)" ;;
+    *"did not run"* | "") r BLOCKED "guest networking: the probe did not run (${s7:-no S7 line})" ;;
+    *) r FAIL "guest networking: $s7" ;;
+  esac
+else
+  r BLOCKED "capsule operability: the policy does not attest, so no capsule is started"
+  r BLOCKED "guest networking: no capsule was started"
+fi
+if need_root "the attestation daemon's restart"; then
+  rs launchctl kickstart -k system/com.lockstep.pf-attest > /dev/null 2>&1
+  sleep 3
+  a=$(attest)
+  [ "$a" = "PASS host-boundary-effective" ] && r PASS "the attestation daemon restarted (a Lockstep-owned component): PASS" || r FAIL "after the attestation daemon's restart: $a"
+fi
+d11_verdict d6-sec-same-boot > "$out/verdict.txt"
+v=$?
+cat "$out/verdict.txt"
+exit $v

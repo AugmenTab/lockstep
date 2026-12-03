@@ -9,7 +9,10 @@ module Lockstep.Persistence.Execution
   , insertEnablement
   , AdmissionRow (..)
   , findAdmissionByTask
+  , taskAdmissions
   , findAdmissionByKey
+  , projectAdmissions
+  , findAdmissionByWorkOrder
   , insertAdmission
   , projectRepository
   , workOrderEffectiveDigest
@@ -23,6 +26,7 @@ module Lockstep.Persistence.Execution
   , admissionTaskField
   , admissionProjectField
   , admissionWorkOrderField
+  , admissionWorkKindField
   ) where
 
 import Data.Text qualified as T
@@ -32,9 +36,10 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 
 import Lockstep.Kernel.Identity (ProjectId, RepositoryId, TaskId, WorkOrderId)
+import Lockstep.Kernel.Plan (WorkKind, parseWorkKind, workKindCode)
 import Lockstep.Kernel.Profile (ProfileId)
 import Lockstep.Persistence.Entity (foreignKeyTo)
-import Lockstep.Persistence.Fields (headMay, selectJoined, tableReference)
+import Lockstep.Persistence.Fields (codeField, headMay, selectJoined, tableReference)
 import Lockstep.Persistence.Ledger (WorkOrderRow (..), workOrderIdField, workOrderTable)
 import Lockstep.Persistence.Profiles (profileIdColumn)
 import Lockstep.Persistence.Projects (projectIdField, projectRepositoryField, projectTable)
@@ -66,6 +71,8 @@ data AdmissionRow
   , admissionRowEffectiveDigest :: T.Text
   , admissionRowActor :: T.Text
   , admissionRowAt :: T.Text
+  , admissionRowWorkKind :: WorkKind
+  -- ^ C-P6.6 G4: the kind of work handed over (a plain task is a bug fix).
   }
 
 {- | The time a row was recorded, as text in UTC to the second (what
@@ -140,6 +147,11 @@ admissionTable =
       <*> O.marshallField admissionRowEffectiveDigest (O.unboundedTextField "effective_digest")
       <*> O.marshallField admissionRowActor (O.unboundedTextField "actor")
       <*> recordedAt "admitted_at"
+      <*> O.marshallField admissionRowWorkKind admissionWorkKindField
+
+admissionWorkKindField :: O.FieldDefinition O.NotNull WorkKind
+admissionWorkKindField =
+  codeField "work kind" workKindCode parseWorkKind "work_kind"
 
 admissionKeyField :: O.FieldDefinition O.NotNull T.Text
 admissionKeyField =
@@ -162,9 +174,25 @@ admissionWorkOrderField :: O.FieldDefinition O.NotNull WorkOrderId
 admissionWorkOrderField =
   foreignKeyTo workOrderTable workOrderIdField "work_order_id"
 
+-- | A task's latest hand-over (C-P6.7 V6: a task handed over again once its fix stopped; the latest counts).
 findAdmissionByTask :: O.MonadOrville m => TaskId -> m (Maybe AdmissionRow)
 findAdmissionByTask task =
-  O.findFirstEntityBy admissionTable (O.where_ (O.fieldEquals admissionTaskField task))
+  O.findFirstEntityBy admissionTable (O.where_ (O.fieldEquals admissionTaskField task) <> O.orderBy (O.orderByField admissionIdField O.descendingOrder))
+
+-- | Update 2 R6.3: every hand-over of a task, oldest first.
+taskAdmissions :: O.MonadOrville m => TaskId -> m [AdmissionRow]
+taskAdmissions task =
+  O.findEntitiesBy admissionTable (O.where_ (O.fieldEquals admissionTaskField task) <> O.orderBy (O.orderByField admissionIdField O.ascendingOrder))
+
+-- | C-P6.3: the hand-over that made a Work Order, if one did.
+findAdmissionByWorkOrder :: O.MonadOrville m => WorkOrderId -> m (Maybe AdmissionRow)
+findAdmissionByWorkOrder workOrder =
+  O.findFirstEntityBy admissionTable (O.where_ (O.fieldEquals admissionWorkOrderField workOrder))
+
+-- | C-P6.2 R-P6.2 D5: every hand-over of a project, in one query; newest first (R-P6.7-4: a task's latest counts).
+projectAdmissions :: O.MonadOrville m => ProjectId -> m [AdmissionRow]
+projectAdmissions project =
+  O.findEntitiesBy admissionTable (O.where_ (O.fieldEquals admissionProjectField project) <> O.orderBy (O.orderByField admissionIdField O.descendingOrder))
 
 findAdmissionByKey :: O.MonadOrville m => T.Text -> m (Maybe AdmissionRow)
 findAdmissionByKey key =

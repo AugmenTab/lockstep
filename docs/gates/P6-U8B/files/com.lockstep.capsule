@@ -1,0 +1,24 @@
+# Lockstep capsule boundary (D6-SEC v4.2, Phase 6 Update 8B). Owner-installed at /etc/pf.anchors/com.lockstep.capsule,
+# root:wheel 0644. Loaded ONLY as the child anchor com.apple/100.lockstep (pfctl -a com.apple/100.lockstep -f THIS),
+# never through /etc/pf.conf. Lockstep never edits it. Matches only uid _lockstep_capsule (TCP/UDP: pf matches "user"
+# for those only).
+#
+# v4.2 (F-D11-1): the two pass rules are the control channel of the boundary user's own Lima. In Lima 2.3.0 every
+# guest command (the host agent's own ssh, limactl shell/copy) is TCP to 127.0.0.1:<ssh.localPort>, a listener in the
+# capsule's host agent; each boundary capsule's port is fixed by the Capsule Runtime in 47400-47431. They pass, for
+# this uid only, on lo0 only, TCP only, 127.0.0.1 to 127.0.0.1 only:
+#   - the ssh client's packets TO those ports;
+#   - the host agent's listener's replies FROM those ports (they also go out on lo0, from a socket of this uid, to
+#     127.0.0.1, which the blocks below would otherwise drop). Only packets with ACK set (flags A/A): a reply, never a
+#     connection's first SYN, so a uid-401 socket bound to a port in the range cannot open a connection to any other
+#     loopback service from it (security review U8B-S1).
+# Guest traffic cannot use them: Update 8B E2 measured that guest root cannot make the user-mode network deliver
+# anything to the host's loopback (networkOpts.hostLoopback: false), and D-11 V19 re-checks it under this policy.
+# Everything else to the host or a private range stays blocked. No UDP is passed.
+table <lockstep_private> const { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
+                                 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, \
+                                 240.0.0.0/4, ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 }
+pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user _lockstep_capsule flags any no state
+pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user _lockstep_capsule flags A/A no state
+block return out quick proto { tcp udp } from any to (self) user _lockstep_capsule
+block return out quick proto { tcp udp } from any to <lockstep_private> user _lockstep_capsule

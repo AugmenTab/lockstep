@@ -1,0 +1,21 @@
+# Update 8B (R5): the admission decision every host-boundary evidence scenario (scripts/lib/r5-scenario) must give,
+# identically, at the preflight and helper's per-run gate (scripts/lib/check-r5-admission) and at the Supervisor
+# (test/integration/Lockstep/R5AdmissionTest.hs). SCENARIO|DECISION
+valid|pass
+missing|fail snapshot-missing
+stale|fail snapshot-stale
+pf-disabled|fail pf-disabled
+anchor-flushed|fail anchor-absent
+rules-altered|fail anchor-altered
+wrong-uid|fail rule-uid-wrong
+table-incomplete|fail table-incomplete
+lo0-skipped|fail interface-skipped
+pass-too-broad|fail anchor-pass-too-broad
+unreadable|fail policy-unreadable
+record-missing|fail boundary-expected-missing
+runtime-v1|fail runtime-user-wrong
+lan-exception-no-bypass|fail anchor-absent
+unrunnable|unverified
+loud-stderr|unverified
+loud-stdout|unverified
+nul-output|unverified

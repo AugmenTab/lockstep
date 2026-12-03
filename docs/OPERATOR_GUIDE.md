@@ -358,6 +358,201 @@ killed with its container, its run stays unfinished, and after the restart it is
 bug waits for you — Lockstep never runs it again by itself (C-P4.R1). A database failure in the middle of a
 step leaves nothing half-recorded; the step is taken again, or waits for you, after the database is back.
 
+### A project's Master Plan (C-P6.4)
+
+```sh
+lockstep plan draft --project PROJECT-ID --prd prd.md --architecture architecture.md   # the Planner drafts one
+lockstep plan propose --project PROJECT-ID plan.json                                   # or you propose one
+```
+
+A plan is a `lockstep-plan` document (format: `docs/gates/P6.4/contract.md` §1): units of work with stable keys,
+typed dependencies (*needs it working*, *needs your Done*, *needs something outside Lockstep*), acceptance
+criteria citing your documents, and the open questions the Planner found. `plan draft` stores your documents with
+their SHA-256; `lockstep serve` asks the Planner once (read-only, no repository), and the Supervisor refuses a draft
+whose sources are not exactly your documents or that breaks the plan's rules (a cycle is shown with its edges).
+Every proposal is a numbered, immutable **revision**; nothing runs from it. On the project's **Plan** page
+(`/app/projects/<id>/plan`) you approve or reject a revision by its digest; approving turns each unit into an
+ordinary ready task with the plan's dependencies (a unit keeps its task across revisions). A later approved
+revision records what changed and which work built on it will need redoing; it changes a task only where its unit
+changed, never over your own edits (it is then refused `locally-edited`), keeps the dependencies you added, and
+blocks the task of a unit it withdraws. A rejected or replaced plan can be proposed again. The open questions stay
+on the page.
+
+**Running an approved plan (C-P6.5).** Once a revision is approved, `lockstep serve` hands its units over by itself:
+each engine pass first hands over, per project, the one unit that is ready (highest priority first, then the plan's
+order), then starts and advances fixes as before. Nobody presses Continue between units. A unit is ready when every
+task it needs is done: its Ticket is done, or you marked its fix Done, or — only for a *needs it working* edge on a
+unit the plan marks provisional — its fix was verified, reviewed and committed by Lockstep on its work branch. A
+dependent fix starts from the accepted commit of every fix it needs, whatever kind of dependency links them (also a
+plain task dependency, and a fix you marked Done) — never from your checkout — and records which fixes it built on;
+when several fixes it needs do not contain each other, it stops at its basis (`basis-ambiguous`) and asks you. If
+such a commit is no longer in the repository, nothing is handed over (`prerequisite-basis-missing`); a fix it needs
+whose acceptance stopped counting gives no basis (`prerequisite-invalidated`). Only work that needs no earlier fix
+starts from the repository's current commit (Update 2 R6.1). One
+project works on one thing at a time; a fix waiting for your decision holds only its own project. A plan with a
+token budget waits (`usage-unknown`): Lockstep does not record usage yet, so it never assumes the budget allows
+more. The Plan page's **What runs next** shows the next unit and why each other one waits: a unit whose fix you
+stopped is *stopped* (cancel its task or change the plan), and a hand-over Lockstep could not make is *refused*
+with its reason (it tries again on each pass). If a fix it needs is marked Not done before a dependent fix starts,
+the dependent stops at its basis (`prerequisite-unsatisfied`). Lockstep never marks
+anything Done, pushes or merges. Cancel on a task whose fix is handed over, running or waiting for you does not hide
+that fix: Lockstep stops the fix at its next safe point (between steps, as your Stop), withdraws its open request,
+and only then cancels the task; the task page says where that stands. If what a helper did is not known, the fix
+waits for your own decision first. A fix that is checked and waiting for your Done is never canceled this way
+(`fix-accepted`): mark it Done or Not done first (Update 2 R6.3).
+
+**Phase sign-off (DG-08, Update 2).** A plan marks a human gate where a unit of one phase depends on a unit of
+another phase by a *needs your acceptance* edge: that unit waits for your Done, whatever the scheduler could do by
+itself. Any other phase boundary is crossed provisionally. A plan the Planner drafts may not remove a gate the plan in
+effect has (`human-gate-removed`); your own revision may.
+
+**Kinds of work and their checks (C-P6.6).** Each plan unit is a *bug fix*, a *feature*, a *greenfield* build, a
+*refactor* or *documentation*, and all of them run through the same engine. Features and new builds are test-first
+like bug fixes: a frozen test fails before the change, for its stated reason. A refactor or a documentation change
+keeps behaviour: its frozen tests pass before and after, and a test made to fail is corrected, never accepted. A
+documentation change may change documentation only. Otherwise it stops before acceptance
+(`behaviour-in-documentation`).
+
+Each kind needs its own checks, a frozen-test check and an independent review among them, and no exception turns
+tests off. A project enabled for bug fixes has only the bug checks, so other work is refused `kind-checks-missing`.
+The Plan page then offers **Use Lockstep's engineering checks** (`lockstep-engineering`), which covers every kind
+and keeps every bug check. A unit whose own Profile lacks its kind's checks is refused `profile-too-weak`. The
+correction and attempt budgets are the same for every kind, and nothing in a plan or a Profile changes them. A plan
+unit is always handed over as the kind and Profile its approved unit names, whether you hand it over or Lockstep
+does, the first time or as a rework (Update 2 R6.2); if the project's checks do not cover it, your hand-over is
+refused with the same reason as Lockstep's, never run as a bug fix instead.
+
+**Provisional progress and your authority (C-P6.7).** A fix that Lockstep verified, reviewed and committed on its
+work branch can unlock the work that needs it before you mark it Done. That is provisional: your Done stays yours,
+and nothing is pushed or merged.
+
+If you reject such a fix (Not done), every fix built on it, directly or not, stops counting. Their units show as
+*invalidated*, and Done is refused on them (`acceptance-invalidated`). A fix of theirs that is still running halts
+at its next stage (`ancestor-rejected`) and offers only Stop. Approving a plan revision that changes a unit does the
+same to that unit's work (`plan-changed`). Unrelated work goes on, and nothing is deleted: every record, branch and
+commit stays.
+
+To redo the work, stop the fix if it has not stopped, then hand its task over again. That is a new fix, which
+collects its evidence anew. Lockstep never hands a stopped unit over again by itself.
+
+Mark fixes Done in the order they were built: a fix built on another is not Done until that one is
+(`ancestor-not-done`).
+
+**What happened, with its evidence (C-P6.8).** The Progress page also lists every task in one category: planned,
+eligible, active, waiting for you, verified (checked and committed on this computer, not Done), done, invalidated,
+uncertain, stopped, canceled or waiting. For each it gives the outcome of its checks and review, and the exact
+records and commit the line rests on.
+
+**Requests that no longer decide anything (Update 2 R6.3).** When a fix stops counting (you rejected something it was
+built on, or the plan changed), its open request is withdrawn at once and kept as a record; answering it is refused.
+The Decisions page lists earlier requests with where each stands: resolved, superseded, invalidated, or answered and
+not acted on yet.
+
+**Checks a task runs under (Update 2 R6.4).** The task page shows the Profile and version its work is bound to, and
+each check its kind requires: held as required, or more strictly. Checks that weaken, drop, except or move one of
+them are refused (`kind-checks-missing`).
+
+**Usage (Update 2 R6.5).** The Progress page says whether the usage shown is complete (every run reported every
+class, whole output kept), partial, unavailable, or that no helper ran. Partial numbers are what is known, not totals.
+
+**Proposal evidence (Update 2 R6.6).** A `commit:` link must name a commit one of Lockstep's fixes recorded, and a
+Profile rule must name a Profile Lockstep knows at its current version (`unknown-target`, `stale-target`). A
+proposal whose target moved on may still be rejected, never approved.
+
+The lines are chosen from Lockstep's own records by fixed rules, never from what a helper said. A check that never
+ran is "not-run", not a pass, and a review that did not finish is not an approval. Your interventions are listed as
+*necessary* (decisions only you can take) or *avoidable* (a helper or the environment failed). The tokens the
+helpers reported are shown per class. Runs that reported none are counted, not guessed, and no money is ever shown.
+
+### Improvement proposals (C-P6.9)
+
+```sh
+lockstep proposal propose --scope engineering-practice --target commit-messages --current 1 --proposed 2 \
+  --title "Name the test in every fix's commit message" --benefit "..." --risks "..." \
+  --evidence fix:TRANSACTION-ID --evidence record:TRANSACTION-ID:7 [--private]
+lockstep proposal list [--private]
+lockstep proposal approve PROPOSAL-ID --current 1
+lockstep proposal reject PROPOSAL-ID --current 1
+```
+
+A proposal names what it would change (scope `engineering-practice`, `profile-rule`, `test-adequacy`,
+`review-instructions` or `skill`; a target; its current and proposed versions), why (title, benefit, risks), and
+its evidence: links to Lockstep's own records (`fix:`, `record:`, `commit:`, `invalidation:`, `request:`), never
+free text. Each link must name an existing fix, record, invalidation or request (`evidence-unknown` otherwise); a
+commit must be given as its full SHA. The same evidence given twice, in any letter case, counts once. A
+`profile-rule` proposal for a catalog Profile must name its latest version as `--current`. The same proposal made again, by any key or proposer, is
+the same proposal. A fix may not propose a rule for the Profile its own Work Order is bound to, and may not make a
+private proposal. Private proposals appear only in `proposal list --private`.
+
+Only you decide, from the command line, on the current version you looked at (`--current`): a version that is not
+the proposal's, or for a `profile-rule` not the catalog's latest version of that Profile, is refused
+`stale-target`; a proposal is decided once. **An approval installs nothing.** No Profile, choice, plan, binding,
+skill or instruction changes; adopting an approved proposal is a separate change you make. No summary or agent
+output creates or decides a proposal.
+
+### The host network boundary attestation (C-P6.10b)
+
+`scripts/capsule-preflight` also reports `host-boundary`: whether the host packet-filter boundary that keeps a
+capsule off the Mac's own addresses and the LAN (`docs/gates/P6.10/design.md`) is loaded as recorded. It only reads
+pf's state (`pfctl -s info`, `pfctl -a com.lockstep.capsule -s rules`); it never changes a rule or uses `sudo`.
+
+The boundary is not installed yet (it waits for the owner's D6-SEC decision), so today every preflight prints
+`WARN host-boundary: boundary-expected-missing: …`. For an attended run that is a warning. With `--unattended`,
+any refusal (`boundary-expected-missing`, `boundary-expected-not-private`, `boundary-expected-malformed`,
+`pf-unreadable`, `pf-disabled`, `anchor-absent`, `anchor-altered`, `runtime-user-wrong`) is a `FAIL`, and an
+unattended run must not start. The LAN listener exception never stands in for the boundary.
+
+When the boundary is installed, the owner records it in `HELPER-STATE/capsule/host-boundary` (mode 0600):
+
+```text
+lockstep-host-boundary 1
+anchor com.lockstep.capsule
+capsule-user _lockstep_capsule
+rules-sha256 <the digest the preflight prints as "NOTE host-boundary rules-sha256 …">
+```
+
+If pf's state can be read only as root on this Mac, the preflight reports `pf-unreadable` and prints no digest
+(and unattended runs cannot start; D6-SEC decides how the attestation reads it). The owner can take the same
+digest once by hand: `sudo pfctl -a com.lockstep.capsule -s rules`, with trailing blanks and empty lines removed,
+through `shasum -a 256`. Once a boundary is recorded, the preflight also checks that each running capsule's
+hostagent runs as `capsule-user` (`host-boundary-runtime`); the rules match nothing else.
+
+### Questions about a stopped fix (C-P6.3)
+
+When a fix stops for your decision, **Decisions → Fixes waiting for your answer** lists it with its project, task,
+question, the step it stopped at and what each answer would do. On the task's page you can **ask** about it before
+deciding: Lockstep's Planner answers once per question (at most 3 per stop), read-only and as information only —
+nothing it writes decides, approves or resumes anything; only your decision on that page moves the fix. Without a
+coding helper no answer is given (nothing is invented). A question cut off by a restart is not asked again; ask
+again yourself.
+
+### A project's Progress page (C-P6.2)
+
+From a project's page, **Progress** (`/app/projects/<id>/progress`) shows every task's standing read from
+Lockstep's records: not yet ready, ready (and which one to hand over next), waiting for which tasks, blocked and
+why, handed over, being worked on (at which step), waiting for your answer, **checked and committed** (on the
+fix's own work branch — *not* Done until you mark it fixed), Done, stopped or canceled; where an imported task
+came from; who works in the project under which checks. Nothing is published: Lockstep never pushes. Model usage
+is shown as not recorded (Lockstep does not record it per project yet). The page is read only.
+
+### Importing a backlog (C-P6.1)
+
+```sh
+lockstep backlog import --project PROJECT-ID backlog.json             # a lockstep-backlog document
+lockstep backlog import --project PROJECT-ID --jira https://acme.atlassian.net/projects/CAE search.json
+lockstep backlog export --project PROJECT-ID > backlog.json
+```
+
+Each imported item becomes an ordinary **proposed** task of the project (Normal priority), with its blockers as
+dependencies and its acceptance criteria, references and source revision kept as provenance. The command prints
+one line per item: `created`, `updated`, `unchanged` or `refused CODE`. Importing the same document again changes
+nothing. A newer item revision updates its task only while the task is still proposed and nobody has edited it in
+Lockstep; otherwise it is refused `locally-edited` / `locally-progressed` and the task is left alone. A blocker
+that is not in the document or an earlier import refuses its item (`dangling-blocker`); nothing is ever deleted.
+A source belongs to the project that first imported it. An import never schedules or runs anything: you still
+mark a task ready and hand it over as for any other task. The Jira path reads a search response you saved to a
+file (REST v2); Lockstep never connects to Jira. The format is in `docs/gates/P6.1/contract.md` §1.
+
 ## 7. Troubleshooting
 
 | Symptom | Cause / action |

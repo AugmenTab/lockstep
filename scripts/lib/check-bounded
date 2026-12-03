@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Update 8B (B2): scripts/lib/bounded, the portable deadline for host-side commands (macOS has no GNU timeout), model-free.
+#
+#   scripts/lib/check-bounded
+set -u
+cd "$(dirname "$0")/../.."
+root=$PWD
+b=$root/scripts/lib/bounded
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-bounded.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+check() { # DESCRIPTION CONDITION...
+  local d=$1
+  shift
+  if "$@"; then record PASS "$d"; else record FAIL "$d"; fi
+}
+alive() { kill -0 "$1" 2> /dev/null; }
+
+[ -x "$b" ] || { record FAIL "K0 scripts/lib/bounded exists and is executable"; echo "check-bounded: $failures failure(s)"; exit 1; }
+
+# K1 ordinary completion: the command's output and status, no notice
+out=$("$b" 5 printf 'hello\n' 2> "$work/k1.err"); rc=$?
+check "K1 ordinary completion: exit 0, its output, no notice" test "$rc:$out:$(cat "$work/k1.err")" = "0:hello:"
+# K2 a nonzero exit is the command's own, not a timeout
+"$b" 5 sh -c 'exit 3' 2> "$work/k2.err"; rc=$?
+check "K2 a nonzero exit is passed through (3), no timeout notice" test "$rc" = 3 -a ! -s "$work/k2.err"
+"$b" 5 sh -c 'exit 124' 2> "$work/k2b.err"; rc=$?
+check "K2 a command that itself exits 124 is not reported as timed out (no notice)" test "$rc" = 124 -a ! -s "$work/k2b.err"
+# K3 timeout: exit 124, the notice, promptly
+s=$(date +%s)
+"$b" 1 sleep 30 2> "$work/k3.err"; rc=$?
+e=$(date +%s)
+check "K3 a command past its deadline: exit 124" test "$rc" = 124
+check "K3 the timeout is said on stderr" grep -q '^bounded: timed out after 1 s: sleep' "$work/k3.err"
+check "K3 it ends within the deadline plus the kill grace (<= 5 s)" test $((e - s)) -le 5
+# K4 the command's children go with it (its whole process group)
+"$b" 1 sh -c 'sleep 30 & echo $! > "$1"; wait' sh "$work/k4.pid" 2> /dev/null; rc=$?
+sleep 0.5
+check "K4 a child the command started is ended with it" bash -c "[ $rc = 124 ] && [ -s '$work/k4.pid' ] && ! kill -0 \$(cat '$work/k4.pid') 2> /dev/null"
+# K4b a command that ignores TERM is killed after the grace
+"$b" 1 sh -c 'trap "" TERM; echo $$ > "$1"; while :; do sleep 0.2; done' sh "$work/k4b.pid" 2> /dev/null; rc=$?
+sleep 0.5
+check "K4 a command ignoring TERM is killed (exit 124, gone)" bash -c "[ $rc = 124 ] && ! kill -0 \$(cat '$work/k4b.pid') 2> /dev/null"
+# K5 missing or invalid executables
+"$b" 5 "$work/no-such-program" 2> "$work/k5.err"; rc=$?
+check "K5 a missing program: exit 127" test "$rc" = 127
+printf 'echo hi\n' > "$work/not-exec"; chmod 644 "$work/not-exec"
+"$b" 5 "$work/not-exec" 2> "$work/k5b.err"; rc=$?
+check "K5 a file that is not executable: exit 126" test "$rc" = 126
+"$b" 5 2> /dev/null; rc=$?
+check "K5 no command: usage error 125" test "$rc" = 125
+"$b" abc true 2> /dev/null; rc=$?
+check "K5 a deadline that is not a whole number: usage error 125" test "$rc" = 125
+"$b" 0 true 2> /dev/null; rc=$?
+check "K5 a zero deadline: usage error 125" test "$rc" = 125
+# K6 partial output before a timeout is kept
+"$b" 1 sh -c 'echo before; sleep 30; echo after' > "$work/k6.out" 2> /dev/null; rc=$?
+check "K6 partial output survives the timeout, nothing after it" bash -c "[ $rc = 124 ] && [ \"\$(cat '$work/k6.out')\" = before ]"
+# K7 cancellation: bounded itself interrupted ends the command and its group
+{ "$b" 30 sh -c 'echo $$ > "$1"; sleep 30 & echo $! > "$2"; wait' sh "$work/k7.pid" "$work/k7c.pid" 2> /dev/null & } 2> /dev/null
+bp=$!
+for _ in $(seq 1 50); do [ -s "$work/k7c.pid" ] && break; sleep 0.1; done
+kill -TERM "$bp"
+wait "$bp"; rc=$?
+sleep 0.5
+check "K7 a cancelled run exits 143 (TERM)" test "$rc" = 143
+check "K7 and its command and children are gone" bash -c "! kill -0 \$(cat '$work/k7.pid') 2> /dev/null && ! kill -0 \$(cat '$work/k7c.pid') 2> /dev/null"
+# K8 standard input reaches the command
+out=$(printf 'from-stdin\n' | "$b" 5 cat); rc=$?
+check "K8 standard input reaches the command" test "$rc:$out" = "0:from-stdin"
+# K9 arguments are passed as given (no shell re-parsing)
+out=$("$b" 5 printf '%s|' 'a b' '$HOME' '*'); rc=$?
+check "K9 arguments are not re-parsed by a shell" test "$out" = 'a b|$HOME|*|'
+# K10 the watchdog does not hold up a quick command (nor its caller's pipe)
+s=$(date +%s)
+out=$("$b" 30 echo quick)
+e=$(date +%s)
+check "K10 a quick command under a long deadline returns at once (the watchdog does not keep the output open)" test "$out" = quick -a $((e - s)) -le 2
+
+# K11 (review U8B-H10) liveness is never kill -0, which fails with EPERM for a command run through sudo (root's)
+check "K11 liveness is read from the process table, not kill -0 (EPERM for sudo's commands)" bash -c "! grep -v '^[[:space:]]*#' '$b' | grep -q 'kill -0'"
+# K12 a burst of quick commands with a 1 s deadline: none is reported timed out (an unreaped zombie is not alive)
+spurious=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do "$b" 1 true 2> "$work/k12.err" || spurious=$((spurious + 1)); [ ! -s "$work/k12.err" ] || spurious=$((spurious + 1)); done
+check "K12 ten quick commands under a 1 s deadline: no spurious timeout" test "$spurious" = 0
+
+echo "check-bounded: $failures failure(s)"
+[ "$failures" = 0 ]

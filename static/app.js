@@ -7,6 +7,9 @@
   'use strict';
 
   var KEY = 'lockstep.app.session';
+  // Stabilization S4: the page the operator was on when the sign-in ended (only an address this
+  // script routes), so the next sign-in in this browser returns there, once.
+  var RETURN_KEY = 'lockstep.app.return';
   var app = document.getElementById('app');
   var SECTIONS = [
     ['home', 'Home'],
@@ -23,7 +26,9 @@
   var TASK = new RegExp('^/app/tasks/' + UUID + '$');
   var CHECKS = new RegExp('^/app/projects/' + UUID + '/checks$');
   var DECISION = new RegExp('^/app/decisions/' + UUID + '$');
-  var FORM_ACTION = new RegExp('^/app/api/(projects|projects/' + UUID + '/(connect|tasks|checks|execution)|tasks/' + UUID + '/(edit|decide|bug)|decisions/' + UUID + '|transactions/' + UUID + '/(decision|completion))$');
+  var PROGRESS = new RegExp('^/app/projects/' + UUID + '/progress$');
+  var PLAN = new RegExp('^/app/projects/' + UUID + '/plan$');
+  var FORM_ACTION = new RegExp('^/app/api/(projects|projects/' + UUID + '/(connect|tasks|checks|execution|plan/decisions)|tasks/' + UUID + '/(edit|decide|bug)|decisions/' + UUID + '|transactions/' + UUID + '/(decision|completion)|requests/' + UUID + '/questions)$');
 
   // The sign-in token arrives in the fragment of /app/sign-in. Take it, then
   // remove it from the address bar and from this history entry before anything else.
@@ -47,6 +52,10 @@
     if (checks) { return { fragment: '/app/fragments/project-checks/' + checks[1], section: 'projects' }; }
     var decision = DECISION.exec(path);
     if (decision) { return { fragment: '/app/fragments/decision/' + decision[1], section: 'decisions' }; }
+    var progress = PROGRESS.exec(path);
+    if (progress) { return { fragment: '/app/fragments/project-progress/' + progress[1], section: 'projects' }; }
+    var plan = PLAN.exec(path);
+    if (plan) { return { fragment: '/app/fragments/project-plan/' + plan[1], section: 'projects' }; }
     var match = /^\/app\/([a-z]+)$/.exec(path);
     if (!match) { return null; }
     for (var i = 0; i < SECTIONS.length; i += 1) {
@@ -63,6 +72,19 @@
   }
   function forgetSession() {
     try { window.localStorage.removeItem(KEY); } catch (e) { /* nothing stored */ }
+  }
+  function rememberReturn(path) {
+    if (!path || !routeFor(path)) { return; }
+    try { window.localStorage.setItem(RETURN_KEY, path); } catch (e) { /* storage unavailable: home next time */ }
+  }
+  // The remembered page, removed as it is read; null unless it is still an address this script routes.
+  function takeReturn() {
+    var path = null;
+    try {
+      path = window.localStorage.getItem(RETURN_KEY);
+      window.localStorage.removeItem(RETURN_KEY);
+    } catch (e) { return null; }
+    return path && routeFor(path) ? path : null;
   }
 
   function node(tag, className, text) {
@@ -186,7 +208,8 @@
   document.body.addEventListener('htmx:responseError', function (event) {
     if (event.detail.xhr && event.detail.xhr.status === 401) {
       forgetSession();
-      notice = 'Your sign-in has ended.';
+      rememberReturn(current);
+      notice = 'Your sign-in has ended. Lockstep keeps working on its own: nothing was decided for you, and every decision waiting for you is still waiting. Sign in again and you will come back to this page.';
       renderSignedOut();
       return;
     }
@@ -197,7 +220,7 @@
     if (event.detail.target !== content) { return; }
     // An answer that is a project's page says so; the address follows it.
     var path = event.detail.xhr ? event.detail.xhr.getResponseHeader('X-Lockstep-Path') : null;
-    if (path && (PROJECT.test(path) || TASK.test(path) || CHECKS.test(path) || DECISION.test(path)) && path !== window.location.pathname) {
+    if (path && (PROJECT.test(path) || TASK.test(path) || CHECKS.test(path) || DECISION.test(path) || PROGRESS.test(path) || PLAN.test(path)) && path !== window.location.pathname) {
       current = path;
       window.history.pushState(null, '', path);
     }
@@ -241,6 +264,12 @@
       if (response.ok) {
         var body = await response.json();
         storeSession(body.session);
+        // A sign-in that lands on the home page goes back to where the last one ended, if anywhere.
+        var back = takeReturn();
+        if (back && initial === '/app/home') {
+          initial = back;
+          window.history.replaceState(null, '', initial);
+        }
       } else {
         notice = 'This sign-in link was already used or has expired.';
       }

@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8B: scripts/capsule/d6-sec-update8b-install against stand-ins under --test-root, model-free: pfctl
+# (with state: the child's rules), launchctl, ps, netstat, curl, docker, install, install-runtime (with a previous
+# release for --rollback), the smoke test, the enforcement script and the attestation (both deciding from that state).
+# The REAL package files are used where the installer installs or parses them (the v4.1 and v4.2 rules files, the
+# configuration template, the attestation helper). Nothing outside the temporary directory is touched.
+#
+#   scripts/lib/check-d6-sec-update8b-install
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+inst=$root/scripts/capsule/d6-sec-update8b-install
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-u8bi.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+check() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+sha() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$1" | cut -d ' ' -f 1; else sha256sum "$1" | cut -d ' ' -f 1; fi; }
+uid=401
+child=com.apple/100.lockstep
+v41() { printf '%s\n' "block return out quick proto tcp from any to (self) user = $uid" "block return out quick proto udp from any to (self) user = $uid" \
+  "block return out quick proto tcp from any to <lockstep_private> user = $uid" "block return out quick proto udp from any to <lockstep_private> user = $uid"; }
+v42() { printf '%s\n' "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $uid no state" \
+  "pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $uid flags A/A no state"; v41; }
+pkgfiles="docs/gates/P6-U8B/files/com.lockstep.capsule docs/gates/P6-U7/files/com.lockstep.capsule docs/gates/P6-U7/files/pf-enforce.conf.template
+scripts/capsule/pf-enforce scripts/capsule/pf-attest-helper scripts/capsule/host-boundary-effective scripts/capsule-runtime scripts/capsule/guest-exec
+scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml scripts/capsule/install-runtime scripts/capsule/capsule-control-smoke
+scripts/lib/d11-lib.sh scripts/lib/bounded scripts/capsule/boundary-lib.sh scripts/capsule/d6-sec-update8b-install"
+
+setup() { # a fresh test root T with the Update 8 installation in place
+  T=$work/t$1
+  local F=$T/st S=$T/bin/src f
+  mkdir -p "$T/bin" "$F" "$T/etc/pf.anchors" "$T/etc/lockstep" "$T/usr/local/libexec/lockstep" "$T/Library/LaunchDaemons" "$T/var/db" "$T/u8b-helper/capsule"
+  chmod 0700 "$T/u8b-helper" "$T/u8b-helper/capsule"
+  echo "$uid" > "$T/bin/uid"
+  for f in $pkgfiles; do mkdir -p "$S/$(dirname "$f")"; cp "$root/$f" "$S/$f"; done
+  # the enforcement script and the attestation decide from the stand-in pf state (their real behaviour has its own checks)
+  cat > "$S/scripts/capsule/pf-enforce" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+echo "enforce $*" >> "$F/calls"
+[ "$1" = --check ] || exit 9
+[ -f "$F/mode-latched" ] && { echo "LATCHED"; exit 5; }
+w=$(sed -n 's/^rules-sha256 //p' "$U8BI_ROOT/etc/lockstep/pf-enforce.conf")
+[ "$(shasum -a 256 < "$F/child-rules" 2> /dev/null | cut -d ' ' -f 1 || sha256sum < "$F/child-rules" | cut -d ' ' -f 1)" = "$w" ] && { echo "child: recorded"; echo "lo0: filtered"; exit 0; }
+echo "child: NOT the recorded rules"; exit 3
+EOF
+  cat > "$S/scripts/capsule/host-boundary-effective" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+echo "hbe $*" >> "$F/calls"
+[ -f "$F/mode-hbe-fail" ] && { echo "FAIL host-boundary-effective: snapshot-stale: x"; exit 1; }
+d=$( (shasum -a 256 < "$F/child-rules" || sha256sum < "$F/child-rules") 2> /dev/null | cut -d ' ' -f 1)
+[ -f "$F/loaded-com.lockstep.pf-attest" ] && grep -qx "rules-sha256 $d" "$2/capsule/host-boundary" || { echo "FAIL host-boundary-effective: anchor-altered: x"; exit 1; }
+echo "PASS host-boundary-effective"
+EOF
+  chmod 755 "$S/scripts/capsule/pf-enforce" "$S/scripts/capsule/host-boundary-effective"
+  # the manifest over the (stand-in) package
+  { echo '| SHA-256 | File |'; echo '|---|---|'; for f in $pkgfiles; do printf '| `%s` | `%s` |\n' "$(sha "$S/$f")" "$f"; done; } > "$T/bin/package-manifest.md"
+  # the Update 8 installation
+  cp "$S/docs/gates/P6-U7/files/com.lockstep.capsule" "$T/etc/pf.anchors/com.lockstep.capsule"; chmod 644 "$T/etc/pf.anchors/com.lockstep.capsule"
+  cp "$S/scripts/capsule/pf-enforce" "$T/usr/local/libexec/lockstep-pf-enforce"; chmod 755 "$T/usr/local/libexec/lockstep-pf-enforce"
+  printf '#!/bin/bash\n# the Update 8A attestation helper (stand-in)\n' > "$T/usr/local/libexec/lockstep-pf-attest"; chmod 755 "$T/usr/local/libexec/lockstep-pf-attest"
+  sha "$T/usr/local/libexec/lockstep-pf-attest" > "$T/bin/old-attest-digest"
+  v41 > "$F/child-rules"
+  rs=$(sha "$F/child-rules")
+  printf 'lockstep-pf-enforce 1\nanchor %s\nrules-file /etc/pf.anchors/com.lockstep.capsule\nrules-sha256 %s\ntable-sha256 %s\n' "$child" "$rs" "$(printf 'x\n' | (shasum -a 256 2> /dev/null || sha256sum) | cut -d ' ' -f 1)" > "$T/etc/lockstep/pf-enforce.conf"
+  chmod 644 "$T/etc/lockstep/pf-enforce.conf"
+  printf 'lockstep-host-boundary 1\nanchor %s\ncapsule-user _lockstep_capsule\nrules-sha256 %s\n' "$child" "$rs" > "$T/u8b-helper/capsule/host-boundary"; chmod 600 "$T/u8b-helper/capsule/host-boundary"
+  printf 'lockstep-capsule-runtime-release 1\nrelease 9f17d9d\nexecution-user _lockstep_capsule\n' > "$T/usr/local/libexec/lockstep/release-manifest"
+  touch "$F/loaded-com.lockstep.pf-enforce" "$F/loaded-com.lockstep.pf-attest"
+  echo x > "$F/table"
+  # ---- stand-in tools
+  cat > "$T/bin/pfctl" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+echo "pfctl $*" >> "$F/calls"
+echo "No ALTQ support in kernel" >&2
+u=$(cat "$U8BI_ROOT/bin/uid")
+v42() { printf '%s\n' "pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 47400:47431 user = $u no state" \
+  "pass out quick on lo0 inet proto tcp from 127.0.0.1 port 47400:47431 to 127.0.0.1 user = $u flags A/A no state"; }
+v41() { printf '%s\n' "block return out quick proto tcp from any to (self) user = $u" "block return out quick proto udp from any to (self) user = $u" \
+  "block return out quick proto tcp from any to <lockstep_private> user = $u" "block return out quick proto udp from any to <lockstep_private> user = $u"; }
+case "$*" in
+  "-a com.apple/100.lockstep -s rules") cat "$F/child-rules" ;;
+  "-a com.apple/100.lockstep -vvs rules") sed 's/$/ [ Evaluations: 0 Packets: 0 ]/' "$F/child-rules" ;;
+  "-a com.apple/100.lockstep -s nat") [ -f "$F/mode-child-nat" ] && echo "rdr on lo0 inet proto tcp from any to 127.0.0.1 port 47400 -> 127.0.0.1 port 5432"; exit 0 ;;
+  "-a com.apple/100.lockstep -t lockstep_private -T show") sed 's/^/   /' "$F/table" ;;
+  "-n -v -a com.apple/100.lockstep -f "*)
+    echo 'table <lockstep_private> const { ... }'
+    if [ -f "$F/mode-parse-other" ]; then v42 | sed 's/ no state$/ flags any no state/'; else v42; fi; v41
+    [ -f "$F/mode-parse-extra" ] && echo "rdr pass on lo0 inet proto tcp from any to any port 47400 -> 127.0.0.1 port 5432"; exit 0 ;;
+  "-a com.apple/100.lockstep -f "*)
+    [ -f "$F/mode-load-fail" ] && exit 1
+    if grep -q '^pass out quick on lo0' "${*: -1}"; then { v42; v41; } > "$F/child-rules"; else v41 > "$F/child-rules"; fi ;;
+  *) echo "stand-in pfctl: unexpected call: $*" >&2; exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/launchctl" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+echo "launchctl $*" >> "$F/calls"
+case $1 in
+  print) [ -f "$F/loaded-${2#system/}" ] ;;
+  bootout) rm -f "$F/loaded-${2#system/}" ;;
+  bootstrap) [ -f "$F/mode-bootstrap-fail" ] && exit 5; touch "$F/loaded-$(basename "$3" .plist)" ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat > "$T/bin/ps" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+case "$*" in
+  *uid=*) [ -f "$F/mode-boundary-proc" ] && echo 401; echo 0; echo 501 ;;
+  *) [ -f "$F/mode-helper-running" ] && echo "/bin/bash scripts/control-helper --state x"; echo "/sbin/launchd" ;;
+esac
+EOF
+  cat > "$T/bin/netstat" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+echo "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)"
+echo "tcp4       0      0  127.0.0.1.8021         *.*                    LISTEN"
+[ -f "$F/mode-port-busy" ] && echo "tcp4       0      0  127.0.0.1.47405        *.*                    LISTEN"
+exit 0
+EOF
+  printf '#!/bin/sh\necho 200\n' > "$T/bin/curl"
+  printf '#!/bin/sh\nexit 0\n' > "$T/bin/docker"
+  cat > "$T/bin/install" << 'EOF'
+#!/usr/bin/env bash
+# install -o U -g G -m MODE SRC DST, without the owner change (the fixture is one user)
+m=644 a=()
+while [ $# -gt 0 ]; do case $1 in -o | -g) shift 2 ;; -m) m=$2; shift 2 ;; *) a+=("$1"); shift ;; esac; done
+cp "${a[0]}" "${a[1]}.tmp" && chmod "$m" "${a[1]}.tmp" && mv "${a[1]}.tmp" "${a[1]}"
+EOF
+  cat > "$T/bin/install-runtime" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+L=$U8BI_ROOT/usr/local/libexec/lockstep
+echo "install-runtime $*" >> "$F/calls"
+sha() { (shasum -a 256 "$1" 2> /dev/null || sha256sum "$1") | cut -d ' ' -f 1; }
+if [ "$1" = --rollback ]; then
+  [ -f "$F/mode-rollback-fail" ] && exit 70
+  [ -d "$L.previous" ] || exit 65
+  rm -rf "$L.failed"; mv "$L" "$L.failed" && mv "$L.previous" "$L" || exit 70
+  echo "runtime-release sha256:$(sha "$L/release-manifest")"; exit 0
+fi
+[ -f "$F/mode-runtime-fail" ] && { echo "install-runtime: failed: stand-in"; exit 70; }
+src=$2 rel=$4
+rm -rf "$L.previous"; cp -R "$L" "$L.previous"
+{ echo 'lockstep-capsule-runtime-release 1'; echo "release $rel"; echo 'execution-user _lockstep_capsule'
+  echo "file scripts/capsule-runtime $({ echo '#!/bin/bash'; tail -n +2 "$src/scripts/capsule-runtime"; } | (shasum -a 256 2> /dev/null || sha256sum) | cut -d ' ' -f 1)"
+  for f in scripts/capsule/guest-exec scripts/capsule/lima-capsule.yaml scripts/capsule/lima-capsule-images-v1.yaml; do echo "file $f $(sha "$src/$f")"; done
+} > "$L/release-manifest"
+echo "runtime-release sha256:$(sha "$L/release-manifest")"
+EOF
+  cat > "$T/bin/smoke" << 'EOF'
+#!/usr/bin/env bash
+F=$U8BI_ROOT/st
+echo "smoke $*" >> "$F/calls"
+[ -f "$F/mode-smoke-fail" ] && { echo "capsule-control-smoke: VERDICT FAIL (pass 4, fail 1)"; exit 1; }
+echo "capsule-control-smoke: VERDICT PASS (pass 9, fail 0)"
+EOF
+  chmod 755 "$T/bin/pfctl" "$T/bin/launchctl" "$T/bin/ps" "$T/bin/netstat" "$T/bin/curl" "$T/bin/docker" "$T/bin/install" "$T/bin/install-runtime" "$T/bin/smoke"
+  : > "$F/calls"
+}
+run() { # [ARGS...]: runs the installer in the current test root; sets rc
+  U8BI_ROOT=$T "$inst" --test-root "$T" --out "$T/out-$RANDOM" "$@" > "$T/stdout" 2>&1
+  rc=$?
+}
+snapshot() { # the installed state, to compare before/after
+  { sha "$T/etc/pf.anchors/com.lockstep.capsule"; sha "$T/etc/lockstep/pf-enforce.conf"; sha "$T/usr/local/libexec/lockstep-pf-attest"
+    sha "$T/u8b-helper/capsule/host-boundary"; sha "$T/usr/local/libexec/lockstep/release-manifest"; sha "$T/st/child-rules"
+    ls "$T/st" | grep '^loaded-' | sort; } 2> /dev/null
+}
+forbidden() { grep -E '^pfctl (.*-E|.*-d( |$)|.*-F|.*-O|-f )' "$T/st/calls" | grep -v -e '-a com.apple/100.lockstep -f' | head -n 1; }
+
+# U1 --plan: every check, then nothing changed
+setup 1; before=$(snapshot); run --plan
+check "U1 --plan passes its checks (exit 0)" test "$rc" = 0
+check "U1 --plan changes nothing (files, child, release, daemons)" test "$(snapshot)" = "$before"
+check "U1 --plan loads nothing into pf" bash -c "! grep -q '^pfctl -a com.apple/100.lockstep -f' '$T/st/calls'"
+check "U1 --plan writes the plan" bash -c "ls '$T'/out-*/plan.txt > /dev/null"
+check "U1 --plan leaves no lock" test ! -e "$T/var/db/lockstep-update8b/install.lock"
+# U2 the installation
+setup 2; run
+check "U2 the installation succeeds (exit 0)" test "$rc" = 0
+check "U2 the v4.2 rules file is installed" cmp -s "$T/etc/pf.anchors/com.lockstep.capsule" "$root/docs/gates/P6-U8B/files/com.lockstep.capsule"
+check "U2 the child holds the six v4.2 rules" test "$(cat "$T/st/child-rules")" = "$(v42)"
+nd=$(sha "$T/st/child-rules")
+check "U2 the configuration names the new rules digest" grep -qx "rules-sha256 $nd" "$T/etc/lockstep/pf-enforce.conf"
+check "U2 the record names the new rules digest" grep -qx "rules-sha256 $nd" "$T/u8b-helper/capsule/host-boundary"
+check "U2 the record is still private (0600)" test "$(stat -c %a "$T/u8b-helper/capsule/host-boundary" 2> /dev/null || stat -f %Lp "$T/u8b-helper/capsule/host-boundary")" = 600
+check "U2 the attestation helper is the package's (F-D11-2 fix)" cmp -s "$T/usr/local/libexec/lockstep-pf-attest" "$root/scripts/capsule/pf-attest-helper"
+check "U2 the new runtime release names the package's template" grep -q "^file scripts/capsule/lima-capsule.yaml $(sha "$root/scripts/capsule/lima-capsule.yaml")$" "$T/usr/local/libexec/lockstep/release-manifest"
+check "U2 the previous release is kept" test -d "$T/usr/local/libexec/lockstep.previous"
+check "U2 both daemons are loaded again" test -f "$T/st/loaded-com.lockstep.pf-enforce" -a -f "$T/st/loaded-com.lockstep.pf-attest"
+check "U2 the smoke test ran" grep -q '^smoke ' "$T/st/calls"
+check "U2 exactly one pf change: the child load" test "$(grep -c '^pfctl -a com.apple/100.lockstep -f' "$T/st/calls")" = 1
+check "U2 no forbidden pf operation (-E, -d, -F, -O, a main load)" test -z "$(forbidden)"
+check "U2 the backups are kept root-only, outside the owner's evidence" bash -c "ls -d '$T'/var/db/lockstep-update8b/previous-* > /dev/null && [ ! -e '$T'/out-*/previous ]"
+# U3-U8 refusals before any change
+refusal() { # DESCRIPTION SETUP-COMMAND
+  setup "r$RANDOM"; eval "$2"; local b; b=$(snapshot); run
+  if [ "$rc" = 65 ] && [ "$(snapshot)" = "$b" ] && ! grep -q '^pfctl -a com.apple/100.lockstep -f' "$T/st/calls"; then record PASS "$1 (refused, exit 65, nothing changed)"
+  else record FAIL "$1: exit $rc, $(grep -E 'REFUSED|STOP|RESULT' "$T/stdout" | head -n 2 | tr '\n' ' ')"; fi
+}
+refusal "U3 a package file without its manifest digest" 'printf x >> "$T/bin/src/scripts/capsule/pf-attest-helper"'
+refusal "U4 pfctl parses the new rules into another form than the attestation accepts" 'touch "$T/st/mode-parse-other"'
+refusal "U5 the installed attestation helper is not Update 8A's" 'printf "# edited\n" >> "$T/usr/local/libexec/lockstep-pf-attest"'
+refusal "U5 the installed rules file is not v4.1" 'printf "# edited\n" >> "$T/etc/pf.anchors/com.lockstep.capsule"'
+refusal "U5 the record names another policy" 'sed -i.b "s/^rules-sha256 .*/rules-sha256 $(printf %064d 0)/" "$T/u8b-helper/capsule/host-boundary"'
+refusal "U5 a daemon is not loaded" 'rm -f "$T/st/loaded-com.lockstep.pf-attest"'
+refusal "U6 something listens on a reserved control port" 'touch "$T/st/mode-port-busy"'
+refusal "U7 a boundary process is running" 'touch "$T/st/mode-boundary-proc"'
+refusal "U7 a Lockstep helper is running" 'touch "$T/st/mode-helper-running"'
+refusal "U7 the installed policy does not attest now" 'touch "$T/st/mode-hbe-fail"'
+refusal "U8 another install holds the lock" 'mkdir -p "$T/var/db/lockstep-update8b/install.lock"'
+refusal "U15 an earlier install did not finish (its marker)" 'mkdir -p "$T/var/db/lockstep-update8b"; echo "revert did not verify" > "$T/var/db/lockstep-update8b/UNFINISHED"'
+refusal "U16 lockstep-pf-enforce --check does not pass now (a latch or drift)" 'touch "$T/st/mode-latched"'
+refusal "U17 the child holds translation rules" 'touch "$T/st/mode-child-nat"'
+refusal "U18 pf's parse prints more than the table and the six rules (an rdr line)" 'touch "$T/st/mode-parse-extra"'
+# U19 a package file changed in the working tree after the stage was made is never installed (review U8B-S2): the
+# stand-in smoke test rewrites the origin's attestation helper mid-install; the installed helper is the staged one
+setup u19
+printf '#!/usr/bin/env bash\nprintf "# swapped\\n" >> "%s/bin/src/scripts/capsule/pf-attest-helper"\necho "capsule-control-smoke: VERDICT PASS (pass 9, fail 0)"\n' "$T" > "$T/bin/smoke"
+run
+check "U19 the install succeeds although an origin file changed meanwhile (exit 0)" test "$rc" = 0
+check "U19 the installed attestation helper is the staged, verified one, not the changed origin" cmp -s "$T/usr/local/libexec/lockstep-pf-attest" "$root/scripts/capsule/pf-attest-helper"
+check "U19 root wrote nothing into the owner's evidence directory but the final copy (no previous/ there)" bash -c "[ ! -e '$T'/out-*/previous ] && ls '$T'/out-*/install.log > /dev/null"
+# U9-U11 a stop after the change reverts to the Update 8 installation and verifies it
+reverts() { # DESCRIPTION MODE WANT-RC
+  setup "s$RANDOM"; local b; b=$(snapshot); touch "$T/st/$2"; run
+  if [ "$rc" = "$3" ] && { [ "$3" = 2 ] || [ "$(snapshot)" = "$b" ]; } && grep -q 'REVERT' "$T/stdout"; then record PASS "$1 (exit $rc$([ "$3" = 1 ] && echo ', the Update 8 installation restored exactly'))"
+  else record FAIL "$1: exit $rc; $(grep -E 'STOP|REVERT|RESULT' "$T/stdout" | tr '\n' ' ' | cut -c 1-300)"; fi
+}
+reverts "U9 the smoke test fails: reverted" mode-smoke-fail 1
+reverts "U10 install-runtime fails: reverted" mode-runtime-fail 1
+reverts "U11 a daemon will not bootstrap: reverted" mode-bootstrap-fail 2
+setup "x$RANDOM"; touch "$T/st/mode-smoke-fail" "$T/st/mode-rollback-fail"; run
+check "U12 a revert that cannot restore the release ends exit 2 and names the full rollback" bash -c "[ $rc = 2 ] && grep -q 'd6-sec-rollback' '$T/stdout'"
+check "U13 the lock is released after a stop" test ! -e "$T/var/db/lockstep-update8b/install.lock"
+# U14 static: pfctl is only read, parsed (-n) or loads the child
+calls=$(grep -o -E '(pf|"\$pfctl") [^|;&]*' "$inst" | grep -v -E '^pf\(\)' | grep -E -- '-(E|d|F|O)( |$)|-f /etc/pf.conf' | head -n 1)
+check "U14 the installer never enables/disables pf, flushes, loads options or the main ruleset" test -z "$calls"
+
+echo "check-d6-sec-update8b-install: $failures failure(s)"
+[ "$failures" = 0 ]

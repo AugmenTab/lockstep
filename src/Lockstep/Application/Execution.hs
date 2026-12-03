@@ -12,7 +12,10 @@ module Lockstep.Application.Execution
   , executionStatus
   , enableExecution
   , admitBug
+  , AdmitOptions (..)
+  , admitTask
   , findAdmission
+  , kindGates
   ) where
 
 import Data.ByteString.Lazy qualified as LBS
@@ -22,6 +25,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
+import System.IO (FilePath)
 import Text.Show (Show)
 
 import Lockstep.Application.Command (IdempotencyKey, idempotencyKeyText)
@@ -33,41 +37,54 @@ import Lockstep.Application.Profiles (sha256Hasher, storedDefinition)
 import Lockstep.Application.ProjectChecks (ExpectedChecks (..))
 import Lockstep.Application.Projects (ProjectFolders (..))
 import Lockstep.Application.Repositories (ownershipHolds)
-import Lockstep.Application.Tasks (TaskView (..), findTaskWithProjectIn)
+import Lockstep.Application.Tasks (TaskView (..), basisCandidates, findTaskWithProjectIn, fixFactOf)
+import Lockstep.Effects.GitSupervisor (commitBasis)
+import Lockstep.Kernel.Dispatch (FixFact (FixStopped))
 import Lockstep.Kernel.Execution
   ( admissionBlock
   , admissionRequestText
-  , bugClass
+  , bugFixDefinition
   , bugFixProfileId
   , enablementRequestText
   , insideProjectsFolder
   , missingBugChecks
   )
 import Lockstep.Kernel.Identity (ProjectId (..), RepositoryId (..), TaskId (..), TicketId (..), WorkOrderId (..), identityText, parseIdentity)
+import Lockstep.Kernel.Plan (WorkKind (..), parseWorkKind)
 import Lockstep.Kernel.Policy (checksLost)
 import Lockstep.Kernel.Profile
   ( Behaviour (..)
+  , Gate
   , Hasher (..)
+  , PathClass (PathDocs)
   , ProfileDefinition
   , ProfileId
   , ProfileRef (..)
+  , RawProfile (..)
   , ResolutionInput (..)
+  , WorkFacts
+  , checkStronger
   , contentDigestText
   , definitionId
   , effectiveGates
   , gateApplies
+  , gateId
   , mkClassTag
+  , mkNonBehaviouralBasis
   , mkProfileDefinition
   , mkWorkFacts
   , profileIdText
   , profileRef
+  , profileRefusalCode
   , resolveProfile
   )
 import Lockstep.Kernel.Project (SetupState (Connected))
 import Lockstep.Kernel.Transition (Principal (Human))
 import Lockstep.Kernel.WorkOrder (WorkOrderKind (Engineering))
+import Lockstep.Kernel.WorkPolicy (WorkPolicy (..), engineeringDefinition, engineeringRaw, kindClass, missingChecks, workPolicy)
 import Lockstep.Persistence.Execution qualified as Store
 import Lockstep.Persistence.Integrity (integrityViolation)
+import Lockstep.Persistence.Plans qualified as Plans
 import Lockstep.Persistence.Profiles qualified as Profiles
 import Lockstep.Persistence.Projects qualified as Projects
 import Lockstep.Persistence.Tasks qualified as Tasks
@@ -192,12 +209,16 @@ admissionOf row =
     , admissionAt = Store.admissionRowAt row
     }
 
--- | X3 for a stored project row: its folder is directly inside the projects folder given now.
+{- | X3 for a stored project row: its folder is one the service may see now, directly inside the projects folder or
+an added folder. Owner decision 2026-12-02: a folder the owner added is the owner's project, not read-only.
+-}
 writable :: ProjectFolders -> Projects.ProjectRow -> Bool
 writable folders row =
-  case (foldersRoot folders, Projects.rowFolder row) of
-    (Just root, Just folder) -> insideProjectsFolder (T.pack root) folder
-    _ -> False
+  case Projects.rowFolder row of
+    Just folder -> inRoot folder || folder `elem` fmap T.pack (foldersAdded folders)
+    Nothing -> False
+ where
+  inRoot folder = maybe False (\root -> insideProjectsFolder (T.pack root) folder) (foldersRoot folders)
 
 -- | A connected project's folder, Engineer and repository; Nothing when it is not connected.
 connection :: Projects.ProjectRow -> O.Orville (Maybe (T.Text, T.Text, RepositoryId))
@@ -212,15 +233,73 @@ document that does not reproduce counts as lacking all of them.
 -}
 missingFor :: Maybe ProfileDefinition -> Maybe [ProfileDefinition] -> [T.Text]
 missingFor current catalogDefinitions =
-  case (current, catalogDefinitions, mkClassTag bugClass) of
-    (Just definition, Just catalog, Just tag) ->
-      case mkWorkFacts Human Engineering [tag] [] BehaviourChanging of
-        Left _ -> missingBugChecks []
-        Right facts ->
-          case resolveProfile sha256Hasher (ResolutionInput definition catalog [] facts) of
-            Left _ -> missingBugChecks []
-            Right effective -> missingBugChecks (L.filter (gateApplies facts) (effectiveGates effective))
+  case (current, catalogDefinitions) of
+    (Just definition, Just catalog) -> either (const (missingBugChecks [])) missingBugChecks (kindGates BugFix definition catalog)
     _ -> missingBugChecks []
+
+-- | C-P6.6 G4: the facts of engineering work of this kind, as its Work Order is created with them.
+kindFacts :: WorkKind -> Either T.Text WorkFacts
+kindFacts kind =
+  case (mkClassTag (kindClass kind), workPolicy kind) of
+    (Nothing, _) -> Left (T.pack "kind-invalid")
+    (Just tag, policy)
+      | policyNonBehavioural policy ->
+          case mkNonBehaviouralBasis documentationRationale (T.pack "operator") of
+            Nothing -> Left (T.pack "kind-invalid")
+            Just basis -> either (Left . profileRefusalCode) Right (mkWorkFacts Human Engineering [tag] [PathDocs] (NonBehavioural basis))
+      | otherwise -> either (Left . profileRefusalCode) Right (mkWorkFacts Human Engineering [tag] [] BehaviourChanging)
+
+-- | Why a documentation Work Order is non-behavioural.
+documentationRationale :: T.Text
+documentationRationale =
+  T.pack "documentation work, as its approved plan unit says"
+
+-- | The checks a Profile applies to work of this kind (resolved against the catalog), or why it cannot be resolved.
+kindGates :: WorkKind -> ProfileDefinition -> [ProfileDefinition] -> Either T.Text [Gate]
+kindGates kind definition catalog = do
+  facts <- kindFacts kind
+  effective <- either (Left . profileRefusalCode) Right (resolveProfile sha256Hasher (ResolutionInput definition catalog [] facts))
+  pure (L.filter (gateApplies facts) (effectiveGates effective))
+
+-- | A Profile a plan unit names: the catalog's latest, else a built-in one.
+namedDefinition :: [ProfileDefinition] -> T.Text -> Maybe ProfileDefinition
+namedDefinition catalog name =
+  case L.find ((== name) . profileIdText . definitionId) catalog of
+    Just d -> Just d
+    Nothing ->
+      L.find
+        ((== name) . profileIdText . definitionId)
+        (rights [engineeringDefinition, bugFixDefinition, mkProfileDefinition basicRaw])
+ where
+  basicRaw = engineeringRaw {rawProfileId = T.pack "lockstep-basic", rawAllowsNonBehavioural = Nothing, rawGates = []}
+
+{- | C-P6.6 G4, in its order: the repository's checks hold the kind's floor;
+the unit's named Profile holds it; the repository's checks hold every check of
+the named Profile. Nothing when the hand-over may go on.
+-}
+kindRefusal :: WorkKind -> Maybe T.Text -> Maybe ProfileDefinition -> [ProfileDefinition] -> Maybe T.Text
+kindRefusal kind named current catalog =
+  case fmap (\d -> kindGates kind d catalog) current of
+    Nothing -> Just (missingCode kind)
+    Just (Left _) -> Just (missingCode kind)
+    Just (Right repositoryGates)
+      | not (L.null (missingChecks kind repositoryGates)) -> Just (missingCode kind)
+      | otherwise ->
+          case named of
+            Nothing -> Nothing
+            Just name ->
+              case fmap (\d -> kindGates kind d catalog) (namedDefinition catalog name) of
+                Nothing -> Just (T.pack "profile-unknown")
+                Just (Left _) -> Just (T.pack "profile-too-weak")
+                Just (Right namedGates)
+                  | not (L.null (missingChecks kind namedGates)) -> Just (T.pack "profile-too-weak")
+                  -- Update 2 R6.4: each of the named Profile's checks is held by value, as it is or more strongly.
+                  | not (L.all (heldBy repositoryGates) namedGates) -> Just (T.pack "profile-checks-missing")
+                  | otherwise -> Nothing
+ where
+  missingCode k = T.pack (if k == BugFix then "bug-checks-missing" else "kind-checks-missing")
+  heldBy gates g =
+    L.any (\r -> gateId r == gateId g && isRight (checkStronger g r)) gates
 
 -- | The repository's current checks: the default's id and its latest stored row.
 currentChecks :: RepositoryId -> O.Orville (Maybe ProfileId, Maybe Profiles.ProfileRow)
@@ -397,7 +476,67 @@ registerBugFix =
 
 -- | X6, in its order; a refusal writes nothing.
 admitBug :: DatabaseRuntime -> ProjectFolders -> IdempotencyKey -> T.Text -> Int -> IO (Either NotReadyReason (Either T.Text Admission))
-admitBug runtime folders key rawId expected
+admitBug runtime folders key rawId expected = do
+  {- Update 2 R6.2: a unit of the project's effective plan is handed over as the kind of work its approved unit
+  names, under the Profile it names, whether it is the first hand-over or a rework (R-P6.7-3) and whoever starts it,
+  exactly as the scheduler's hand-over ('Lockstep.Application.Dispatch'). A task outside the effective plan keeps
+  the kind it was last handed over with; a plain task is a bug fix (C-P4.1). -}
+  previous <-
+    maybe
+      (pure (Right Nothing))
+      (\tid -> withDatabase runtime (curry Just <$> Store.findAdmissionByTask tid <*> effectiveUnitOf tid))
+      (parseIdentity rawId)
+  case fmap (fmap governed) previous of
+    Left reason -> pure (Left reason)
+    Right (Just (Left code)) -> whenReady runtime (pure (Right (Left code)))
+    Right (Just (Right options)) -> run options
+    Right Nothing -> run personOptions
+ where
+  run options =
+    fmap (fmap fst) <$> admitTask runtime folders options key rawId expected
+  governed (latest, unit) =
+    case (unit, latest) of
+      (Just u, _) ->
+        maybe
+          (Left (T.pack "unknown-work-kind"))
+          (\kind -> Right personOptions {admitKind = kind, admitProfile = Just (Plans.unitRowProfile u)})
+          (parseWorkKind (Plans.unitRowWorkKind u))
+      (Nothing, Just a) -> Right personOptions {admitKind = Store.admissionRowWorkKind a}
+      (Nothing, Nothing) -> Right personOptions
+
+-- | The unit of the project's effective plan revision whose task this is, if any.
+effectiveUnitOf :: TaskId -> O.Orville (Maybe Plans.UnitRow)
+effectiveUnitOf tid = do
+  row <- Tasks.findTaskRow tid
+  effective <- maybe (pure Nothing) (Plans.effectiveRevision . Tasks.rowProjectId) row
+  units <- maybe (pure []) (Plans.revisionUnits . Plans.revisionRowId) effective
+  pure (L.find ((== tid) . Plans.unitRowTask) units)
+
+{- | Who hands a task over, and what else its hand-over checks and writes
+inside its transaction (C-P6.5 S4): a guard run after the locks, whose
+refusal writes nothing, and a write given the new Work Order.
+-}
+data AdmitOptions
+  = AdmitOptions
+  { admitActor :: T.Text
+  , admitGuard :: O.Orville (Either T.Text ())
+  , admitAfter :: WorkOrderId -> O.Orville ()
+  , admitKind :: WorkKind
+  -- ^ C-P6.6 G4: the kind of work, which sets its class and the checks it needs.
+  , admitProfile :: Maybe T.Text
+  -- ^ The Profile a plan unit names: a floor the repository's checks must hold.
+  }
+
+-- | A person's hand-over, in the application (X6): a bug fix.
+personOptions :: AdmitOptions
+personOptions =
+  AdmitOptions {admitActor = actor, admitGuard = pure (Right ()), admitAfter = const (pure ()), admitKind = BugFix, admitProfile = Nothing}
+
+{- | X6 with its options; the admission and whether this call made it (a key
+replayed gives the recorded admission, not made now).
+-}
+admitTask :: DatabaseRuntime -> ProjectFolders -> AdmitOptions -> IdempotencyKey -> T.Text -> Int -> IO (Either NotReadyReason (Either T.Text (Admission, Bool)))
+admitTask runtime folders options key rawId expected
   | expected < 0 || expected > 2147483647 = pure (Right (refuse "revision-out-of-range"))
   | otherwise =
       whenReady runtime $ do
@@ -413,26 +552,30 @@ admitBug runtime folders key rawId expected
           byKey <- Store.findAdmissionByKey keyText
           case (byKey, parsed, digest) of
             (Just a, _, _)
-              | Just (Store.admissionRowDigest a) == digest -> pure (Right (admissionOf a))
+              | Just (Store.admissionRowDigest a) == digest -> pure (Right (admissionOf a, False))
               | otherwise -> pure (refuse "key-conflict")
             (Nothing, Just tid, Just requestDigest) -> do
+              guarded <- admitGuard options
               found <- findTaskWithProjectIn tid
-              case found of
-                Nothing -> pure (refuse "unknown-task")
-                Just (Left code) -> pure (Left code)
-                Just (Right (projectId, task)) -> do
+              case (guarded, found) of
+                (Left code, _) -> pure (Left code)
+                (_, Nothing) -> pure (refuse "unknown-task")
+                (_, Just (Left code)) -> pure (Left code)
+                (Right (), Just (Right (projectId, task))) -> do
                   project <- Projects.findProjectById projectId
                   enablement <- Store.findEnablementByProject projectId
-                  already <- Store.findAdmissionByTask tid
-                  case (project, enablement, already) of
+                  -- C-P6.7 V6: a task is handed over again only once its latest fix has stopped.
+                  latest <- Store.findAdmissionByTask tid
+                  live <- maybe (pure False) (const ((/= FixStopped) <$> fixFactOf tid)) latest
+                  case (project, enablement, live) of
                     (Nothing, _, _) -> pure (refuse "unknown-task")
                     (_, Nothing, _) -> pure (refuse "execution-not-enabled")
-                    (_, _, Just _) -> pure (refuse "already-admitted")
-                    (Just row, Just e, Nothing)
+                    (_, _, True) -> pure (refuse "already-admitted")
+                    (Just row, Just e, False)
                       | taskTicketRevision task /= expected -> pure (refuse "stale-revision")
                       | Just code <- admissionBlock (taskReadinessOf task) -> pure (Left code)
                       | not (writable folders row) -> pure (refuse "folder-read-only")
-                      | otherwise -> handOver u keyText requestDigest tid task e
+                      | otherwise -> fmap (\a -> (a, True)) <$> handOver u keyText requestDigest tid task e
             _ -> pure (refuse "unknown-task")
  where
   -- A task and its Ticket share one UUID (C-P3.6 K2).
@@ -440,16 +583,21 @@ admitBug runtime folders key rawId expected
     TicketId t
   handOver u keyText digest tid task enablement = do
     owned <- ownershipHolds (Store.enablementRowRepository enablement) (Store.enablementRowEngineer enablement) (T.unpack (Store.enablementRowFolder enablement))
-    case owned of
+    -- Update 2 R6.1: the predecessors' exact accepted commits must be known and in the repository, else nothing is handed over.
+    based <- either (pure . Left) (const (basisHolds (T.unpack (Store.enablementRowFolder enablement)) tid)) owned
+    case based of
       Left code -> pure (Left code)
       Right () -> do
         (_, currentRow) <- currentChecks (Store.enablementRowRepository enablement)
         catalogRows <- Profiles.latestProfiles
         currentDefinition <- traverse storedDefinition currentRow
-        catalog <- Just <$> traverse storedDefinition catalogRows
-        if not (L.null (missingFor currentDefinition catalog))
-          then pure (refuse "bug-checks-missing")
-          else do
+        catalog <- traverse storedDefinition catalogRows
+        let
+          kind = admitKind options
+          documentation = policyNonBehavioural (workPolicy kind)
+        case kindRefusal kind (admitProfile options) currentDefinition catalog of
+          Just code -> pure (Left code)
+          Nothing -> do
             created <-
               createWorkOrderIn
                 u
@@ -459,9 +607,9 @@ admitBug runtime folders key rawId expected
                   , newKind = Engineering
                   , newPriority = taskPriority task
                   , newDependencies = []
-                  , newClasses = [bugClass]
-                  , newPathClasses = []
-                  , newNonBehavioural = Nothing
+                  , newClasses = [kindClass kind]
+                  , newPathClasses = [T.pack "docs" | documentation]
+                  , newNonBehavioural = if documentation then Just documentationRationale else Nothing
                   }
             case created of
               Left (LedgerRefusedBy TicketNotReady) -> pure (refuse "task-not-ready")
@@ -480,12 +628,29 @@ admitBug runtime folders key rawId expected
                     , Store.admissionRowProject = Store.enablementRowProject enablement
                     , Store.admissionRowWorkOrder = workOrder
                     , Store.admissionRowEffectiveDigest = effective
-                    , Store.admissionRowActor = actor
+                    , Store.admissionRowActor = admitActor options
                     , Store.admissionRowAt = T.empty
+                    , Store.admissionRowWorkKind = admitKind options
                     }
+                admitAfter options workOrder
                 -- Inserted just above in this transaction: not finding it is a violation that rolls everything back.
                 stored <- maybe (integrityViolation "an admission inserted in this transaction cannot be read back") pure =<< Store.findAdmissionByTask tid
                 pure (Right (admissionOf stored))
+
+{- | Update 2 R6.1, at the hand-over: the task's fix could be built now. Its
+basis candidates are established ('basisCandidates'), and every accepted
+commit it would build on is a commit of the repository
+(@prerequisite-basis-missing@ otherwise). The basis stage checks them again.
+-}
+basisHolds :: FilePath -> TaskId -> O.Orville (Either T.Text ())
+basisHolds folder tid = do
+  inherited <- basisCandidates tid
+  case inherited of
+    Left code -> integrityViolation ("task " <> T.unpack (identityText tid) <> " does not replay: " <> T.unpack code)
+    Right (Left code) -> pure (Left code)
+    Right (Right bases) -> do
+      present <- liftIO (traverse (commitBasis folder . snd) bases)
+      pure (if L.all isRight present then Right () else Left (T.pack "prerequisite-basis-missing"))
 
 findAdmission :: DatabaseRuntime -> T.Text -> IO (Either NotReadyReason (Maybe Admission))
 findAdmission runtime rawId =

@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Phase 6 Update 4 §4 (IMG-U3-1): versioned capsule templates and the pinned base image, model-free. The Capsule
+# Runtime runs from a temporary copy of scripts/ against a stand-in limactl (no VM is made, nothing is downloaded).
+# The real boot of a pinned capsule is the fresh-identity check-capsule-vm run (docs/gates/P6-U4/image-pin.md).
+#
+#   scripts/lib/check-capsule-template
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+src=$PWD
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-template.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+digest() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1
+  else sha256sum | cut -d ' ' -f 1
+  fi
+}
+
+# ---- a copy of the runtime and its templates (cases change the copy, never the repository)
+tree=$work/tree
+mkdir -p "$tree/scripts/capsule"
+cp "$src/scripts/capsule-runtime" "$tree/scripts/"
+cp "$src/scripts/capsule/lima-capsule.yaml" "$src/scripts/capsule/lima-capsule-images-v1.yaml" "$src/scripts/capsule/guest-exec" "$tree/scripts/capsule/"
+cp "$tree/scripts/capsule/lima-capsule.yaml" "$work/template.keep"
+
+# ---- a stand-in limactl: VMs are directories under LIMA_HOME holding the configuration and a status
+mkdir -p "$work/bin"
+cat > "$work/bin/limactl" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  --version) echo "limactl version 2.3.0"; exit 0 ;;
+  list) vm=${*: -1}; [ -f "$LIMA_HOME/$vm/status" ] || exit 1; cat "$LIMA_HOME/$vm/status"; exit 0 ;;
+  create)
+    vm=${3#--name=}; cfg=$4
+    if [ -n "${STUB_DIGEST_MISMATCH:-}" ]; then echo "failed to download the image: expected digest sha256:aaaa, got sha256:bbbb"; exit 1; fi
+    mkdir -p "$LIMA_HOME/$vm"; cp "$cfg" "$LIMA_HOME/$vm/lima.yaml"; echo Stopped > "$LIMA_HOME/$vm/status"; exit 0 ;;
+  # Lima makes the disk at the first start, from the image.
+  start) echo Running > "$LIMA_HOME/${*: -1}/status"; : > "$LIMA_HOME/${*: -1}/disk"; exit 0 ;;
+  stop) echo Stopped > "$LIMA_HOME/${*: -1}/status"; exit 0 ;;
+  shell | copy) exit 0 ;;
+esac
+exit 1
+EOF
+chmod +x "$work/bin/limactl"
+export PATH="$work/bin:$PATH"
+unset STUB_DIGEST_MISMATCH
+
+state=$work/state
+R() { "$tree/scripts/capsule-runtime" --state "$state" "$@"; }
+rec=$state/capsules/records
+lima=$state/capsules/lima
+R inspect nothing-here prj > /dev/null 2>&1 # creates the state directories
+
+# ---- T1 a new capsule is made from the pinned image and records its template version
+R provision tnew1 tproj small,disposable > "$work/t1" 2>&1
+expect "T1 a new capsule is provisioned" grep -q '^capsule-runtime 1 provision ok ' "$work/t1"
+expect "T1 its record names template v2" grep -qx 'template v2' "$rec/tnew1"
+expect "T1 its configuration pins release-20261017 by its verified digest" grep -qx '  digest: "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"' "$lima/lockstep-tnew1/lima.yaml"
+expect "T1 and the release's location, not the floating one" grep -q 'releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"$' "$lima/lockstep-tnew1/lima.yaml"
+R inspect tnew1 tproj > "$work/t1i" 2>&1
+expect "T1 inspect: audit=ok template=current" grep -q 'audit=ok template=current' "$work/t1i"
+
+# ---- T2 Lima refuses a download whose digest differs: the runtime reports image-digest-mismatch
+STUB_DIGEST_MISMATCH=1 R provision tbad2 tproj small,disposable > "$work/t2" 2>&1
+expect "T2 a digest mismatch at download fails the provision as image-digest-mismatch" grep -q 'provision failed reason=image-digest-mismatch' "$work/t2"
+expect "T2 no VM was made" test ! -d "$lima/lockstep-tbad2"
+
+# ---- T3, T4 a template whose image is not pinned, or for another architecture, makes no disk
+grep -v '^  digest: ' "$work/template.keep" > "$tree/scripts/capsule/lima-capsule.yaml"
+R provision tbad3 tproj small,disposable > "$work/t3" 2>&1
+expect "T3 an image without a digest is refused (image-digest-missing)" grep -q 'provision refused reason=image-digest-missing' "$work/t3"
+expect "T3 no VM was made" test ! -d "$lima/lockstep-tbad3"
+sed 's/50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e/0000000000000000000000000000000000000000000000000000000000000000/' "$work/template.keep" > "$tree/scripts/capsule/lima-capsule.yaml"
+R provision tbad3b tproj small,disposable > "$work/t3b" 2>&1
+expect "T3 an image with another digest than the approved one is refused (image-digest-unapproved)" grep -q 'provision refused reason=image-digest-unapproved' "$work/t3b"
+sed 's/^  arch: aarch64$/  arch: x86_64/' "$work/template.keep" > "$tree/scripts/capsule/lima-capsule.yaml"
+R provision tbad4 tproj small,disposable > "$work/t4" 2>&1
+expect "T4 an image for another architecture is refused (image-arch-wrong)" grep -q 'provision refused reason=image-arch-wrong' "$work/t4"
+expect "T4 no VM was made" test ! -d "$lima/lockstep-tbad4"
+cp "$work/template.keep" "$tree/scripts/capsule/lima-capsule.yaml"
+
+# ---- T5 a record naming a template version this runtime does not know
+R provision tunk5 tproj small,disposable > /dev/null 2>&1
+sed 's/^template v2$/template v9/' "$rec/tunk5" > "$work/rec5" && cp "$work/rec5" "$rec/tunk5"
+R inspect tunk5 tproj > "$work/t5i" 2>&1
+expect "T5 inspect reports template=unknown" grep -q 'template=unknown' "$work/t5i"
+R start tunk5 tproj > "$work/t5s" 2>&1
+expect "T5 start is refused (template-unknown)" grep -q 'start refused reason=template-unknown' "$work/t5s"
+R reconfigure tunk5 tproj > "$work/t5r" 2>&1
+expect "T5 reconfigure is refused (template-unknown)" grep -q 'reconfigure refused reason=template-unknown' "$work/t5r"
+
+# ---- T6, T7 a capsule made before the pin (the 788234f template, no version in its record) is unchanged
+legacy_tpl=$work/template-788234f.yaml
+if git -C "$src" show 788234f:scripts/capsule/lima-capsule.yaml > "$legacy_tpl" 2>/dev/null; then
+  # As Phase 5 made it: the record without a version line, the configuration rendered then, a snapshot.
+  printf 'capsule tleg6\nproject tproj\nbackend lima\nvm lockstep-tleg6\nprofile large\ncpus 6\nmemory-gib 12\ndisk-gib 100\nexec-limit 7200\ndisposable no\ncreated 1794373456\nphase ready\n' > "$rec/tleg6"
+  sed -e 's/@CPUS@/6/' -e 's/@MEMORY@/12/' -e 's/@DISK@/100/' "$legacy_tpl" > "$rec/tleg6.yaml"
+  mkdir -p "$lima/lockstep-tleg6" "$state/capsules/snapshots/tleg6"
+  cp "$rec/tleg6.yaml" "$lima/lockstep-tleg6/lima.yaml"; echo Stopped > "$lima/lockstep-tleg6/status"; : > "$lima/lockstep-tleg6/disk"
+  printf 'verification snapshot\n' > "$state/capsules/snapshots/tleg6/verify.disk"
+  before=$(cat "$rec/tleg6" "$rec/tleg6.yaml" "$lima/lockstep-tleg6/lima.yaml" "$state/capsules/snapshots/tleg6/verify.disk" | digest)
+  R inspect tleg6 tproj > "$work/t6i" 2>&1
+  expect "T6 the pre-pin capsule inspects audit=ok template=current (not stale, not tampered)" grep -q 'audit=ok template=current' "$work/t6i"
+  R start tleg6 tproj > "$work/t6s" 2>&1
+  expect "T6 it starts" grep -q '^capsule-runtime 1 start ok ' "$work/t6s"
+  R stop tleg6 tproj > /dev/null 2>&1
+  R provision tleg6 tproj large > "$work/t6p" 2>&1
+  expect "T6 provisioning it again changes nothing (already=yes)" grep -q 'provision ok .*already=yes' "$work/t6p"
+  R stop tleg6 tproj > /dev/null 2>&1
+  echo Stopped > "$lima/lockstep-tleg6/status"
+  after=$(cat "$rec/tleg6" "$rec/tleg6.yaml" "$lima/lockstep-tleg6/lima.yaml" "$state/capsules/snapshots/tleg6/verify.disk" | digest)
+  expect "T6 its record keeps no version line (v1 by default) and nothing of it changed" test "$before" = "$after"
+  expect "T7 its snapshot is untouched" grep -qx 'verification snapshot' "$state/capsules/snapshots/tleg6/verify.disk"
+  expect "T6 it keeps the floating image it was made from" grep -q 'releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img"$' "$lima/lockstep-tleg6/lima.yaml"
+
+  # ---- T8 a new safety setting still reaches the pre-pin capsule (versions never freeze the settings)
+  awk '{ print } /^mounts: \[\]$/ { print "# a later setting" }' "$work/template.keep" > "$tree/scripts/capsule/lima-capsule.yaml"
+  R inspect tleg6 tproj > "$work/t8i" 2>&1
+  expect "T8 after a settings change the pre-pin capsule is stale" grep -q 'template=stale' "$work/t8i"
+  R reconfigure tleg6 tproj > "$work/t8r" 2>&1
+  expect "T8 reconfigure brings it current, keeping its own base image" grep -q 'reconfigure ok .*audit=ok' "$work/t8r"
+  expect "T8 its image is still the one its disk was made from" grep -q 'releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img"$' "$lima/lockstep-tleg6/lima.yaml"
+  expect "T8 and it has the new setting" grep -qx '# a later setting' "$lima/lockstep-tleg6/lima.yaml"
+  expect "T7 its snapshot is still untouched" grep -qx 'verification snapshot' "$state/capsules/snapshots/tleg6/verify.disk"
+  cp "$work/template.keep" "$tree/scripts/capsule/lima-capsule.yaml"
+
+  # ---- T9 a pre-pin record whose VM does not exist cannot make a new disk from the floating image
+  printf 'capsule tleg9\nproject tproj\nbackend lima\nvm lockstep-tleg9\nprofile small\ncpus 2\nmemory-gib 4\ndisk-gib 30\nexec-limit 1800\ndisposable yes\ncreated 1794373456\nphase creating\n' > "$rec/tleg9"
+  R provision tleg9 tproj small > "$work/t9" 2>&1
+  expect "T9 a pre-pin record cannot make a disk (image-digest-missing)" grep -q 'provision refused reason=image-digest-missing' "$work/t9"
+  expect "T9 no VM was made" test ! -d "$lima/lockstep-tleg9"
+
+  # ---- T10 (R-U4-8) a pre-pin capsule whose disk is gone is not started (Lima would make a disk from the floating image)
+  rm -f "$lima/lockstep-tleg6/disk"
+  R start tleg6 tproj > "$work/t10" 2>&1
+  expect "T10 start refuses to make a disk from the unpinned image" grep -q 'start refused reason=disk-missing-image-digest-missing' "$work/t10"
+  expect "T10 nothing was started" grep -qx Stopped "$lima/lockstep-tleg6/status"
+else
+  record FAIL "T6-T9 the 788234f template is not in this checkout's history"
+fi
+
+echo "check-capsule-template: $failures failure(s)"
+[ "$failures" = 0 ]

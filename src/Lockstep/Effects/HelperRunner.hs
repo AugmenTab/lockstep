@@ -20,6 +20,9 @@ module Lockstep.Effects.HelperRunner
   , requestCancel
   , sendCancel
   , interpretResult
+  , AttestExchange (..)
+  , requestAttestation
+  , resultLimitBytes
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -36,8 +39,8 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Flipstone.Prelude
-import System.Directory (createDirectory, doesFileExist, renameFile)
-import System.IO (FilePath, hClose)
+import System.Directory (createDirectory, doesFileExist, removeFile, renameFile)
+import System.IO (FilePath, IOMode (ReadMode), hClose, hFileSize, withFile)
 import System.Posix.IO (OpenFileFlags (creat, exclusive), OpenMode (WriteOnly), defaultFileFlags, fdToHandle, openFd)
 import Text.Read (readMaybe)
 import Text.Show (Show)
@@ -163,6 +166,38 @@ requestCancel channel name = do
           | runnerOutcome r == T.pack "ok" -> Right ()
           | otherwise -> Left (HelperRefused (runnerReason r))
 
+{- | Phase 6 Update 8C (R1): one host-boundary attestation asked of the helper:
+a fresh challenge, signed like every request; the helper's signed answer, with
+the challenge it must repeat. Waits up to the given tenths of a second. The
+answer is only read here; 'Lockstep.Effects.HostBoundary.helperAttestation'
+decides what it shows.
+-}
+data AttestExchange
+  = AttestExchange
+  { exchangeChallenge :: T.Text
+  , exchangeResult :: RunnerResult
+  }
+  deriving (Eq, Show)
+
+requestAttestation :: RunnerChannel -> Int -> IO (Either HelperFailure AttestExchange)
+requestAttestation channel ticks = do
+  challenge <- randomHex
+  sent <- send channel AttestOp challenge Nothing
+  case sent of
+    Left failure -> pure (Left failure)
+    Right rid -> do
+      answer <- awaitResult channel rid ticks
+      -- Asked every engine pass: its answer is removed once read (the helper never answers an id twice), and a request
+      -- left unanswered is withdrawn, so a restarted helper does not work through a backlog (review P11).
+      void (try (removeFile (runnerDirectory channel <> "/results/" <> T.unpack rid <> ".res")) :: IO (Either IOException ()))
+      void (try (removeFile (runnerDirectory channel <> "/requests/" <> T.unpack rid <> ".rreq")) :: IO (Either IOException ()))
+      pure (AttestExchange challenge <$> answer)
+
+-- | The largest signed result the service reads (a result is a few short lines); a larger file is invalid.
+resultLimitBytes :: Integer
+resultLimitBytes =
+  16384
+
 send :: RunnerChannel -> RunnerOp -> T.Text -> Maybe T.Text -> IO (Either HelperFailure T.Text)
 send (RunnerChannel dir key) op name digest = do
   ridText <- randomHex
@@ -192,9 +227,10 @@ awaitResult (RunnerChannel dir key) rid ticks = do
     path = dir <> "/results/" <> T.unpack rid <> ".res"
     loop n = do
       -- The helper places a result whole (rename); a read that fails is retried until the time is up.
-      read' <- try (doesFileExist path >>= \present -> if present then Just <$> BS.readFile path else pure Nothing)
+      read' <- try (doesFileExist path >>= \present -> if present then Just <$> readBounded path else pure Nothing)
       case read' of
-        Right (Just bytes) ->
+        Right (Just Nothing) -> pure (Left (HelperResultInvalid (T.pack "too-large")))
+        Right (Just (Just bytes)) ->
           pure $ case decodeRunnerResult key bytes of
             Left _ -> Left (HelperResultInvalid (T.pack "unsigned"))
             Right r
@@ -207,6 +243,15 @@ awaitResult (RunnerChannel dir key) rid ticks = do
         then pure (Left HelperNoResult)
         else threadDelay 100000 >> loop (n - 1 :: Int)
   loop ticks
+
+-- | The file's bytes, or nothing when it is larger than 'resultLimitBytes' (never read whole then).
+readBounded :: FilePath -> IO (Maybe BS.ByteString)
+readBounded path =
+  withFile path ReadMode $ \h -> do
+    size <- hFileSize h
+    if size > resultLimitBytes
+      then pure Nothing
+      else Just <$> BS.hGet h (fromIntegral size)
 
 {- | The run's result from the signed result and the two captured streams,
 whose digests must match the signed ones.

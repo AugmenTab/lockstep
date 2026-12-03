@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Phase 6 Update 8C (F-U8B-4): the evidence manifests verify after the operation that wrote them returns, nested ones
+# included; a write after sealing, a missing manifest or a failure to hash is never an apparently sealed package. The
+# Update 8B ordering (a log line appended after its manifest; .local/evals/phase-06-u8b, documented in
+# docs/gates/P6-U8C/evidence-integrity.md) is reproduced first and must be detected. Then every operator script that
+# seals evidence is held to sealing through scripts/lib/evidence-seal.sh, last. Model-free.
+#
+#   scripts/lib/check-evidence-seal
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+expect() { local d=$1; shift; if "$@"; then record PASS "$d"; else record FAIL "$d"; fi; }
+not() { ! "$@"; }
+# shellcheck source=scripts/lib/evidence-seal.sh
+. "$root/scripts/lib/evidence-seal.sh"
+w=$root/.local/check-evidence-seal-$$
+[ ! -e "$w" ] || { echo "NOT_RUN: $w exists"; exit 2; }
+trap 'rm -rf "$w"' EXIT
+mkdir -p "$w"
+
+# E1 the Update 8B order: inner manifest, then a log line, then the outer manifest over both
+mkdir -p "$w/e1/prepare"
+echo one > "$w/e1/prepare/prepare.log"
+(cd "$w/e1/prepare" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS 2> /dev/null || find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+echo "RESULT: appended after the manifest" >> "$w/e1/prepare/prepare.log"
+(cd "$w/e1" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS 2> /dev/null || find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+expect "E1 the Update 8B ordering (a nested log changed after its manifest) is detected" not evidence_verify "$w/e1"
+
+# E2 sealed in order: nested first, then the outer; both verify after return
+mkdir -p "$w/e2/prepare/sub" "$w/e2/install"
+echo log > "$w/e2/prepare/prepare.log"
+echo deep > "$w/e2/prepare/sub/deep.txt"
+expect "E2 a nested directory seals and verifies" evidence_seal "$w/e2/prepare"
+echo installed > "$w/e2/install/install.log"
+echo "final line, written before the seal" >> "$w/e2/run.log"
+expect "E2 the outer directory seals over the nested manifest" evidence_seal "$w/e2"
+expect "E2 the outer manifest covers the nested manifest" grep -q '\./prepare/SHA256SUMS$' "$w/e2/SHA256SUMS"
+expect "E2 after return, every manifest verifies" evidence_verify "$w/e2"
+# E3 any later write is detected, at any depth
+cp -R "$w/e2" "$w/e3"
+echo "late" >> "$w/e3/run.log"
+expect "E3 a top-level write after sealing is detected" not evidence_verify "$w/e3"
+cp -R "$w/e2" "$w/e3b"
+echo "late" >> "$w/e3b/prepare/sub/deep.txt"
+expect "E3 a nested write after sealing is detected" not evidence_verify "$w/e3b"
+cp -R "$w/e2" "$w/e3c"
+rm -f "$w/e3c/prepare/SHA256SUMS"
+expect "E3 a removed nested manifest is detected (the outer one names it)" not evidence_verify "$w/e3c"
+cp -R "$w/e2" "$w/e3d"
+rm -f "$w/e3d/SHA256SUMS"
+expect "E3 no manifest at all is never sealed evidence" not evidence_verify "$w/e3d"
+# E4 a failure to hash is a failure
+mkdir -p "$w/e4"
+echo x > "$w/e4/unreadable"
+chmod 000 "$w/e4/unreadable"
+if [ "$(id -u)" != 0 ]; then
+  expect "E4 a file that cannot be hashed fails the seal" not evidence_seal "$w/e4"
+  expect "E4 and leaves no manifest that would verify" not evidence_verify "$w/e4"
+else
+  record PASS "E4 (as root every file is readable: not applicable)"
+fi
+chmod 600 "$w/e4/unreadable"
+expect "E4 not a directory: refused" not evidence_seal "$w/none"
+mkdir -p "$w/e5"
+: > "$w/e5/empty-but-present"
+expect "E5 a directory with an empty file seals and verifies" evidence_seal "$w/e5"
+
+# S every operator script that writes a manifest does so through evidence_seal, and seals after its last log write
+for f in scripts/capsule/d6-sec-update8b-prepare scripts/capsule/d6-sec-update8b-qualify scripts/capsule/d6-sec-update8b-run \
+  scripts/capsule/d6-sec-qualify; do
+  expect "S $f seals only through evidence_seal (no hand-made SHA256SUMS)" not grep -q 'shasum -a 256 > SHA256SUMS' "$f"
+  expect "S $f seals its evidence" grep -q 'evidence_seal ' "$f"
+  # after the last evidence_seal line, nothing is written with say/tee/>> into the sealed directory
+  last=$(grep -n 'evidence_seal ' "$f" | tail -n 1 | cut -d : -f 1)
+  expect "S $f writes no log line after its final seal" test -z "$(tail -n "+$((last + 1))" "$f" | grep -E '(^|[^a-z_])say |tee -a|>> *"\$(out|idx|q|log)')"
+done
+
+echo "check-evidence-seal: $failures failure(s)"
+[ "$failures" = 0 ]

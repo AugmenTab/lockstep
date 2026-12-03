@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# Phase 6 Update 7 (D6-SEC v4 Part 2): scripts/capsule/pf-enforce against a STATEFUL stand-in pfctl modelled on the
+# owner's Mac (E-U6A-1 S1b): Apple's main ruleset, com.apple's children, InternetSharing's anchors and tables, lo0
+# skipped. The stand-in's options load behaves as pfctl's lineage does: every timeout and limit a file omits returns to
+# its default, an omitted hostid is regenerated, the skip list becomes exactly the file's (E-U6A-1 B2). Model-free:
+# nothing is installed and no real pfctl runs. It does NOT qualify the script on the host (that is D-11 V1b/V1c/V10/V11).
+#
+#   scripts/lib/check-pf-enforce
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+enforce=$root/scripts/capsule/pf-enforce
+work=$(mktemp -d "${TMPDIR:-/tmp}/lockstep-check-pfe.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+record() { printf '%s %s\n' "$1" "$2"; [ "$1" = PASS ] || failures=$((failures + 1)); }
+digest() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1; else sha256sum | cut -d ' ' -f 1; fi; }
+uid=$(id -u)
+child=com.apple/100.lockstep
+
+# ---- the stand-in pfctl: state in $F (one file per item; anchors in F/a/NAME-with-%-for-/)
+cat > "$work/pfctl" << 'EOF'
+#!/usr/bin/env bash
+F=$(dirname "$0")/pf
+printf '%s\n' "$*" >> "$F/calls"
+mode() { [ -f "$F/mode-$1" ]; }
+af() { printf '%s/a/%s' "$F" "$(printf '%s' "$1" | tr '/' '%')"; }
+skipped() { grep -qx "$1" "$F/skips"; }
+case "$*" in
+  "-s info") st=Disabled; [ "$(cat "$F/enabled")" = yes ] && st=Enabled
+    printf 'Status: %s for 1 days 00:00:00          Debug: %s\n' "$st" "$(cat "$F/debug")" ;;
+  "-v -s info") st=Disabled; [ "$(cat "$F/enabled")" = yes ] && st=Enabled
+    printf 'Status: %s for 1 days 00:00:00          Debug: %s\n\nHostid:   %s\nChecksum: 0xd41d8cd98f00b204e9800998ecf8427e\n' "$st" "$(cat "$F/debug")" "$(cat "$F/hostid")" ;;
+  "-s References") printf 'TOKEN   VALUE   AGE\n-----\n18446742974457  pfd  22d\n' ;;
+  "-s nat") cat "$F/main-nat" ;;
+  "-s rules") cat "$F/main-rules" ;;
+  "-v -s Anchors") sed 's/^/  /' "$F/anchors" ;;
+  "-s Interfaces -i lo0 -v") mode fail-lo0-read && { echo "pfctl: /dev/pf: Permission denied" >&2; exit 1; }
+    if skipped lo0; then echo 'lo0 (skip)'; else echo lo0; fi ;;
+  "-v -s Interfaces") while read -r i; do if skipped "$i"; then echo "$i (skip)"; else echo "$i"; fi; done < "$F/ifaces" ;;
+  "-s timeouts") while read -r n v; do printf '%-20s %10s\n' "$n" "$v"; done < "$F/timeouts" ;;
+  "-s memory") while read -r n v; do printf '%-13s hard limit %8s\n' "$n" "$v"; done < "$F/limits" ;;
+  "-a "*" -s rules") a=${2}; [ -f "$(af "$a").rules" ] && cat "$(af "$a").rules" ;;
+  "-a "*" -s nat") a=${2}; [ -f "$(af "$a").nat" ] && cat "$(af "$a").nat" ;;
+  "-a "*" -s Tables") a=${2}; for t in "$(af "$a")".table.*; do [ -f "$t" ] && echo "${t##*.table.}"; done ;;
+  "-a "*" -t "*" -T show") a=${2}; t=${4}; [ -f "$(af "$a").table.$t" ] && cat "$(af "$a").table.$t" ;;
+  "-n -a "*" -f "*) mode fail-child-parse && { echo "pfctl: syntax error" >&2; exit 1; }; [ -f "$5" ] ;;
+  "-a "*" -f "*) a=${2}
+    grep -qx "$a" "$F/anchors" || { echo "$a" >> "$F/anchors"; sort -o "$F/anchors" "$F/anchors"; }
+    if mode child-load-alters; then sed 's/user = /user = 9/' "$F/printed-rules" > "$(af "$a").rules"; else cp "$F/printed-rules" "$(af "$a").rules"; fi
+    cp "$F/printed-table" "$(af "$a").table.lockstep_private" ;;
+  "-a "*" -F rules") a=${2}; rm -f "$(af "$a").rules"; echo "rules cleared" ;;
+  "-a "*" -F Tables") a=${2}; rm -f "$(af "$a")".table.*; echo "0 tables deleted" ;;
+  "-k "*" -k "*) echo "killed 0 states from 1 sources and 0 destinations" ;;
+  "-n -O -f "*) mode fail-options-parse && { echo "pfctl: syntax error" >&2; exit 1; }
+    grep -v -E '^(set timeout [a-z0-9.]+ [0-9]+|set limit [a-z-]+ [0-9]+|set hostid 0x[0-9a-f]+|set debug [a-z]+|set skip on \{ [a-z0-9 ]+ \}|#.*)$' "$4" | grep -q . && { echo "pfctl: syntax error in $4" >&2; exit 1; }
+    exit 0 ;;
+  "-O -f "*) f=$3
+    : > "$F/t.new"; while read -r n d; do v=$(sed -n "s/^set timeout $n \([0-9]*\)$/\1/p" "$f"); echo "$n ${v:-${d%s}}s" >> "$F/t.new"; done < "$F/timeout-defaults"; mv "$F/t.new" "$F/timeouts"
+    sed -i.bak 's/^\(adaptive\.[a-z]*\) \([0-9]*\)s$/\1 \2 states/' "$F/timeouts"
+    : > "$F/l.new"; while read -r n d; do v=$(sed -n "s/^set limit $n \([0-9]*\)$/\1/p" "$f"); echo "$n ${v:-$d}" >> "$F/l.new"; done < "$F/limit-defaults"; mv "$F/l.new" "$F/limits"
+    h=$(sed -n 's/^set hostid \(0x[0-9a-f]*\)$/\1/p' "$f"); echo "${h:-0x0badc0de}" > "$F/hostid"
+    d=$(sed -n 's/^set debug \([a-z]*\)$/\1/p' "$f"); case $d in urgent) echo Urgent ;; misc) echo Misc ;; loud) echo Loud ;; *) echo None ;; esac > "$F/debug"
+    sed -n 's/^set skip on { \(.*\) }$/\1/p' "$f" | tr ' ' '\n' | sed '/^$/d' > "$F/skips"
+    mode options-also-change-hostid && echo 0x00000001 > "$F/hostid"
+    mode options-change-hostid-once && { echo 0x00000001 > "$F/hostid"; rm -f "$F/mode-options-change-hostid-once"; }
+    mode reskip-after-load && echo lo0 >> "$F/skips"
+    : ;;
+  *) echo "stand-in pfctl: unexpected call: $*" >&2; exit 9 ;;
+esac
+exit 0
+EOF
+chmod +x "$work/pfctl"
+F=$work/pf
+# the host's own addresses, as macOS ifconfig prints them (scope suffixes included)
+cat > "$work/ifconfig" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' 'lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384' '	inet 127.0.0.1 netmask 0xff000000' '	inet6 ::1 prefixlen 128' \
+  '	inet6 fe80::1%lo0 prefixlen 64 scopeid 0x1' 'en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500' \
+  '	inet 192.168.1.197 netmask 0xffffff00 broadcast 192.168.1.255' '	inet6 2600:1700:197c:4810::abcd prefixlen 64 autoconf secured'
+EOF
+chmod +x "$work/ifconfig"
+
+reset() { # the Mac as measured at S1b: no Lockstep child loaded, lo0 skipped
+  rm -rf "$F"; mkdir -p "$F/a"
+  echo yes > "$F/enabled"; echo Urgent > "$F/debug"; echo 0x816b9305 > "$F/hostid"
+  printf '%s\n' 'nat-anchor "com.apple/*" all' 'nat-anchor "com.apple.internet-sharing" all' 'rdr-anchor "com.apple/*" all' 'rdr-anchor "com.apple.internet-sharing" all' > "$F/main-nat"
+  printf '%s\n' 'scrub-anchor "com.apple/*" all fragment reassemble' 'scrub-anchor "com.apple.internet-sharing" all fragment reassemble' 'anchor "com.apple/*" all' 'anchor "com.apple.internet-sharing" all' > "$F/main-rules"
+  printf '%s\n' com.apple com.apple.internet-sharing com.apple.internet-sharing/network_isolation com.apple/100.lockstep-probe com.apple/200.AirDrop com.apple/250.ApplicationFirewall | sort > "$F/anchors"
+  printf '%s\n' 'anchor "200.AirDrop/*" all' 'anchor "250.ApplicationFirewall/*" all' > "$F/a/com.apple.rules"
+  printf '%s\n' 'pass quick on bridge100 inet from 192.168.138.0/23 to 192.168.138.0/23 flags any keep state' 'block drop quick inet from <network_isolation_table_v4> to <network_isolation_table_v4>' > "$F/a/com.apple.internet-sharing%network_isolation.rules"
+  printf '%s\n' '   10.213.6.0/24' '   192.168.138.0/23' > "$F/a/com.apple.internet-sharing%network_isolation.table.network_isolation_table_v4"
+  printf '%s\n' ALL bridge100 en0 lo0 utun0 vmenet0 > "$F/ifaces"; echo lo0 > "$F/skips"
+  # current timeouts/limits deliberately differ from the defaults, so an omitted value would show
+  # S1b's 25 timeouts and 6 limits, measured; the "defaults" deliberately differ, so an omitted value would show
+  printf '%s\n' 'tcp.first 120s' 'tcp.opening 30s' 'tcp.established 86400s' 'tcp.closing 900s' 'tcp.finwait 45s' 'tcp.closed 90s' \
+    'tcp.tsdiff 60s' 'udp.first 60s' 'udp.single 30s' 'udp.multiple 120s' 'icmp.first 20s' 'icmp.error 10s' 'grev1.first 120s' \
+    'grev1.initiating 30s' 'grev1.estblished 1800s' 'esp.first 120s' 'esp.estblished 900s' 'other.first 60s' 'other.single 30s' \
+    'other.multiple 120s' 'frag 30s' 'interval 10s' 'adaptive.start 6000 states' 'adaptive.end 12000 states' 'src.track 0s' > "$F/timeouts"
+  awk '{ print $1, "7s" }' "$F/timeouts" > "$F/timeout-defaults"
+  printf '%s\n' 'states 10000' 'app-states 10000' 'src-nodes 10000' 'frags 5000' 'tables 1000' 'table-entries 200000' > "$F/limits"
+  awk '{ print $1, 77 }' "$F/limits" > "$F/limit-defaults"
+  printf '%s\n' "block return out quick proto tcp from any to (self) user = $uid" "block return out quick proto udp from any to (self) user = $uid" \
+    "block return out quick proto tcp from any to <lockstep_private> user = $uid" "block return out quick proto udp from any to <lockstep_private> user = $uid" > "$F/printed-rules"
+  # pf's own spelling (inet_ntop): ::1/128 printed bare, ::ffff:0:0/96 as an IPv4-mapped address (review F1)
+  printf '%s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1 ::ffff:0.0.0.0/96 fc00::/7 fe80::/10 ff00::/8 | sed 's/^/   /' > "$F/printed-table"
+  : > "$F/calls"
+  rm -rf "$work/etc" "$work/run" "$work/log"; mkdir -p "$work/etc" "$work/run"; chmod 755 "$work/etc" "$work/run"
+  cp "$root/docs/gates/P6-U7/files/com.lockstep.capsule" "$work/etc/com.lockstep.capsule"; chmod 644 "$work/etc/com.lockstep.capsule" # the package's file
+  # the digests the installation records after its first load (D6-SEC v4 §C), from pf's printed forms
+  printf 'lockstep-pf-enforce 1\nanchor %s\nrules-file %s\nrules-sha256 %s\ntable-sha256 %s\n' "$child" "$work/etc/com.lockstep.capsule" \
+    "$(digest < "$F/printed-rules")" "$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' "$F/printed-table" | LC_ALL=C sort | digest)" > "$work/etc/pf-enforce.conf"
+  chmod 644 "$work/etc/pf-enforce.conf"
+}
+pfe() { "$enforce" "--$1" --conf "$work/etc/pf-enforce.conf" --pfctl "$work/pfctl" --ifconfig "$work/ifconfig" --state-dir "$work/run" --log "$work/log" > "$work/out" 2>&1; rc=$?; }
+skipped() { grep -qx "$1" "$F/skips"; }
+owner_mode_of() { stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1"; }
+calls_with() { grep -c -E -- "$1" "$F/calls" | tr -d ' '; }
+no_forbidden_calls() { # LABEL: no main load, no enable/disable, no flush outside the child, no unexpected call
+  local bad
+  bad=$(grep -E -- '(^|[[:space:]])-[EdX]([[:space:]]|$)|-F (all|rules|nat|Tables|states)$' "$F/calls" | grep -v -E "^-a $child -F (rules|Tables)$" | head -n 1)
+  [ -z "$bad" ] && bad=$(grep -E -- '-f ' "$F/calls" | grep -v -E "^(-n )?-a $child -f |^(-n )?-O -f " | head -n 1)
+  [ -z "$bad" ] && grep -q 'unexpected call' "$work/out" && bad="an unexpected pfctl call"
+  [ -z "$bad" ] && record PASS "$1: only child-scoped loads, options-only loads, reads and state kills" || record FAIL "$1: forbidden call: $bad"
+}
+same_options_as_s1b() { # LABEL: every option the S1b state had, unchanged (only lo0's flag may differ)
+  if [ "$(cat "$F/hostid")" = 0x816b9305 ] && [ "$(cat "$F/debug")" = Urgent ] && grep -qx 'tcp.first 120s' "$F/timeouts" &&
+    grep -qx 'adaptive.start 6000 states' "$F/timeouts" && grep -qx 'tcp.established 86400s' "$F/timeouts" && grep -qx 'interval 10s' "$F/timeouts" &&
+    grep -qx 'states 10000' "$F/limits" && grep -qx 'table-entries 200000' "$F/limits"; then
+    record PASS "$1: every timeout, limit, the hostid and debug level unchanged"
+  else record FAIL "$1: options changed: $(tr '\n' ' ' < "$F/timeouts") / $(tr '\n' ' ' < "$F/limits") / $(cat "$F/hostid") $(cat "$F/debug")"; fi
+}
+
+# F1 first apply on the measured S1b state (boot, or the installation's first run)
+reset; pfe apply
+if [ "$rc" = 0 ] && [ -f "$F/a/com.apple%100.lockstep.rules" ] && ! skipped lo0; then record PASS "F1 apply: child loaded and lo0 un-skipped (exit 0)"; else record FAIL "F1 apply: rc=$rc $(cat "$work/out")"; fi
+same_options_as_s1b "F1"
+[ "$(calls_with "^-n -O -f ")" = 1 ] && [ "$(calls_with "^-O -f ")" = 1 ] && [ "$(calls_with "^-n -a $child -f ")" = 1 ] && record PASS "F1 each load parse-checked first (-n) and done once" || record FAIL "F1 parse-check before each load: $(tr '\n' ';' < "$F/calls")"
+# after a CHILD recovery: states from each host address to each private range of its family (2 x 11 IPv4 + 3 x 5
+# IPv6 = 37 pairs), never "from anywhere" (that would also cut the owner's VM-to-VM flows; review F3)
+if [ "$(calls_with '^-k ')" = 37 ] && grep -qx -- '-k 192.168.1.197 -k 192.168.0.0/16' "$F/calls" && grep -qx -- '-k fe80::1 -k fc00::/7' "$F/calls" &&
+  [ "$(calls_with '^-k (0\.0\.0\.0/0|::/0) ')" = 0 ] && [ "$(calls_with '^-k [0-9.]+ -k [^ ]*:')" = 0 ]; then
+  record PASS "F1 after the child's recovery: states from the host's own addresses to each private range killed (37 same-family pairs)"
+else record FAIL "F1 state kills: $(calls_with '^-k ') $(grep -- '^-k ' "$F/calls" | head -n 3 | tr '\n' ';')"; fi
+grep -q 'applied' "$work/run/pf-enforce.status" && record PASS "F1 the status file records the apply" || record FAIL "F1 status file: $(cat "$work/run/pf-enforce.status" 2> /dev/null)"
+no_forbidden_calls "F1"
+grep -qx com.apple/100.lockstep-probe "$F/anchors" && [ -f "$F/a/com.apple.internet-sharing%network_isolation.rules" ] && record PASS "F1 other anchors (InternetSharing's, the D2 residue) untouched" || record FAIL "F1 other anchors"
+pfe check; [ "$rc" = 0 ] && record PASS "F1 --check then reports the boundary in force (exit 0)" || record FAIL "F1 --check: rc=$rc $(cat "$work/out")"
+
+# F2 idempotent: a second apply with everything in force changes nothing and kills nothing
+: > "$F/calls"; pfe apply
+if [ "$rc" = 0 ] && [ "$(calls_with ' -f |^-k |-F ')" = 0 ]; then record PASS "F2 a second apply only reads (no load, no kill)"; else record FAIL "F2 idempotent: $(tr '\n' ';' < "$F/calls")"; fi
+
+# F3 something re-skips lo0: only lo0 is restored, states killed again
+echo lo0 > "$F/skips"; : > "$F/calls"; pfe apply
+if [ "$rc" = 0 ] && ! skipped lo0 && [ "$(calls_with "^-a $child -f ")" = 0 ] && [ "$(calls_with '^-k ')" = 0 ]; then record PASS "F3 lo0 re-skipped: un-skipped again, child untouched, no state kill (a skipped lo0 keeps none)"; else record FAIL "F3 re-skip: rc=$rc $(tr '\n' ';' < "$F/calls")"; fi
+same_options_as_s1b "F3"
+
+# F4 the child flushed (policy loss): reloaded, lo0 untouched, states killed
+rm -f "$F/a/com.apple%100.lockstep.rules"; : > "$F/calls"; pfe apply
+if [ "$rc" = 0 ] && [ -f "$F/a/com.apple%100.lockstep.rules" ] && [ "$(calls_with '^-O -f ')" = 0 ] && [ "$(calls_with '^-k ')" = 37 ]; then record PASS "F4 child flushed: reloaded, no options load, states killed"; else record FAIL "F4 flushed child: rc=$rc $(tr '\n' ';' < "$F/calls")"; fi
+# F4b the child's table lost alone (rules intact): the table digest notices; reloaded
+rm -f "$F/a/com.apple%100.lockstep.table.lockstep_private"; : > "$F/calls"; pfe apply
+[ "$rc" = 0 ] && [ "$(calls_with "^-a $child -f ")" = 1 ] && record PASS "F4b the child's table lost: detected by its digest and reloaded" || record FAIL "F4b lost table: rc=$rc"
+
+# F5 pf disabled: nothing is changed and pf is never enabled
+reset; echo no > "$F/enabled"; pfe apply
+if [ "$rc" = 2 ] && [ "$(calls_with ' -f |^-k |-E')" = 0 ] && skipped lo0; then record PASS "F5 pf disabled: exit 2, nothing loaded, never -E"; else record FAIL "F5 pf disabled: rc=$rc $(tr '\n' ';' < "$F/calls")"; fi
+
+# F6 the options file does not parse: no options load, lo0 stays skipped
+reset; touch "$F/mode-fail-options-parse"; pfe apply
+if [ "$rc" = 6 ] && [ "$(calls_with '^-O -f ')" = 0 ] && skipped lo0; then record PASS "F6 options parse failure: nothing loaded (exit 6)"; else record FAIL "F6 options parse failure: rc=$rc $(tr '\n' ';' < "$F/calls")"; fi
+
+# F7 an options load that changes more than lo0 (here: the hostid): detected, restored from V0, exit 4
+reset; touch "$F/mode-options-change-hostid-once"; pfe apply
+if [ "$rc" = 4 ] && grep -q 'restored from V0 and verified' "$work/run/pf-enforce.latched" && [ "$(cat "$F/hostid")" = 0x816b9305 ]; then
+  record PASS "F7 an options load with a wider effect: options restored from V0, verified, LATCHED (exit 4)"
+else record FAIL "F7 wider effect: rc=$rc $(cat "$work/out")"; fi
+[ "$(calls_with '^-k ')" = 0 ] && record PASS "F7 no state kill after a failed apply" || record FAIL "F7 kills after failure"
+# F7b latched: later runs change nothing until the owner removes the latch (no options load every 30 s; review F2)
+: > "$F/calls"; echo lo0 > "$F/skips"; pfe apply
+if [ "$rc" = 4 ] && [ "$(calls_with ' -f |^-k |-F ')" = 0 ]; then record PASS "F7b latched: the next run changes nothing (exit 4)"; else record FAIL "F7b latched: rc=$rc $(tr '\n' ';' < "$F/calls")"; fi
+pfe check; [ "$rc" = 3 ] && grep -q '^LATCHED' "$work/out" && record PASS "F7b --check reports the latch" || record FAIL "F7b --check latch: $(cat "$work/out")"
+rm -f "$work/run/pf-enforce.latched"; pfe apply
+[ "$rc" = 0 ] && ! skipped lo0 && record PASS "F7b once the owner removes the latch, the next run applies" || record FAIL "F7b after unlatch: rc=$rc"
+# F7c a wider effect that persists (every options load also changes the hostid): the restore cannot verify; latched
+reset; touch "$F/mode-options-also-change-hostid"; pfe apply
+if [ "$rc" = 4 ] && grep -q 'did NOT bring' "$work/run/pf-enforce.latched"; then record PASS "F7c a persistent wider effect: the unverified restore is latched and reported"; else record FAIL "F7c persistent: rc=$rc $(cat "$work/out")"; fi
+
+# F8 another interface already skipped: lo0 un-skipped, the other one kept skipped
+reset; echo utun0 >> "$F/skips"; pfe apply
+if [ "$rc" = 0 ] && ! skipped lo0 && skipped utun0; then record PASS "F8 another skipped interface (utun0) stays skipped; only lo0 changes"; else record FAIL "F8 other skip: rc=$rc skips=$(tr '\n' ' ' < "$F/skips")"; fi
+
+# F9 untrusted configuration: writable by others, or a link
+reset; chmod 666 "$work/etc/pf-enforce.conf"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F9 a configuration others can write is refused before any pfctl call" || record FAIL "F9 writable conf: rc=$rc"
+reset; chmod 777 "$work/etc"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F9 a configuration in a directory others can write is refused" || record FAIL "F9 writable conf dir: rc=$rc"
+reset; mv "$work/etc/pf-enforce.conf" "$work/etc/real.conf"; ln -s "$work/etc/real.conf" "$work/etc/pf-enforce.conf"; pfe apply
+[ "$rc" = 70 ] && record PASS "F9 a configuration that is a link is refused" || record FAIL "F9 linked conf: rc=$rc"
+reset; sed -i.bak 's|^anchor .*|anchor com.lockstep.capsule|' "$work/etc/pf-enforce.conf"; rm -f "$work/etc/pf-enforce.conf.bak"; pfe apply
+[ "$rc" = 70 ] && record PASS "F9 a configuration naming another anchor is refused" || record FAIL "F9 other anchor: rc=$rc"
+reset; chmod 666 "$work/etc/com.lockstep.capsule"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F9 a rules file others can write is refused" || record FAIL "F9 writable rules file: rc=$rc"
+
+# F10 --check is read-only
+reset; pfe check
+if [ "$rc" = 3 ] && [ "$(calls_with ' -f |^-k |-F ')" = 0 ]; then record PASS "F10 --check on S1b: not in force (exit 3), reads only"; else record FAIL "F10 check: rc=$rc $(tr '\n' ';' < "$F/calls")"; fi
+
+# F11 --remove: the child emptied (its listing stays, D2), lo0 skipped again, other options unchanged
+reset; pfe apply; : > "$F/calls"; pfe remove
+if [ "$rc" = 0 ] && skipped lo0 && [ ! -f "$F/a/com.apple%100.lockstep.rules" ] && [ -z "$(ls "$F/a/" | grep 'com.apple%100.lockstep.table')" ] && grep -qx "$child" "$F/anchors"; then
+  record PASS "F11 remove: child rules and table flushed (empty listing stays), lo0 skipped"
+else record FAIL "F11 remove: rc=$rc $(cat "$work/out")"; fi
+same_options_as_s1b "F11"
+no_forbidden_calls "F11"
+
+# F12 the child does not hold the recorded rules after a load: refused, no kill
+reset; touch "$F/mode-child-load-alters"; pfe apply
+if [ "$rc" = 5 ] && [ "$(calls_with '^-k ')" = 0 ]; then record PASS "F12 loaded rules differ from the recorded digest: exit 5, no state kill"; else record FAIL "F12 altered load: rc=$rc"; fi
+reset; touch "$F/mode-fail-child-parse"; pfe apply
+if [ "$rc" = 5 ] && [ "$(calls_with "^-a $child -f ")" = 0 ]; then record PASS "F12 a rules file that does not parse is not loaded (exit 5)"; else record FAIL "F12 parse failure: rc=$rc"; fi
+
+# F13 one run at a time; a stale lock (dead pid) is taken over
+reset; mkdir "$work/run/pf-enforce.lock"; echo $$ > "$work/run/pf-enforce.lock/pid"; pfe apply
+[ "$rc" = 75 ] && [ ! -s "$F/calls" ] && record PASS "F13 a running instance holds the lock (exit 75, no pfctl call)" || record FAIL "F13 lock: rc=$rc"
+rm -rf "$work/run/pf-enforce.lock"; mkdir "$work/run/pf-enforce.lock"; echo 999999 > "$work/run/pf-enforce.lock/pid"; pfe apply
+[ "$rc" = 0 ] && [ ! -e "$work/run/pf-enforce.lock" ] && record PASS "F13 a stale lock (pid gone) is taken over and released" || record FAIL "F13 stale lock: rc=$rc"
+reset; mkdir "$work/run/pf-enforce.lock"; pfe apply
+[ "$rc" = 75 ] && [ ! -s "$F/calls" ] && grep -q busy "$work/log" && record PASS "F13 a recent lock without a pid yet is busy, and the busy exit is logged (review F11)" || record FAIL "F13 empty-pid lock: rc=$rc"
+reset; mkdir "$work/run/pf-enforce.lock"; echo $$ > "$work/run/pf-enforce.lock/pid"; touch -t 202001010000 "$work/run/pf-enforce.lock"; pfe apply
+[ "$rc" = 0 ] && record PASS "F13 a lock older than 5 min is stale even if its pid was reused" || record FAIL "F13 old lock: rc=$rc"
+
+# F16 an options load that was interrupted (killed, power loss) and left options changed: latched at the next run
+reset; pfe apply; printf '== status\nStatus: Enabled Debug: Urgent\n== hostid\nHostid:   0x11111111\n' > "$work/run/pf-enforce.pending"; : > "$F/calls"; pfe apply
+[ "$rc" = 4 ] && grep -q 'interrupted' "$work/run/pf-enforce.latched" && [ "$(calls_with ' -f |^-k ')" = 0 ] && record PASS "F16 an interrupted options load that changed options is latched" || record FAIL "F16 interrupted: rc=$rc $(cat "$work/out")"
+# F17 lo0's state unreadable: never taken as filtered
+reset; touch "$F/mode-fail-lo0-read"; pfe apply
+[ "$rc" = 7 ] && [ "$(calls_with ' -f |^-k ')" = 0 ] && record PASS "F17 lo0 unreadable: exit 7, nothing loaded" || record FAIL "F17 apply unreadable lo0: rc=$rc"
+pfe check; [ "$rc" = 3 ] && grep -q 'lo0: unknown' "$work/out" && record PASS "F17 --check: lo0 unknown is not filtered (exit 3)" || record FAIL "F17 check unreadable lo0: rc=$rc $(cat "$work/out")"
+# F18 a configuration without the table digest is refused
+reset; grep -v '^table-sha256' "$work/etc/pf-enforce.conf" > "$work/etc/c2"; mv "$work/etc/c2" "$work/etc/pf-enforce.conf"; chmod 644 "$work/etc/pf-enforce.conf"; pfe apply
+[ "$rc" = 70 ] && record PASS "F18 a configuration without table-sha256 is refused" || record FAIL "F18 no table digest: rc=$rc"
+
+# F15 the options load leaves lo0 skipped (Apple's -O stopped reconciling skips: E-U6A-1's B-): exit 6, no kill
+reset; touch "$F/mode-reskip-after-load"; pfe apply
+if [ "$rc" = 6 ] && [ "$(calls_with '^-k ')" = 0 ] && grep -q 'not filtered after the options load' "$work/run/pf-enforce.latched"; then record PASS "F15 lo0 still skipped after the options load: latched (exit 6), no state kill"; else record FAIL "F15 still skipped: rc=$rc $(cat "$work/out")"; fi
+
+# ---- Update 8A: the state directory moved to /var/db/lockstep; its trust, and boot-scoped state
+pfe_sd() { # DIR MODE: like pfe, with another state directory
+  "$enforce" "--$2" --conf "$work/etc/pf-enforce.conf" --pfctl "$work/pfctl" --ifconfig "$work/ifconfig" --state-dir "$1" --log "$work/log" > "$work/out" 2>&1; rc=$?
+}
+other_boot=00000000-0000-4000-8000-000000000000
+# F19 the Mac's /private/var/run (root:daemon 0775, not sticky) as the state directory's parent: refused, no pfctl call
+reset; mkdir -m 775 "$work/p775"; chmod 775 "$work/p775"; pfe_sd "$work/p775/lockstep" apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && grep -q 'not a private directory' "$work/out" && record PASS "F19 a state directory under a group-writable, non-sticky parent (macOS /var/run 0775) is refused (exit 70), no pfctl call" || record FAIL "F19 0775 parent: rc=$rc $(cat "$work/out")"
+reset; mkdir -m 755 "$work/p755"; chmod 755 "$work/p755"; pfe_sd "$work/p755/lockstep" apply
+[ "$rc" = 0 ] && [ "$(owner_mode_of "$work/p755/lockstep")" = 755 ] && record PASS "F19 under a protected 0755 parent (as /var/db): accepted, the state directory made 0755" || record FAIL "F19 0755 parent: rc=$rc $(cat "$work/out")"
+reset; mkdir -p "$work/g775/mid"; chmod 775 "$work/g775"; chmod 755 "$work/g775/mid"; pfe_sd "$work/g775/mid/lockstep" apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F19 a group-writable, non-sticky ancestor further up is refused too" || record FAIL "F19 0775 grandparent: rc=$rc"
+reset; mkdir "$work/sticky"; chmod 1777 "$work/sticky"; pfe_sd "$work/sticky/lockstep" apply
+[ "$rc" = 0 ] && record PASS "F19 a sticky world-writable ancestor (as /tmp) is accepted (unchanged rule)" || record FAIL "F19 sticky: rc=$rc $(cat "$work/out")"
+# F20 a substituted or wrongly made state directory: a link, mode 0775, a regular file, another owner's; a linked boot marker
+reset; mkdir -m 755 "$work/real"; ln -s "$work/real" "$work/linked"; pfe_sd "$work/linked" apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a state directory that is a link is refused" || record FAIL "F20 linked: rc=$rc"
+reset; chmod 775 "$work/run"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a state directory of mode 0775 is refused" || record FAIL "F20 0775 state dir: rc=$rc"
+reset; rm -rf "$work/run"; echo x > "$work/run"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a regular file in the state directory's place is refused" || record FAIL "F20 file: rc=$rc"
+reset
+if [ "$uid" = 0 ]; then mkdir -m 755 "$work/theirs"; chown 65534 "$work/theirs"; theirs=$work/theirs; else theirs=/; fi # root's, when unprivileged
+pfe_sd "$theirs" check
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a state directory owned by another uid ($theirs) is refused" || record FAIL "F20 other owner: rc=$rc"
+reset; ln -s "$work/elsewhere" "$work/run/pf-enforce.boot"; pfe apply
+[ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20 a boot marker that is a link is refused" || record FAIL "F20 linked boot marker: rc=$rc"
+# F20b an ACL on the state directory, also when the directory has an extended attribute (macOS then shows "@", not
+# "+", in ls -ld: Update 8A review M1). macOS: chmod +a; Linux: setfacl; neither: reported as not run, not passed.
+acl_on() { # DIR: an ACL granting everyone write, plus an extended attribute where the platform has them
+  if chmod +a "everyone allow add_file,delete_child" "$1" 2> /dev/null; then xattr -w com.lockstep.test 1 "$1" 2> /dev/null; return 0; fi
+  command -v setfacl > /dev/null 2>&1 && setfacl -m u:65534:rwx "$1" 2> /dev/null
+}
+reset
+if acl_on "$work/run"; then
+  pfe apply
+  [ "$rc" = 70 ] && [ ! -s "$F/calls" ] && record PASS "F20b a state directory with an ACL (and an extended attribute) is refused" || record FAIL "F20b ACL: rc=$rc $(cat "$work/out")"
+else echo "NOT RUN F20b (no chmod +a or setfacl here; the macOS run covers it)"; fi
+# F21 boot-scoped state: /var/db survives a reboot; the previous boot session's latch, pending marker, lock and status
+# describe nothing after pf was rebuilt (v4 §A.1: a reboot tries once more)
+reset; echo "$other_boot" > "$work/run/pf-enforce.boot"; echo "2026-01-01T00:00:00Z an old anomaly" > "$work/run/pf-enforce.latched"
+pfe check; c1=$rc; grep -q '^LATCHED' "$work/out"; l1=$?
+# --check writes no boot state (review L4): the marker and the old latch are as they were, nothing logged
+if [ "$(cat "$work/run/pf-enforce.boot")" = "$other_boot" ] && [ -f "$work/run/pf-enforce.latched" ] && ! grep -q 'boot session' "$work/log" 2> /dev/null; then
+  record PASS "F21 --check leaves the previous boot's marker and latch as they are (read-only)"
+else record FAIL "F21 --check changed boot state"; fi
+pfe apply
+if [ "$c1" = 3 ] && [ "$l1" = 1 ] && [ "$rc" = 0 ] && ! skipped lo0 && [ ! -e "$work/run/pf-enforce.latched" ] && grep -q "discarding the previous boot's latch: 2026-01-01T00:00:00Z an old anomaly" "$work/log" &&
+  [ "$(cat "$work/run/pf-enforce.boot")" != "$other_boot" ]; then
+  record PASS "F21 a latch of the previous boot session: not reported by --check, discarded (logged) by the first apply, which applies"
+else record FAIL "F21 previous-boot latch: check=$c1 latched-line=$l1 apply=$rc $(cat "$work/out")"; fi
+# the same boot's latch still holds (F7b's rule is unchanged within a boot)
+touch "$work/run/pf-enforce.latched"; echo lo0 > "$F/skips"; : > "$F/calls"; pfe apply
+[ "$rc" = 4 ] && [ "$(calls_with ' -f |^-k |-F ')" = 0 ] && record PASS "F21 a latch of this boot session still stops every change (exit 4)" || record FAIL "F21 same-boot latch: rc=$rc"
+reset; echo "$other_boot" > "$work/run/pf-enforce.boot"; printf '== status\nStatus: Enabled Debug: Urgent\n== hostid\nHostid:   0x11111111\n' > "$work/run/pf-enforce.pending"; pfe apply
+[ "$rc" = 0 ] && [ ! -e "$work/run/pf-enforce.latched" ] && [ ! -e "$work/run/pf-enforce.pending" ] && record PASS "F21 a pending marker of the previous boot (hostid regenerated at boot) is discarded, not latched" || record FAIL "F21 previous-boot pending: rc=$rc $(cat "$work/out")"
+reset; mkdir "$work/run/pf-enforce.lock"; echo $$ > "$work/run/pf-enforce.lock/pid"; echo "$other_boot" > "$work/run/pf-enforce.lock/boot"; pfe apply
+[ "$rc" = 0 ] && record PASS "F21 a fresh lock of the previous boot whose pid number is alive again is stale" || record FAIL "F21 previous-boot lock: rc=$rc $(cat "$work/out")"
+grep -q "(boot $(cat "$work/run/pf-enforce.boot"))" "$work/run/pf-enforce.status" && record PASS "F21 the status line names its boot session" || record FAIL "F21 status: $(cat "$work/run/pf-enforce.status")"
+# F22 a persisted success status is never evidence: --check reads pf, not the status file
+reset; echo "2026-01-01T00:00:00Z enforced child and lo0 in force (boot $other_boot)" > "$work/run/pf-enforce.status"; pfe check
+[ "$rc" = 3 ] && grep -q 'NOT the recorded' "$work/out" && record PASS "F22 a persisted 'enforced' status does not make --check pass with the child absent" || record FAIL "F22 status not evidence: rc=$rc"
+# F23 the default state directory is /var/db/lockstep (Update 8A)
+grep -q '^mode="" conf=/etc/lockstep/pf-enforce.conf pfctl=/sbin/pfctl ifconfig=/sbin/ifconfig sdir=/var/db/lockstep$' "$enforce" &&
+  ! grep -v '^[[:space:]]*#' "$enforce" | grep -q '/var/run' && record PASS "F23 the default state directory is /var/db/lockstep; no /var/run outside comments" || record FAIL "F23 default state directory"
+
+# F14 statically: pfctl runs only through rd and wr; every wr is one of the allowed forms; no -E/-d
+sites=$(grep -v '^[[:space:]]*#' "$enforce" | grep -c '"$pfctl"')
+badwr=$(grep -v '^[[:space:]]*#' "$enforce" | grep -o -E '(^|[;&|[:space:]])wr [^;|]*' | sed 's/^[;&|[:space:]]*//' |
+  grep -v -E '^wr (-n -a "\$anchor" -f "\$rfile"|-a "\$anchor" -f "\$rfile"|-a "\$anchor" -F (rules|Tables)|-n -O -f "\$1"|-O -f "\$1"|-k "\$s" -k "\$r")' | head -n 1)
+if [ "$sites" = 3 ] && [ -z "$badwr" ] && ! grep -v '^[[:space:]]*#' "$enforce" | grep -q -E '"\$pfctl"[^|]*[[:space:]]-[Ed]([[:space:]]|$)|(^|[;&|][[:space:]]*|^[[:space:]]+)sudo[[:space:]]'; then
+  record PASS "F14 pfctl runs only through rd/rd_ok (reads) and wr; every write is child-scoped, options-only or a state kill; no -E/-d, no sudo"
+else record FAIL "F14 static: $sites call sites; $badwr"; fi
+
+echo "check-pf-enforce: $failures failure(s)"
+[ "$failures" = 0 ]

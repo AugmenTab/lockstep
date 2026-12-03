@@ -30,6 +30,8 @@ module Lockstep.Web.Routes.App
   , TaskPage (..)
   , ChecksPage (..)
   , DecisionPage (..)
+  , ProjectProgressPage (..)
+  , ProjectPlanPage (..)
   , sectionLink
   , newProjectLink
   , projectLink
@@ -37,6 +39,8 @@ module Lockstep.Web.Routes.App
   , taskLink
   , checksLink
   , decisionLink
+  , progressLink
+  , planLink
 
     -- * Fragments
   , FragmentRoutes
@@ -47,6 +51,8 @@ module Lockstep.Web.Routes.App
   , TaskFragment (..)
   , ChecksFragment (..)
   , DecisionFragment (..)
+  , ProjectProgressFragment (..)
+  , ProjectPlanFragment (..)
 
     -- * Actions
   , ActionRoutes
@@ -62,6 +68,9 @@ module Lockstep.Web.Routes.App
   , DecideTask (..)
   , AdmitBug (..)
   , HaltDecision (..)
+  , AskQuestion (..)
+  , DecidePlan (..)
+  , SignoffGate (..)
   , Completion (..)
   , Decide (..)
   , createProjectAction
@@ -74,6 +83,9 @@ module Lockstep.Web.Routes.App
   , decideTaskAction
   , admitBugAction
   , haltDecisionAction
+  , askQuestionAction
+  , decidePlanAction
+  , signoffGateAction
   , completionAction
   , decideAction
   ) where
@@ -85,8 +97,8 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Shrubbery qualified
 
-import Lockstep.Kernel.Identity (ProjectId, TaskId, TransactionId)
-import Lockstep.Web.Routes.Params (DecisionKey, decisionKeyParam, projectIdParam, taskIdParam, transactionIdParam)
+import Lockstep.Kernel.Identity (HumanRequestId, ProjectId, TaskId, TransactionId)
+import Lockstep.Web.Routes.Params (DecisionKey, decisionKeyParam, humanRequestIdParam, projectIdParam, taskIdParam, transactionIdParam)
 
 type Routes =
   Shrubbery.Union
@@ -148,6 +160,8 @@ type ShellRoutes =
     , TaskPage
     , ChecksPage
     , DecisionPage
+    , ProjectProgressPage
+    , ProjectPlanPage
     ]
 
 shellRoutes :: R.Router r => r ShellRoutes
@@ -162,6 +176,8 @@ shellRoutes =
       /: R.get taskPage
       /: R.get checksPage
       /: R.get decisionPage
+      /: R.get projectProgressPage
+      /: R.get projectPlanPage
       /: R.emptyRoutes
 
 data AppHome = AppHome
@@ -238,6 +254,28 @@ decisionLink :: DecisionKey -> B.RelativeURL B.Get
 decisionLink key =
   B.get (DecisionPage key) decisionPage
 
+-- | C-P6.2 C7: a project's Progress page.
+newtype ProjectProgressPage = ProjectProgressPage {projectProgressPageId :: ProjectId}
+
+projectProgressPage :: R.Router r => R.Builder r ProjectProgressPage ProjectProgressPage
+projectProgressPage =
+  R.make ProjectProgressPage /- "app" /- "projects" /+ R.Param projectIdParam projectProgressPageId /- "progress"
+
+progressLink :: ProjectId -> B.RelativeURL B.Get
+progressLink pid =
+  B.get (ProjectProgressPage pid) projectProgressPage
+
+-- | C-P6.4 M8: a project's Master Plan page.
+newtype ProjectPlanPage = ProjectPlanPage {projectPlanPageId :: ProjectId}
+
+projectPlanPage :: R.Router r => R.Builder r ProjectPlanPage ProjectPlanPage
+projectPlanPage =
+  R.make ProjectPlanPage /- "app" /- "projects" /+ R.Param projectIdParam projectPlanPageId /- "plan"
+
+planLink :: ProjectId -> B.RelativeURL B.Get
+planLink pid =
+  B.get (ProjectPlanPage pid) projectPlanPage
+
 -- * Fragments
 
 type FragmentRoutes =
@@ -249,6 +287,8 @@ type FragmentRoutes =
     , TaskFragment
     , ChecksFragment
     , DecisionFragment
+    , ProjectProgressFragment
+    , ProjectPlanFragment
     ]
 
 fragmentRoutes :: R.Router r => r FragmentRoutes
@@ -261,6 +301,8 @@ fragmentRoutes =
       /: R.get (fragments TaskFragment /- "task" /+ R.Param taskIdParam taskFragmentId)
       /: R.get (fragments ChecksFragment /- "project-checks" /+ R.Param projectIdParam checksFragmentProject)
       /: R.get (fragments DecisionFragment /- "decision" /+ R.Param decisionKeyParam decisionFragmentKey)
+      /: R.get (fragments ProjectProgressFragment /- "project-progress" /+ R.Param projectIdParam projectProgressFragmentId)
+      /: R.get (fragments ProjectPlanFragment /- "project-plan" /+ R.Param projectIdParam projectPlanFragmentId)
       /: R.emptyRoutes
 
 fragments :: R.Router r => a -> R.Builder r route a
@@ -281,6 +323,10 @@ newtype ChecksFragment = ChecksFragment {checksFragmentProject :: ProjectId}
 
 newtype DecisionFragment = DecisionFragment {decisionFragmentKey :: DecisionKey}
 
+newtype ProjectProgressFragment = ProjectProgressFragment {projectProgressFragmentId :: ProjectId}
+
+newtype ProjectPlanFragment = ProjectPlanFragment {projectPlanFragmentId :: ProjectId}
+
 -- * Actions
 
 type ActionRoutes =
@@ -297,6 +343,9 @@ type ActionRoutes =
     , DecideTask
     , AdmitBug
     , HaltDecision
+    , AskQuestion
+    , DecidePlan
+    , SignoffGate
     , Completion
     , Decide
     ]
@@ -316,6 +365,9 @@ actionRoutes =
       /: R.post decideTask
       /: R.post admitBug
       /: R.post haltDecision
+      /: R.post askQuestion
+      /: R.post decidePlan
+      /: R.post signoffGate
       /: R.post completion
       /: R.post decide
       /: R.emptyRoutes
@@ -428,6 +480,39 @@ haltDecision =
 haltDecisionAction :: TransactionId -> B.RelativeURL B.Post
 haltDecisionAction xid =
   B.post (HaltDecision xid) haltDecision
+
+-- | C-P6.3 I3: a person's question about an open Human Request.
+newtype AskQuestion = AskQuestion {askQuestionRequest :: HumanRequestId}
+
+askQuestion :: R.Router r => R.Builder r AskQuestion AskQuestion
+askQuestion =
+  api AskQuestion /- "requests" /+ R.Param humanRequestIdParam askQuestionRequest /- "questions"
+
+askQuestionAction :: HumanRequestId -> B.RelativeURL B.Post
+askQuestionAction rid =
+  B.post (AskQuestion rid) askQuestion
+
+-- | C-P6.4 M5: the owner's decision on a plan revision.
+newtype DecidePlan = DecidePlan {decidePlanProject :: ProjectId}
+
+decidePlan :: R.Router r => R.Builder r DecidePlan DecidePlan
+decidePlan =
+  api DecidePlan /- "projects" /+ R.Param projectIdParam decidePlanProject /- "plan" /- "decisions"
+
+decidePlanAction :: ProjectId -> B.RelativeURL B.Post
+decidePlanAction pid =
+  B.post (DecidePlan pid) decidePlan
+
+-- | Update 5 (DG08-U4-1): the owner's signoff of one phase gate of the plan in effect.
+newtype SignoffGate = SignoffGate {signoffGateProject :: ProjectId}
+
+signoffGate :: R.Router r => R.Builder r SignoffGate SignoffGate
+signoffGate =
+  api SignoffGate /- "projects" /+ R.Param projectIdParam signoffGateProject /- "plan" /- "signoffs"
+
+signoffGateAction :: ProjectId -> B.RelativeURL B.Post
+signoffGateAction pid =
+  B.post (SignoffGate pid) signoffGate
 
 newtype Completion = Completion {completionTransaction :: TransactionId}
 

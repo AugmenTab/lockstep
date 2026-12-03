@@ -31,6 +31,9 @@ module Lockstep.Effects.Roles
   , invokeRole
   , prepareRole
   , runPrepared
+  , crashCode
+  , providerAuthRejected
+  , reviewInspected
   , decodeAnswer
   , encodeDiscovery
   , encodeCandidate
@@ -43,6 +46,7 @@ import Data.Bits ((.|.))
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
@@ -61,12 +65,14 @@ import Lockstep.Effects.HelperRunner (HelperFailure (..), PreparedRun (..), Runn
 import Lockstep.Effects.Process (Cancel, RunResult (..), runDirect)
 import Lockstep.Foundation.Fleece (encodeText)
 import Lockstep.Foundation.RunnerProtocol (RunProfile (..), isRunName)
+import Lockstep.Kernel.GitBasis (treePathValid)
 import Lockstep.Kernel.Roles
   ( Candidate (..)
   , CandidateTest (..)
   , Challenge (..)
   , Check (..)
   , Citation (..)
+  , Clarification (..)
   , Criterion (..)
   , Discovery (..)
   , Expectation (..)
@@ -74,6 +80,7 @@ import Lockstep.Kernel.Roles
   , Finding (..)
   , FindingHint (..)
   , Implementation (..)
+  , PlanDraft (..)
   , Review (..)
   , Role (..)
   , RoleAnswer (..)
@@ -82,6 +89,7 @@ import Lockstep.Kernel.Roles
   , expectationName
   )
 import Lockstep.Kernel.Runner (Limits, RoleEnding (..), RoleKind (..), RunOutcome (..), RunSpec (..), roleEndingText, roleLimits, runnerEnvironment)
+import Lockstep.Kernel.Transaction (providerAuthRejectedCode)
 
 -- Runners -------------------------------------------------------------------------
 
@@ -402,7 +410,7 @@ runPrepared runner role workspace argv protected = do
             Left code -> RoleFailed code (Just result)
             Right a -> RoleAnswered a result
         Exited 75 -> pure (RoleFailed (T.pack "provider-refused") (Just result))
-        Exited _ -> pure (RoleFailed (T.pack "role-crashed") (Just result))
+        Exited _ -> pure (RoleFailed (crashCode result) (Just result))
         TimedOut -> pure (RoleFailed (T.pack "role-timed-out") (Just result))
         OutputLimit _ -> pure (RoleFailed (T.pack "role-output-limit") (Just result))
         OutputHeld _ -> pure (RoleFailed (T.pack "role-output-held") (Just result))
@@ -413,6 +421,40 @@ runPrepared runner role workspace argv protected = do
  where
   checkAnswerCode r a =
     either (\c -> Left (T.pack "answer-invalid " <> c)) Right (checkAnswer r a)
+
+{- | Stabilization S1: the code of a role that exited non-zero. The provider's
+own refusal of the sign-in (the CLI's JSON result reports @api_error_status@
+401, as for an expired access token that could not be renewed) is
+@provider-auth-rejected@, so the operator sees the cause instead of a crash;
+anything else is @role-crashed@. The output is evidence only: it is read for
+this one status and nothing else, and never as an answer.
+-}
+crashCode :: RunResult -> T.Text
+crashCode result =
+  if providerAuthRejected (resultStdout result)
+    then providerAuthRejectedCode
+    else T.pack "role-crashed"
+
+-- | The CLI's JSON result is an error whose provider status is 401.
+providerAuthRejected :: BS.ByteString -> Bool
+providerAuthRejected out =
+  case FA.decode cliErrorSchema (LBS.fromStrict out) of
+    Right (CliError (Just True) (Just 401) _) -> True
+    _ -> False
+
+-- | The two fields of the CLI's @--output-format json@ result read here; every other field is ignored.
+data CliError
+  = CliError (Maybe Bool) (Maybe Integer) Extra
+
+cliErrorSchema :: FC.Fleece t => FC.Schema t CliError
+cliErrorSchema =
+  FC.object $
+    FC.additional
+      ( FC.constructor CliError
+          #+ FC.optional "is_error" (\(CliError e _ _) -> e) FC.boolean
+          #+ FC.optional "api_error_status" (\(CliError _ s _) -> s) FC.integer
+      )
+      (FC.additionalFields (\(CliError _ _ x) -> x) FC.anyJSON)
 
 kindOf :: Role -> RoleKind
 kindOf r =
@@ -467,6 +509,8 @@ decodeAnswer bytes = do
       | k == T.pack "challenge" -> either malformed (fmap AnswerChallenge . fromChallenge) (FA.decode challengeSchema lazy)
       | k == T.pack "implementation" -> either malformed (fmap AnswerImplementation . fromImplementation) (FA.decode implementationSchema lazy)
       | k == T.pack "review" -> either malformed (fmap AnswerReview . fromReview) (FA.decode reviewSchema lazy)
+      | k == T.pack "clarification" -> either malformed (fmap AnswerClarification . fromClarification) (FA.decode clarificationSchema lazy)
+      | k == T.pack "plan" -> either malformed (fmap AnswerPlan . fromPlan) (FA.decode planSchema lazy)
       | otherwise -> Left (T.pack "malformed-output unknown kind")
 
 type Extra =
@@ -798,23 +842,82 @@ fromImplementation :: DocImplementation -> Either T.Text Implementation
 fromImplementation (DocImplementation _ s extra) =
   known extra >> Right (Implementation s)
 
+-- | C-P6.3 I4: the Planner's answer to a person's question; its text and nothing else.
+data DocClarification
+  = DocClarification T.Text T.Text Extra
+
+clarificationSchema :: FC.Fleece t => FC.Schema t DocClarification
+clarificationSchema =
+  FC.object $
+    FC.additional
+      ( FC.constructor DocClarification
+          #+ FC.required "kind" (\(DocClarification k _ _) -> k) FC.text
+          #+ FC.required "text" (\(DocClarification _ t _) -> t) FC.text
+      )
+      (FC.additionalFields (\(DocClarification _ _ e) -> e) FC.anyJSON)
+
+fromClarification :: DocClarification -> Either T.Text Clarification
+fromClarification (DocClarification _ t extra) =
+  known extra >> Right (Clarification t)
+
+{- | C-P6.4 M10: the Planner's plan, kept as the JSON text of its @plan@
+object; the Supervisor decodes and validates it as a @lockstep-plan@ document.
+-}
+data DocPlan
+  = DocPlan T.Text FC.AnyJSON Extra
+
+planSchema :: FC.Fleece t => FC.Schema t DocPlan
+planSchema =
+  FC.object $
+    FC.additional
+      ( FC.constructor DocPlan
+          #+ FC.required "kind" (\(DocPlan k _ _) -> k) FC.text
+          #+ FC.required "plan" (\(DocPlan _ p _) -> p) FC.anyJSON
+      )
+      (FC.additionalFields (\(DocPlan _ _ e) -> e) FC.anyJSON)
+
+fromPlan :: DocPlan -> Either T.Text PlanDraft
+fromPlan (DocPlan _ p extra) =
+  known extra >> Right (PlanDraft (encodeText FC.anyJSON p))
+
+{- | A review answer. Stabilization S3: the optional @inspected@ is the
+Reviewer's own list of the files it read; the Supervisor compares it with the
+change ('reviewInspected'). It is not part of the Kernel's 'Review'.
+-}
 data DocReview
-  = DocReview T.Text T.Text [T.Text] Extra
+  = DocReview T.Text T.Text [T.Text] (Maybe [T.Text]) Extra
 
 reviewSchema :: FC.Fleece t => FC.Schema t DocReview
 reviewSchema =
   FC.object $
     FC.additional
       ( FC.constructor DocReview
-          #+ FC.required "kind" (\(DocReview k _ _ _) -> k) FC.text
-          #+ FC.required "verdict" (\(DocReview _ v _ _) -> v) FC.text
-          #+ FC.required "reasons" (\(DocReview _ _ r _) -> r) (FC.list FC.text)
+          #+ FC.required "kind" (\(DocReview k _ _ _ _) -> k) FC.text
+          #+ FC.required "verdict" (\(DocReview _ v _ _ _) -> v) FC.text
+          #+ FC.required "reasons" (\(DocReview _ _ r _ _) -> r) (FC.list FC.text)
+          #+ FC.optional "inspected" (\(DocReview _ _ _ i _) -> i) (FC.list FC.text)
       )
-      (FC.additionalFields (\(DocReview _ _ _ e) -> e) FC.anyJSON)
+      (FC.additionalFields (\(DocReview _ _ _ _ e) -> e) FC.anyJSON)
+
+{- | S3: the files a review answer says its Reviewer read, if it says; a list
+longer than 500 or a path that is not a valid tree path is malformed.
+-}
+reviewInspected :: BS.ByteString -> Either T.Text (Maybe [T.Text])
+reviewInspected bytes =
+  case FA.decode reviewSchema (LBS.fromStrict bytes) of
+    Left _ -> Left (T.pack "malformed-output review")
+    Right (DocReview _ _ _ inspected _) -> traverse checkInspected inspected
+
+checkInspected :: [T.Text] -> Either T.Text [T.Text]
+checkInspected paths =
+  if L.length paths <= 500 && L.all treePathValid paths
+    then Right paths
+    else Left (T.pack "malformed-output inspected")
 
 fromReview :: DocReview -> Either T.Text Review
-fromReview (DocReview _ v reasons extra) = do
+fromReview (DocReview _ v reasons inspected extra) = do
   known extra
+  traverse_ checkInspected inspected
   verdict <-
     case v of
       x | x == T.pack "approve" -> Right Approve
