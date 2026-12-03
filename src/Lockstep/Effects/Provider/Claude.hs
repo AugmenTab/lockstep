@@ -151,6 +151,17 @@ sessionIdOf name =
   T.intercalate (T.pack "-") [T.take 8 name, T.take 4 (T.drop 8 name), T.take 4 (T.drop 12 name), T.take 4 (T.drop 16 name), T.drop 20 name]
 
 -- | What the role is told: where things are, what to answer and how.
+{- | What the Supervisor's scope check compares (Engine implementStage): every
+file of the workspace against the freeze, by exact path, with no .gitignore.
+-}
+scopeRule :: String
+scopeRule =
+  "Lockstep compares every file in the workspace with the frozen tree, path by path, and ignores .gitignore: \
+    \any other file you create or change, including generated files, lock files and build output (for example \
+    \pubspec.lock, .dart_tool/, build/, android/.gradle/, GeneratedPluginRegistrant files), refuses the whole \
+    \attempt as change-outside-scope. Run builds and tools as you need, then delete every file they made that \
+    \allowed_paths does not name before you answer."
+
 roleInstructions :: Role -> View -> T.Text
 roleInstructions role view =
   T.unlines
@@ -190,7 +201,9 @@ roleInstructions role view =
   treeRule =
     T.pack $
       if role == Implementer
-        then "You may change the files the context's allowed_paths name; tests marked protected are read-only."
+        then
+          "You may change the files the context's allowed_paths name; tests marked protected are read-only. "
+            <> scopeRule
         else "They are read-only for you."
   answers =
     fmap T.pack $
@@ -451,7 +464,7 @@ capsuleRoleInstructions role view =
   treeRule =
     T.pack $
       if isImplementer
-        then "You may change the files the context's allowed_paths name; tests marked protected must not change."
+        then "You may change the files the context's allowed_paths name; tests marked protected must not change. " <> scopeRule
         else "Read them; do not change anything."
   engineering =
     fmap T.pack $
