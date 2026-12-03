@@ -5,6 +5,7 @@ refused at every level, so no field a Planner adds can carry authority.
 module Lockstep.Application.PlanDocument
   ( PlanDocumentError (..)
   , planDocumentErrorCode
+  , documentErrorDetail
   , decodePlanDocument
   , decodePlanDocumentText
   , encodePlanDocument
@@ -59,6 +60,18 @@ planDocumentErrorCode e =
       PlanUnsupportedFormat -> "unsupported-format"
       PlanInvalidUnitKey _ -> "invalid-unit-key"
       PlanInvalidValue _ -> "invalid-value"
+
+-- | What exactly was wrong, after the code (": " and the detail, at most 1000 characters; empty when there is none).
+documentErrorDetail :: PlanDocumentError -> T.Text
+documentErrorDetail e =
+  case e of
+    PlanMalformed reason -> detail reason
+    PlanUnknownKeys keys -> detail (T.intercalate (T.pack ", ") keys)
+    PlanUnsupportedFormat -> T.empty
+    PlanInvalidUnitKey key -> detail key
+    PlanInvalidValue value -> detail value
+ where
+  detail t = T.pack ": " <> T.take 1000 t
 
 -- The wire shape -----------------------------------------------------------------
 

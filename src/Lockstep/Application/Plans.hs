@@ -44,7 +44,7 @@ import Lockstep.Application.Identity (newUuid)
 import Lockstep.Application.Invalidations (planChangedIn)
 import Lockstep.Application.Ledger (createTicketIn, decideTicketIn, reviseTicketIn, ticketFactsIn)
 import Lockstep.Application.LedgerRefusal (LedgerError (..), ledgerRefusalCode)
-import Lockstep.Application.PlanDocument (decodePlanDocument, decodePlanDocumentText, encodePlanDocument, planDocumentErrorCode)
+import Lockstep.Application.PlanDocument (decodePlanDocument, decodePlanDocumentText, documentErrorDetail, encodePlanDocument, planDocumentErrorCode)
 import Lockstep.Application.Profiles (sha256Hasher)
 import Lockstep.Application.Tasks (requestDigest)
 import Lockstep.Effects.Roles (RoleOutcome (..), Runner (..), invokeRole)
@@ -765,7 +765,9 @@ draftOne runtime engine row = do
   transaction, so a draft is never left unfinished with its revision proposed. -}
   judge text =
     case decodePlanDocumentText text of
-      Left e -> unsettled (DraftRefused [planDocumentErrorCode e])
+      -- The code, and what exactly was wrong (the decoder's reason, the unknown keys, the value), so a refused
+      -- draft says why.
+      Left e -> unsettled (DraftRefused [planDocumentErrorCode e <> documentErrorDetail e])
       Right document ->
         case sourceProblems document of
           problems@(_ : _) -> unsettled (DraftRefused problems)
