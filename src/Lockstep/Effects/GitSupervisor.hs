@@ -36,9 +36,14 @@ module Lockstep.Effects.GitSupervisor
   , CommitMeta (..)
   , commitChanges
   , initializeRepository
+  , PartialStart (..)
+  , partialStart
+  , pointHead
   , advanceBranch
   , blobId
   , commitTime
+  , protectedGit
+  , filtersOff
   ) where
 
 import Control.Exception (IOException, finally, onException, try)
@@ -119,7 +124,15 @@ safety =
     , "protocol.allow=never"
     , "core.sshCommand=false"
     , "credential.helper="
+    , "status.submoduleSummary=false"
     ]
+
+{- | Git with the repository's own programs switched off, as every command
+here runs: for reading a repository Lockstep does not control (adoption).
+-}
+protectedGit :: FilePath -> [String] -> IO (Either T.Text BS.ByteString)
+protectedGit =
+  git []
 
 {- | Runs @git -C repo@ with the safety options through the finite runner
 (C-P4.2 R2): its own process group, no input, no inherited descriptors, 60 s,
@@ -653,13 +666,58 @@ initializeRepository repo branch meta = do
               case commit of
                 Right c | isCommitId c -> do
                   created <- run ["update-ref", "refs/heads/" <> T.unpack branch, T.unpack c, zeroId]
-                  pure (fmap (const c) created)
+                  -- An earlier, interrupted start may have left HEAD naming another branch.
+                  headSet <- either (pure . Left) (const (run ["symbolic-ref", "HEAD", "refs/heads/" <> T.unpack branch])) created
+                  pure (fmap (const c) headSet)
                 Right _ -> pure (Left (T.pack "commit-failed"))
                 Left code -> pure (Left code)
   made <- try (createDirectory scratch >> (steps `finally` removeQuietly scratch))
   pure $ case made of
     Right result -> result
     Left (e :: IOException) -> Left (T.pack "init-failed: " <> T.take 200 (T.pack (show e)))
+
+{- | What a folder that holds nothing but @.git@ is, to a new project setting
+it up again after an interruption.
+-}
+data PartialStart
+  = -- | A repository without any commit or other reference: starting can be completed.
+    NoCommitsYet
+  | -- | The branch alone, at Lockstep's first commit (an empty tree, no parent, the Supervisor's identity).
+    FirstCommitMade
+  | -- | Anything else, which is not Lockstep's to take over.
+    OtherRepository
+  deriving (Eq, Show)
+
+partialStart :: FilePath -> T.Text -> IO PartialStart
+partialStart repo branch = do
+  status <- try (getSymbolicLinkStatus (repo <> "/.git"))
+  case status of
+    Right s | isDirectory s -> do
+      refs <- gitText repo ["for-each-ref", "--format=%(refname)"]
+      case T.lines <$> refs of
+        Right [] -> pure NoCommitsYet
+        Right [ref]
+          | ref == T.pack "refs/heads/" <> branch -> do
+              shown <- gitText repo ["show", "-s", "--format=%T %P%n%an <%ae>%n%cn <%ce>", T.unpack ref]
+              let
+                supervisor = supervisorName <> T.pack " <" <> supervisorEmail <> T.pack ">"
+              pure $ case T.lines <$> shown of
+                Right [treeAndParents, author, committer]
+                  | T.strip treeAndParents == emptyTreeId && author == supervisor && committer == supervisor -> FirstCommitMade
+                _ -> OtherRepository
+        _ -> pure OtherRepository
+    Right _ -> pure OtherRepository
+    Left (_ :: IOException) -> pure OtherRepository
+
+-- | Points HEAD at the branch (finishing a start that stopped after the first commit).
+pointHead :: FilePath -> T.Text -> IO (Either T.Text ())
+pointHead repo branch =
+  fmap (const ()) <$> git [] repo ["symbolic-ref", "HEAD", "refs/heads/" <> T.unpack branch]
+
+-- | Git's id of the empty tree.
+emptyTreeId :: T.Text
+emptyTreeId =
+  T.pack "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 data CommitMeta
   = CommitMeta

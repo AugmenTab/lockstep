@@ -4,10 +4,18 @@ changes to one project's queue are applied one at a time against the order
 they actually find, and checks the unit's revision, so a change made from an
 outdated page is refused rather than saved over newer work. The rules
 themselves are 'Lockstep.Kernel.Queue''s.
+
+Order: each column's positions are always 0, 1, 2, … with no gaps or
+duplicates. Every change that takes a unit out of a column or puts one in
+renumbers the columns involved, and each such change advances the project's
+'QueueRevision'. A move names its place by an index on the board it was made
+from, so it carries the queue revision it saw and is refused as stale when the
+order has changed since.
 -}
 module Lockstep.WorkQueue
   ( Queue (..)
   , loadQueue
+  , queueFrom
   , queueCards
   , queueEdges
   , unitsIn
@@ -50,26 +58,34 @@ import Lockstep.Kernel.Queue
   , renderMoveRefusal
   )
 
--- | A project's units in queue order (by column, then position) and its dependencies.
+-- | A project's units in queue order (by column, then position), its dependencies and the order's revision.
 data Queue
   = Queue
   { queueUnits :: [DB.Entity WorkUnit.WorkUnit]
   , queueDependencies :: [DB.Entity Dependency.Dependency]
+  , queueRevision :: Project.QueueRevision
   }
 
 loadQueue :: O.MonadOrville m => ProjectId -> m Queue
 loadQueue project = do
-  units <-
-    O.findEntitiesBy DB.workUnitTable $
-      O.where_ (O.fieldEquals DB.workUnitProjectField project)
-        <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)
-  dependencies <-
-    O.findEntitiesBy DB.dependencyTable $
-      O.where_ (O.fieldEquals DB.dependencyProjectField project)
-        <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)
+  found <- O.findEntity DB.projectTable project
+  units <- O.findEntitiesBy DB.workUnitTable (O.where_ (O.fieldEquals DB.workUnitProjectField project))
+  dependencies <- O.findEntitiesBy DB.dependencyTable (O.where_ (O.fieldEquals DB.dependencyProjectField project))
+  pure $ case found of
+    Just p -> queueFrom p units dependencies
+    Nothing -> Queue [] [] Project.initialQueueRevision
+
+-- | The project's queue from its rows, in any order.
+queueFrom :: DB.Entity Project.Project -> [DB.Entity WorkUnit.WorkUnit] -> [DB.Entity Dependency.Dependency] -> Queue
+queueFrom project units dependencies =
   let
-    order unit = (WorkUnit.workUnitColumn (DB.entity unit), WorkUnit.workUnitPosition (DB.entity unit))
-  pure (Queue (L.sortOn order units) dependencies)
+    order unit = (WorkUnit.workUnitColumn (DB.entity unit), WorkUnit.workUnitPosition (DB.entity unit), DB.entityInsertedAt unit)
+  in
+    Queue
+      { queueUnits = L.sortOn order units
+      , queueDependencies = L.sortOn DB.entityInsertedAt dependencies
+      , queueRevision = Project.projectQueueRevision (DB.entity project)
+      }
 
 queueCards :: Queue -> [Card]
 queueCards =
@@ -130,6 +146,9 @@ createUnit human project new =
     else O.withTransaction $ do
       lockProject project
       queue <- loadQueue project
+      let
+        positions = fmap (WorkUnit.workUnitPosition . DB.entity) (unitsIn (newColumn new) queue)
+        WorkUnit.Position lastPosition = L.foldl' max (WorkUnit.Position (-1)) positions
       created <-
         O.insertAndReturnEntity DB.workUnitTable $
           WorkUnit.WorkUnit
@@ -138,10 +157,11 @@ createUnit human project new =
             , WorkUnit.workUnitDescription = newDescription new
             , WorkUnit.workUnitAcceptance = newAcceptance new
             , WorkUnit.workUnitColumn = newColumn new
-            , WorkUnit.workUnitPosition = WorkUnit.Position (fromIntegral (L.length (unitsIn (newColumn new) queue)))
+            , WorkUnit.workUnitPosition = WorkUnit.Position (lastPosition + 1)
             , WorkUnit.workUnitRevision = WorkUnit.initialRevision
             , WorkUnit.workUnitSource = WorkUnit.DirectRequest human
             }
+      advanceQueue project queue
       pure (Right (DB.entityKey created))
 
 data UnitEdit
@@ -176,25 +196,31 @@ saveUnit unit revision edit =
                    ]
             )
             (Just (O.fieldEquals unitKeyField unit))
-          when (from /= to) $
+          when (from /= to) $ do
             reposition queue unit to (L.length (L.filter ((/= unit) . DB.entityKey) (unitsIn to queue)))
+            advanceQueue (WorkUnit.workUnitProjectId (DB.entity current)) queue
           pure Applied
 
 {- | Moves the unit to the index within the column (clamped), if the rules
-allow the change of column; within one column it is a change of priority.
+allow the change of column; within one column it is a change of priority. The
+index is a place on the board the person saw, so the move is stale unless the
+queue still has the revision that board showed.
 -}
-moveUnit :: O.MonadOrville m => WorkUnitId -> WorkUnit.Revision -> Column -> Int -> m Outcome
-moveUnit unit revision to index =
+moveUnit :: O.MonadOrville m => WorkUnitId -> WorkUnit.Revision -> Project.QueueRevision -> Column -> Int -> m Outcome
+moveUnit unit revision seen to index =
   withCurrentUnit unit revision $ \queue current ->
     case moveRefusal (WorkUnit.workUnitColumn (DB.entity current)) to of
       Just refusal -> pure (Refused (renderMoveRefusal refusal))
-      Nothing -> do
-        reposition queue unit to index
-        O.updateFields
-          DB.workUnitTable
-          (O.setField WorkUnit.revisionField (WorkUnit.nextRevision revision) :| [])
-          (Just (O.fieldEquals unitKeyField unit))
-        pure Applied
+      Nothing
+        | queueRevision queue /= seen -> pure Stale
+        | otherwise -> do
+            reposition queue unit to index
+            O.updateFields
+              DB.workUnitTable
+              (O.setField WorkUnit.revisionField (WorkUnit.nextRevision revision) :| [])
+              (Just (O.fieldEquals unitKeyField unit))
+            advanceQueue (WorkUnit.workUnitProjectId (DB.entity current)) queue
+            pure Applied
 
 -- | Records that the unit depends on the prerequisite, a unit of the same project.
 addDependency :: O.MonadOrville m => WorkUnitId -> WorkUnit.Revision -> WorkUnitId -> DependencyKind -> m Outcome
@@ -256,20 +282,39 @@ lockProject project =
     O.where_ (O.fieldEquals projectKeyField project)
       <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
 
--- | Places the unit in the column at the index and renumbers the column.
+{- | Places the unit in the column at the index, and renumbers both the
+column it left (if another) and the column it joined, so each stays 0, 1, 2, …
+-}
 reposition :: O.MonadOrville m => Queue -> WorkUnitId -> Column -> Int -> m ()
 reposition queue unit column index = do
   let
-    others = fmap DB.entityKey (L.filter ((/= unit) . DB.entityKey) (unitsIn column queue))
-    ordered = placeAt (max 0 (min index (L.length others))) unit others
-    positionOf u = maybe (WorkUnit.Position (-1)) (WorkUnit.workUnitPosition . DB.entity) (L.find ((== u) . DB.entityKey) (queueUnits queue))
-    columnOf u = WorkUnit.workUnitColumn . DB.entity <$> L.find ((== u) . DB.entityKey) (queueUnits queue)
-  for_ (L.zip [0 :: Int32 ..] ordered) $ \(n, u) ->
-    when (positionOf u /= WorkUnit.Position n || columnOf u /= Just column) $
-      O.updateFields
-        DB.workUnitTable
-        (O.setField WorkUnit.positionField (WorkUnit.Position n) :| [O.setField WorkUnit.columnField column])
-        (Just (O.fieldEquals unitKeyField u))
+    keysIn c = fmap DB.entityKey (L.filter ((/= unit) . DB.entityKey) (unitsIn c queue))
+    others = keysIn column
+    joined = placeAt (max 0 (min index (L.length others))) unit others
+    left =
+      [ (c, keysIn c)
+      | Just u <- [L.find ((== unit) . DB.entityKey) (queueUnits queue)]
+      , let
+          c = WorkUnit.workUnitColumn (DB.entity u)
+      , c /= column
+      ]
+    stored u = L.find ((== u) . DB.entityKey) (queueUnits queue)
+    renumber (c, keys) =
+      for_ (L.zip [0 :: Int32 ..] keys) $ \(n, u) ->
+        when (fmap (\s -> (WorkUnit.workUnitPosition (DB.entity s), WorkUnit.workUnitColumn (DB.entity s))) (stored u) /= Just (WorkUnit.Position n, c)) $
+          O.updateFields
+            DB.workUnitTable
+            (O.setField WorkUnit.positionField (WorkUnit.Position n) :| [O.setField WorkUnit.columnField c])
+            (Just (O.fieldEquals unitKeyField u))
+  for_ ((column, joined) : left) renumber
+
+-- | Records a change to the order (the project row is already locked).
+advanceQueue :: O.MonadOrville m => ProjectId -> Queue -> m ()
+advanceQueue project queue =
+  O.updateFields
+    DB.projectTable
+    (O.setField Project.queueRevisionField (Project.nextQueueRevision (queueRevision queue)) :| [])
+    (Just (O.fieldEquals projectKeyField project))
 
 bumpRevision :: O.MonadOrville m => WorkUnitId -> WorkUnit.Revision -> m ()
 bumpRevision unit revision =

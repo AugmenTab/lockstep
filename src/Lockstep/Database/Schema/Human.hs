@@ -4,12 +4,13 @@ module Lockstep.Database.Schema.Human
   , workspaceTable
   , workspaceIdField
   , workspaceOwnerField
+  , projectsDirectoryField
   ) where
 
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 
-import Lockstep.Data.HostPath (hostPathField)
+import Lockstep.Data.HostPath (HostPath, hostPathField)
 import Lockstep.Data.Human qualified as Human
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database.Entity qualified as Entity
@@ -30,13 +31,17 @@ workspaceTable =
     Workspace.Workspace
       <$> O.marshallField Workspace.workspaceName Workspace.workspaceNameField
       <*> O.marshallField Workspace.workspaceOwnerId workspaceOwnerField
-      <*> O.marshallField Workspace.workspaceProjectsDirectory (hostPathField "projects_directory")
+      <*> O.marshallField Workspace.workspaceProjectsDirectory projectsDirectoryField
       <*> O.marshallField Workspace.workspaceSetupPreference Workspace.setupPreferenceField
 
 -- | One workspace per person in this release.
 workspaceOwnerField :: O.FieldDefinition O.NotNull Human.HumanId
 workspaceOwnerField =
   O.addUniqueConstraint (Entity.addPrefixedForeignKeyConstraintTo humanTable "owner")
+
+projectsDirectoryField :: O.FieldDefinition O.NotNull HostPath
+projectsDirectoryField =
+  hostPathField "projects_directory"
 
 workspaceIdField :: O.FieldDefinition O.NotNull Workspace.WorkspaceId
 workspaceIdField =

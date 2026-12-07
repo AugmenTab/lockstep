@@ -35,6 +35,7 @@ import Lockstep.Components.Board (ReturnTo (..), newWorkForm, returnToText, work
 import Lockstep.Components.Page (Active (..), Drawer (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Data.Identity (identityValidator)
+import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
@@ -228,6 +229,7 @@ instance Orb.HasHandler WorkUnitSave where
 data MoveRequest
   = MoveRequest
   { moveRevision :: WorkUnit.Revision
+  , moveQueueRevision :: Project.QueueRevision
   , moveColumn :: Column
   , movePosition :: Int
   , moveReturn :: ReturnTo
@@ -251,6 +253,7 @@ instance Orb.HasHandler WorkUnitMove where
       "Work.Unit.Move"
       ( MoveRequest
           <$> V.required F.revisionField WorkUnit.revisionValidator
+          <*> V.required F.queueRevisionField Project.queueRevisionValidator
           <*> V.required F.columnField WorkUnit.columnValidator
           <*> V.required F.positionField V.integral
           <*> V.withDefault ReturnQueue (V.optional F.returnField (V.boundedEnum returnToText))
@@ -261,7 +264,7 @@ instance Orb.HasHandler WorkUnitMove where
           body = Orb.reqBody req
         ifOwned owner unit $
           afterChange owner unit (moveReturn body)
-            =<< moveUnit unit (moveRevision body) (moveColumn body) (movePosition body)
+            =<< moveUnit unit (moveRevision body) (moveQueueRevision body) (moveColumn body) (movePosition body)
 
 -- Dependencies -----------------------------------------------------------------
 
@@ -344,7 +347,7 @@ afterChange owner unit returnTo outcome =
             (Just (project, _), _) -> redirect (Common.projectQueueLink (DB.entityKey project))
             (Nothing, _) -> notFound owner
     Missing -> notFound owner
-    Stale -> refused (T.pack "This Work Unit changed since this page was shown. The latest version is shown now; make your change again.")
+    Stale -> refused (T.pack "This Work Unit or the queue's order changed since this page was shown. The latest version is shown now; make your change again.")
     Refused reason -> refused reason
  where
   refused reason =

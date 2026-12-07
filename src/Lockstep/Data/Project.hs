@@ -10,6 +10,11 @@ module Lockstep.Data.Project
   , projectNameValidator
   , projectInitial
   , projectDescriptionField
+  , QueueRevision (..)
+  , initialQueueRevision
+  , nextQueueRevision
+  , queueRevisionField
+  , queueRevisionValidator
   ) where
 
 import Data.NonEmptyText qualified as NET
@@ -30,6 +35,7 @@ data Project
   , projectName :: ProjectName
   , projectDescription :: T.Text
   , projectConfiguration :: ProjectConfiguration
+  , projectQueueRevision :: QueueRevision
   }
 
 type instance Entity.EntityKey Project = ProjectId
@@ -67,3 +73,28 @@ projectNameLength =
 projectDescriptionField :: O.FieldDefinition O.NotNull T.Text
 projectDescriptionField =
   O.unboundedTextField "description"
+
+{- | Counts the changes to the order of the project's queue. A move names a
+place by its index on the board it was made from, so a move made from an older
+board is refused rather than applied to an order that has changed since.
+-}
+newtype QueueRevision
+  = QueueRevision Int32
+  deriving (Eq)
+
+initialQueueRevision :: QueueRevision
+initialQueueRevision =
+  QueueRevision 0
+
+nextQueueRevision :: QueueRevision -> QueueRevision
+nextQueueRevision (QueueRevision n) =
+  QueueRevision (n + 1)
+
+-- | Added to existing projects with the initial revision.
+queueRevisionField :: O.FieldDefinition O.NotNull QueueRevision
+queueRevisionField =
+  O.coerceField (O.setDefaultValue (O.integerDefault 0) (O.integerField "queue_revision"))
+
+queueRevisionValidator :: V.Validator Orb.FormField QueueRevision
+queueRevisionValidator =
+  QueueRevision <$> V.integral

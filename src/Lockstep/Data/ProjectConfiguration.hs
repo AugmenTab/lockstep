@@ -40,13 +40,14 @@ import Fleece.Core qualified as FC
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 
+import Lockstep.Data.BranchName (BranchName, branchNameSchema)
 import Lockstep.Data.Fleece (fleeceField)
 
 data ProjectConfiguration
   = ProjectConfiguration
   { configKind :: ProjectKind
   , configRepository :: RepositoryChoice
-  , configBaseBranch :: Maybe T.Text
+  , configBaseBranch :: Maybe BranchName
   , configSources :: [WorkSourceKind]
   , configProvider :: ProviderChoice
   , configEnvironment :: EnvironmentChoice
@@ -81,7 +82,7 @@ configurationSchema =
     FC.constructor ProjectConfiguration
       #+ FC.required "kind" configKind (FC.boundedEnum projectKindToText)
       #+ FC.required "repository" configRepository (FC.boundedEnum repositoryChoiceToText)
-      #+ FC.optional "base_branch" configBaseBranch FC.text
+      #+ FC.optional "base_branch" configBaseBranch branchNameSchema
       #+ FC.required "sources" configSources (FC.list (FC.boundedEnum workSourceKindToText))
       #+ FC.required "provider" configProvider (FC.boundedEnum providerChoiceToText)
       #+ FC.required "environment" configEnvironment (FC.boundedEnum environmentChoiceToText)

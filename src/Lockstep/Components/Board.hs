@@ -28,6 +28,7 @@ import Lockstep.Components.Attributes (ariaLabel, classes, elementId, placeholde
 import Lockstep.Components.Common (Option (..), areaField, feedback, hiddenField, pill, selectField, textField)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.Dependency qualified as Dependency
+import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
@@ -122,9 +123,18 @@ board returnTo project queue message =
         [ hiddenField F.columnField T.empty
         , hiddenField F.positionField T.empty
         , hiddenField F.revisionField T.empty
+        , hiddenField F.queueRevisionField (queueRevisionText queue)
         , hiddenField F.returnField (returnToText returnTo)
         ]
     ]
+
+-- | The revision of the order the board shows, which a move carries.
+queueRevisionText :: Queue -> T.Text
+queueRevisionText queue =
+  let
+    Project.QueueRevision n = queueRevision queue
+  in
+    T.pack (show n)
 
 columnSection :: Queue -> Maybe WorkUnitId -> Column -> E.ChildHTML E.Division E.Division
 columnSection queue next column =
@@ -209,6 +219,7 @@ workEditor projectName queue unit message =
         , E.form
             [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.saveWorkUnitLink key), A.id (elementId 'w' "ork-form")]
             [ hiddenField F.revisionField revision
+            , hiddenField F.queueRevisionField (queueRevisionText queue)
             , hiddenField F.returnField (returnToText ReturnEditor)
             , E.div
                 []

@@ -46,7 +46,7 @@ import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Identity (ProjectId)
-import Lockstep.Projects (CreateRefusal (..), ProjectView (..), createProject, retrySetup, saveConfiguration)
+import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, hostHome, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Session (Owner (..))
@@ -60,7 +60,6 @@ import Lockstep.Setup
   , draftConfiguration
   , draftFromProject
   , emptyDraft
-  , firstProblem
   , setupSubmissionValidator
   , stepProblem
   )
@@ -287,22 +286,33 @@ instance Orb.HasHandler ConfigurationPost where
     formHandler "Projects.Configuration.Post" setupSubmissionValidator $ \req owner ->
       withProject owner (configurationPostProject (Orb.reqRoute req)) $ \view -> do
         home <- hostHome
+        directory <- stateDirectory
         let
-          -- The repository was chosen at creation; the form cannot change it.
           saved = savedDraft view
-          draft =
-            (submissionDraft (Orb.reqBody req))
-              { draftKind = draftKind saved
-              , draftRepository = draftRepository saved
-              , draftLocation = draftLocation saved
-              , draftBranch = draftBranch saved
-              }
-        case (firstProblem home draft, Project.projectNameFromText (draftName draft)) of
-          (Just problem, _) -> configurationResponse Orb.return422 owner view draft (Just problem)
-          (Nothing, Left problem) -> configurationResponse Orb.return422 owner view draft (Just (0, T.pack problem))
-          (Nothing, Right name) -> do
-            saveConfiguration (DB.entityKey (viewProject view)) name (T.strip (draftDescription draft)) (draftConfiguration draft)
-            redirect (Common.projectSettingsLink (DB.entityKey (viewProject view)))
+          draft = submissionDraft (Orb.reqBody req)
+          project = DB.entityKey (viewProject view)
+          projectsDirectory = Workspace.workspaceProjectsDirectory (DB.entity (ownerWorkspace owner))
+          -- Choosing another folder, or another way to get the repository, sets it up again.
+          repositoryChanged =
+            draftKind draft /= draftKind saved
+              || draftRepository draft /= draftRepository saved
+              || T.strip (draftLocation draft) /= draftLocation saved
+              || T.strip (draftBranch draft) /= draftBranch saved
+          save name = saveConfiguration project name (T.strip (draftDescription draft)) (draftConfiguration draft)
+        case (completeSetup home projectsDirectory draft, Project.projectNameFromText (draftName draft)) of
+          (Left problem, _) -> configurationResponse Orb.return422 owner view draft (Just problem)
+          (Right _, Left problem) -> configurationResponse Orb.return422 owner view draft (Just (0, T.pack problem))
+          (Right valid, Right name)
+            | repositoryChanged -> do
+                changed <- changeRepository directory project (DB.entityKey (viewRepository view)) valid
+                case changed of
+                  Left (CreateRefusal section problem) -> configurationResponse Orb.return409 owner view draft (Just (section, problem))
+                  Right () -> do
+                    save name
+                    redirect (Common.projectLink project)
+            | otherwise -> do
+                save name
+                redirect (Common.projectSettingsLink project)
 
 savedDraft :: ProjectView -> SetupDraft
 savedDraft view =

@@ -3,8 +3,14 @@
 scripts/check starts a PostgreSQL container and passes its superuser settings
 in LOCKSTEP_TEST_PG_*; missing settings fail the test, never a silent skip.
 Each service gets a fresh database, its own state and home directories and a
-free port. The test plays the launcher's part by answering the service's
-folder requests ('grantFolders', 'refuseFolders').
+free port.
+
+The service's folder requests are answered by the real launcher
+(@./lockstep folders@, 'applyFolders'), with the service's state directory and
+home. Only Docker is stood in for: a @docker@ script on the launcher's search
+path records every command, answers that the service is running, and refuses
+a @docker run@ that would share a folder named in 'refuseSharing', as Docker
+Desktop does for a folder it does not share.
 -}
 module Lockstep.Support.Service
   ( AdminSettings
@@ -20,20 +26,23 @@ module Lockstep.Support.Service
   , post
   , send
   , openSession
-  , grantFolders
-  , refuseFolders
+  , desiredFolders
+  , applyFolders
+  , refuseSharing
+  , dockerRuns
   , eventually
   , git
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
+import Control.Monad (unless)
 import Data.Bifunctor (bimap)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
-import Data.Foldable (for_)
 import Data.List qualified as L
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -44,12 +53,13 @@ import Network.HTTP.Types qualified as HTTP
 import Network.Socket qualified as Socket
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
-import System.Directory (createDirectoryIfMissing)
-import System.Environment (lookupEnv)
+import System.Directory (createDirectoryIfMissing, makeAbsolute)
+import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Process (readProcessWithExitCode)
+import System.Posix.Files (setFileMode)
+import System.Process (CreateProcess (env), proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import Test.Tasty.HUnit (assertFailure)
 import Text.Read (readMaybe)
 import Text.Show (show)
@@ -123,7 +133,18 @@ data Service
   , serviceHome :: FilePath
   , serviceRoot :: FilePath
   , serviceManager :: HC.Manager
+  , serviceRestart :: IO ()
+  -- ^ Stops the service and starts it again: same database, state, home and port.
   }
+
+-- | The launcher's data directory (its state directory is the service's).
+dataDirectory :: Service -> FilePath
+dataDirectory service =
+  serviceRoot service <> "/data"
+
+stubDirectory :: Service -> FilePath
+stubDirectory service =
+  serviceRoot service <> "/stub"
 
 -- | Runs the real service (migration, owner, reconciler, HTTP) for the action.
 withService :: (Service -> IO a) -> IO a
@@ -132,10 +153,14 @@ withService action = do
   withFreshDatabase admin $ \database ->
     withSystemTempDirectory "lockstep-it" $ \root -> do
       let
-        state = root <> "/state"
+        state = root <> "/data/state"
         home = root <> "/home"
+        stub = root <> "/stub"
       createDirectoryIfMissing True state
       createDirectoryIfMissing True home
+      createDirectoryIfMissing True stub
+      BS.writeFile (stub <> "/docker") (TE.encodeUtf8 (T.pack dockerStub))
+      setFileMode (stub <> "/docker") 0o755
       port <- freePort
       let
         json =
@@ -161,11 +186,17 @@ withService action = do
       config <- either (assertFailure . renderConfigError) pure (decodeSystemConfig (LBS.fromStrict (TE.encodeUtf8 (T.pack json))))
       manager <- HC.newManager HC.defaultManagerSettings
       pool <- O.createConnectionPool (connectionOptions (databaseConfig config))
-      UnliftIO.withAsync (serve config) $ \server -> do
-        let
-          service = Service port pool state home root manager
-        started <- waitHealthy server service (100 :: Int)
-        if started then action service else assertFailure "the service did not answer /health within 10 s"
+      current <- UnliftIO.newIORef Nothing
+      let
+        stopCurrent =
+          UnliftIO.readIORef current >>= traverse_ UnliftIO.cancel
+        startServer = do
+          server <- UnliftIO.async (serve config)
+          UnliftIO.writeIORef current (Just server)
+          started <- waitHealthy server service (100 :: Int)
+          unless started (assertFailure "the service did not answer /health within 10 s")
+        service = Service port pool state home root manager (stopCurrent >> startServer)
+      (startServer >> action service) `UnliftIO.finally` stopCurrent
 
 -- | Waits for /health; a service that stopped fails at once with its reason.
 waitHealthy :: UnliftIO.Async (Either T.Text ()) -> Service -> Int -> IO Bool
@@ -264,28 +295,68 @@ desiredFolders service = do
   contents <- BS.readFile (serviceState service <> "/mounts.desired")
   pure
     [ (access, intent, path)
-    | line <- T.lines (TE.decodeUtf8With lenientDecode contents)
+    | line <- L.drop 1 (T.lines (TE.decodeUtf8With lenientDecode contents))
     , [access, intent, path] <- [T.splitOn (T.pack "\t") line]
     ]
 
--- | Accepts every requested folder, creating new projects' folders, as the launcher does.
-grantFolders :: Service -> IO [(T.Text, T.Text, T.Text)]
-grantFolders service = do
-  folders <- desiredFolders service
-  for_ folders $ \(_, intent, path) ->
-    when (intent == T.pack "create") (createDirectoryIfMissing True (T.unpack path))
-  writeStatus service (fmap (\(_, _, path) -> T.pack "ok\t" <> path) folders)
-  pure folders
+{- | Runs the real launcher's @folders@ command once (it decides the current
+request, if it has not been decided) and returns what it printed.
+-}
+applyFolders :: Service -> IO T.Text
+applyFolders service = do
+  launcher <- makeAbsolute "lockstep"
+  inherited <- getEnvironment
+  let
+    path = fromMaybe "/usr/local/bin:/usr/bin:/bin" (L.lookup "PATH" inherited)
+    environment =
+      [ ("PATH", stubDirectory service <> ":" <> path)
+      , ("HOME", serviceHome service)
+      , ("LOCKSTEP_DATA", dataDirectory service)
+      , ("LOCKSTEP_PORT", show (servicePort service))
+      , ("LOCKSTEP_STUB_LOG", stubDirectory service <> "/calls")
+      , ("LOCKSTEP_STUB_REFUSE", stubDirectory service <> "/refuse")
+      ]
+  (code, out, err) <- readCreateProcessWithExitCode ((proc "bash" [launcher, "folders"]) {env = Just environment}) ""
+  case code of
+    ExitSuccess -> pure (T.pack (out <> err))
+    ExitFailure n -> assertFailure ("./lockstep folders failed (" <> show n <> "): " <> out <> err)
 
--- | Refuses every requested folder with the reason.
-refuseFolders :: Service -> T.Text -> IO ()
-refuseFolders service reason = do
-  folders <- desiredFolders service
-  writeStatus service (fmap (\(_, _, path) -> T.pack "error\t" <> path <> T.pack "\t" <> reason) folders)
+{- | From now on, Docker refuses to share any folder whose path contains the
+text (nothing, to share every folder again).
+-}
+refuseSharing :: Service -> String -> IO ()
+refuseSharing service text =
+  BS.writeFile (stubDirectory service <> "/refuse") (TE.encodeUtf8 (T.pack text))
 
-writeStatus :: Service -> [T.Text] -> IO ()
-writeStatus service ls =
-  BS.writeFile (serviceState service <> "/mounts.status") (TE.encodeUtf8 (T.unlines ls))
+-- | Every @docker run@ the launcher made, in order.
+dockerRuns :: Service -> IO [T.Text]
+dockerRuns service = do
+  calls <- UnliftIO.tryAny (BS.readFile (stubDirectory service <> "/calls"))
+  pure $ case calls of
+    Left _ -> []
+    Right bytes -> L.filter (T.isPrefixOf (T.pack "run ")) (T.lines (TE.decodeUtf8With lenientDecode bytes))
+
+-- | Docker as the launcher uses it, without containers.
+dockerStub :: String
+dockerStub =
+  L.unlines
+    [ "#!/bin/sh"
+    , "printf '%s\\n' \"$*\" >> \"$LOCKSTEP_STUB_LOG\""
+    , "case \"$1\" in"
+    , "  run)"
+    , "    if [ -s \"$LOCKSTEP_STUB_REFUSE\" ]; then"
+    , "      refused=$(cat \"$LOCKSTEP_STUB_REFUSE\")"
+    , "      for argument in \"$@\"; do"
+    , "        case $argument in"
+    , "          *\"$refused\"*) echo 'docker: Error response from daemon: mounts denied: the path is not shared from the host.' >&2; exit 125 ;;"
+    , "        esac"
+    , "      done"
+    , "    fi"
+    , "    ;;"
+    , "  container) echo true ;;"
+    , "esac"
+    , "exit 0"
+    ]
 
 -- | Checks the condition every 100 ms for up to 10 s (the reconciler runs every 2 s).
 eventually :: String -> IO Bool -> IO ()

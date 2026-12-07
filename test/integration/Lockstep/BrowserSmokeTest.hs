@@ -34,7 +34,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Kernel.Identity (ProjectId (..), WorkUnitId (..), identityText, parseIdentity)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Session (findOwner, mintLaunchGrant)
-import Lockstep.Support.Service (Reply (..), Service (..), eventually, get, grantFolders, header, openSession, post, withService)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, eventually, get, header, openSession, post, withService)
 
 tests :: TestTree
 tests =
@@ -65,7 +65,7 @@ smoke =
     project <-
       maybe (assertFailure ("creating the project answered " <> show (replyStatus created))) pure $
         header "Location" created >>= T.stripPrefix (T.pack "/projects/") >>= parseIdentity
-    _ <- grantFolders service
+    _ <- applyFolders service
     let
       projectPath = "/projects/" <> T.unpack (identityText (project :: ProjectId))
     for_ [("Alpha", "backlog"), ("Bravo", "ready"), ("Charlie", "ready")] $ \(title, column) ->

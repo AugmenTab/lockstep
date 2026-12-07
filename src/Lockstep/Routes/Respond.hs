@@ -46,7 +46,7 @@ import Lockstep.Data.Project qualified as Project
 import Lockstep.Database qualified as DB
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
 import Lockstep.Kernel.Identity (ProjectId)
-import Lockstep.Projects (ProjectView (..), listProjects, loadProject)
+import Lockstep.Projects (ProjectView (..), listProjectSummaries, loadProject)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep, getConfig)
@@ -162,7 +162,7 @@ redirect link =
 -- | A page in the owner's application shell, with the projects in its navigation.
 ownerPage :: Owner -> Active -> T.Text -> [T.Text] -> Maybe Drawer -> [E.ChildHTML E.Division E.Main] -> Lockstep E.HTML
 ownerPage owner active title crumbs drawer content = do
-  projects <- listProjects (DB.entityKey (ownerWorkspace owner))
+  projects <- listProjectSummaries (DB.entityKey (ownerWorkspace owner))
   pure (page (shellFor owner projects active title crumbs) drawer content)
 
 -- | A page that does not exist, or belongs to another workspace: they look the same.

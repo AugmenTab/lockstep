@@ -29,11 +29,11 @@ import Brigid.Types qualified as B
 import Data.Bifunctor (bimap)
 import Data.Char qualified as C
 import Data.List qualified as L
-import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Orb qualified
 
+import Lockstep.Data.BranchName (BranchName, branchNameFromText, branchNameToText)
 import Lockstep.Data.HostPath (HostPath, authorizableDirectory, hostPathChild, hostPathFromText, hostPathToText)
 import Lockstep.Data.Project (ProjectName, projectNameFromText)
 import Lockstep.Data.ProjectConfiguration
@@ -115,7 +115,7 @@ draftFromProject name description path config =
     , draftDescription = description
     , draftRepository = configRepository config
     , draftLocation = hostPathToText path
-    , draftBranch = fromMaybe T.empty (configBaseBranch config)
+    , draftBranch = maybe T.empty branchNameToText (configBaseBranch config)
     , draftSources = configSources config
     , draftProvider = configProvider config
     , draftEnvironment = configEnvironment config
@@ -234,29 +234,19 @@ repositoryProblem home draft =
             Left problem -> Just (T.pack problem)
             Right _ -> branchProblem (draftBranch draft)
 
-{- | A base branch is optional; when given it must be a plain branch name Git
-accepts (no spaces, no @..@, none of @~^:?*[\\@, not starting with @-@).
--}
+-- | A base branch is optional; when given it must be a 'BranchName'.
 branchProblem :: T.Text -> Maybe T.Text
 branchProblem raw =
-  let
-    branch = T.strip raw
-    forbidden c = C.isSpace c || C.isControl c || c `L.elem` ("~^:?*[\\" :: String)
-  in
-    if T.null branch
-      then Nothing
-      else
-        if T.length branch > 100
-          || T.any forbidden branch
-          || T.pack ".." `T.isInfixOf` branch
-          || T.pack "@{" `T.isInfixOf` branch
-          || T.pack "-" `T.isPrefixOf` branch
-          || T.pack "/" `T.isPrefixOf` branch
-          || T.pack "/" `T.isSuffixOf` branch
-          || T.pack ".lock" `T.isSuffixOf` branch
-          || T.pack "." `T.isSuffixOf` branch
-          then Just (T.pack "Enter a valid branch name, such as main, or leave it blank.")
-          else Nothing
+  case draftBranchName raw of
+    Left problem -> Just (T.pack problem)
+    Right _ -> Nothing
+
+-- | The branch the draft names, if any.
+draftBranchName :: T.Text -> Either String (Maybe BranchName)
+draftBranchName raw =
+  if T.null (T.strip raw)
+    then Right Nothing
+    else Just <$> branchNameFromText raw
 
 -- | The configuration the draft describes.
 draftConfiguration :: SetupDraft -> ProjectConfiguration
@@ -264,11 +254,11 @@ draftConfiguration draft =
   ProjectConfiguration
     { configKind = draftKind draft
     , configRepository = draftRepository draft
-    , configBaseBranch =
-        let
-          branch = T.strip (draftBranch draft)
-        in
-          if T.null branch then Nothing else Just branch
+    , -- A branch with a problem is reported by 'repositoryProblem' before the configuration is used.
+      configBaseBranch =
+        case draftBranchName (draftBranch draft) of
+          Right branch -> branch
+          Left _ -> Nothing
     , configSources = L.nub (draftSources draft)
     , configProvider = draftProvider draft
     , configEnvironment = draftEnvironment draft

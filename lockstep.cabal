@@ -45,6 +45,7 @@ library
       Lockstep.Components.Pages
       Lockstep.Components.Setup
       Lockstep.Config
+      Lockstep.Data.BranchName
       Lockstep.Data.Dependency
       Lockstep.Data.Engineer
       Lockstep.Data.Fleece
@@ -163,10 +164,14 @@ test-suite lockstep-integration
   main-is: Main.hs
   other-modules:
       Lockstep.BrowserSmokeTest
+      Lockstep.FolderTest
+      Lockstep.GitInspectionTest
       Lockstep.GitSupervisorTest
       Lockstep.ProcessRunnerTest
+      Lockstep.QueueOrderTest
       Lockstep.ServiceTest
       Lockstep.SnapshotBoundsTest
+      Lockstep.Support.Project
       Lockstep.Support.Service
   hs-source-dirs:
       test/integration

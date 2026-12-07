@@ -35,12 +35,14 @@ import Lockstep.Components.Common
   , feedback
   , projectState
   , selectField
+  , setupState
   , statusBadge
   , summaryRow
   , textField
   , unavailablePanel
   )
 import Lockstep.Components.Icon (Icon (..), icon)
+import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.HostPath (hostPathToText)
 import Lockstep.Data.Human qualified as Human
 import Lockstep.Data.Project qualified as Project
@@ -59,7 +61,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Kernel.Queue (Column (..))
-import Lockstep.Projects (ProjectView (..))
+import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.Routes.Common (SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Session (Owner (..))
@@ -91,7 +93,7 @@ nextTitle queue = do
   unit <- L.find ((== key) . DB.entityKey) (queueUnits queue)
   pure (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))
 
-homePage :: [ProjectView] -> Content
+homePage :: [(ProjectSummary, Queue)] -> Content
 homePage projects =
   [ E.div
       [classes "head"]
@@ -101,9 +103,9 @@ homePage projects =
   , E.div
       [classes "stats"]
       [ stat "Engineers working" (T.pack "0 ") (Just (T.pack ("/ " <> show (L.length projects)))) (T.pack "Engineering is not available yet")
-      , stat "Needs your attention" (count (L.filter ((== SetupNeedsAttention) . projectState) projects)) Nothing (T.pack "Projects whose setup needs you")
+      , stat "Needs your attention" (count (L.filter ((== SetupNeedsAttention) . setupState . summarySetup . fst) projects)) Nothing (T.pack "Projects whose setup needs you")
       , stat "Projects" (count projects) Nothing (T.pack "In your personal workspace")
-      , stat "Work units" (count (L.concatMap (queueUnits . viewQueue) projects)) Nothing (T.pack "Across all projects")
+      , stat "Work units" (count (L.concatMap (queueUnits . snd) projects)) Nothing (T.pack "Across all projects")
       ]
   , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Projects")], E.span [] [E.text (count projects <> T.pack " projects")]]
   , if L.null projects
@@ -125,25 +127,26 @@ stat label value suffix sub =
     , E.div [classes "sub"] [E.text sub]
     ]
 
-projectCard :: ProjectView -> E.ChildHTML E.Division E.Division
-projectCard view =
+projectCard :: (ProjectSummary, Queue) -> E.ChildHTML E.Division E.Division
+projectCard (summary, queue) =
   let
-    units = queueUnits (viewQueue view)
-    done = unitsIn Done (viewQueue view)
+    project = DB.entity (summaryProject summary)
+    units = queueUnits queue
+    done = unitsIn Done queue
   in
     E.a
-      [classes "project-card", A.href (Common.projectLink (projectKey view))]
+      [classes "project-card", A.href (Common.projectLink (DB.entityKey (summaryProject summary)))]
       [ E.div
           [classes "cardhead"]
-          [ E.span [classes "proj-symbol"] [E.text (Project.projectInitial (Project.projectName (DB.entity (viewProject view))))]
-          , E.h2 [] [E.text (projectName view)]
-          , statusBadge (projectState view)
+          [ E.span [classes "proj-symbol"] [E.text (Project.projectInitial (Project.projectName project))]
+          , E.h2 [] [E.text (Project.projectNameToText (Project.projectName project))]
+          , statusBadge (setupState (summarySetup summary))
           ]
       , E.div
           [classes "cardbody"]
-          [ E.div [classes "small"] [E.text (projectDescription view)]
-          , E.strong [] [E.text (fromMaybe (T.pack "No eligible work") (nextTitle (viewQueue view)))]
-          , E.span [classes "small"] [E.text (repositoryLine view)]
+          [ E.div [classes "small"] [E.text (Project.projectDescription project)]
+          , E.strong [] [E.text (fromMaybe (T.pack "No eligible work") (nextTitle queue))]
+          , E.span [classes "small"] [E.text (repositoryLine (summarySetup summary))]
           ]
       , E.div
           [classes "progress"]
@@ -152,9 +155,9 @@ projectCard view =
           ]
       ]
 
-repositoryLine :: ProjectView -> T.Text
-repositoryLine view =
-  case Repository.repositorySetup (DB.entity (viewRepository view)) of
+repositoryLine :: Repository.SetupState -> T.Text
+repositoryLine setup =
+  case setup of
     Repository.AwaitingAccess -> T.pack "Preparing the repository\8230"
     Repository.SetupFailed _ -> T.pack "Repository setup needs attention"
     Repository.SetupReady -> T.pack "Repository ready \183 engineering not started"
@@ -308,7 +311,7 @@ projectSettings view message =
             [ summaryRow (T.pack "Name") (projectName view)
             , summaryRow (T.pack "Project type") (T.pack (if configKind config == NewProject then "New project" else "Existing project"))
             , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
-            , summaryRow (T.pack "Base branch") (fromMaybe (T.pack "Default") (configBaseBranch config))
+            , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
             , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
             , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
             , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
@@ -453,7 +456,7 @@ inboxPage =
       [E.p [] [E.text (T.pack "No messages. Engineers are not available in this release, so nothing is waiting for you here.")]]
   ]
 
-engineersPage :: [ProjectView] -> Content
+engineersPage :: [ProjectSummary] -> Content
 engineersPage projects =
   [ E.div
       [classes "head"]
@@ -464,12 +467,12 @@ engineersPage projects =
           then [E.p [] [E.text (T.pack "Each project you create gets its own Engineer.")]]
           else
             fmap
-              ( \view ->
+              ( \summary ->
                   E.div
                     [classes "listrow"]
-                    [ E.div [] [E.strong [] [E.text (projectName view <> T.pack " Engineer")], E.div [classes "small"] [E.text (T.pack "Not started \183 engineering is not available yet")]]
-                    , statusBadge (projectState view)
-                    , E.a [classes "outline", A.href (Common.projectLink (projectKey view))] [E.text (T.pack "Open project")]
+                    [ E.div [] [E.strong [] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject summary))) <> T.pack " Engineer")], E.div [classes "small"] [E.text (T.pack "Not started \183 engineering is not available yet")]]
+                    , statusBadge (setupState (summarySetup summary))
+                    , E.a [classes "outline", A.href (Common.projectLink (DB.entityKey (summaryProject summary)))] [E.text (T.pack "Open project")]
                     ]
               )
               projects

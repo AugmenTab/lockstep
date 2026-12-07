@@ -3,6 +3,7 @@ module Lockstep.Components.Common
   ( shellFor
   , ProjectState (..)
   , projectState
+  , setupState
   , projectStateClass
   , projectStateText
   , statusBadge
@@ -35,10 +36,10 @@ import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
-import Lockstep.Projects (ProjectView (..))
+import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.Session (Owner (..))
 
-shellFor :: Owner -> [ProjectView] -> Active -> T.Text -> [T.Text] -> Shell
+shellFor :: Owner -> [ProjectSummary] -> Active -> T.Text -> [T.Text] -> Shell
 shellFor owner projects active title crumbs =
   Shell
     { shellTitle = title
@@ -49,14 +50,14 @@ shellFor owner projects active title crumbs =
     , shellCrumbs = crumbs
     }
 
-navProject :: ProjectView -> NavProject
-navProject view =
+navProject :: ProjectSummary -> NavProject
+navProject summary =
   let
-    project = DB.entity (viewProject view)
-    state = projectState view
+    project = DB.entity (summaryProject summary)
+    state = setupState (summarySetup summary)
   in
     NavProject
-      { navProjectId = DB.entityKey (viewProject view)
+      { navProjectId = DB.entityKey (summaryProject summary)
       , navProjectName = Project.projectNameToText (Project.projectName project)
       , navProjectInitial = Project.projectInitial (Project.projectName project)
       , navProjectState = projectStateClass state
@@ -73,8 +74,12 @@ data ProjectState
   deriving (Eq)
 
 projectState :: ProjectView -> ProjectState
-projectState view =
-  case Repository.repositorySetup (DB.entity (viewRepository view)) of
+projectState =
+  setupState . Repository.repositorySetup . DB.entity . viewRepository
+
+setupState :: Repository.SetupState -> ProjectState
+setupState setup =
+  case setup of
     Repository.AwaitingAccess -> SettingUp
     Repository.SetupFailed _ -> SetupNeedsAttention
     Repository.SetupReady -> NotStarted

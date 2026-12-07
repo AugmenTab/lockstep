@@ -24,28 +24,44 @@ browser assets are files in `static/`, served by the executable
 ## Run
 
 ```sh
-./lockstep start      # start Lockstep and open it in the browser, already signed in
+./lockstep start      # start Lockstep (if needed) and open it in the browser, already signed in
 ./lockstep open       # open another signed-in browser session
 ./lockstep diagnose   # say what Lockstep needs and what is wrong
 ./lockstep stop       # stop Lockstep; data is kept
 ./lockstep build      # rebuild the service from this checkout
+./lockstep folders    # apply the project folders Lockstep asked for, once
 ```
 
-`start` builds the service on first use, starts its PostgreSQL (`scripts/db`)
-and the service container, and opens `http://127.0.0.1:4380` (`LOCKSTEP_PORT`
-changes the port) with a one-time link. Reaching the address is not enough to
-use Lockstep: every session starts from such a link. Sessions can be revoked
-from Settings.
+`start` prepares everything it needs on first use (the build image, the
+service, its PostgreSQL via `scripts/db`), starts the service container, opens
+`http://127.0.0.1:4380` (`LOCKSTEP_PORT` changes the port) with a one-time
+link, and returns. Running `start` again while Lockstep runs only opens a new
+signed-in window; it does not restart anything. Reaching the address is not
+enough to use Lockstep: every session starts from such a link. Sessions can be
+revoked from Settings.
 
-`start` keeps running in its terminal. When you create a project at a folder you
-choose, or adopt an existing repository from any folder or drive, Lockstep asks
-for that folder and the launcher gives the service access to it: read-write for
-a folder Lockstep creates a repository in, read-only for an adopted repository.
-The service is restarted with the new folder; its data and your sessions are
-kept. Lockstep never sees your whole home folder, the host filesystem or the
-Docker socket. New projects go in `~/Projects` unless you choose another folder,
-and that default can be changed in Settings. A folder Docker cannot share is
-refused, with Docker's reason, and can be tried again.
+When you create a project at a folder you choose, or adopt an existing
+repository from any folder or drive, Lockstep asks for that folder. A small
+background process that `start` leaves running (one per installation; `stop`
+ends it, as does the service stopping) gives the service access to it:
+read-write for a folder Lockstep creates a repository in, read-only for an
+adopted repository. The service is restarted with the new folder; its data
+and your sessions are kept. Folders are checked as they physically are, with
+links followed and letter case ignored: Lockstep never sees your whole home
+folder, a folder containing it, the system's folders, this checkout, the host
+filesystem or the Docker socket, and two projects never share a folder or
+nest. Every folder in a request is checked before any is created or shared.
+New projects go in `~/Projects` unless you choose another folder, and that
+default can be changed in Settings. A folder Docker cannot share is refused,
+with Docker's reason, and can be tried again; a project set up in the wrong
+folder can be moved to the right one in its configuration, and the old folder
+is left as it was and no longer shared.
+
+The service and the launcher agree on folders through two files in
+`.local/reset/state` (`LOCKSTEP_DATA` moves `.local/reset`): the service
+publishes `mounts.desired` (a fresh request id, then the folders), replacing it
+in one step; the launcher decides a copy of it and answers in `mounts.status`
+for that request id. An answer to any other request is ignored.
 
 ## Database
 
@@ -59,9 +75,10 @@ scripts/db restore F    # verifies F.sha256 first; stop Lockstep before restorin
 scripts/db down         # data stays in the volume
 ```
 
-The service creates and updates its own tables when it starts, and only ever
-adds to them. It refuses to start against a database that holds the previous
-Lockstep's tables, and leaves that database as it is. The previous Lockstep's
+The service creates and updates its own tables when it starts (Orville's
+automatic migration). It refuses to start, changing nothing, when the
+migration would drop a table, column, index or constraint or change a column's
+type, and when the database holds the previous Lockstep's tables. The previous Lockstep's
 database (container `lockstep-postgres`, volume `lockstep-pgdata`) is not used.
 
 ## Verify

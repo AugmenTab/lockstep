@@ -30,6 +30,7 @@ module Lockstep.Fields
   , columnField
   , positionField
   , revisionField
+  , queueRevisionField
   , prerequisiteField
   , dependencyKindField
   , returnField
@@ -118,6 +119,9 @@ positionField = name 'p' "osition"
 
 revisionField :: B.Name
 revisionField = name 'r' "evision"
+
+queueRevisionField :: B.Name
+queueRevisionField = name 'q' "ueue_revision"
 
 prerequisiteField :: B.Name
 prerequisiteField = name 'p' "rerequisite"

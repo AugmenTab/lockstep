@@ -1,26 +1,40 @@
 {- | The folders the service may see, agreed with the launcher through two files
 in the state directory.
 
-The service writes @mounts.desired@: one line per authorized project folder,
+The service publishes a request in @mounts.desired@: a first line
+@request TAB id@, then one line per authorized project folder,
 @access TAB intent TAB path@, where access is @rw@ or @ro@ and intent is
 @create@ (a new project's folder, which the launcher may create) or @adopt@
-(an existing folder, which must already exist). The launcher checks every path
-again on the host, writes @mounts.status@ (@ok TAB path@ or
-@error TAB path TAB reason@) and recreates the service's container with exactly
-the folders it accepted. Paths never contain tabs or line breaks
-('Lockstep.Data.HostPath' refuses control characters).
+(an existing folder, which must already exist). Every request has a fresh id;
+asking again for the same folders (after a refusal, to try again) is a new
+request. The file is replaced in one step (written under a name of its own,
+then renamed), so the launcher never reads half of one.
+
+The launcher answers in @mounts.status@: @request TAB id@ (the request it
+decided, from the copy it took), then @ok TAB path@ or
+@error TAB path TAB reason@ for each folder. Only an answer to the current
+request counts; an answer to an older one is ignored. Paths never contain tabs
+or line breaks ('Lockstep.Data.HostPath' refuses control characters).
 -}
 module Lockstep.Mounts
   ( MountRequest (..)
   , MountIntent (..)
+  , RequestId
+  , requestIdText
   , renderDesired
-  , writeDesired
+  , Refresh (..)
+  , publishDesired
+  , readDesired
   , MountStatus (..)
+  , Decisions (..)
   , parseStatus
-  , readStatus
+  , readDecisions
   ) where
 
 import Control.Exception (IOException, try)
+import Control.Monad (unless)
+import Crypto.Random (getRandomBytes)
+import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
@@ -47,9 +61,22 @@ data MountRequest
   , mountIntent :: MountIntent
   }
 
--- | The desired list, one line per folder, ordered by path.
-renderDesired :: [MountRequest] -> T.Text
-renderDesired requests =
+-- | One publication of the folder list: 32 hexadecimal characters.
+newtype RequestId
+  = RequestId T.Text
+  deriving (Eq)
+
+requestIdText :: RequestId -> T.Text
+requestIdText (RequestId t) =
+  t
+
+newRequestId :: IO RequestId
+newRequestId =
+  RequestId . TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString)
+
+-- | The folder lines, one per folder, ordered by path.
+renderFolders :: [MountRequest] -> T.Text
+renderFolders requests =
   let
     intentText intent =
       T.pack $
@@ -61,14 +88,44 @@ renderDesired requests =
   in
     T.concat (fmap ((<> T.pack "\n") . line) (L.sortOn (hostPathToText . mountPath) requests))
 
--- | Replaces @mounts.desired@ in one step, so the launcher never reads half a list.
-writeDesired :: FilePath -> [MountRequest] -> IO ()
-writeDesired stateDirectory requests = do
+renderDesired :: RequestId -> [MountRequest] -> T.Text
+renderDesired request requests =
+  T.pack "request\t" <> requestIdText request <> T.pack "\n" <> renderFolders requests
+
+-- | Whether publishing asks again when the folders have not changed.
+data Refresh
+  = -- | Publish only if the folders differ from the current request's.
+    IfChanged
+  | -- | Publish a new request even for the same folders (trying again).
+    AskAgain
+  deriving (Eq)
+
+{- | Publishes the folder list as a new request, unless it is unchanged and
+'IfChanged' was asked (a restart of the service then asks for nothing new).
+-}
+publishDesired :: FilePath -> Refresh -> [MountRequest] -> IO ()
+publishDesired stateDirectory refresh requests = do
+  current <- readDesired stateDirectory
   let
-    target = stateDirectory <> "/mounts.desired"
-    partial = target <> ".partial"
-  BS.writeFile partial (TE.encodeUtf8 (renderDesired requests))
-  renameFile partial target
+    unchanged = maybe False ((== renderFolders requests) . snd) current
+  unless (refresh == IfChanged && unchanged) $ do
+    request <- newRequestId
+    let
+      target = stateDirectory <> "/mounts.desired"
+      partial = target <> "." <> T.unpack (requestIdText request) <> ".partial"
+    BS.writeFile partial (TE.encodeUtf8 (renderDesired request requests))
+    renameFile partial target
+
+-- | The current request's id and its folder lines.
+readDesired :: FilePath -> IO (Maybe (RequestId, T.Text))
+readDesired stateDirectory = do
+  contents <- try (BS.readFile (stateDirectory <> "/mounts.desired"))
+  pure $ case contents of
+    Left (_ :: IOException) -> Nothing
+    Right bytes -> do
+      (first, rest) <- headerLine (TE.decodeUtf8With lenientDecode bytes)
+      request <- requestHeader first
+      pure (request, rest)
 
 -- | What the launcher decided about one folder.
 data MountStatus
@@ -76,9 +133,18 @@ data MountStatus
   | MountRefused T.Text
   deriving (Eq)
 
--- | The launcher's decisions by folder; lines it cannot read are ignored.
-parseStatus :: T.Text -> Map.Map HostPath MountStatus
-parseStatus contents =
+-- | The launcher's answer to the current request, if it has answered it.
+data Decisions
+  = Undecided
+  | Decided (Map.Map HostPath MountStatus)
+
+{- | The request the answer is for and the decisions by folder; lines it
+cannot read are ignored. Nothing without a request line.
+-}
+parseStatus :: T.Text -> Maybe (RequestId, Map.Map HostPath MountStatus)
+parseStatus contents = do
+  (first, rest) <- headerLine contents
+  request <- requestHeader first
   let
     entry line =
       case T.splitOn (T.pack "\t") line of
@@ -87,13 +153,28 @@ parseStatus contents =
         _ -> Nothing
     withPath path status =
       either (const Nothing) (\p -> Just (p, status)) (hostPathFromText Nothing path)
-  in
-    Map.fromList (mapMaybe entry (T.lines contents))
+  pure (request, Map.fromList (mapMaybe entry (T.lines rest)))
 
--- | @mounts.status@; nothing decided yet when it does not exist.
-readStatus :: FilePath -> IO (Map.Map HostPath MountStatus)
-readStatus stateDirectory = do
-  contents <- try (BS.readFile (stateDirectory <> "/mounts.status"))
-  pure $ case contents of
-    Left (_ :: IOException) -> Map.empty
-    Right bytes -> parseStatus (TE.decodeUtf8With lenientDecode bytes)
+-- | The launcher's decisions, when @mounts.status@ answers the request in @mounts.desired@.
+readDecisions :: FilePath -> IO Decisions
+readDecisions stateDirectory = do
+  desired <- readDesired stateDirectory
+  contents <- try (BS.readFile (stateDirectory <> "/mounts.status")) :: IO (Either IOException BS.ByteString)
+  pure $ case (desired, contents) of
+    (Just (current, _), Right bytes)
+      | Just (answered, decisions) <- parseStatus (TE.decodeUtf8With lenientDecode bytes)
+      , answered == current ->
+          Decided decisions
+    _ -> Undecided
+
+headerLine :: T.Text -> Maybe (T.Text, T.Text)
+headerLine contents =
+  case T.breakOn (T.pack "\n") contents of
+    (first, rest) | not (T.null rest) -> Just (first, T.drop 1 rest)
+    _ -> Nothing
+
+requestHeader :: T.Text -> Maybe RequestId
+requestHeader line =
+  case T.splitOn (T.pack "\t") line of
+    [key, value] | key == T.pack "request" && not (T.null value) -> Just (RequestId value)
+    _ -> Nothing

@@ -33,6 +33,7 @@ projectTable =
       <*> O.marshallField Project.projectName Project.projectNameField
       <*> O.marshallField Project.projectDescription Project.projectDescriptionField
       <*> O.marshallField Project.projectConfiguration projectConfigurationField
+      <*> O.marshallField Project.projectQueueRevision Project.queueRevisionField
 
 projectConfigurationField :: O.FieldDefinition O.NotNull ProjectConfiguration
 projectConfigurationField =

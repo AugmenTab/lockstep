@@ -74,23 +74,53 @@ hostPathChild (HostPath parent) name =
     then Nothing
     else Just (HostPath (if parent == T.pack "/" then T.pack "/" <> name else parent <> T.pack "/" <> name))
 
-{- | Whether a project directory may be authorized: never the filesystem's
-root, the owner's home or a directory containing it.
+{- | Whether a project directory may be authorized, as written: never the
+filesystem's root, the owner's home or a directory containing it, and never a
+place the service's container already uses (its configuration, state and
+program, and the system's directories), since each folder is mounted at its
+own path. Letter case is ignored, as on the usual Mac disk. The launcher checks
+the folder again on the host, as it physically is (links followed).
 -}
 authorizableDirectory :: Maybe T.Text -> HostPath -> Either String HostPath
 authorizableDirectory home path@(HostPath p)
   | p == T.pack "/" = Left "The whole filesystem cannot be given to a project. Choose the project's own folder."
-  | Just h <- home, p == h = Left "Your home folder cannot be given to a project. Choose the project's own folder."
-  | Just h <- home, (p <> T.pack "/") `T.isPrefixOf` h = Left "This folder contains your home folder. Choose the project's own folder."
+  | Just h <- home, folded p == folded h = Left "Your home folder cannot be given to a project. Choose the project's own folder."
+  | Just h <- home, within (folded h) (folded p) = Left "This folder contains your home folder. Choose the project's own folder."
+  | L.any (\r -> within (folded p) r || within r (folded p)) reservedDirectories =
+      Left "This folder is used by the system or by Lockstep itself. Choose the project's own folder."
+  | folded p `L.elem` reservedParents =
+      Left "This folder holds other people's or the system's files. Choose the project's own folder inside it."
   | otherwise = Right path
 
--- | Whether one directory is the other or contains it.
+{- | Directories that no project may be, be inside or contain: the service
+container's own and the system's.
+-}
+reservedDirectories :: [T.Text]
+reservedDirectories =
+  fmap
+    T.pack
+    ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin", "/sys", "/usr", "/var", "/private/etc", "/private/var", "/system", "/library", "/applications", "/config", "/state", "/opt/lockstep"]
+
+-- | Directories that may hold projects but are never one.
+reservedParents :: [T.Text]
+reservedParents =
+  fmap T.pack ["/tmp", "/home", "/root", "/opt", "/mnt", "/media", "/srv", "/users", "/volumes", "/private"]
+
+-- | Whether the first path is the second or inside it.
+within :: T.Text -> T.Text -> Bool
+within inner outer =
+  inner == outer || outer == T.pack "/" || (outer <> T.pack "/") `T.isPrefixOf` inner
+
+folded :: T.Text -> T.Text
+folded =
+  T.toCaseFold
+
+{- | Whether one directory is the other or contains it, ignoring letter case
+(two spellings may be one folder on the owner's disk).
+-}
 hostPathsOverlap :: HostPath -> HostPath -> Bool
 hostPathsOverlap (HostPath a) (HostPath b) =
-  let
-    within inner outer = inner == outer || outer == T.pack "/" || (outer <> T.pack "/") `T.isPrefixOf` inner
-  in
-    within a b || within b a
+  within (folded a) (folded b) || within (folded b) (folded a)
 
 hostPathField :: String -> O.FieldDefinition O.NotNull HostPath
 hostPathField name =

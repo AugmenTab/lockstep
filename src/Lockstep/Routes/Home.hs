@@ -19,7 +19,7 @@ import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (engineersPage, homePage, inboxPage)
 import Lockstep.Database qualified as DB
 import Lockstep.Handler (OwnerSession)
-import Lockstep.Projects (listProjects)
+import Lockstep.Projects (listProjectQueues, listProjectSummaries)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Respond (PageResponses, ownerHandler, ownerPage)
 import Lockstep.Session (Owner (..))
@@ -38,7 +38,7 @@ instance Orb.HasHandler Home where
 
   routeHandler =
     ownerHandler "Home" $ \_ owner -> do
-      projects <- listProjects (DB.entityKey (ownerWorkspace owner))
+      projects <- listProjectQueues (DB.entityKey (ownerWorkspace owner))
       Orb.return200 =<< ownerPage owner ActiveHome (T.pack "Home") [T.pack "Home"] Nothing (homePage projects)
 
 data Inbox = Inbox
@@ -69,5 +69,5 @@ instance Orb.HasHandler Engineers where
 
   routeHandler =
     ownerHandler "Engineers" $ \_ owner -> do
-      projects <- listProjects (DB.entityKey (ownerWorkspace owner))
+      projects <- listProjectSummaries (DB.entityKey (ownerWorkspace owner))
       Orb.return200 =<< ownerPage owner ActiveEngineers (T.pack "Engineers") [T.pack "Engineers"] Nothing (engineersPage projects)

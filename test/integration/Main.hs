@@ -6,8 +6,11 @@ import Flipstone.Prelude
 import Test.Tasty (defaultMain, testGroup)
 
 import Lockstep.BrowserSmokeTest qualified as BrowserSmokeTest
+import Lockstep.FolderTest qualified as FolderTest
+import Lockstep.GitInspectionTest qualified as GitInspectionTest
 import Lockstep.GitSupervisorTest qualified as GitSupervisorTest
 import Lockstep.ProcessRunnerTest qualified as ProcessRunnerTest
+import Lockstep.QueueOrderTest qualified as QueueOrderTest
 import Lockstep.ServiceTest qualified as ServiceTest
 import Lockstep.SnapshotBoundsTest qualified as SnapshotBoundsTest
 
@@ -17,6 +20,9 @@ main =
     testGroup
       "lockstep-integration"
       [ ServiceTest.tests
+      , QueueOrderTest.tests
+      , FolderTest.tests
+      , GitInspectionTest.tests
       , BrowserSmokeTest.tests
       , GitSupervisorTest.tests
       , SnapshotBoundsTest.tests

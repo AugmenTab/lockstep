@@ -5,7 +5,7 @@ module Lockstep.SetupTest
 import Data.Bifunctor (bimap)
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import GHC.Real (even)
@@ -18,7 +18,7 @@ import Text.Show (show)
 import Lockstep.Data.HostPath (HostPath, authorizableDirectory, hostPathFromText, hostPathToText, hostPathsOverlap)
 import Lockstep.Data.ProjectConfiguration (ProjectKind (..), RepositoryChoice (..))
 import Lockstep.Data.Repository (Access (..))
-import Lockstep.Mounts (MountIntent (..), MountRequest (..), MountStatus (..), parseStatus, renderDesired)
+import Lockstep.Mounts (MountIntent (..), MountRequest (..), MountStatus (..), parseStatus, renderDesired, requestIdText)
 import Lockstep.Setup (SetupDraft (..), ValidSetup (..), branchProblem, completeSetup, emptyDraft, folderName)
 
 home :: Maybe T.Text
@@ -81,16 +81,31 @@ tests =
         fmap (problemSection existing {draftLocation = T.pack "/Volumes/Disk/old"}) (hostPath "~/Projects") @?= Right Nothing
     , testCase "a project needs a name, reported in the first section" $
         fmap (either (Just . fst) (const Nothing) . (\p -> completeSetup home p emptyDraft)) (hostPath "~/Projects") @?= Right (Just 0)
-    , testCase "the launcher's decisions are read by folder; unreadable lines are ignored" $ do
+    , testCase "system folders, Lockstep's own paths and their parents are never authorizable; case is ignored" $ do
         let
-          status = parseStatus (T.pack "ok\t/a/b\nerror\t/c\tNot shared\nnonsense\nerror\trelative\tx\n")
+          authorizable = fmap (either (const False) (const True) . authorizableDirectory home) . hostPath
+        authorizable "/etc/app" @?= Right False
+        authorizable "/usr/local/src/app" @?= Right False
+        authorizable "/state/app" @?= Right False
+        authorizable "/opt/lockstep" @?= Right False
+        authorizable "/opt" @?= Right False
+        authorizable "/USERS/OWNER" @?= Right False
+        authorizable "/Volumes" @?= Right False
+        authorizable "/opt/code/app" @?= Right True
+    , testCase "overlap ignores letter case" $
+        (hostPathsOverlap <$> hostPath "/Volumes/Work/App" <*> hostPath "/volumes/work/app/sub") @?= Right True
+    , testCase "the launcher's decisions are read by folder for the request they answer; unreadable lines are ignored" $ do
+        let
+          status = parseStatus (T.pack "request\tabc123\nok\t/a/b\nerror\t/c\tNot shared\nnonsense\nerror\trelative\tx\n")
           refusal s =
             case s of
               MountReady -> Nothing
               MountRefused reason -> Just reason
-        fmap (bimap hostPathToText refusal) (Map.toList status)
-          @?= [(T.pack "/a/b", Nothing), (T.pack "/c", Just (T.pack "Not shared"))]
-    , testProperty "the desired list has one tab-separated line per folder, sorted by path" $
+        fmap (\(request, decisions) -> (requestIdText request, fmap (bimap hostPathToText refusal) (Map.toList decisions))) status
+          @?= Just (T.pack "abc123", [(T.pack "/a/b", Nothing), (T.pack "/c", Just (T.pack "Not shared"))])
+        -- An answer that does not say which request it decides is no answer.
+        assertBool "no request line" (isNothing (parseStatus (T.pack "ok\t/a/b\n")))
+    , testProperty "the desired list names its request, then one tab-separated line per folder, sorted by path" $
         QC.forAll (QC.sublistOf [1 .. 9 :: Int]) $ \ns ->
           let
             requests =
@@ -98,10 +113,17 @@ tests =
               | n <- ns
               , Right p <- [hostPath ("/v/project-" <> show (10 - n))]
               ]
-            rendered = T.lines (renderDesired requests)
-            paths = fmap (T.takeWhileEnd (/= '\t')) rendered
           in
-            L.length rendered == L.length ns
-              && L.all ((== 3) . L.length . T.splitOn (T.pack "\t")) rendered
-              && paths == L.sort paths
+            case parseStatus (T.pack "request\tabc123\n") of
+              Nothing -> False
+              Just (request, _) ->
+                let
+                  rendered = T.lines (renderDesired request requests)
+                  folders = L.drop 1 rendered
+                  paths = fmap (T.takeWhileEnd (/= '\t')) folders
+                in
+                  L.take 1 rendered == [T.pack "request\tabc123"]
+                    && L.length folders == L.length ns
+                    && L.all ((== 3) . L.length . T.splitOn (T.pack "\t")) folders
+                    && paths == L.sort paths
     ]

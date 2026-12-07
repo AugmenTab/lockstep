@@ -203,7 +203,8 @@ directPanel target draft problem =
             E.div
               [classes "setup-direct-section", A.id (elementId 'c' ("onfig-section-" <> show i))]
               ( [E.div [classes "label"] [E.text (maybe T.empty fst (L.lookup i (L.zip [0 ..] guidedSteps)))]]
-                  <> (if isEditing target && i == 1 then savedRepository draft else section True i draft)
+                  <> section True i draft
+                  <> [repositoryNote | isEditing target && i == 1]
                   <> [problemText (if fmap fst problem == Just i then fmap snd problem else Nothing)]
               )
         )
@@ -219,16 +220,16 @@ directPanel target draft problem =
            ]
     )
 
--- | The repository is chosen when the project is created; it is shown, not edited.
-savedRepository :: SetupDraft -> [E.ChildHTML E.Division E.Division]
-savedRepository draft =
-  [ E.div
-      [classes "setup-fields"]
-      [ summaryRow (T.pack "Folder") (draftLocation draft)
-      , summaryRow (T.pack "Base branch") (if T.null (draftBranch draft) then T.pack "Default" else draftBranch draft)
-      ]
-  , E.div [classes "setup-note"] [E.text (T.pack "The repository was chosen when the project was created.")]
-  ]
+-- | What changing the repository of an existing project does.
+repositoryNote :: E.ChildHTML E.Division E.Division
+repositoryNote =
+  E.div
+    [classes "setup-note"]
+    [ E.text
+        ( T.pack
+            "Changing the folder, or whether Lockstep creates the repository or adopts an existing one, sets the repository up again there. Lockstep stops using the old folder; nothing in it is changed or removed."
+        )
+    ]
 
 problemText :: Maybe T.Text -> E.ChildHTML E.Division grandparent
 problemText problem =
