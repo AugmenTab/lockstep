@@ -10,10 +10,18 @@ branch are left exactly as they are). A failure is recorded with its reason and
 can be retried, or corrected by choosing another folder, which stops sharing
 the old one (its files are never touched).
 
-Authorizing folders is serialized: creating a project, changing its folder and
-publishing the folder list each hold one database lock, so two requests cannot
-both pass the overlap check, and the list published last is never older than
-the projects committed before it.
+Authorizing folders is serialized: creating a project, changing its folder,
+trying again and publishing the folder list each hold one database lock, so two
+requests cannot both pass the overlap check, and the list published last is
+never older than the projects committed before it.
+
+Folder requests are numbered; each setup attempt records the request it waits
+for, and an answer to an earlier request is not about it. A setup settles
+with its repository's row locked and only if the attempt is still current, so
+a change of folder or a retry is never undone by an older attempt's result.
+A new project's repository is built where it cannot be mistaken for finished
+and bound to this repository ('initializeRepository'); no other repository is
+ever written to.
 -}
 module Lockstep.Projects
   ( ProjectView (..)
@@ -27,6 +35,8 @@ module Lockstep.Projects
   , changeRepository
   , retrySetup
   , syncMounts
+  , Answer (..)
+  , settleSetup
   , reconcile
   ) where
 
@@ -42,6 +52,7 @@ import Data.Time qualified as Time
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
+import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Plan qualified as Plan
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import System.Directory (doesDirectoryExist, listDirectory)
@@ -55,8 +66,8 @@ import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorktreeState)
-import Lockstep.Effects.GitSupervisor (CommitMeta (..), PartialStart (..), initializeRepository, partialStart, pointHead)
-import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, WorkspaceId)
+import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, initializeRepository, startedBy, startingName)
+import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, WorkspaceId, identityText)
 import Lockstep.Kernel.Repository
   ( OwnedRepository (..)
   , Ownership (..)
@@ -143,25 +154,25 @@ data CreateRefusal
 to the folder. The folder may not overlap another project's.
 -}
 createProject :: O.MonadOrville m => FilePath -> HumanId -> WorkspaceId -> ValidSetup -> m (Either CreateRefusal ProjectId)
-createProject stateDirectory human workspace setup = do
-  created <-
-    O.withTransaction $ do
-      lockFolders
-      clash <- folderClash Nothing (validFolder setup)
-      case clash of
-        Just refusal -> pure (Left refusal)
-        Nothing -> do
-          project <-
-            O.insertAndReturnEntity DB.projectTable $
-              Project.Project
-                { Project.projectWorkspaceId = workspace
-                , Project.projectName = validName setup
-                , Project.projectDescription = validDescription setup
-                , Project.projectConfiguration = validConfiguration setup
-                , Project.projectQueueRevision = Project.initialQueueRevision
-                }
-          engineer <- O.insertAndReturnEntity DB.engineerTable (Engineer.Engineer (DB.entityKey project))
-          O.insertEntity DB.repositoryTable $
+createProject stateDirectory human workspace setup =
+  O.withTransaction $ do
+    lockFolders
+    clash <- folderClash Nothing (validFolder setup)
+    case clash of
+      Just refusal -> pure (Left refusal)
+      Nothing -> do
+        project <-
+          O.insertAndReturnEntity DB.projectTable $
+            Project.Project
+              { Project.projectWorkspaceId = workspace
+              , Project.projectName = validName setup
+              , Project.projectDescription = validDescription setup
+              , Project.projectConfiguration = validConfiguration setup
+              , Project.projectQueueRevision = Project.initialQueueRevision
+              }
+        engineer <- O.insertAndReturnEntity DB.engineerTable (Engineer.Engineer (DB.entityKey project))
+        repository <-
+          O.insertAndReturnEntity DB.repositoryTable $
             Repository.Repository
               { Repository.repositoryEngineerId = DB.entityKey engineer
               , Repository.repositoryPath = validFolder setup
@@ -169,10 +180,11 @@ createProject stateDirectory human workspace setup = do
               , Repository.repositoryAuthorizedBy = human
               , Repository.repositorySetup = Repository.AwaitingAccess
               , Repository.repositoryInspection = Nothing
+              , Repository.repositoryAwaits = Repository.MountGeneration 0
+              , Repository.repositoryGrant = Repository.FolderGrant 0
               }
-          pure (Right (DB.entityKey project))
-  syncMounts stateDirectory IfChanged
-  pure created
+        awaitAnswer stateDirectory (DB.entityKey repository)
+        pure (Right (DB.entityKey project))
 
 -- | Another project's folder that overlaps this one, as a refusal of the Repository section.
 folderClash :: O.MonadOrville m => Maybe RepositoryId -> HostPath -> m (Maybe CreateRefusal)
@@ -223,115 +235,182 @@ saveConfiguration project name description config = do
 {- | Puts the project's repository in another folder, or changes whether
 Lockstep creates it or adopts an existing one: correcting a wrong choice. The
 old folder is no longer shared (nothing in it is changed or removed) and the
-repository is set up again in the new one.
+repository is set up again in the new one. Saving the same folder again
+authorizes it afresh: the directory now there (another repository, or a link
+that now leads elsewhere) is accepted as the project's.
+
+The repository's row is locked, so a setup in progress finishes first and the
+change is never undone by its result.
 -}
 changeRepository :: O.MonadOrville m => FilePath -> ProjectId -> RepositoryId -> ValidSetup -> m (Either CreateRefusal ())
-changeRepository stateDirectory project repository setup = do
-  changed <-
-    O.withTransaction $ do
-      lockFolders
-      clash <- folderClash (Just repository) (validFolder setup)
-      case clash of
-        Just refusal -> pure (Left refusal)
-        Nothing -> do
-          found <- O.findEntity DB.projectTable project
-          for_ found $ \p -> do
-            let
-              saved = Project.projectConfiguration (DB.entity p)
-              chosen = validConfiguration setup
-            O.updateFields
-              DB.projectTable
-              ( O.setField
-                  DB.projectConfigurationField
-                  saved
-                    { configKind = configKind chosen
-                    , configRepository = configRepository chosen
-                    , configBaseBranch = configBaseBranch chosen
-                    }
-                  :| []
-              )
-              (Just (O.fieldEquals projectKeyField project))
-          current <- O.findEntity DB.repositoryTable repository
-          for_ current $ \r ->
-            O.updateEntity DB.repositoryTable repository $
-              (DB.entity r)
-                { Repository.repositoryPath = validFolder setup
-                , Repository.repositoryOrigin = validOrigin setup
-                , Repository.repositorySetup = Repository.AwaitingAccess
-                , Repository.repositoryInspection = Nothing
-                }
-          pure (Right ())
-  syncMounts stateDirectory AskAgain
-  pure changed
+changeRepository stateDirectory project repository setup =
+  O.withTransaction $ do
+    lockFolders
+    clash <- folderClash (Just repository) (validFolder setup)
+    case clash of
+      Just refusal -> pure (Left refusal)
+      Nothing -> do
+        found <- O.findEntity DB.projectTable project
+        for_ found $ \p -> do
+          let
+            saved = Project.projectConfiguration (DB.entity p)
+            chosen = validConfiguration setup
+          O.updateFields
+            DB.projectTable
+            ( O.setField
+                DB.projectConfigurationField
+                saved
+                  { configKind = configKind chosen
+                  , configRepository = configRepository chosen
+                  , configBaseBranch = configBaseBranch chosen
+                  }
+                :| []
+            )
+            (Just (O.fieldEquals projectKeyField project))
+        current <- lockRepository repository
+        for_ current $ \r -> do
+          O.updateEntity DB.repositoryTable repository $
+            (DB.entity r)
+              { Repository.repositoryPath = validFolder setup
+              , Repository.repositoryOrigin = validOrigin setup
+              , Repository.repositorySetup = Repository.AwaitingAccess
+              , Repository.repositoryInspection = Nothing
+              , Repository.repositoryGrant = Repository.nextFolderGrant (Repository.repositoryGrant (DB.entity r))
+              }
+          awaitAnswer stateDirectory repository
+        pure (Right ())
 
 {- | Sets a failed repository up again: a new request for the folders, so the
-launcher checks the folder afresh.
+launcher checks the folder afresh, and the setup waits for its answer (not an
+earlier refusal).
 -}
 retrySetup :: O.MonadOrville m => FilePath -> RepositoryId -> m ()
-retrySetup stateDirectory repository = do
-  found <- O.findEntity DB.repositoryTable repository
-  for_ found $ \r ->
-    case Repository.repositorySetup (DB.entity r) of
-      Repository.SetupFailed _ -> do
-        O.updateFields
-          DB.repositoryTable
-          (O.setField Repository.setupStatusField Repository.StatusAwaitingAccess :| [])
-          (Just (O.fieldEquals repositoryKeyField repository))
-        syncMounts stateDirectory AskAgain
-      _ -> pure ()
+retrySetup stateDirectory repository =
+  O.withTransaction $ do
+    lockFolders
+    found <- lockRepository repository
+    for_ found $ \r ->
+      case Repository.repositorySetup (DB.entity r) of
+        Repository.SetupFailed _ -> do
+          O.updateFields
+            DB.repositoryTable
+            (O.setField Repository.setupStatusField Repository.StatusAwaitingAccess :| [])
+            (Just (O.fieldEquals repositoryKeyField repository))
+          awaitAnswer stateDirectory repository
+        _ -> pure ()
 
 -- | Publishes the folders every repository needs; the launcher applies the list.
 syncMounts :: O.MonadOrville m => FilePath -> Refresh -> m ()
 syncMounts stateDirectory refresh =
   O.withTransaction $ do
     lockFolders
-    repositories <- O.findEntitiesBy DB.repositoryTable mempty
-    let
-      request r =
+    void (publishFolders stateDirectory refresh)
+
+{- | Publishes a new request for the folders, and makes the repository's setup
+wait for its answer (or a later one). Folders are locked.
+-}
+awaitAnswer :: O.MonadOrville m => FilePath -> RepositoryId -> m ()
+awaitAnswer stateDirectory repository = do
+  generation <- publishFolders stateDirectory AskAgain
+  O.updateFields
+    DB.repositoryTable
+    (O.setField Repository.mountGenerationField generation :| [])
+    (Just (O.fieldEquals repositoryKeyField repository))
+
+-- | The current request's generation, after publishing (folders are locked).
+publishFolders :: O.MonadOrville m => FilePath -> Refresh -> m Repository.MountGeneration
+publishFolders stateDirectory refresh = do
+  repositories <- O.findEntitiesBy DB.repositoryTable mempty
+  let
+    request r =
+      let
+        repository = DB.entity r
+      in
         MountRequest
-          { mountPath = Repository.repositoryPath r
-          , mountAccess = Repository.originAccess (Repository.repositoryOrigin r)
+          { mountPath = Repository.repositoryPath repository
+          , mountAccess = Repository.originAccess (Repository.repositoryOrigin repository)
           , mountIntent =
-              case Repository.repositoryOrigin r of
+              case Repository.repositoryOrigin repository of
                 Repository.CreatedByLockstep -> MountCreate
                 Repository.AdoptedExisting -> MountAdopt
+          , mountGrant = Repository.grantToken (DB.entityKey r) (Repository.repositoryGrant repository)
           }
-    liftIO (publishDesired stateDirectory refresh (fmap (request . DB.entity) repositories))
+  publishDesired stateDirectory refresh (Repository.MountGeneration <$> O.sequenceNextValue DB.mountRequestSequence) (fmap request repositories)
 
-{- | Sets up every repository whose folder the launcher has made available and
-records its refusals; a ready repository whose folder is no longer available
-(a drive that is not connected, a folder that was moved) is reported so it can
-be tried again.
+-- | The repository, its row locked for the rest of the transaction.
+lockRepository :: O.MonadOrville m => RepositoryId -> m (Maybe (DB.Entity Repository.Repository))
+lockRepository repository =
+  O.findFirstEntityBy DB.repositoryTable $
+    O.where_ (O.fieldEquals repositoryKeyField repository)
+      <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+-- | The launcher's answer about one folder, and the generation of the request it answered.
+data Answer
+  = Answer Repository.MountGeneration MountStatus
+
+{- | Settles every repository's setup from the launcher's answer to the
+current request ('settleSetup').
 -}
 reconcile :: O.MonadOrville m => FilePath -> m ()
 reconcile stateDirectory = do
   decisions <- liftIO (readDecisions stateDirectory)
   repositories <- O.findEntitiesBy DB.repositoryTable mempty
-  for_ repositories $ \r -> do
-    let
-      path = Repository.repositoryPath (DB.entity r)
-      decision =
-        case decisions of
-          Decided byPath -> Map.lookup path byPath
-          Undecided -> Nothing
-    case Repository.repositorySetup (DB.entity r) of
-      Repository.AwaitingAccess -> do
-        visible <- liftIO (doesDirectoryExist (hostPathToFilePath path))
-        case decision of
-          Just (MountRefused reason) -> recordFailure r reason
-          Just MountReady | visible -> setUp r
-          _ -> pure ()
-      Repository.SetupReady -> do
-        present <- liftIO (doesDirectoryExist (hostPathToFilePath path <> "/.git"))
-        case decision of
-          Just (MountRefused reason) -> recordFailure r (T.pack "The folder is no longer available. " <> reason)
-          _ | not present -> recordFailure r (T.pack "The folder is not available, or no longer holds the repository. Connect the drive or restore the folder, then try again.")
-          _ -> pure ()
-      Repository.SetupFailed _ -> pure ()
+  for_ repositories $ \r ->
+    settleSetup r $
+      case decisions of
+        Decided generation byPath -> Answer generation <$> Map.lookup (Repository.repositoryPath (DB.entity r)) byPath
+        Undecided -> Nothing
+
+{- | Sets the repository up when the launcher made its folder available, and
+records refusals; a ready repository whose folder is no longer available (a
+drive that is not connected, a folder that was moved) is reported so it can be
+tried again.
+
+What was read (the row and the answer) may be out of date by the time this
+runs: the row is locked and read again, nothing happens unless it is still the
+same setup attempt (folder, authorization, request awaited, state), and an
+answer to a request older than the one the attempt waits for is ignored. A
+change of folder or a retry waits for the lock, so this result cannot undo it.
+-}
+settleSetup :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Answer -> m ()
+settleSetup seen answer =
+  O.withTransaction $ do
+    current <- lockRepository (DB.entityKey seen)
+    for_ current $ \r -> do
+      let
+        repository = DB.entity r
+        path = Repository.repositoryPath repository
+        attempt x =
+          ( Repository.repositoryPath x
+          , Repository.repositoryOrigin x
+          , Repository.repositoryGrant x
+          , Repository.repositoryAwaits x
+          , Repository.setupStatus (Repository.repositorySetup x)
+          )
+        decision =
+          case answer of
+            Just (Answer generation status) | generation >= Repository.repositoryAwaits repository -> Just status
+            _ -> Nothing
+      when (attempt (DB.entity seen) == attempt repository) $
+        case Repository.repositorySetup repository of
+          Repository.AwaitingAccess -> do
+            visible <- liftIO (doesDirectoryExist (hostPathToFilePath path))
+            case decision of
+              Just (MountRefused reason) -> recordFailure r reason
+              Just MountReady | visible -> setUp r
+              _ -> pure ()
+          Repository.SetupReady -> do
+            present <- liftIO (doesDirectoryExist (hostPathToFilePath path <> "/.git"))
+            case decision of
+              Just (MountRefused reason) -> recordFailure r (T.pack "The folder is no longer available. " <> reason)
+              _ | not present -> recordFailure r (T.pack "The folder is not available, or no longer holds the repository. Connect the drive or restore the folder, then try again.")
+              _ -> pure ()
+          Repository.SetupFailed _ -> pure ()
 
 {- | Sets the repository up: a new project's folder first gets its repository
-(unless it was set up before); then the repository is observed, its ownership
-decided, and only then is its worktree read.
+(unless it was set up before); then the repository is observed, and if it was
+seen before it must be the same repository (it holds the commit it had);
+then its ownership is decided, and only then is its worktree read.
 -}
 setUp :: O.MonadOrville m => DB.Entity Repository.Repository -> m ()
 setUp r = do
@@ -341,7 +420,7 @@ setUp r = do
   project <- projectOfRepository repository
   prepared <-
     case (Repository.repositoryInspection repository, Repository.repositoryOrigin repository) of
-      (Nothing, Repository.CreatedByLockstep) -> liftIO (createRepository path project)
+      (Nothing, Repository.CreatedByLockstep) -> liftIO (createRepository path (identityText (DB.entityKey r)) project)
       _ -> pure (Right ())
   case prepared of
     Left reason -> recordFailure r reason
@@ -349,11 +428,26 @@ setUp r = do
       observed <- liftIO (observeRepository path Nothing)
       case observed of
         Left refusal -> recordFailure r =<< refusalText refusal
-        Right observation
-          | Just before <- Repository.repositoryInspection repository
-          , observedCommonDir (Repository.inspectionObservation before) /= observedCommonDir observation ->
-              recordFailure r (T.pack "The folder now holds a different repository than the one this project was set up with. Choose the project's folder again in its configuration.")
-          | otherwise -> register r observation
+        Right observation -> do
+          same <- liftIO (sameRepository path observation (Repository.repositoryInspection repository))
+          if same
+            then register r observation
+            else
+              recordFailure r $
+                T.pack "The folder now holds a different repository than the one this project was set up with. "
+                  <> T.pack "If that is the repository you want, save the project's configuration again to authorize it; otherwise restore the original repository and try again."
+
+{- | Whether the observed repository is the one seen before, if any: the same
+Git directory, holding the commit that was checked out then. One seen without
+any commit cannot be recognized.
+-}
+sameRepository :: FilePath -> RepositoryObservation -> Maybe Repository.Inspection -> IO Bool
+sameRepository path observation before =
+  case before of
+    Nothing -> pure True
+    Just previous
+      | observedCommonDir (Repository.inspectionObservation previous) /= observedCommonDir observation -> pure False
+      | otherwise -> maybe (pure False) (holdsCommit path) (Repository.inspectionHead previous)
 
 register :: O.MonadOrville m => DB.Entity Repository.Repository -> RepositoryObservation -> m ()
 register r observation = do
@@ -387,12 +481,13 @@ register r observation = do
               }
 
 {- | A new project's folder must be empty; it becomes a repository with one
-empty commit. A folder holding only @.git@ from an interrupted start is
-finished (no commit yet) or accepted (Lockstep's first commit made); any other
-content is refused, never taken over.
+empty commit. What an interrupted start of this repository left (the token is
+the repository's id) is finished: an unfinished build is begun again, a
+finished one is accepted as it is. Anything else, including any other
+repository, is refused and never written to.
 -}
-createRepository :: FilePath -> Maybe (DB.Entity Project.Project) -> IO (Either T.Text ())
-createRepository path project = do
+createRepository :: FilePath -> T.Text -> Maybe (DB.Entity Project.Project) -> IO (Either T.Text ())
+createRepository path token project = do
   contents <- try (listDirectory path)
   let
     config = Project.projectConfiguration . DB.entity <$> project
@@ -401,12 +496,10 @@ createRepository path project = do
   case contents of
     Left (_ :: IOException) -> pure (Left (T.pack "Lockstep cannot read the project folder."))
     Right [] -> start branch
+    Right [entry] | entry == startingName token -> start branch
     Right [entry] | entry == ".git" -> do
-      found <- partialStart path branch
-      case found of
-        NoCommitsYet -> start branch
-        FirstCommitMade -> either (Left . gitProblem) Right <$> pointHead path branch
-        OtherRepository -> pure notEmpty
+      ours <- startedBy path token
+      pure (if ours then Right () else notEmpty)
     Right _ -> pure notEmpty
  where
   gitProblem code =
@@ -420,7 +513,7 @@ createRepository path project = do
           { metaMessage = T.pack "Start " <> name <> T.pack "\n\nCreated by Lockstep.\n"
           , metaEpoch = floor (utcTimeToPOSIXSeconds now)
           }
-    made <- initializeRepository path branch meta
+    made <- initializeRepository path token branch meta
     pure (either (Left . gitProblem) (const (Right ())) made)
 
 recordFailure :: O.MonadOrville m => DB.Entity Repository.Repository -> T.Text -> m ()

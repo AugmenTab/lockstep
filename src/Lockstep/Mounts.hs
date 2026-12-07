@@ -3,10 +3,14 @@ in the state directory.
 
 The service publishes a request in @mounts.desired@: a first line
 @request TAB id@, then one line per authorized project folder,
-@access TAB intent TAB path@, where access is @rw@ or @ro@ and intent is
-@create@ (a new project's folder, which the launcher may create) or @adopt@
-(an existing folder, which must already exist). Every request has a fresh id;
-asking again for the same folders (after a refusal, to try again) is a new
+@access TAB intent TAB grant TAB path@. Access is @rw@ or @ro@; intent is
+@create@ (a new project's folder, which the launcher may create the first time
+it is authorized) or @adopt@ (an existing folder, which must already exist);
+grant names one authorization of the folder (the launcher binds it to the
+directory it found, and refuses another directory at that path until the
+folder is authorized again). A request's id is its generation (requests are
+numbered in the order they are made, by a database sequence), a dash and
+random characters; asking again for the same folders (to try again) is a new
 request. The file is replaced in one step (written under a name of its own,
 then renamed), so the launcher never reads half of one.
 
@@ -21,10 +25,11 @@ module Lockstep.Mounts
   , MountIntent (..)
   , RequestId
   , requestIdText
+  , requestGeneration
+  , parseRequestId
   , renderDesired
   , Refresh (..)
   , publishDesired
-  , readDesired
   , MountStatus (..)
   , Decisions (..)
   , parseStatus
@@ -32,7 +37,6 @@ module Lockstep.Mounts
   ) where
 
 import Control.Exception (IOException, try)
-import Control.Monad (unless)
 import Crypto.Random (getRandomBytes)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
@@ -42,12 +46,14 @@ import Data.Maybe (mapMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Text.Read qualified as TR
 import Flipstone.Prelude
 import System.Directory (renameFile)
 import System.IO (FilePath)
+import Text.Show (show)
 
 import Lockstep.Data.HostPath (HostPath, hostPathFromText, hostPathToText)
-import Lockstep.Data.Repository (Access, accessToText)
+import Lockstep.Data.Repository (Access, MountGeneration (..), accessToText)
 
 data MountIntent
   = MountCreate
@@ -59,20 +65,36 @@ data MountRequest
   { mountPath :: HostPath
   , mountAccess :: Access
   , mountIntent :: MountIntent
+  , mountGrant :: T.Text
   }
 
--- | One publication of the folder list: 32 hexadecimal characters.
-newtype RequestId
-  = RequestId T.Text
+-- | One publication of the folder list: its generation and 32 hexadecimal characters.
+data RequestId
+  = RequestId MountGeneration T.Text
   deriving (Eq)
 
-requestIdText :: RequestId -> T.Text
-requestIdText (RequestId t) =
-  t
+requestGeneration :: RequestId -> MountGeneration
+requestGeneration (RequestId generation _) =
+  generation
 
-newRequestId :: IO RequestId
-newRequestId =
-  RequestId . TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString)
+requestIdText :: RequestId -> T.Text
+requestIdText (RequestId (MountGeneration n) nonce) =
+  T.pack (show n) <> T.pack "-" <> nonce
+
+parseRequestId :: T.Text -> Maybe RequestId
+parseRequestId text =
+  case T.breakOn (T.pack "-") text of
+    (number, rest)
+      | Right (n, leftover) <- TR.decimal number
+      , T.null leftover
+      , Just nonce <- T.stripPrefix (T.pack "-") rest
+      , not (T.null nonce) ->
+          Just (RequestId (MountGeneration n) nonce)
+    _ -> Nothing
+
+newRequestId :: MountGeneration -> IO RequestId
+newRequestId generation =
+  RequestId generation . TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString)
 
 -- | The folder lines, one per folder, ordered by path.
 renderFolders :: [MountRequest] -> T.Text
@@ -84,7 +106,9 @@ renderFolders requests =
           MountCreate -> "create"
           MountAdopt -> "adopt"
     line request =
-      T.intercalate (T.pack "\t") [accessToText (mountAccess request), intentText (mountIntent request), hostPathToText (mountPath request)]
+      T.intercalate
+        (T.pack "\t")
+        [accessToText (mountAccess request), intentText (mountIntent request), mountGrant request, hostPathToText (mountPath request)]
   in
     T.concat (fmap ((<> T.pack "\n") . line) (L.sortOn (hostPathToText . mountPath) requests))
 
@@ -100,21 +124,26 @@ data Refresh
     AskAgain
   deriving (Eq)
 
-{- | Publishes the folder list as a new request, unless it is unchanged and
-'IfChanged' was asked (a restart of the service then asks for nothing new).
+{- | Publishes the folder list as a new request numbered by the given action,
+unless it is unchanged and 'IfChanged' was asked (a restart of the service
+then asks for nothing new). The current request's generation.
 -}
-publishDesired :: FilePath -> Refresh -> [MountRequest] -> IO ()
-publishDesired stateDirectory refresh requests = do
-  current <- readDesired stateDirectory
-  let
-    unchanged = maybe False ((== renderFolders requests) . snd) current
-  unless (refresh == IfChanged && unchanged) $ do
-    request <- newRequestId
-    let
-      target = stateDirectory <> "/mounts.desired"
-      partial = target <> "." <> T.unpack (requestIdText request) <> ".partial"
-    BS.writeFile partial (TE.encodeUtf8 (renderDesired request requests))
-    renameFile partial target
+publishDesired :: MonadIO m => FilePath -> Refresh -> m MountGeneration -> [MountRequest] -> m MountGeneration
+publishDesired stateDirectory refresh nextGeneration requests = do
+  current <- liftIO (readDesired stateDirectory)
+  case current of
+    Just (request, folders)
+      | refresh == IfChanged && folders == renderFolders requests -> pure (requestGeneration request)
+    _ -> do
+      generation <- nextGeneration
+      liftIO $ do
+        request <- newRequestId generation
+        let
+          target = stateDirectory <> "/mounts.desired"
+          partial = target <> "." <> T.unpack (requestIdText request) <> ".partial"
+        BS.writeFile partial (TE.encodeUtf8 (renderDesired request requests))
+        renameFile partial target
+      pure generation
 
 -- | The current request's id and its folder lines.
 readDesired :: FilePath -> IO (Maybe (RequestId, T.Text))
@@ -133,10 +162,10 @@ data MountStatus
   | MountRefused T.Text
   deriving (Eq)
 
--- | The launcher's answer to the current request, if it has answered it.
+-- | The launcher's answer to the current request, if it has answered it, and the request's generation.
 data Decisions
   = Undecided
-  | Decided (Map.Map HostPath MountStatus)
+  | Decided MountGeneration (Map.Map HostPath MountStatus)
 
 {- | The request the answer is for and the decisions by folder; lines it
 cannot read are ignored. Nothing without a request line.
@@ -164,7 +193,7 @@ readDecisions stateDirectory = do
     (Just (current, _), Right bytes)
       | Just (answered, decisions) <- parseStatus (TE.decodeUtf8With lenientDecode bytes)
       , answered == current ->
-          Decided decisions
+          Decided (requestGeneration current) decisions
     _ -> Undecided
 
 headerLine :: T.Text -> Maybe (T.Text, T.Text)
@@ -176,5 +205,5 @@ headerLine contents =
 requestHeader :: T.Text -> Maybe RequestId
 requestHeader line =
   case T.splitOn (T.pack "\t") line of
-    [key, value] | key == T.pack "request" && not (T.null value) -> Just (RequestId value)
+    [key, value] | key == T.pack "request" -> parseRequestId value
     _ -> Nothing

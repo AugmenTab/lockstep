@@ -100,12 +100,45 @@ write_config() {
   chmod 600 "$config"
 }
 
+# ---------------------------------------------------------------- one owner at a time
+#
+# Commands that start, stop or change the service hold the installation's lock
+# while they do (start, open, folders, stop); a second one waits. The folder
+# watcher holds a lock of its own for as long as it runs, so there is at most
+# one. These are the kernel's file locks (flock on Linux, lockf on macOS): they
+# end with the process that holds them, so a crash never leaves one behind.
+
+# Locks the open descriptor, waiting at most SECONDS (0: not at all).
+hold() { # FD SECONDS
+  if command -v flock >/dev/null 2>&1; then
+    if [ "$2" = 0 ]; then flock -n "$1"; else flock -w "$2" "$1"; fi
+  else
+    lockf -s -t "$2" "$1"
+  fi
+}
+
+# The installation's lock, for the rest of this command.
+own_installation() {
+  mkdir -p "$state_dir" "$log_dir"
+  exec 9>> "$state_dir/launcher.lock"
+  hold 9 600 || fail "Another ./lockstep command has been busy for 10 minutes. Try again when it has finished."
+}
+
 # ---------------------------------------------------------------- folder checks
 #
 # Every folder is checked as it physically is on this computer: links are
 # followed (for a folder that does not exist yet, its nearest existing parent's
-# links), and letter case is ignored, as on the usual Mac disk. The folder is
-# mounted from that physical place, at the path Lockstep knows it by.
+# links), and letter case is ignored, as on the usual Mac disk. A folder is
+# resolved once; that physical directory is what is checked, created if new,
+# and mounted, at the path Lockstep knows it by.
+#
+# Each authorization of a folder (its grant, from Lockstep) is bound to the
+# directory found for it the first time (its physical path and its device and
+# inode, in mounts.grants). Later, the same grant must still lead to that very
+# directory: one that is missing is not created again (a drive that is not
+# connected is not a new project), and a link that now leads elsewhere, or
+# another directory put in its place, is refused until the folder is
+# authorized again in Lockstep.
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
@@ -125,6 +158,11 @@ physical() { # PATH
   [ -n "$resolved$rest" ] || printf '/'
 }
 
+# The directory's device and inode.
+identity_of() { # DIR
+  stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
+}
+
 # Whether the first path is the second or inside it.
 within() { # INNER OUTER
   [ "$1" = "$2" ] && return 0
@@ -142,9 +180,11 @@ container_dirs="/config /state /opt/lockstep"
 # Folders that hold others' or the system's files: never a project themselves.
 parent_dirs="/ /tmp /home /root /opt /mnt /media /srv /users /volumes /private /private/tmp"
 
-# Why one requested folder cannot be shared, or nothing. Changes nothing.
-folder_problem() { # ACCESS INTENT PATH
-  local access=$1 intent=$2 path=$3 key dest home_key d
+# Why a folder Lockstep has not been given before cannot be shared, or
+# nothing. PATH is Lockstep's name for it, SOURCE its physical form (empty when
+# it could not be resolved). Changes nothing.
+folder_problem() { # ACCESS INTENT PATH SOURCE
+  local access=$1 intent=$2 path=$3 source=$4 key dest home_key d
   case "$access:$intent" in
     rw:create | ro:adopt) ;;
     *) say "Lockstep asked for this folder in a way the launcher does not accept ($access, $intent)."; return ;;
@@ -153,11 +193,11 @@ folder_problem() { # ACCESS INTENT PATH
     /*) ;;
     *) say "The folder's path is not a full path."; return ;;
   esac
-  case $path in
-    *:* | *,*) say "Folders whose path contains ':' or ',' cannot be shared with Lockstep. Rename the folder or choose another."; return ;;
+  [ -n "$source" ] || { say "The folder is a link to something that does not exist, or its path goes through something that is not a folder."; return; }
+  case "$path$source" in
+    *:* | *,* | *\"*) say "Folders whose path (or the place a link in it leads) contains ':', ',' or '\"' cannot be shared with Lockstep. Rename the folder or choose another."; return ;;
   esac
-  key=$(physical "$path") || { say "The folder is a link to something that does not exist, or its path goes through something that is not a folder."; return; }
-  key=$(lower "$key")
+  key=$(lower "$source")
   dest=$(lower "$path")
   home_key=$(lower "$(physical "$HOME")")
   for d in $parent_dirs; do
@@ -183,30 +223,50 @@ folder_problem() { # ACCESS INTENT PATH
     fi
   done
   for d in $container_dirs; do
-    if within "$dest" "$d" || within "$d" "$dest"; then
+    if within "$dest" "$d" || within "$d" "$dest" || within "$key" "$d" || within "$d" "$key"; then
       say "Lockstep uses this path for itself. Choose another folder."
       return
     fi
   done
-  if [ "$intent" = adopt ] && [ ! -d "$path" ]; then
+  if [ "$intent" = adopt ] && [ ! -d "$source" ]; then
     say "The folder does not exist, or is not a folder."
     return
   fi
-  if [ -e "$path" ] && [ ! -d "$path" ]; then
+  if [ -e "$source" ] && [ ! -d "$source" ]; then
     say "This is a file, not a folder."
     return
   fi
 }
 
+# Why a folder bound to a directory earlier cannot be shared now, or nothing.
+bound_problem() { # PATH SOURCE BOUND_SOURCE BOUND_IDENTITY
+  local path=$1 source=$2
+  if [ ! -d "$path" ]; then
+    say "The folder is not there: a drive that is not connected, or a folder that was moved or removed. Connect or restore it, then choose Try again. Lockstep does not create it again."
+  elif [ "$source" != "$3" ] || [ "$(identity_of "$source")" != "$4" ]; then
+    say "The folder is no longer the one you authorized: a link in its path now leads elsewhere, or another folder was put in its place. If this is the folder you want, save the project's configuration again to authorize it."
+  fi
+}
+
+# The fields of the line in FILE whose first field is KEY.
+line_for() { # FILE KEY
+  [ -f "$1" ] || return 0
+  awk -F '\t' -v key="$2" '$1 == key { print; exit }' "$1"
+}
+
 # ---------------------------------------------------------------- applying folders
 
-# Starts the service with exactly the folders in the list (ACCESS TAB SOURCE TAB PATH).
+# Starts the service with exactly the folders in the list (GRANT TAB IDENTITY
+# TAB ACCESS TAB SOURCE TAB PATH). Bind mounts refuse a source that is missing
+# rather than create one.
 run_app() { # LIST_FILE
-  local list=$1 access source path
+  local list=$1 grant identity access source path readonly
   local args=()
-  while IFS="$tab" read -r access source path; do
+  while IFS="$tab" read -r grant identity access source path; do
     [ -n "$path" ] || continue
-    args+=(--volume "$source:$path:$access")
+    readonly=""
+    [ "$access" = ro ] && readonly=",readonly"
+    args+=(--mount "type=bind,source=$source,target=$path$readonly")
   done < "$list"
   docker rm -f "$app" >/dev/null 2>&1 || true
   docker run -d \
@@ -249,33 +309,48 @@ request_of() { # FILE
   sed -n "1s/^request$tab//p" "$1"
 }
 
-# Decides one request for folders, from a copy taken first: every folder is
-# checked, and overlaps between them, before any folder is created or shared.
-# A folder that overlaps one already shared is refused; the one shared stays.
-# Then new projects' folders are created, the service is restarted with the
-# folders accepted (only if they changed), and the answer is published for
-# exactly the request that was decided.
+# Decides one request for folders, from a copy taken first (the installation
+# is owned): every folder is resolved once and checked, and overlaps between
+# them, before any folder is created or shared. A folder that overlaps one
+# already bound is refused; the bound one stays. Then new projects' folders are
+# created, the service is restarted with the folders accepted (only if they
+# changed), and the answer is published for exactly the request decided.
 apply_folders() {
-  local desired=$state_dir/mounts.desired shared=$state_dir/mounts.running
-  local snapshot status accepted request reason
-  local access intent path problem i j n
-  local -a accs ints paths keys verdicts
+  local desired=$state_dir/mounts.desired shared=$state_dir/mounts.running grants=$state_dir/mounts.grants
+  local snapshot status accepted bindings request reason
+  local access intent grant path bound problem i j n
+  local -a accs ints grnts paths srcs keys ids bsrcs bids verdicts
   snapshot=$(mktemp "$state_dir/mounts.snapshot.XXXXXX")
   status=$(mktemp "$state_dir/mounts.status.XXXXXX")
   accepted=$(mktemp "$state_dir/mounts.accepted.XXXXXX")
+  bindings=$(mktemp "$state_dir/mounts.grants.XXXXXX")
   [ -f "$desired" ] && cp "$desired" "$snapshot"
   [ -f "$shared" ] || : > "$shared"
   request=$(request_of "$snapshot")
 
-  # 1. Each folder on its own.
+  # 1. Each folder on its own, resolved once.
   n=0
-  while IFS="$tab" read -r access intent path; do
+  while IFS="$tab" read -r access intent grant path; do
     [ -n "$path" ] || continue
     accs[n]=$access
     ints[n]=$intent
+    grnts[n]=$grant
     paths[n]=$path
-    keys[n]=$(lower "$(physical "$path" || true)")
-    verdicts[n]=$(folder_problem "$access" "$intent" "$path")
+    srcs[n]=$(physical "$path" || true)
+    keys[n]=$(lower "${srcs[n]}")
+    ids[n]=""
+    bound=$(line_for "$grants" "$grant")
+    if [ -n "$bound" ]; then
+      bsrcs[n]=$(printf '%s' "$bound" | cut -f3)
+      bids[n]=$(printf '%s' "$bound" | cut -f2)
+      verdicts[n]=$(bound_problem "$path" "${srcs[n]}" "${bsrcs[n]}" "${bids[n]}")
+      [ -n "${verdicts[n]}" ] || verdicts[n]=$(folder_problem "$access" "$intent" "$path" "${srcs[n]}")
+      [ -n "${verdicts[n]}" ] || ids[n]=${bids[n]}
+    else
+      bsrcs[n]=""
+      bids[n]=""
+      verdicts[n]=$(folder_problem "$access" "$intent" "$path" "${srcs[n]}")
+    fi
     n=$((n + 1))
   done < <(sed 1d "$snapshot")
 
@@ -287,9 +362,9 @@ apply_folders() {
       if [ -z "${verdicts[i]}" ] && [ -z "${verdicts[j]}" ] \
         && { within "${keys[i]}" "${keys[j]}" || within "${keys[j]}" "${keys[i]}"; }; then
         problem="This folder is, or overlaps, another project's folder (${paths[i]} and ${paths[j]}, links followed). Each project needs its own folder."
-        if listed_in "$shared" "${paths[i]}"; then
+        if [ -n "${bids[i]}" ] && [ -z "${bids[j]}" ]; then
           verdicts[j]=$problem
-        elif listed_in "$shared" "${paths[j]}"; then
+        elif [ -n "${bids[j]}" ] && [ -z "${bids[i]}" ]; then
           verdicts[i]=$problem
         else
           verdicts[i]=$problem
@@ -301,17 +376,27 @@ apply_folders() {
     i=$((i + 1))
   done
 
-  # 3. Only now: new projects' folders are created, then shared from where they physically are.
+  # 3. Only now: a new project's folder, never given before, is created where it
+  #    physically belongs; then each folder is bound to the directory found.
   i=0
   while [ "$i" -lt "$n" ]; do
-    if [ -z "${verdicts[i]}" ] && [ "${ints[i]}" = create ] && [ ! -e "${paths[i]}" ]; then
-      mkdir -p "${paths[i]}" 2>/dev/null || verdicts[i]="The folder could not be created. Check that its parent folder exists and that you can write to it."
+    if [ -z "${verdicts[i]}" ] && [ -z "${bids[i]}" ]; then
+      if [ "${ints[i]}" = create ] && [ ! -e "${srcs[i]}" ]; then
+        mkdir -p "${srcs[i]}" 2>/dev/null || verdicts[i]="The folder could not be created. Check that its parent folder exists and that you can write to it."
+      fi
+      if [ -z "${verdicts[i]}" ]; then
+        if [ "$(physical "${paths[i]}" || true)" != "${srcs[i]}" ] || [ -L "${srcs[i]}" ] || [ ! -d "${srcs[i]}" ]; then
+          verdicts[i]="The folder changed while it was being checked. Choose Try again."
+        else
+          ids[i]=$(identity_of "${srcs[i]}")
+        fi
+      fi
     fi
-    if [ -z "${verdicts[i]}" ] && [ "${accs[i]}" = rw ] && [ ! -w "${paths[i]}" ]; then
+    if [ -z "${verdicts[i]}" ] && [ "${accs[i]}" = rw ] && [ ! -w "${srcs[i]}" ]; then
       verdicts[i]="You cannot write to this folder, so Lockstep cannot either."
     fi
     if [ -z "${verdicts[i]}" ]; then
-      printf '%s\t%s\t%s\n' "${accs[i]}" "$(physical "${paths[i]}")" "${paths[i]}" >> "$accepted"
+      printf '%s\t%s\t%s\t%s\t%s\n' "${grnts[i]}" "${ids[i]}" "${accs[i]}" "${srcs[i]}" "${paths[i]}" >> "$accepted"
     fi
     i=$((i + 1))
   done
@@ -321,14 +406,15 @@ apply_folders() {
     if run_app "$accepted"; then
       cp "$accepted" "$shared"
     else
-      # Keep the folders that were already shared; refuse the new ones with Docker's reason.
+      # Keep the folders that were already shared, as they were; refuse the new ones with Docker's reason.
       reason=$(tr '\n' ' ' < "$log_dir/docker-run.log")
       : > "$accepted"
       i=0
       while [ "$i" -lt "$n" ]; do
         if [ -z "${verdicts[i]}" ]; then
-          if listed_in "$shared" "${paths[i]}"; then
-            printf '%s\t%s\t%s\n' "${accs[i]}" "$(physical "${paths[i]}")" "${paths[i]}" >> "$accepted"
+          bound=$(line_for "$shared" "${grnts[i]}")
+          if [ -n "$bound" ]; then
+            printf '%s\n' "$bound" >> "$accepted"
           else
             verdicts[i]="Docker could not share this folder: $reason In Docker Desktop, share it under Settings > Resources > File sharing, then choose Try again."
           fi
@@ -340,7 +426,19 @@ apply_folders() {
     fi
   fi
 
-  # 5. The answer, for the request decided.
+  # 5. Bindings: those shared now, and those kept for folders that are away.
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ -n "$(line_for "$shared" "${grnts[i]}")" ]; then
+      line_for "$shared" "${grnts[i]}" | cut -f1,2,4,5 >> "$bindings"
+    elif [ -n "${bids[i]}" ]; then
+      printf '%s\t%s\t%s\t%s\n' "${grnts[i]}" "${bids[i]}" "${bsrcs[i]}" "${paths[i]}" >> "$bindings"
+    fi
+    i=$((i + 1))
+  done
+  mv "$bindings" "$grants"
+
+  # 6. The answer, for the request decided.
   printf 'request\t%s\n' "$request" > "$status"
   i=0
   while [ "$i" -lt "$n" ]; do
@@ -357,17 +455,13 @@ apply_folders() {
   rm -f "$accepted"
 }
 
-# Whether the folder (as Lockstep knows it) is in a list of shared folders.
-listed_in() { # LIST PATH
-  cut -f3 "$1" | grep -xF -- "$2" >/dev/null
-}
-
 # Whether the service has made a request that has not been decided yet.
 folders_changed() {
   [ -f "$state_dir/mounts.desired" ] || return 1
   [ "$(request_of "$state_dir/mounts.desired")" != "$(cat "$state_dir/mounts.applied" 2>/dev/null || true)" ]
 }
 
+# Decides the current request, if it is new (the installation is owned).
 sync_folders() {
   if folders_changed; then
     apply_folders
@@ -378,50 +472,46 @@ sync_folders() {
 # ---------------------------------------------------------------- the watcher
 #
 # One background process per installation applies the folder requests the
-# service makes while it runs; it ends when the service is stopped.
+# service makes while it runs; it ends once the service has been stopped. Each
+# look (./lockstep tick) owns the installation, so it waits for any other
+# command and never sees a service in the middle of being restarted.
 
-watcher_pid() {
-  cat "$state_dir/watcher.pid" 2>/dev/null || true
+start_watcher() {
+  nohup "$launcher" watch >> "$log_dir/watch.log" 2>&1 < /dev/null 9>&- &
 }
 
 watcher_running() {
-  local pid
-  pid=$(watcher_pid)
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
-}
-
-start_watcher() {
-  watcher_running && return 0
-  nohup "$launcher" watch >> "$log_dir/watch.log" 2>&1 < /dev/null &
-  printf '%s\n' "$!" > "$state_dir/watcher.pid"
-}
-
-stop_watcher() {
-  local pid
-  pid=$(watcher_pid)
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
-  fi
-  rm -f "$state_dir/watcher.pid"
+  ! (exec 8>> "$state_dir/watcher.lock" && hold 8 0)
 }
 
 cmd_watch() {
-  # A second watcher leaves at once.
-  if watcher_running && [ "$(watcher_pid)" != "$$" ]; then
-    exit 0
-  fi
-  printf '%s\n' "$$" > "$state_dir/watcher.pid"
+  mkdir -p "$state_dir" "$log_dir"
+  exec 8>> "$state_dir/watcher.lock"
+  # Another watcher already runs: leave.
+  hold 8 0 || exit 0
   say "$(date -u +%FT%TZ) watching for folder requests"
-  while running; do
-    if folders_changed; then
-      say "$(date -u +%FT%TZ) applying request $(request_of "$state_dir/mounts.desired")"
-      apply_folders
-      wait_healthy
-    fi
+  while true; do
+    outcome=0
+    "$launcher" tick 8>&- || outcome=$?
+    case $outcome in
+      0) ;;
+      3) break ;;
+      *) say "$(date -u +%FT%TZ) the request could not be applied" ;;
+    esac
     sleep 1
   done
   say "$(date -u +%FT%TZ) the service stopped; watcher done"
-  rm -f "$state_dir/watcher.pid"
+}
+
+# One look of the watcher: 3 when the service is stopped; otherwise the
+# current request is decided if it is new.
+cmd_tick() {
+  own_installation
+  running || exit 3
+  if folders_changed; then
+    say "$(date -u +%FT%TZ) applying request $(request_of "$state_dir/mounts.desired")"
+  fi
+  sync_folders
 }
 
 # ---------------------------------------------------------------- commands
@@ -431,19 +521,20 @@ open_browser() {
   token=$(docker exec "$app" /opt/lockstep/lockstep grant 2>> "$log_dir/grant.log") \
     || fail "Lockstep could not start a session; see $log_dir/grant.log"
   url="$address/session/new#$token"
-  if command -v open >/dev/null 2>&1; then
-    open "$url"
-  elif command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$url" >/dev/null 2>&1
-  else
-    say "Open this address in your browser (it works once, for two minutes):"
-    say "$url"
+  if command -v open >/dev/null 2>&1 && open "$url" >/dev/null 2>&1; then
+    return 0
   fi
+  if command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1; then
+    return 0
+  fi
+  say "Open this address in your browser (it works once, for two minutes):"
+  say "$url"
 }
 
 cmd_start() {
   require_docker
-  mkdir -p "$state_dir" "$bin_dir" "$log_dir"
+  own_installation
+  mkdir -p "$bin_dir"
   [ -x "$bin_dir/lockstep" ] || build
   if running; then
     say "Lockstep is already running."
@@ -466,6 +557,7 @@ cmd_start() {
 
 cmd_open() {
   require_docker
+  own_installation
   running || fail "Lockstep is not running. Start it with: ./lockstep start"
   start_watcher
   open_browser
@@ -473,13 +565,15 @@ cmd_open() {
 
 cmd_folders() {
   require_docker
-  mkdir -p "$state_dir" "$log_dir"
+  own_installation
   running || fail "Lockstep is not running. Start it with: ./lockstep start"
   sync_folders
 }
 
+# Waits for any command in progress, then stops the service and the database;
+# the watcher sees that and ends.
 cmd_stop() {
-  stop_watcher
+  own_installation
   docker rm -f "$app" >/dev/null 2>&1 || true
   scripts/db down >/dev/null 2>&1 || true
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
@@ -487,7 +581,7 @@ cmd_stop() {
 
 cmd_diagnose() {
   local ok=true verdict path reason
-  mkdir -p "$log_dir"
+  mkdir -p "$state_dir" "$log_dir"
   check() { # DESCRIPTION COMMAND...
     local description=$1
     shift
@@ -529,6 +623,7 @@ case "${1:-}" in
   diagnose) cmd_diagnose ;;
   folders) cmd_folders ;;
   watch) cmd_watch ;;
+  tick) cmd_tick ;;
   build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
   "" | help | -h | --help) usage ;;
   *) complain "unknown command: $1"; usage >&2; exit 64 ;;

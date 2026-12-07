@@ -292,9 +292,15 @@ instance Orb.HasHandler ConfigurationPost where
           draft = submissionDraft (Orb.reqBody req)
           project = DB.entityKey (viewProject view)
           projectsDirectory = Workspace.workspaceProjectsDirectory (DB.entity (ownerWorkspace owner))
-          -- Choosing another folder, or another way to get the repository, sets it up again.
+          -- Choosing another folder, or another way to get the repository, sets it up again;
+          -- so does saving after a failed setup, which authorizes the folder as it is now.
+          failed =
+            case Repository.repositorySetup (DB.entity (viewRepository view)) of
+              Repository.SetupFailed _ -> True
+              _ -> False
           repositoryChanged =
-            draftKind draft /= draftKind saved
+            failed
+              || draftKind draft /= draftKind saved
               || draftRepository draft /= draftRepository saved
               || T.strip (draftLocation draft) /= draftLocation saved
               || T.strip (draftBranch draft) /= draftBranch saved

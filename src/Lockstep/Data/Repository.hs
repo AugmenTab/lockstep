@@ -23,6 +23,12 @@ module Lockstep.Data.Repository
   , inspectionSchema
   , physicalKey
   , remoteKey
+  , MountGeneration (..)
+  , mountGenerationField
+  , FolderGrant (..)
+  , nextFolderGrant
+  , folderGrantField
+  , grantToken
   ) where
 
 import Data.Maybe (fromMaybe)
@@ -36,7 +42,7 @@ import Text.Show (show)
 import Lockstep.Data.HostPath (HostPath)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
-import Lockstep.Kernel.Identity (EngineerId, HumanId, RepositoryId (..))
+import Lockstep.Kernel.Identity (EngineerId, HumanId, RepositoryId (..), identityText)
 import Lockstep.Kernel.Repository
   ( AuthoritativeRemote (..)
   , PhysicalId (..)
@@ -53,9 +59,44 @@ data Repository
   , repositoryAuthorizedBy :: HumanId
   , repositorySetup :: SetupState
   , repositoryInspection :: Maybe Inspection
+  , repositoryAwaits :: MountGeneration
+  , repositoryGrant :: FolderGrant
   }
 
 type instance Entity.EntityKey Repository = RepositoryId
+
+{- | Folder requests are numbered in the order they are made. A setup attempt
+waits for the answer to the request made for it (or a later one); an answer
+to an earlier request is not about this attempt.
+-}
+newtype MountGeneration
+  = MountGeneration Int64
+  deriving (Eq, Ord)
+
+mountGenerationField :: O.FieldDefinition O.NotNull MountGeneration
+mountGenerationField =
+  O.coerceField (O.setDefaultValue (O.bigIntegerDefault 0) (O.bigIntegerField "awaits_request"))
+
+{- | How many times the owner has authorized a folder for this repository.
+The launcher binds a folder to the directory it found for one authorization;
+another directory at the same path needs a new one.
+-}
+newtype FolderGrant
+  = FolderGrant Int32
+  deriving (Eq)
+
+nextFolderGrant :: FolderGrant -> FolderGrant
+nextFolderGrant (FolderGrant n) =
+  FolderGrant (n + 1)
+
+folderGrantField :: O.FieldDefinition O.NotNull FolderGrant
+folderGrantField =
+  O.coerceField (O.setDefaultValue (O.integerDefault 0) (O.integerField "folder_grant"))
+
+-- | The launcher's name for one authorization of the repository's folder.
+grantToken :: RepositoryId -> FolderGrant -> T.Text
+grantToken repository (FolderGrant n) =
+  identityText repository <> T.pack "." <> T.pack (show n)
 
 -- | Whether Lockstep created the repository or adopted the owner's existing one.
 data RepositoryOrigin

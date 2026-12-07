@@ -164,7 +164,7 @@ newProject =
       Repository.SetupReady -> pure ()
       _ -> assertFailure "the repository was not set up"
     runs <- dockerRuns service
-    assertBool "the service was started with exactly that folder, read-write" (L.any (T.isInfixOf (T.pack ("--volume " <> path <> ":" <> path <> ":rw"))) runs)
+    assertBool "the service was started with that folder, read-write, bound to where it is" (L.any (T.isInfixOf (T.pack ("--mount type=bind,source=" <> path <> ",target=" <> path <> " "))) runs)
     commits <- git path ["rev-list", "--count", "HEAD"]
     branch <- git path ["branch", "--show-current"]
     status <- git path ["status", "--porcelain"]

@@ -17,8 +17,8 @@ import Text.Show (show)
 
 import Lockstep.Data.HostPath (HostPath, authorizableDirectory, hostPathFromText, hostPathToText, hostPathsOverlap)
 import Lockstep.Data.ProjectConfiguration (ProjectKind (..), RepositoryChoice (..))
-import Lockstep.Data.Repository (Access (..))
-import Lockstep.Mounts (MountIntent (..), MountRequest (..), MountStatus (..), parseStatus, renderDesired, requestIdText)
+import Lockstep.Data.Repository (Access (..), MountGeneration (..))
+import Lockstep.Mounts (MountIntent (..), MountRequest (..), MountStatus (..), parseRequestId, parseStatus, renderDesired, requestGeneration, requestIdText)
 import Lockstep.Setup (SetupDraft (..), ValidSetup (..), branchProblem, completeSetup, emptyDraft, folderName)
 
 home :: Maybe T.Text
@@ -96,34 +96,35 @@ tests =
         (hostPathsOverlap <$> hostPath "/Volumes/Work/App" <*> hostPath "/volumes/work/app/sub") @?= Right True
     , testCase "the launcher's decisions are read by folder for the request they answer; unreadable lines are ignored" $ do
         let
-          status = parseStatus (T.pack "request\tabc123\nok\t/a/b\nerror\t/c\tNot shared\nnonsense\nerror\trelative\tx\n")
+          status = parseStatus (T.pack "request\t7-abc123\nok\t/a/b\nerror\t/c\tNot shared\nnonsense\nerror\trelative\tx\n")
           refusal s =
             case s of
               MountReady -> Nothing
               MountRefused reason -> Just reason
-        fmap (\(request, decisions) -> (requestIdText request, fmap (bimap hostPathToText refusal) (Map.toList decisions))) status
-          @?= Just (T.pack "abc123", [(T.pack "/a/b", Nothing), (T.pack "/c", Just (T.pack "Not shared"))])
-        -- An answer that does not say which request it decides is no answer.
+        fmap (\(request, decisions) -> (requestIdText request, requestGeneration request == MountGeneration 7, fmap (bimap hostPathToText refusal) (Map.toList decisions))) status
+          @?= Just (T.pack "7-abc123", True, [(T.pack "/a/b", Nothing), (T.pack "/c", Just (T.pack "Not shared"))])
+        -- An answer that does not say which request (and generation) it decides is no answer.
         assertBool "no request line" (isNothing (parseStatus (T.pack "ok\t/a/b\n")))
-    , testProperty "the desired list names its request, then one tab-separated line per folder, sorted by path" $
+        assertBool "no generation" (isNothing (parseStatus (T.pack "request\tabc123\nok\t/a/b\n")))
+    , testProperty "the desired list names its request, then one tab-separated line per folder with its grant, sorted by path" $
         QC.forAll (QC.sublistOf [1 .. 9 :: Int]) $ \ns ->
           let
             requests =
-              [ MountRequest p (if even n then ReadWrite else ReadOnly) (if n > 4 then MountCreate else MountAdopt)
+              [ MountRequest p (if even n then ReadWrite else ReadOnly) (if n > 4 then MountCreate else MountAdopt) (T.pack ("grant-" <> show n))
               | n <- ns
               , Right p <- [hostPath ("/v/project-" <> show (10 - n))]
               ]
           in
-            case parseStatus (T.pack "request\tabc123\n") of
+            case parseRequestId (T.pack "12-abc123") of
               Nothing -> False
-              Just (request, _) ->
+              Just request ->
                 let
                   rendered = T.lines (renderDesired request requests)
                   folders = L.drop 1 rendered
                   paths = fmap (T.takeWhileEnd (/= '\t')) folders
                 in
-                  L.take 1 rendered == [T.pack "request\tabc123"]
+                  L.take 1 rendered == [T.pack "request\t12-abc123"]
                     && L.length folders == L.length ns
-                    && L.all ((== 3) . L.length . T.splitOn (T.pack "\t")) folders
+                    && L.all ((== 4) . L.length . T.splitOn (T.pack "\t")) folders
                     && paths == L.sort paths
     ]

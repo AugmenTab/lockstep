@@ -9,6 +9,7 @@ import Lockstep.BrowserSmokeTest qualified as BrowserSmokeTest
 import Lockstep.FolderTest qualified as FolderTest
 import Lockstep.GitInspectionTest qualified as GitInspectionTest
 import Lockstep.GitSupervisorTest qualified as GitSupervisorTest
+import Lockstep.LauncherTest qualified as LauncherTest
 import Lockstep.ProcessRunnerTest qualified as ProcessRunnerTest
 import Lockstep.QueueOrderTest qualified as QueueOrderTest
 import Lockstep.ServiceTest qualified as ServiceTest
@@ -22,6 +23,7 @@ main =
       [ ServiceTest.tests
       , QueueOrderTest.tests
       , FolderTest.tests
+      , LauncherTest.tests
       , GitInspectionTest.tests
       , BrowserSmokeTest.tests
       , GitSupervisorTest.tests

@@ -6,7 +6,7 @@ import Orville.PostgreSQL.AutoMigration (SchemaItem (..))
 
 import Lockstep.Database.Functions qualified as Functions
 import Lockstep.Database.Schema.Human (humanTable, workspaceTable)
-import Lockstep.Database.Schema.Project (engineerTable, projectTable, repositoryTable)
+import Lockstep.Database.Schema.Project (engineerTable, mountRequestSequence, projectTable, repositoryTable)
 import Lockstep.Database.Schema.Session (launchGrantTable, sessionTable)
 import Lockstep.Database.Schema.WorkUnit (dependencyTable, workUnitTable)
 
@@ -20,6 +20,7 @@ lockstepSchema =
   , SchemaTable projectTable
   , SchemaTable engineerTable
   , SchemaTable repositoryTable
+  , SchemaSequence mountRequestSequence
   , SchemaTable workUnitTable
   , SchemaTable dependencyTable
   ]

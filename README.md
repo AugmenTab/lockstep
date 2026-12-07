@@ -57,11 +57,20 @@ with Docker's reason, and can be tried again; a project set up in the wrong
 folder can be moved to the right one in its configuration, and the old folder
 is left as it was and no longer shared.
 
+A folder stays bound to the directory it was authorized as: if a link in its
+path later leads elsewhere, or another folder is put in its place, it is
+refused until you save the project's configuration again; a folder that is
+gone (a drive not connected) is reported and never created again in its
+place.
+
 The service and the launcher agree on folders through two files in
 `.local/reset/state` (`LOCKSTEP_DATA` moves `.local/reset`): the service
-publishes `mounts.desired` (a fresh request id, then the folders), replacing it
-in one step; the launcher decides a copy of it and answers in `mounts.status`
-for that request id. An answer to any other request is ignored.
+publishes `mounts.desired` (a numbered request id, then each folder with its
+authorization), replacing it in one step; the launcher decides a copy of it
+and answers in `mounts.status` for that request id. An answer to any other
+request is ignored. Only one launcher command changes the installation at a
+time (a kernel file lock): `start`, `open`, `folders`, `stop` and the
+watcher's checks wait for each other.
 
 ## Database
 

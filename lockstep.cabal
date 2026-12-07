@@ -167,6 +167,7 @@ test-suite lockstep-integration
       Lockstep.FolderTest
       Lockstep.GitInspectionTest
       Lockstep.GitSupervisorTest
+      Lockstep.LauncherTest
       Lockstep.ProcessRunnerTest
       Lockstep.QueueOrderTest
       Lockstep.ServiceTest

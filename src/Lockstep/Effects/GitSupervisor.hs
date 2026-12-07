@@ -36,9 +36,9 @@ module Lockstep.Effects.GitSupervisor
   , CommitMeta (..)
   , commitChanges
   , initializeRepository
-  , PartialStart (..)
-  , partialStart
-  , pointHead
+  , startingName
+  , startedBy
+  , holdsCommit
   , advanceBranch
   , blobId
   , commitTime
@@ -67,10 +67,12 @@ import System.Directory
   , createDirectoryIfMissing
   , doesDirectoryExist
   , doesFileExist
+  , doesPathExist
   , getTemporaryDirectory
   , listDirectory
   , removeDirectoryRecursive
   , removeFile
+  , renameDirectory
   )
 import System.Environment (lookupEnv)
 import System.IO (FilePath, IOMode (ReadMode), hClose, withBinaryFile)
@@ -627,20 +629,26 @@ defaultSnapshotLimits =
 
 -- Commits -----------------------------------------------------------------------
 
-{- | A new repository in the existing, empty directory: @git init@, then a root
-commit of the empty tree by the Supervisor's identity, made through a private
-index, and the branch created only if it does not exist yet. Nothing is
-written to the working tree. The commit's id, or a refusal code.
+{- | A new repository in the existing directory, built where it cannot be
+mistaken for a finished one: a bare repository in 'startingDirectory' beside
+the work tree gets the Supervisor's root commit of the empty tree on the
+branch (made through a private index) and the token in 'startedMarker', and
+only then becomes the directory's @.git@, in one rename. The token binds the
+repository to the start that made it ('startedBy'). Nothing is written to the
+working tree, and an existing @.git@ is never written to. The commit's id, or
+a refusal code.
 -}
-initializeRepository :: FilePath -> T.Text -> CommitMeta -> IO (Either T.Text T.Text)
-initializeRepository repo branch meta = do
+initializeRepository :: FilePath -> T.Text -> T.Text -> CommitMeta -> IO (Either T.Text T.Text)
+initializeRepository repo token branch meta = do
   tmpRoot <- getTemporaryDirectory
   suffix <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 12 :: IO BS.ByteString)
   let
     scratch = tmpRoot <> "/lockstep-init-" <> T.unpack suffix
+    staging = startingDirectory repo token
     stamp = T.pack (show (metaEpoch meta) <> " +0000")
     identity =
-      [ (T.pack "GIT_AUTHOR_NAME", supervisorName)
+      [ (T.pack "GIT_DIR", T.pack staging)
+      , (T.pack "GIT_AUTHOR_NAME", supervisorName)
       , (T.pack "GIT_AUTHOR_EMAIL", supervisorEmail)
       , (T.pack "GIT_AUTHOR_DATE", stamp)
       , (T.pack "GIT_COMMITTER_NAME", supervisorName)
@@ -648,12 +656,20 @@ initializeRepository repo branch meta = do
       , (T.pack "GIT_COMMITTER_DATE", stamp)
       , (T.pack "GIT_INDEX_FILE", T.pack (scratch <> "/index"))
       ]
-    run = git identity repo
+    run = git identity staging
     text = fmap (T.strip . TE.decodeLatin1)
     removeQuietly dir =
       void (try (removeDirectoryRecursive dir) :: IO (Either IOException ()))
+    publish commit = do
+      taken <- doesPathExist (repo <> "/.git")
+      if taken
+        then pure (Left (T.pack "git-exists"))
+        else do
+          BS.writeFile (startedMarker staging) (TE.encodeUtf8 token)
+          renameDirectory staging (repo <> "/.git")
+          pure (Right commit)
     steps = do
-      initialized <- run ["init", "--quiet", "--initial-branch=" <> T.unpack branch]
+      initialized <- run ["init", "--quiet", "--bare", "--initial-branch=" <> T.unpack branch]
       case initialized of
         Left code -> pure (Left code)
         Right _ -> do
@@ -666,58 +682,64 @@ initializeRepository repo branch meta = do
               case commit of
                 Right c | isCommitId c -> do
                   created <- run ["update-ref", "refs/heads/" <> T.unpack branch, T.unpack c, zeroId]
-                  -- An earlier, interrupted start may have left HEAD naming another branch.
-                  headSet <- either (pure . Left) (const (run ["symbolic-ref", "HEAD", "refs/heads/" <> T.unpack branch])) created
-                  pure (fmap (const c) headSet)
+                  worktree <- either (pure . Left) (const (run ["config", "core.bare", "false"])) created
+                  either (pure . Left) (const (publish c)) worktree
                 Right _ -> pure (Left (T.pack "commit-failed"))
                 Left code -> pure (Left code)
-  made <- try (createDirectory scratch >> (steps `finally` removeQuietly scratch))
+  made <-
+    try $ do
+      -- An earlier build for this token that was interrupted was never published: begin again.
+      leftover <- try (getSymbolicLinkStatus staging)
+      case leftover of
+        Right s | isDirectory s -> removeQuietly staging
+        Right _ -> pure ()
+        Left (_ :: IOException) -> pure ()
+      createDirectory staging
+      createDirectory scratch
+      result <- steps `finally` removeQuietly scratch
+      -- A start that did not finish leaves nothing behind.
+      either (const (removeQuietly staging)) (const (pure ())) result
+      pure result
   pure $ case made of
     Right result -> result
     Left (e :: IOException) -> Left (T.pack "init-failed: " <> T.take 200 (T.pack (show e)))
 
-{- | What a folder that holds nothing but @.git@ is, to a new project setting
-it up again after an interruption.
--}
-data PartialStart
-  = -- | A repository without any commit or other reference: starting can be completed.
-    NoCommitsYet
-  | -- | The branch alone, at Lockstep's first commit (an empty tree, no parent, the Supervisor's identity).
-    FirstCommitMade
-  | -- | Anything else, which is not Lockstep's to take over.
-    OtherRepository
-  deriving (Eq, Show)
+-- | Where 'initializeRepository' builds the repository for the token, inside the directory.
+startingDirectory :: FilePath -> T.Text -> FilePath
+startingDirectory repo token =
+  repo <> "/" <> startingName token
 
-partialStart :: FilePath -> T.Text -> IO PartialStart
-partialStart repo branch = do
+-- | The name of 'startingDirectory'.
+startingName :: T.Text -> FilePath
+startingName token =
+  ".lockstep-start-" <> T.unpack token
+
+startedMarker :: FilePath -> FilePath
+startedMarker gitDir =
+  gitDir <> "/lockstep-started"
+
+{- | Whether the directory's @.git@ is a real directory that
+'initializeRepository' made for the token: a start whose result was not
+recorded. Any other repository is someone else's.
+-}
+startedBy :: FilePath -> T.Text -> IO Bool
+startedBy repo token = do
   status <- try (getSymbolicLinkStatus (repo <> "/.git"))
   case status of
     Right s | isDirectory s -> do
-      refs <- gitText repo ["for-each-ref", "--format=%(refname)"]
-      case T.lines <$> refs of
-        Right [] -> pure NoCommitsYet
-        Right [ref]
-          | ref == T.pack "refs/heads/" <> branch -> do
-              shown <- gitText repo ["show", "-s", "--format=%T %P%n%an <%ae>%n%cn <%ce>", T.unpack ref]
-              let
-                supervisor = supervisorName <> T.pack " <" <> supervisorEmail <> T.pack ">"
-              pure $ case T.lines <$> shown of
-                Right [treeAndParents, author, committer]
-                  | T.strip treeAndParents == emptyTreeId && author == supervisor && committer == supervisor -> FirstCommitMade
-                _ -> OtherRepository
-        _ -> pure OtherRepository
-    Right _ -> pure OtherRepository
-    Left (_ :: IOException) -> pure OtherRepository
+      marker <- try (BS.readFile (startedMarker (repo <> "/.git")))
+      pure $ case marker of
+        Right bytes -> bytes == TE.encodeUtf8 token
+        Left (_ :: IOException) -> False
+    Right _ -> pure False
+    Left (_ :: IOException) -> pure False
 
--- | Points HEAD at the branch (finishing a start that stopped after the first commit).
-pointHead :: FilePath -> T.Text -> IO (Either T.Text ())
-pointHead repo branch =
-  fmap (const ()) <$> git [] repo ["symbolic-ref", "HEAD", "refs/heads/" <> T.unpack branch]
-
--- | Git's id of the empty tree.
-emptyTreeId :: T.Text
-emptyTreeId =
-  T.pack "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+-- | Whether the repository holds the commit (a repository it was seen with before).
+holdsCommit :: FilePath -> T.Text -> IO Bool
+holdsCommit repo commit =
+  if isCommitId commit
+    then either (const False) (const True) <$> git [] repo ["cat-file", "-e", T.unpack commit <> "^{commit}"]
+    else pure False
 
 data CommitMeta
   = CommitMeta

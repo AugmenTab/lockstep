@@ -8,6 +8,7 @@ module Lockstep.Database.Schema.Project
   , repositoryTable
   , repositoryEngineerField
   , repositoryPathField
+  , mountRequestSequence
   ) where
 
 import Control.Monad ((>=>))
@@ -72,6 +73,8 @@ repositoryTable =
       <*> O.marshallField Repository.repositoryAuthorizedBy (O.prefixField "authorized_by" humanIdField)
       <*> O.marshallNested Repository.repositorySetup Repository.setupMarshaller
       <*> O.marshallField Repository.repositoryInspection inspectionField
+      <*> O.marshallField Repository.repositoryAwaits Repository.mountGenerationField
+      <*> O.marshallField Repository.repositoryGrant Repository.folderGrantField
       <* O.marshallField (keyOf (Repository.physicalKey . observedPhysical . Repository.inspectionObservation)) (uniqueKeyField "physical_key")
       <* O.marshallField (keyOf (observedCommonDir . Repository.inspectionObservation)) (uniqueKeyField "common_dir")
       <* O.marshallField (Repository.repositoryInspection >=> Repository.remoteKey) (uniqueKeyField "remote_key")
@@ -92,6 +95,11 @@ uniqueKeyField name =
 repositoryPathField :: O.FieldDefinition O.NotNull HostPath
 repositoryPathField =
   O.addUniqueConstraint (hostPathField "path")
+
+-- | Numbers the folder requests ('Repository.MountGeneration').
+mountRequestSequence :: O.SequenceDefinition
+mountRequestSequence =
+  O.mkSequenceDefinition "mount_request"
 
 inspectionField :: O.FieldDefinition O.Nullable (Maybe Repository.Inspection)
 inspectionField =

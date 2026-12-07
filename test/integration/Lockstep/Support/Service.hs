@@ -27,9 +27,16 @@ module Lockstep.Support.Service
   , send
   , openSession
   , desiredFolders
+  , launcherProcess
+  , runLauncher
   , applyFolders
   , refuseSharing
+  , slowDocker
+  , dockerCalls
   , dockerRuns
+  , appRunning
+  , appStops
+  , watcherRuns
   , eventually
   , git
   ) where
@@ -42,7 +49,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.List qualified as L
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -53,7 +60,7 @@ import Network.HTTP.Types qualified as HTTP
 import Network.Socket qualified as Socket
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
-import System.Directory (createDirectoryIfMissing, makeAbsolute)
+import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
@@ -161,6 +168,8 @@ withService action = do
       createDirectoryIfMissing True stub
       BS.writeFile (stub <> "/docker") (TE.encodeUtf8 (T.pack dockerStub))
       setFileMode (stub <> "/docker") 0o755
+      -- The service runs (in this process), as if the launcher had started its container.
+      BS.writeFile (stub <> "/running") BS.empty
       port <- freePort
       let
         json =
@@ -296,30 +305,42 @@ desiredFolders service = do
   pure
     [ (access, intent, path)
     | line <- L.drop 1 (T.lines (TE.decodeUtf8With lenientDecode contents))
-    , [access, intent, path] <- [T.splitOn (T.pack "\t") line]
+    , [access, intent, _grant, path] <- [T.splitOn (T.pack "\t") line]
     ]
+
+-- | The process running the real launcher with the arguments, Docker stood in for.
+launcherProcess :: Service -> [String] -> IO CreateProcess
+launcherProcess service arguments = do
+  launcher <- makeAbsolute "lockstep"
+  inherited <- getEnvironment
+  let
+    path = fromMaybe "/usr/local/bin:/usr/bin:/bin" (L.lookup "PATH" inherited)
+    stub = stubDirectory service
+    environment =
+      [ ("PATH", stub <> ":" <> path)
+      , ("HOME", serviceHome service)
+      , ("LOCKSTEP_DATA", dataDirectory service)
+      , ("LOCKSTEP_PORT", show (servicePort service))
+      , ("LOCKSTEP_STUB", stub)
+      ]
+  pure ((proc "bash" (launcher : arguments)) {env = Just environment})
+
+-- | Runs the launcher to the end: its exit code and what it printed.
+runLauncher :: Service -> [String] -> IO (ExitCode, T.Text)
+runLauncher service arguments = do
+  process <- launcherProcess service arguments
+  (code, out, err) <- readCreateProcessWithExitCode process ""
+  pure (code, T.pack (out <> err))
 
 {- | Runs the real launcher's @folders@ command once (it decides the current
 request, if it has not been decided) and returns what it printed.
 -}
 applyFolders :: Service -> IO T.Text
 applyFolders service = do
-  launcher <- makeAbsolute "lockstep"
-  inherited <- getEnvironment
-  let
-    path = fromMaybe "/usr/local/bin:/usr/bin:/bin" (L.lookup "PATH" inherited)
-    environment =
-      [ ("PATH", stubDirectory service <> ":" <> path)
-      , ("HOME", serviceHome service)
-      , ("LOCKSTEP_DATA", dataDirectory service)
-      , ("LOCKSTEP_PORT", show (servicePort service))
-      , ("LOCKSTEP_STUB_LOG", stubDirectory service <> "/calls")
-      , ("LOCKSTEP_STUB_REFUSE", stubDirectory service <> "/refuse")
-      ]
-  (code, out, err) <- readCreateProcessWithExitCode ((proc "bash" [launcher, "folders"]) {env = Just environment}) ""
+  (code, out) <- runLauncher service ["folders"]
   case code of
-    ExitSuccess -> pure (T.pack (out <> err))
-    ExitFailure n -> assertFailure ("./lockstep folders failed (" <> show n <> "): " <> out <> err)
+    ExitSuccess -> pure out
+    ExitFailure n -> assertFailure ("./lockstep folders failed (" <> show n <> "): " <> T.unpack out)
 
 {- | From now on, Docker refuses to share any folder whose path contains the
 text (nothing, to share every folder again).
@@ -328,34 +349,69 @@ refuseSharing :: Service -> String -> IO ()
 refuseSharing service text =
   BS.writeFile (stubDirectory service <> "/refuse") (TE.encodeUtf8 (T.pack text))
 
--- | Every @docker run@ the launcher made, in order.
-dockerRuns :: Service -> IO [T.Text]
-dockerRuns service = do
+-- | From now on, every Docker command takes this many seconds (0: none).
+slowDocker :: Service -> Int -> IO ()
+slowDocker service seconds =
+  BS.writeFile (stubDirectory service <> "/delay") (TE.encodeUtf8 (T.pack (show seconds)))
+
+-- | Every Docker command the launcher began and ended, in order: @begin ARGS@ and @end ARGS@.
+dockerCalls :: Service -> IO [T.Text]
+dockerCalls service = do
   calls <- UnliftIO.tryAny (BS.readFile (stubDirectory service <> "/calls"))
   pure $ case calls of
     Left _ -> []
-    Right bytes -> L.filter (T.isPrefixOf (T.pack "run ")) (T.lines (TE.decodeUtf8With lenientDecode bytes))
+    Right bytes -> T.lines (TE.decodeUtf8With lenientDecode bytes)
 
--- | Docker as the launcher uses it, without containers.
+-- | Every @docker run@ the launcher made, in order.
+dockerRuns :: Service -> IO [T.Text]
+dockerRuns service =
+  mapMaybe (T.stripPrefix (T.pack "begin ")) . L.filter (T.isPrefixOf (T.pack "begin run ")) <$> dockerCalls service
+
+-- | Whether the stand-in service container is running (it is when the service starts).
+appRunning :: Service -> IO Bool
+appRunning service =
+  doesFileExist (stubDirectory service <> "/running")
+
+-- | The stand-in service container stops (as if Docker Desktop stopped it).
+appStops :: Service -> IO ()
+appStops service =
+  removeFile (stubDirectory service <> "/running")
+
+-- | Whether a folder watcher holds its lock (runs).
+watcherRuns :: Service -> IO Bool
+watcherRuns service = do
+  (code, _, _) <- readProcessWithExitCode "flock" ["-n", serviceState service <> "/watcher.lock", "true"] ""
+  pure (code /= ExitSuccess)
+
+{- | Docker as the launcher uses it, without containers: @run@ starts the
+service container (unless it would share a refused folder), @rm@ removes it,
+@container inspect@ says whether it runs, @exec@ prints a grant. Every call is
+logged when it begins and ends, and takes the configured delay.
+-}
 dockerStub :: String
 dockerStub =
   L.unlines
     [ "#!/bin/sh"
-    , "printf '%s\\n' \"$*\" >> \"$LOCKSTEP_STUB_LOG\""
+    , "stub=$LOCKSTEP_STUB"
+    , "printf 'begin %s\\n' \"$*\" >> \"$stub/calls\""
+    , "if [ -s \"$stub/delay\" ]; then sleep \"$(cat \"$stub/delay\")\"; fi"
+    , "code=0"
     , "case \"$1\" in"
     , "  run)"
-    , "    if [ -s \"$LOCKSTEP_STUB_REFUSE\" ]; then"
-    , "      refused=$(cat \"$LOCKSTEP_STUB_REFUSE\")"
-    , "      for argument in \"$@\"; do"
-    , "        case $argument in"
-    , "          *\"$refused\"*) echo 'docker: Error response from daemon: mounts denied: the path is not shared from the host.' >&2; exit 125 ;;"
-    , "        esac"
-    , "      done"
-    , "    fi"
+    , "    refused=$(cat \"$stub/refuse\" 2>/dev/null || true)"
+    , "    for argument in \"$@\"; do"
+    , "      case $argument in"
+    , "        *source=*) if [ -n \"$refused\" ]; then case $argument in *\"$refused\"*) code=125 ;; esac; fi ;;"
+    , "      esac"
+    , "    done"
+    , "    if [ \"$code\" = 0 ]; then touch \"$stub/running\"; else echo 'docker: Error response from daemon: mounts denied: the path is not shared from the host.' >&2; fi"
     , "    ;;"
-    , "  container) echo true ;;"
+    , "  rm) rm -f \"$stub/running\" ;;"
+    , "  container) if [ -f \"$stub/running\" ]; then echo true; else echo false; fi ;;"
+    , "  exec) echo stub-grant ;;"
     , "esac"
-    , "exit 0"
+    , "printf 'end %s\\n' \"$*\" >> \"$stub/calls\""
+    , "exit \"$code\""
     ]
 
 -- | Checks the condition every 100 ms for up to 10 s (the reconciler runs every 2 s).
