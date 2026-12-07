@@ -5,34 +5,30 @@ moduleHeaderDescriptionMustExistNonEmpty = false
 moduleHeaderLicenseMustExistNonEmpty = false
 moduleHeaderMaintainerMustExistNonEmpty = false
 encapsulatedTrees = []
-# ARCHITECTURE §2. "A depends on B" forbids B from importing A. "Web must not
-# import Persistence" is encoded as a mutual declaration (C-P1.2 E10): each of
-# the two forbids the other. C-P2.1 I2 adds the Kernel and Effects rows: the
-# Kernel imports no other layer and no IO-performing library; Effects imports
-# only the Kernel and Foundation; Foundation, Kernel and Effects are otherwise
-# mutually independent.
+# The Kernel holds pure rules: it imports no other Lockstep layer and no
+# library that performs effects, renders HTML or touches the database.
 treeDependencies = [
-  { moduleTree = "Lockstep.Web", dependencies = ["Lockstep.Application", "Lockstep.Foundation", "Lockstep.Persistence", "Lockstep.Kernel", "Lockstep.Effects"], note = "Foundation is a leaf; Application, Persistence, Kernel and Effects must not import Web (ARCHITECTURE §2)." },
-  { moduleTree = "Lockstep.Application", dependencies = ["Lockstep.Persistence", "Lockstep.Foundation", "Lockstep.Kernel", "Lockstep.Effects"], note = "Persistence, Foundation, Kernel and Effects must not import Application (ARCHITECTURE §2)." },
-  { moduleTree = "Lockstep.Persistence", dependencies = ["Lockstep.Foundation", "Lockstep.Web", "Lockstep.Kernel", "Lockstep.Effects"], note = "Foundation, Kernel and Effects must not import Persistence; Web must not import Persistence, only Application (ARCHITECTURE §2)." },
-  { moduleTree = "Lockstep.Effects", dependencies = ["Lockstep.Kernel", "Lockstep.Foundation", "Lockstep.Web"], note = "The Kernel and Foundation must not import Effects; Web must not import Effects (ARCHITECTURE §2, C-P2.1 I2)." },
-  { moduleTree = "Lockstep.Foundation", dependencies = ["Lockstep.Kernel"], note = "The Kernel must not import Foundation (ARCHITECTURE §2, C-P2.1 I2)." },
-  { moduleTree = "Lockstep.Kernel", dependencies = ["Lockstep.Foundation"], note = "Foundation is a leaf and must not import the Kernel (ARCHITECTURE §2)." },
-  { moduleTree = "System", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no process, file, environment or exit facilities (C-P2.1 I2)." },
-  { moduleTree = "Network", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no network (C-P2.1 I2)." },
-  { moduleTree = "Control.Concurrent", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no threads (C-P2.1 I2)." },
-  { moduleTree = "Control.Exception", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: refusals are values, not exceptions (C-P2.1 I2)." },
-  { moduleTree = "Control.Monad.IO", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no liftIO (C-P2.1 I2)." },
-  { moduleTree = "Data.IORef", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no mutable references (C-P2.1 I2)." },
-  { moduleTree = "Debug", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no tracing (C-P2.1 I2)." },
-  { moduleTree = "Foreign", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no FFI (C-P2.1 I2)." },
-  { moduleTree = "GHC.IO", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure (C-P2.1 I2)." },
-  { moduleTree = "Orville", dependencies = ["Lockstep.Kernel"], note = "The Kernel does not touch the database (C-P2.1 I2)." },
-  { moduleTree = "Orb", dependencies = ["Lockstep.Kernel"], note = "The Kernel has no HTTP (C-P2.1 I2)." },
-  { moduleTree = "Beeline", dependencies = ["Lockstep.Kernel"], note = "The Kernel has no HTTP routing (C-P2.1 I2)." },
-  { moduleTree = "Brigid", dependencies = ["Lockstep.Kernel"], note = "The Kernel renders no HTML (C-P2.1 I2)." },
-  { moduleTree = "Crypto", dependencies = ["Lockstep.Kernel"], note = "The Kernel takes randomness and digests as inputs (C-P2.1 I2)." },
-  { moduleTree = "UnliftIO", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure (C-P2.1 I2)." },
+  { moduleTree = "Lockstep.Routes", dependencies = ["Lockstep.Kernel", "Lockstep.Data", "Lockstep.Database", "Lockstep.Effects"], note = "Domain, database and effect modules must not import the HTTP routes." },
+  { moduleTree = "Lockstep.Components", dependencies = ["Lockstep.Kernel", "Lockstep.Data", "Lockstep.Database"], note = "Domain and database modules must not import page components." },
+  { moduleTree = "Lockstep.Data", dependencies = ["Lockstep.Kernel"], note = "The Kernel must not import the Data layer." },
+  { moduleTree = "Lockstep.Database", dependencies = ["Lockstep.Kernel"], note = "The Kernel must not import the Database layer." },
+  { moduleTree = "Lockstep.Effects", dependencies = ["Lockstep.Kernel"], note = "The Kernel must not import effects." },
+  { moduleTree = "Lockstep.Foundation", dependencies = ["Lockstep.Kernel"], note = "The Kernel must not import Foundation." },
+  { moduleTree = "System", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no process, file, environment or exit facilities." },
+  { moduleTree = "Network", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no network." },
+  { moduleTree = "Control.Concurrent", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no threads." },
+  { moduleTree = "Control.Exception", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: refusals are values, not exceptions." },
+  { moduleTree = "Control.Monad.IO", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no liftIO." },
+  { moduleTree = "Data.IORef", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no mutable references." },
+  { moduleTree = "Debug", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no tracing." },
+  { moduleTree = "Foreign", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure: no FFI." },
+  { moduleTree = "GHC.IO", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure." },
+  { moduleTree = "Orville", dependencies = ["Lockstep.Kernel"], note = "The Kernel does not touch the database." },
+  { moduleTree = "Orb", dependencies = ["Lockstep.Kernel"], note = "The Kernel has no HTTP." },
+  { moduleTree = "Beeline", dependencies = ["Lockstep.Kernel"], note = "The Kernel has no HTTP routing." },
+  { moduleTree = "Brigid", dependencies = ["Lockstep.Kernel"], note = "The Kernel renders no HTML." },
+  { moduleTree = "Crypto", dependencies = ["Lockstep.Kernel"], note = "The Kernel takes randomness and digests as inputs." },
+  { moduleTree = "UnliftIO", dependencies = ["Lockstep.Kernel"], note = "The Kernel is pure." },
 ]
 
 [[forAnyModule.allowedQualifications]]
@@ -70,8 +66,19 @@ qualified = { qualifiedPost = true }
 alias = "O"
 
 [[forAnyModule.allowedQualifications]]
-module = "Data.Vector"
+module = "Lockstep.Database"
+[[forAnyModule.allowedQualifications.importScheme]]
+qualified = { qualifiedPost = true }
+alias = "DB"
+
+[[forAnyModule.allowedQualifications]]
+module = "Lockstep.Validation"
 [[forAnyModule.allowedQualifications.importScheme]]
 qualified = { qualifiedPost = true }
 alias = "V"
 
+[[forAnyModule.allowedQualifications]]
+module = "Lockstep.Components"
+[[forAnyModule.allowedQualifications.importScheme]]
+qualified = { qualifiedPost = true }
+alias = "Components"

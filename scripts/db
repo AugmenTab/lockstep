@@ -1,28 +1,33 @@
 #!/usr/bin/env bash
-# Local PostgreSQL for Lockstep (ADR-0002, contract C-P1.2 E1/E3/E12).
+# Local PostgreSQL for Lockstep (the product reset's own database).
 #
-#   scripts/db up             create or start the container; writes .local/config on first run
+#   scripts/db up             create or start the container; creates the password file on first run
 #   scripts/db down           stop the container (data stays in the volume)
-#   scripts/db status         container state, readiness of the server, schema revision
-#   scripts/db backup         pg_dump -Fc into .local/backups with a .sha256 digest; prints the path
-#   scripts/db restore FILE   verify FILE.sha256, then restore (stop lockstep serve first)
+#   scripts/db status         container state and readiness of the server
+#   scripts/db backup         pg_dump -Fc into .local/reset/backups with a .sha256 digest; prints the path
+#   scripts/db restore FILE   verify FILE.sha256, then restore (stop Lockstep first: ./lockstep stop)
 #   scripts/db psql [ARGS]    psql inside the container
 #
-# Overrides (used by scripts/check): LOCKSTEP_DB_CONTAINER, LOCKSTEP_DB_USER,
-# LOCKSTEP_DB_NAME, LOCKSTEP_BACKUP_DIR, LOCKSTEP_DB_HOST_PORT.
+# The previous Lockstep's database (container lockstep-postgres, volume
+# lockstep-pgdata) is never used here; the service also refuses to migrate it.
+#
+# Overrides (used by tests): LOCKSTEP_DB_CONTAINER, LOCKSTEP_DB_VOLUME,
+# LOCKSTEP_DB_NETWORK, LOCKSTEP_DB_USER, LOCKSTEP_DB_NAME, LOCKSTEP_BACKUP_DIR,
+# LOCKSTEP_DB_HOST_PORT, LOCKSTEP_RESET_DIR.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 image=$(cat scripts/lib/postgres-image)
-container=${LOCKSTEP_DB_CONTAINER:-lockstep-postgres}
+container=${LOCKSTEP_DB_CONTAINER:-lockstep-reset-postgres}
+volume=${LOCKSTEP_DB_VOLUME:-lockstep-reset-pgdata}
+network=${LOCKSTEP_DB_NETWORK:-lockstep-reset}
 user=${LOCKSTEP_DB_USER:-lockstep}
 database=${LOCKSTEP_DB_NAME:-lockstep}
-backup_dir=${LOCKSTEP_BACKUP_DIR:-.local/backups}
-host_port=${LOCKSTEP_DB_HOST_PORT:-5433}
-network=lockstep-net
-volume=lockstep-pgdata
-config_dir=.local/config
+reset_dir=${LOCKSTEP_RESET_DIR:-.local/reset}
+backup_dir=${LOCKSTEP_BACKUP_DIR:-$reset_dir/backups}
+host_port=${LOCKSTEP_DB_HOST_PORT:-5434}
+password_file=$reset_dir/pg-password
 
 die() {
   echo "scripts/db: $*" >&2
@@ -44,39 +49,19 @@ wait_ready() {
     fi
     sleep 1
   done
-  die "PostgreSQL in $container did not become ready within 60 s"
+  die "PostgreSQL in $container did not become ready within 60 s; see: docker logs $container"
 }
 
-psql_value() {
-  docker exec "$container" psql -X -q -t -A -U "$user" -d "$database" -c "$1"
-}
-
-revision() {
-  if [ "$(psql_value "SELECT to_regclass('public.lockstep_schema_migrations') IS NOT NULL")" = t ]; then
-    psql_value "SELECT COALESCE(max(id), 0) FROM lockstep_schema_migrations"
-  else
-    echo 0
-  fi
-}
-
-write_config() {
-  mkdir -p "$config_dir"
-  chmod 700 "$config_dir"
-  if [ ! -f "$config_dir/pg-password" ]; then
-    (umask 077 && head -c 32 /dev/urandom | base64 | tr -d '/+=\n' | head -c 32 > "$config_dir/pg-password")
-  fi
-  if [ ! -f "$config_dir/lockstep.json" ]; then
-    (
-      umask 077
-      printf '{"database":{"host":"%s","port":5432,"name":"%s","username":"%s","password":"%s"}}\n' \
-        "$container" "$database" "$user" "$(cat "$config_dir/pg-password")" > "$config_dir/lockstep.json"
-    )
-    echo "wrote $config_dir/lockstep.json (mode 0600); use LOCKSTEP_CONFIG=$config_dir/lockstep.json on network $network"
+write_password() {
+  mkdir -p "$reset_dir"
+  chmod 700 "$reset_dir"
+  if [ ! -f "$password_file" ]; then
+    (umask 077 && head -c 32 /dev/urandom | base64 | tr -d '/+=\n' | head -c 32 > "$password_file")
   fi
 }
 
 cmd_up() {
-  write_config
+  write_password
   docker network inspect "$network" >/dev/null 2>&1 || docker network create "$network" >/dev/null
   if exists; then
     running || docker start "$container" >/dev/null
@@ -86,14 +71,14 @@ cmd_up() {
       --network "$network" \
       --publish "127.0.0.1:$host_port:5432" \
       --volume "$volume:/var/lib/postgresql/data" \
-      --volume "$PWD/$config_dir/pg-password:/run/secrets/pg-password:ro" \
+      --volume "$PWD/$password_file:/run/secrets/pg-password:ro" \
       --env POSTGRES_USER="$user" \
       --env POSTGRES_DB="$database" \
       --env POSTGRES_PASSWORD_FILE=/run/secrets/pg-password \
       "$image" >/dev/null
   fi
   wait_ready
-  echo "PostgreSQL ready: container $container, network $network, 127.0.0.1:$host_port, schema revision $(revision)"
+  echo "PostgreSQL ready: container $container, network $network, 127.0.0.1:$host_port"
 }
 
 cmd_down() {
@@ -113,8 +98,7 @@ cmd_status() {
     exit 3
   fi
   wait_ready
-  echo "container $container: running, image $(docker container inspect -f '{{.Config.Image}}' "$container")"
-  echo "schema revision $(revision)"
+  echo "container $container: running and ready, image $(docker container inspect -f '{{.Config.Image}}' "$container")"
 }
 
 cmd_backup() {
@@ -122,7 +106,7 @@ cmd_backup() {
   mkdir -p "$backup_dir"
   local stamp file
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  file="$backup_dir/$stamp-r$(revision)-$$.dump"
+  file="$backup_dir/$stamp-$$.dump"
   docker exec "$container" pg_dump -U "$user" -d "$database" --format=custom > "$file.partial"
   mv "$file.partial" "$file"
   (cd "$(dirname "$file")" && shasum -a 256 "$(basename "$file")" > "$(basename "$file").sha256")
@@ -137,9 +121,9 @@ cmd_restore() {
   (cd "$(dirname "$file")" && shasum -a 256 -c "$(basename "$file").sha256" >/dev/null 2>&1) \
     || die "digest mismatch for $file: refusing to restore"
   running || die "container $container is not running"
-  echo "restoring $file into $database (stop lockstep serve first)" >&2
+  echo "restoring $file into $database (stop Lockstep first: ./lockstep stop)" >&2
   docker exec -i "$container" pg_restore -U "$user" -d "$database" --clean --if-exists --single-transaction < "$file"
-  echo "restored $file; schema revision $(revision)"
+  echo "restored $file"
 }
 
 case "${1:-}" in
@@ -149,5 +133,5 @@ case "${1:-}" in
   backup) cmd_backup ;;
   restore) shift; cmd_restore "$@" ;;
   psql) shift; docker exec -it "$container" psql -U "$user" -d "$database" "$@" ;;
-  *) sed -n '2,13p' "$0" >&2; exit 64 ;;
+  *) sed -n '2,17p' "$0" >&2; exit 64 ;;
 esac

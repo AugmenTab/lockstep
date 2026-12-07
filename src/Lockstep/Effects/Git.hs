@@ -8,6 +8,8 @@ directories on a case-sensitive one are two.
 -}
 module Lockstep.Effects.Git
   ( observeRepository
+  , WorktreeState (..)
+  , observeWorktreeState
   , gitEnvironment
   ) where
 
@@ -187,6 +189,35 @@ physicalOf :: FilePath -> IO PhysicalId
 physicalOf path = do
   status <- getFileStatus path
   pure (PhysicalId (toInteger (deviceID status)) (toInteger (fileID status)))
+
+-- | The checked-out branch (none when detached), the HEAD commit (none before the first commit) and whether anything is uncommitted.
+data WorktreeState
+  = WorktreeState
+  { worktreeBranch :: Maybe T.Text
+  , worktreeHead :: Maybe T.Text
+  , worktreeDirty :: Bool
+  }
+
+{- | Reads the worktree's state without changing anything: no optional locks,
+so the index is not refreshed, and untracked files count as changes.
+-}
+observeWorktreeState :: FilePath -> IO (Either RegistrationRefusal WorktreeState)
+observeWorktreeState dir = do
+  env <- gitEnvironment
+  let
+    optional args = either (const Nothing) (fmap (T.strip . T.pack) . L.find (not . L.null)) <$> git env dir args
+  branch <- optional ["symbolic-ref", "--quiet", "--short", "HEAD"]
+  headCommit <- optional ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"]
+  status <- git env dir ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]
+  pure $ case status of
+    Left refusal -> Left refusal
+    Right changes ->
+      Right
+        WorktreeState
+          { worktreeBranch = branch
+          , worktreeHead = headCommit
+          , worktreeDirty = not (L.all L.null changes)
+          }
 
 -- | Runs the next step only when the previous one succeeded.
 chain :: Observe a -> (a -> Observe b) -> Observe b

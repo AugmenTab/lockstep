@@ -25,15 +25,6 @@
 - ignore: {name: Use void}
 - ignore: {name: Use join}
 
-# C-P4.L: style hints in two test modules frozen before lint was run on them (the
-# tests' content is unchanged; recorded in docs/gates/P4.L/contract.md §5).
-- ignore: {name: Redundant <$>, within: [Lockstep.LiveAdapterTest]}
-- ignore: {name: Avoid lambda, within: [Lockstep.Effects.ClaudeAdapterTest]}
-- ignore: {name: Eta reduce, within: [Lockstep.Effects.ClaudeAdapterTest]}
-# R-P6.4: one style hint in a remediation test frozen before lint was run on it (as C-P4.L;
-# recorded in docs/gates/P6.4/review.md).
-- ignore: {name: Use fromLeft, within: [Lockstep.PlanReviewTest]}
-
 - warn: {lhs: a ++ b, rhs: a <> b}
 
 - warn:
@@ -63,8 +54,8 @@
 # Lockstep: partial functions are banned everywhere (phase-01 handoff rule 7).
 # Names are module-qualified so that unrelated identifiers such as Brigid's
 # E.head (the HTML <head> element) are not caught; hlint resolves them through
-# imports. Enforced by scripts/lib/check-partial-lint-fixture. This list covers
-# common partial functions in base; it does not cover all of them.
+# imports. This list covers common partial functions in base; it does not cover
+# all of them.
 - functions:
   - name: ["Prelude.undefined", "Flipstone.Prelude.undefined", "GHC.Err.undefined"]
     within: []

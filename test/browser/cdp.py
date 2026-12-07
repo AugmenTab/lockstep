@@ -20,6 +20,17 @@ Steps:
   {"op": "type", "selector": S, "text": T}
   {"op": "set_dom_value", "selector": S, "value": V}
   {"op": "click", "label": L, "selector": S}
+  {"op": "press", "selector": S}             a real click; no page load awaited (htmx swaps)
+  {"op": "drag", "from": S1, "to": S2, "at_end": B}
+                                             press, move in steps, release (pointer events) at
+                                             S2's centre, or with at_end just inside its bottom edge
+  {"op": "wait_for", "label": L, "expression": JS, "timeout": seconds}
+                                             reports L true or false
+  {"op": "eval", "label": L, "expression": JS}
+  {"op": "viewport", "width": W, "height": H, "mobile": B}
+  {"op": "screenshot", "path": P}            a PNG of the viewport
+  {"op": "errors", "label": L}               one L line per script error, error log entry, 404
+                                             or 5xx response not yet reported
 For "open" and "click", the driver waits for the resulting page load and reports:
   L.url, L.status, L.referrer_policy, L.csp, L.x_frame_options, L.text,
 and for each form POST the browser sent during the step:
@@ -126,6 +137,28 @@ class DevTools:
         self.ws = ws
         self.next_id = 0
         self.events = []
+        self.errors = []
+
+    def _record(self, message):
+        """Keeps every event; script errors and error log entries also go to errors, which page reports never clear."""
+        self.events.append(message)
+        p = message.get("params", {})
+        if message["method"] == "Runtime.exceptionThrown":
+            details = p.get("exceptionDetails", {})
+            self.errors.append(details.get("exception", {}).get("description") or details.get("text"))
+        elif (
+            message["method"] == "Log.entryAdded"
+            and p.get("entry", {}).get("level") == "error"
+            # Chromium logs every 4xx as a network error, including a refusal the page
+            # shows on purpose; missing resources and server errors are reported below.
+            and p["entry"].get("source") != "network"
+        ):
+            self.errors.append(p["entry"].get("text") + " (" + str(p["entry"].get("url")) + ")")
+        elif message["method"] == "Network.responseReceived":
+            response = p.get("response", {})
+            status = response.get("status", 0)
+            if status == 404 or status >= 500:
+                self.errors.append(str(status) + " " + p.get("type", "") + " " + response.get("method", "") + " " + response.get("url", ""))
 
     def call(self, method, params=None):
         self.next_id += 1
@@ -138,7 +171,7 @@ class DevTools:
                     raise RuntimeError(method + ": " + json.dumps(message["error"]))
                 return message.get("result", {})
             if "method" in message:
-                self.events.append(message)
+                self._record(message)
 
     def pump_until(self, predicate, timeout):
         deadline = time.time() + timeout
@@ -152,13 +185,13 @@ class DevTools:
                 except socket.timeout:
                     continue
                 if "method" in message:
-                    self.events.append(message)
+                    self._record(message)
             return any(predicate(e) for e in self.events)
         finally:
             self.ws.sock.settimeout(30)
 
     def evaluate(self, expression):
-        result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+        result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True})
         if "exceptionDetails" in result:
             raise RuntimeError("evaluate failed: " + expression)
         return result.get("result", {}).get("value")
@@ -193,6 +226,7 @@ class Browser:
         self.cdp.call("Page.enable")
         self.cdp.call("Network.enable")
         self.cdp.call("Runtime.enable")
+        self.cdp.call("Log.enable")
         emit("browser.version", self.cdp.call("Browser.getVersion").get("product"))
 
     def close(self):
@@ -258,11 +292,14 @@ class Browser:
         self.cdp.call("Page.navigate", {"url": url})
         self._await_load(label)
 
-    def _center(self, selector):
+    def _center(self, selector, bottom=False):
+        """The element's centre or, with bottom, a point just inside its bottom edge."""
         js = (
             "(function(){var el=document.querySelector(" + json.dumps(selector) + ");"
             "if(!el){return null;} el.scrollIntoView({block:'center'});"
-            "var r=el.getBoundingClientRect(); return [r.left+r.width/2, r.top+r.height/2];})()"
+            "var r=el.getBoundingClientRect(); return [r.left+r.width/2, "
+            + ("r.bottom-4" if bottom else "r.top+r.height/2")
+            + "];})()"
         )
         point = self.cdp.evaluate(js)
         if not point:
@@ -295,6 +332,52 @@ class Browser:
         self.cdp.events = []
         self._mouse_click(x, y)
         self._await_load(label)
+
+    def press(self, selector):
+        """A real click that does not wait for a page load (htmx swaps the page instead)."""
+        x, y = self._center(selector)
+        self._mouse_click(x, y)
+
+    def drag(self, source, target, at_end):
+        """Presses on the source, moves in small steps to the target's centre (or,
+        with at_end, its bottom edge, which puts the card last), and releases."""
+        x0, y0 = self._center(source)
+        x1, y1 = self._center(target, at_end)
+        self.cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x0, "y": y0})
+        self.cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x0, "y": y0, "button": "left", "buttons": 1, "clickCount": 1})
+        time.sleep(0.2)
+        for i in range(1, 21):
+            x = x0 + (x1 - x0) * i / 20
+            y = y0 + (y1 - y0) * i / 20
+            self.cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1})
+            time.sleep(0.03)
+        # Rest on the target before releasing, as a person does: SortableJS's
+        # pointer fallback checks the drop position on a timer, not on every move.
+        time.sleep(0.3)
+        self.cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x1, "y": y1, "button": "left", "buttons": 1})
+        time.sleep(0.3)
+        self.cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x1, "y": y1, "button": "left", "buttons": 0, "clickCount": 1})
+
+    def wait_for(self, label, expression, timeout):
+        """Waits until the expression is true in the page; reports whether it became true."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if self.cdp.evaluate("!!(" + expression + ")"):
+                    emit(label, "true")
+                    return
+            except RuntimeError:
+                pass
+            time.sleep(0.1)
+        emit(label, "false")
+
+    def viewport(self, width, height, mobile):
+        self.cdp.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile})
+
+    def screenshot(self, path):
+        data = self.cdp.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": False})["data"]
+        with open(path, "wb") as out:
+            out.write(base64.b64decode(data))
 
 
 def serve(port, html, headers):
@@ -345,6 +428,23 @@ def main():
                 browser.set_dom_value(step["selector"], step["value"])
             elif op == "click":
                 browser.click(step["label"], step["selector"])
+            elif op == "press":
+                browser.press(step["selector"])
+            elif op == "drag":
+                browser.drag(step["from"], step["to"], step.get("at_end", False))
+            elif op == "wait_for":
+                browser.wait_for(step["label"], step["expression"], step.get("timeout", 10))
+            elif op == "eval":
+                emit(step["label"], browser.cdp.evaluate(step["expression"]))
+            elif op == "errors":
+                browser.cdp.pump_until(lambda e: False, 0.3)
+                for text in browser.cdp.errors:
+                    emit(step["label"], text)
+                browser.cdp.errors = []
+            elif op == "viewport":
+                browser.viewport(step["width"], step["height"], step.get("mobile", False))
+            elif op == "screenshot":
+                browser.screenshot(step["path"])
             else:
                 raise RuntimeError("unknown step " + op)
         emit("done", "ok")

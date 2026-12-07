@@ -1,0 +1,97 @@
+module Lockstep.Database.Schema.Project
+  ( projectTable
+  , projectIdField
+  , projectConfigurationField
+  , engineerTable
+  , engineerIdField
+  , engineerProjectField
+  , repositoryTable
+  , repositoryEngineerField
+  , repositoryPathField
+  ) where
+
+import Control.Monad ((>=>))
+import Data.Text qualified as T
+import Flipstone.Prelude
+import Orville.PostgreSQL qualified as O
+
+import Lockstep.Data.Engineer qualified as Engineer
+import Lockstep.Data.Fleece (fleeceField)
+import Lockstep.Data.HostPath (HostPath, hostPathField)
+import Lockstep.Data.Project qualified as Project
+import Lockstep.Data.ProjectConfiguration (ProjectConfiguration, configurationField)
+import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Database.Entity qualified as Entity
+import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
+import Lockstep.Kernel.Repository (RepositoryObservation (..))
+
+projectTable :: Entity.Table Project.Project
+projectTable =
+  Entity.mkEntityTable "project" (O.coerceField Entity.entityIdField) $
+    Project.Project
+      <$> O.marshallField Project.projectWorkspaceId workspaceIdField
+      <*> O.marshallField Project.projectName Project.projectNameField
+      <*> O.marshallField Project.projectDescription Project.projectDescriptionField
+      <*> O.marshallField Project.projectConfiguration projectConfigurationField
+
+projectConfigurationField :: O.FieldDefinition O.NotNull ProjectConfiguration
+projectConfigurationField =
+  configurationField
+
+projectIdField :: O.FieldDefinition O.NotNull Project.ProjectId
+projectIdField =
+  Entity.addForeignKeyConstraintTo projectTable
+
+engineerTable :: Entity.Table Engineer.Engineer
+engineerTable =
+  Entity.mkEntityTable "engineer" (O.coerceField Entity.entityIdField) $
+    Engineer.Engineer
+      <$> O.marshallField Engineer.engineerProjectId engineerProjectField
+
+-- | One Engineer per project in this release.
+engineerProjectField :: O.FieldDefinition O.NotNull Project.ProjectId
+engineerProjectField =
+  O.addUniqueConstraint projectIdField
+
+engineerIdField :: O.FieldDefinition O.NotNull Engineer.EngineerId
+engineerIdField =
+  Entity.addForeignKeyConstraintTo engineerTable
+
+{- | One repository per Engineer, and one Engineer per repository: the folder,
+its physical Git directory, its common directory and its authoritative remote
+are each unique.
+-}
+repositoryTable :: Entity.Table Repository.Repository
+repositoryTable =
+  Entity.mkEntityTable "repository" (O.coerceField Entity.entityIdField) $
+    Repository.Repository
+      <$> O.marshallField Repository.repositoryEngineerId repositoryEngineerField
+      <*> O.marshallField Repository.repositoryPath repositoryPathField
+      <*> O.marshallField Repository.repositoryOrigin Repository.repositoryOriginField
+      <*> O.marshallField Repository.repositoryAuthorizedBy (O.prefixField "authorized_by" humanIdField)
+      <*> O.marshallNested Repository.repositorySetup Repository.setupMarshaller
+      <*> O.marshallField Repository.repositoryInspection inspectionField
+      <* O.marshallField (keyOf (Repository.physicalKey . observedPhysical . Repository.inspectionObservation)) (uniqueKeyField "physical_key")
+      <* O.marshallField (keyOf (observedCommonDir . Repository.inspectionObservation)) (uniqueKeyField "common_dir")
+      <* O.marshallField (Repository.repositoryInspection >=> Repository.remoteKey) (uniqueKeyField "remote_key")
+
+-- | One repository per Engineer.
+repositoryEngineerField :: O.FieldDefinition O.NotNull Engineer.EngineerId
+repositoryEngineerField =
+  O.addUniqueConstraint engineerIdField
+
+keyOf :: (Repository.Inspection -> T.Text) -> Repository.Repository -> Maybe T.Text
+keyOf key =
+  fmap key . Repository.repositoryInspection
+
+uniqueKeyField :: String -> O.FieldDefinition O.Nullable (Maybe T.Text)
+uniqueKeyField name =
+  O.nullableField (O.addUniqueConstraint (O.unboundedTextField name))
+
+repositoryPathField :: O.FieldDefinition O.NotNull HostPath
+repositoryPathField =
+  O.addUniqueConstraint (hostPathField "path")
+
+inspectionField :: O.FieldDefinition O.Nullable (Maybe Repository.Inspection)
+inspectionField =
+  O.nullableField (fleeceField Repository.inspectionSchema "inspection")

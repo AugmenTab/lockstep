@@ -35,6 +35,7 @@ module Lockstep.Effects.GitSupervisor
   , snapshotChangesWithin
   , CommitMeta (..)
   , commitChanges
+  , initializeRepository
   , advanceBranch
   , blobId
   , commitTime
@@ -98,7 +99,6 @@ import Lockstep.Kernel.GitBasis
   , treePathValid
   )
 import Lockstep.Kernel.Runner (Limits (..), RunOutcome (..), RunSpec (..), outcomeName)
-import Lockstep.Kernel.Transaction (FixedHalt (..), HaltCode (..), haltCodeText)
 
 -- Running Git ------------------------------------------------------------------
 
@@ -184,7 +184,7 @@ observeBasis :: FilePath -> IO (Either T.Text Basis)
 observeBasis repo = do
   exists <- doesDirectoryExist repo
   if not exists
-    then pure (Left (haltCodeText (HaltFixed FixedRepositoryMissing)))
+    then pure (Left (T.pack "repository-missing"))
     else do
       inside <- gitText repo ["rev-parse", "--is-inside-work-tree"]
       case inside of
@@ -194,14 +194,14 @@ observeBasis repo = do
           case status of
             Left code -> pure (Left code)
             Right bytes
-              | not (BS.null bytes) -> pure (Left (haltCodeText (HaltFixed FixedRepositoryDirty)))
+              | not (BS.null bytes) -> pure (Left (T.pack "repository-dirty"))
               | otherwise -> do
                   commit <- gitText repo ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
                   tree <- gitText repo ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]
                   pure $ case (commit, tree) of
                     (Right c, Right t') | isCommitId c && isCommitId t' -> Right (Basis c t')
                     _ -> Left (T.pack "no-commit")
-        _ -> pure (Left (haltCodeText (HaltFixed FixedNotARepository)))
+        _ -> pure (Left (T.pack "not-a-repository"))
 
 {- | C-P6.5 S8: a commit of the repository as a basis (its commit and tree),
 whatever the checkout holds; @commit-invalid@ if it is not a commit there.
@@ -613,6 +613,53 @@ defaultSnapshotLimits =
   SnapshotLimits {limitFiles = 100000, limitBytes = 2147483648, limitChangedFiles = 1000, limitChangedBytes = 67108864}
 
 -- Commits -----------------------------------------------------------------------
+
+{- | A new repository in the existing, empty directory: @git init@, then a root
+commit of the empty tree by the Supervisor's identity, made through a private
+index, and the branch created only if it does not exist yet. Nothing is
+written to the working tree. The commit's id, or a refusal code.
+-}
+initializeRepository :: FilePath -> T.Text -> CommitMeta -> IO (Either T.Text T.Text)
+initializeRepository repo branch meta = do
+  tmpRoot <- getTemporaryDirectory
+  suffix <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 12 :: IO BS.ByteString)
+  let
+    scratch = tmpRoot <> "/lockstep-init-" <> T.unpack suffix
+    stamp = T.pack (show (metaEpoch meta) <> " +0000")
+    identity =
+      [ (T.pack "GIT_AUTHOR_NAME", supervisorName)
+      , (T.pack "GIT_AUTHOR_EMAIL", supervisorEmail)
+      , (T.pack "GIT_AUTHOR_DATE", stamp)
+      , (T.pack "GIT_COMMITTER_NAME", supervisorName)
+      , (T.pack "GIT_COMMITTER_EMAIL", supervisorEmail)
+      , (T.pack "GIT_COMMITTER_DATE", stamp)
+      , (T.pack "GIT_INDEX_FILE", T.pack (scratch <> "/index"))
+      ]
+    run = git identity repo
+    text = fmap (T.strip . TE.decodeLatin1)
+    removeQuietly dir =
+      void (try (removeDirectoryRecursive dir) :: IO (Either IOException ()))
+    steps = do
+      initialized <- run ["init", "--quiet", "--initial-branch=" <> T.unpack branch]
+      case initialized of
+        Left code -> pure (Left code)
+        Right _ -> do
+          tree <- text <$> run ["write-tree"]
+          BS.writeFile (scratch <> "/message") (TE.encodeUtf8 (metaMessage meta))
+          case tree of
+            Left code -> pure (Left code)
+            Right t -> do
+              commit <- text <$> run ["commit-tree", T.unpack t, "-F", scratch <> "/message"]
+              case commit of
+                Right c | isCommitId c -> do
+                  created <- run ["update-ref", "refs/heads/" <> T.unpack branch, T.unpack c, zeroId]
+                  pure (fmap (const c) created)
+                Right _ -> pure (Left (T.pack "commit-failed"))
+                Left code -> pure (Left code)
+  made <- try (createDirectory scratch >> (steps `finally` removeQuietly scratch))
+  pure $ case made of
+    Right result -> result
+    Left (e :: IOException) -> Left (T.pack "init-failed: " <> T.take 200 (T.pack (show e)))
 
 data CommitMeta
   = CommitMeta

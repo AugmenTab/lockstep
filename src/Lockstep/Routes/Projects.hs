@@ -1,0 +1,351 @@
+{-# LANGUAGE TypeFamilies #-}
+
+{- | Creating a project (guided or direct), the project's pages, its
+configuration editor and repository setup recovery.
+
+Creating a project records it, its Engineer and its repository, and asks for
+access to the chosen folder; it starts no engineering. The repository is
+prepared in the background once the folder is available (see
+"Lockstep.Projects").
+-}
+module Lockstep.Routes.Projects
+  ( NewProject (..)
+  , newProject
+  , NewProjectMode (..)
+  , newProjectMode
+  , SetupGet (..)
+  , setupGet
+  , SetupPost (..)
+  , setupPost
+  , ProjectOverview (..)
+  , projectOverview
+  , ProjectQueue (..)
+  , projectQueue
+  , ProjectSettings (..)
+  , projectSettings
+  , ConfigurationGet (..)
+  , configurationGet
+  , ConfigurationPost (..)
+  , configurationPost
+  , RepositoryRetry (..)
+  , repositoryRetry
+  ) where
+
+import Beeline.Routing qualified as R
+import Brigid.HTML.Elements qualified as E
+import Data.Text qualified as T
+import Flipstone.Prelude
+import Orb qualified
+
+import Lockstep.Components.Page (Active (..))
+import Lockstep.Components.Pages (ProjectTab (..), projectPage)
+import Lockstep.Components.Setup (SetupTarget (..), setupPage)
+import Lockstep.Data.Project qualified as Project
+import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Data.Workspace qualified as Workspace
+import Lockstep.Database qualified as DB
+import Lockstep.Handler (OwnerSession)
+import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Projects (CreateRefusal (..), ProjectView (..), createProject, retrySetup, saveConfiguration)
+import Lockstep.Routes.Common qualified as Common
+import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, hostHome, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
+import Lockstep.Session (Owner (..))
+import Lockstep.Settings (saveGeneral)
+import Lockstep.Setup
+  ( SetupAction (..)
+  , SetupDraft (..)
+  , SetupMode (..)
+  , SetupSubmission (..)
+  , completeSetup
+  , draftConfiguration
+  , draftFromProject
+  , emptyDraft
+  , firstProblem
+  , setupSubmissionValidator
+  , stepProblem
+  )
+import Lockstep.Types (Lockstep)
+
+-- New project ------------------------------------------------------------------
+
+data NewProject = NewProject
+
+newProject :: R.Router r => R.Builder r NewProject NewProject
+newProject =
+  Common.newProjectPath NewProject
+
+instance Orb.HasHandler NewProject where
+  type HandlerResponses NewProject = PageResponses
+  type HandlerPermissionAction NewProject = OwnerSession
+  type HandlerMonad NewProject = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.New" $ \_ owner ->
+      let
+        mode =
+          case Workspace.workspaceSetupPreference (DB.entity (ownerWorkspace owner)) of
+            Workspace.AlwaysDirect -> Direct
+            _ -> Guided
+      in
+        setupResponse Orb.return200 owner mode 0 emptyDraft Nothing
+
+newtype NewProjectMode
+  = NewProjectMode {newProjectModeMode :: SetupMode}
+
+newProjectMode :: R.Router r => R.Builder r NewProjectMode NewProjectMode
+newProjectMode =
+  Common.newProjectModePath NewProjectMode newProjectModeMode
+
+instance Orb.HasHandler NewProjectMode where
+  type HandlerResponses NewProjectMode = PageResponses
+  type HandlerPermissionAction NewProjectMode = OwnerSession
+  type HandlerMonad NewProjectMode = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.NewMode" $ \req owner ->
+      setupResponse Orb.return200 owner (newProjectModeMode (Orb.reqRoute req)) 0 emptyDraft Nothing
+
+-- | The setup form's address, opened directly (a reload): start setup again.
+data SetupGet = SetupGet
+
+setupGet :: R.Router r => R.Builder r SetupGet SetupGet
+setupGet =
+  Common.setupPath SetupGet
+
+instance Orb.HasHandler SetupGet where
+  type HandlerResponses SetupGet = PageResponses
+  type HandlerPermissionAction SetupGet = OwnerSession
+  type HandlerMonad SetupGet = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.Setup.Get" $ \_ _ -> redirect Common.newProjectLink
+
+data SetupPost = SetupPost
+
+setupPost :: R.Router r => R.Builder r SetupPost SetupPost
+setupPost =
+  Common.setupPath SetupPost
+
+instance Orb.HasHandler SetupPost where
+  type HandlerRequestBody SetupPost = SetupSubmission
+  type HandlerResponses SetupPost = PageResponses
+  type HandlerPermissionAction SetupPost = OwnerSession
+  type HandlerMonad SetupPost = Lockstep
+
+  routeHandler =
+    formHandler "Projects.Setup.Post" setupSubmissionValidator $ \req owner ->
+      submitSetup owner (Orb.reqBody req)
+
+{- | One step of the setup form. Moving on checks the current step; creating
+checks everything, then the folder against the other projects' folders.
+-}
+submitSetup :: Owner -> SetupSubmission -> Respond
+submitSetup owner submission = do
+  home <- hostHome
+  let
+    mode = submissionMode submission
+    step = submissionStep submission
+    draft = submissionDraft submission
+    workspace = DB.entity (ownerWorkspace owner)
+    again = setupResponse Orb.return200 owner
+  case submissionAction submission of
+    SwitchMode -> again (if mode == Guided then Direct else Guided) step draft Nothing
+    PreviousStep -> again mode (max 0 (step - 1)) draft Nothing
+    GoToStep target -> again mode (min target step) draft Nothing
+    NextStep ->
+      case stepProblem home step draft of
+        Just problem -> setupResponse Orb.return422 owner mode step draft (Just (step, problem))
+        Nothing -> again mode (min 4 (step + 1)) draft Nothing
+    CreateProject ->
+      case completeSetup home (Workspace.workspaceProjectsDirectory workspace) draft of
+        Left (section, problem) -> setupResponse Orb.return422 owner mode (stepFor mode section step) draft (Just (section, problem))
+        Right valid -> do
+          directory <- stateDirectory
+          created <- createProject directory (DB.entityKey (ownerHuman owner)) (DB.entityKey (ownerWorkspace owner)) valid
+          case created of
+            Left (CreateRefusal section problem) ->
+              setupResponse Orb.return409 owner mode (stepFor mode section step) draft (Just (section, problem))
+            Right project -> do
+              when (draftRemember draft) $
+                saveGeneral
+                  owner
+                  (Workspace.workspaceProjectsDirectory workspace)
+                  (if mode == Guided then Workspace.AlwaysGuided else Workspace.AlwaysDirect)
+              redirect (Common.projectLink project)
+
+-- | Guided setup shows the step with the problem; the direct editor shows every section.
+stepFor :: SetupMode -> Int -> Int -> Int
+stepFor mode section step =
+  if mode == Guided then section else step
+
+setupResponse :: (E.HTML -> Respond) -> Owner -> SetupMode -> Int -> SetupDraft -> Maybe (Int, T.Text) -> Respond
+setupResponse status owner mode step draft problem =
+  status
+    =<< ownerPage
+      owner
+      ActiveNone
+      (T.pack "New project")
+      [T.pack "Projects", T.pack "New project"]
+      Nothing
+      (setupPage Creating mode step draft problem)
+
+-- Project pages ----------------------------------------------------------------
+
+newtype ProjectOverview
+  = ProjectOverview {overviewProject :: ProjectId}
+
+projectOverview :: R.Router r => R.Builder r ProjectOverview ProjectOverview
+projectOverview =
+  Common.projectPath ProjectOverview overviewProject
+
+instance Orb.HasHandler ProjectOverview where
+  type HandlerResponses ProjectOverview = PageResponses
+  type HandlerPermissionAction ProjectOverview = OwnerSession
+  type HandlerMonad ProjectOverview = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.Overview" $ \req owner ->
+      projectTab owner (overviewProject (Orb.reqRoute req)) OverviewTab
+
+newtype ProjectQueue
+  = ProjectQueue {queueProject :: ProjectId}
+
+projectQueue :: R.Router r => R.Builder r ProjectQueue ProjectQueue
+projectQueue =
+  Common.projectQueuePath ProjectQueue queueProject
+
+instance Orb.HasHandler ProjectQueue where
+  type HandlerResponses ProjectQueue = PageResponses
+  type HandlerPermissionAction ProjectQueue = OwnerSession
+  type HandlerMonad ProjectQueue = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.Queue" $ \req owner ->
+      projectTab owner (queueProject (Orb.reqRoute req)) QueueTab
+
+newtype ProjectSettings
+  = ProjectSettings {settingsProject :: ProjectId}
+
+projectSettings :: R.Router r => R.Builder r ProjectSettings ProjectSettings
+projectSettings =
+  Common.projectSettingsPath ProjectSettings settingsProject
+
+instance Orb.HasHandler ProjectSettings where
+  type HandlerResponses ProjectSettings = PageResponses
+  type HandlerPermissionAction ProjectSettings = OwnerSession
+  type HandlerMonad ProjectSettings = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.Settings" $ \req owner ->
+      projectTab owner (settingsProject (Orb.reqRoute req)) SettingsTab
+
+projectTab :: Owner -> ProjectId -> ProjectTab -> Respond
+projectTab owner project tab =
+  withProject owner project $ \view ->
+    Orb.return200
+      =<< ownerPage
+        owner
+        (ActiveProject project)
+        (viewName view)
+        [T.pack "Projects", viewName view]
+        Nothing
+        (projectPage view tab Nothing)
+
+-- Configuration ----------------------------------------------------------------
+
+newtype ConfigurationGet
+  = ConfigurationGet {configurationGetProject :: ProjectId}
+
+configurationGet :: R.Router r => R.Builder r ConfigurationGet ConfigurationGet
+configurationGet =
+  Common.projectConfigurationPath ConfigurationGet configurationGetProject
+
+instance Orb.HasHandler ConfigurationGet where
+  type HandlerResponses ConfigurationGet = PageResponses
+  type HandlerPermissionAction ConfigurationGet = OwnerSession
+  type HandlerMonad ConfigurationGet = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.Configuration.Get" $ \req owner ->
+      withProject owner (configurationGetProject (Orb.reqRoute req)) $ \view ->
+        configurationResponse Orb.return200 owner view (savedDraft view) Nothing
+
+newtype ConfigurationPost
+  = ConfigurationPost {configurationPostProject :: ProjectId}
+
+configurationPost :: R.Router r => R.Builder r ConfigurationPost ConfigurationPost
+configurationPost =
+  Common.projectConfigurationPath ConfigurationPost configurationPostProject
+
+instance Orb.HasHandler ConfigurationPost where
+  type HandlerRequestBody ConfigurationPost = SetupSubmission
+  type HandlerResponses ConfigurationPost = PageResponses
+  type HandlerPermissionAction ConfigurationPost = OwnerSession
+  type HandlerMonad ConfigurationPost = Lockstep
+
+  routeHandler =
+    formHandler "Projects.Configuration.Post" setupSubmissionValidator $ \req owner ->
+      withProject owner (configurationPostProject (Orb.reqRoute req)) $ \view -> do
+        home <- hostHome
+        let
+          -- The repository was chosen at creation; the form cannot change it.
+          saved = savedDraft view
+          draft =
+            (submissionDraft (Orb.reqBody req))
+              { draftKind = draftKind saved
+              , draftRepository = draftRepository saved
+              , draftLocation = draftLocation saved
+              , draftBranch = draftBranch saved
+              }
+        case (firstProblem home draft, Project.projectNameFromText (draftName draft)) of
+          (Just problem, _) -> configurationResponse Orb.return422 owner view draft (Just problem)
+          (Nothing, Left problem) -> configurationResponse Orb.return422 owner view draft (Just (0, T.pack problem))
+          (Nothing, Right name) -> do
+            saveConfiguration (DB.entityKey (viewProject view)) name (T.strip (draftDescription draft)) (draftConfiguration draft)
+            redirect (Common.projectSettingsLink (DB.entityKey (viewProject view)))
+
+savedDraft :: ProjectView -> SetupDraft
+savedDraft view =
+  let
+    project = DB.entity (viewProject view)
+  in
+    draftFromProject
+      (Project.projectNameToText (Project.projectName project))
+      (Project.projectDescription project)
+      (Repository.repositoryPath (DB.entity (viewRepository view)))
+      (Project.projectConfiguration project)
+
+configurationResponse :: (E.HTML -> Respond) -> Owner -> ProjectView -> SetupDraft -> Maybe (Int, T.Text) -> Respond
+configurationResponse status owner view draft problem =
+  let
+    project = DB.entityKey (viewProject view)
+  in
+    status
+      =<< ownerPage
+        owner
+        (ActiveProject project)
+        (viewName view)
+        [T.pack "Projects", viewName view, T.pack "Configuration"]
+        Nothing
+        (setupPage (Editing project) Direct 0 draft problem)
+
+-- Repository -------------------------------------------------------------------
+
+newtype RepositoryRetry
+  = RepositoryRetry {retryProject :: ProjectId}
+
+repositoryRetry :: R.Router r => R.Builder r RepositoryRetry RepositoryRetry
+repositoryRetry =
+  Common.repositoryRetryPath RepositoryRetry retryProject
+
+instance Orb.HasHandler RepositoryRetry where
+  type HandlerResponses RepositoryRetry = PageResponses
+  type HandlerPermissionAction RepositoryRetry = OwnerSession
+  type HandlerMonad RepositoryRetry = Lockstep
+
+  routeHandler =
+    ownerHandler "Projects.Repository.Retry" $ \req owner ->
+      withProject owner (retryProject (Orb.reqRoute req)) $ \view -> do
+        directory <- stateDirectory
+        retrySetup directory (DB.entityKey (viewRepository view))
+        redirect (Common.projectLink (DB.entityKey (viewProject view)))
