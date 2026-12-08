@@ -29,6 +29,8 @@ module Lockstep.Data.Repository
   , nextFolderGrant
   , folderGrantField
   , grantToken
+  , GitIdentity (..)
+  , gitIdentityField
   ) where
 
 import Data.Maybe (fromMaybe)
@@ -61,9 +63,23 @@ data Repository
   , repositoryInspection :: Maybe Inspection
   , repositoryAwaits :: MountGeneration
   , repositoryGrant :: FolderGrant
+  , repositoryGitIdentity :: Maybe GitIdentity
   }
 
 type instance Entity.EntityKey Repository = RepositoryId
+
+{- | The repository's Git directory as the host knows it (its device and inode
+there, as the launcher reports them): a different Git directory put in the
+same folder (a clone, even one sharing every commit) has another. Container
+device and inode numbers are not used, as they need not stay the same.
+-}
+newtype GitIdentity
+  = GitIdentity T.Text
+  deriving (Eq)
+
+gitIdentityField :: O.FieldDefinition O.Nullable (Maybe GitIdentity)
+gitIdentityField =
+  O.nullableField (O.coerceField (O.unboundedTextField "git_identity"))
 
 {- | Folder requests are numbered in the order they are made. A setup attempt
 waits for the answer to the request made for it (or a later one); an answer

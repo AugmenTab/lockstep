@@ -11,9 +11,11 @@ module Lockstep.FolderTest
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.List qualified as L
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
@@ -31,12 +33,15 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import UnliftIO qualified
 
+import Lockstep.Data.HostPath (hostPathFromText)
+import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.GitSupervisor (CommitMeta (..), initializeRepository)
 import Lockstep.Kernel.Identity (ProjectId, identityText)
-import Lockstep.Mounts (MountStatus (..))
-import Lockstep.Projects (Answer (..), ProjectView (..), settleSetup)
+import Lockstep.Mounts (MountStatus (..), parseRequestId, requestGeneration)
+import Lockstep.Projects (Answer (..), ProjectView (..), authorizeChange, authorizeRetry, settleSetup)
+import Lockstep.Setup (ValidSetup (..))
 import Lockstep.Support.Project (createProject, loadView, projectPath, setupForm, setupState, utf8, waitForSetup)
 import Lockstep.Support.Service
   ( Reply (..)
@@ -68,7 +73,10 @@ tests =
     , testCase "a ready project whose folder disappears is reported after a restart, and found again" folderRemoved
     , testCase "a setup result for the old folder does not undo a change of folder" staleSetupAfterChange
     , testCase "a refusal of the previous request does not fail a retry" oldRefusalAfterRetry
-    , testCase "another repository at the same path is refused until it is authorized" replacementRepository
+    , testCase "a Git directory replaced before a restart, even by a clone sharing its commits, is refused until authorized; an intact one stays ready" replacementRepository
+    , testCase "an authorization that is not committed is never published" uncommittedChange
+    , testCase "a committed retry is published even when its request was interrupted" committedRetry
+    , testCase "a directory Docker refused stays bound: a link retargeted before trying again is refused" refusedThenRetargeted
     , testCase "a link that now leads to another folder is refused until it is authorized again" retargetedLink
     , testCase "a created folder that is gone is not created again" vanishedFolder
     ]
@@ -81,9 +89,13 @@ ready service project = do
     Repository.SetupFailed reason -> assertFailure ("setup failed: " <> T.unpack reason)
     Repository.AwaitingAccess -> assertFailure "setup is still waiting"
 
+{- | The setup fails (a ready project's too: it stays ready until the answer
+about its folder is settled), for a reason mentioning the text.
+-}
 failedWith :: Service -> ProjectId -> T.Text -> Assertion
 failedWith service project expected = do
-  state <- waitForSetup service project
+  failed service project
+  state <- setupState service project
   case state of
     Repository.SetupFailed reason -> assertBool (T.unpack reason) (expected `T.isInfixOf` reason)
     Repository.SetupReady -> assertFailure ("setup succeeded; expected a failure mentioning: " <> T.unpack expected)
@@ -353,7 +365,8 @@ folderRemoved =
     -- The folder goes away (a drive is unplugged) while Lockstep is stopped.
     renameDirectory path away
     serviceRestart service
-    failedWith service project (T.pack "not available")
+    _ <- applyFolders service
+    failedWith service project (T.pack "is not there")
     -- It comes back; trying again finds the same folder and repository.
     renameDirectory away path
     retried <- post service (Just cookie) (projectPath project <> "/repository/retry") []
@@ -383,7 +396,7 @@ staleSetupAfterChange =
       move = setupForm [("name", "Moving"), ("kind", "new"), ("repository", "create"), ("location", new)]
     changed <- post service (Just cookie) (projectPath project <> "/configuration") move
     replyStatus changed @?= 303
-    O.runOrville (servicePool service) (settleSetup seen (Just (Answer oldRequest MountReady)))
+    O.runOrville (servicePool service) (settleSetup seen (Just (Answer oldRequest (MountReady Nothing))))
     current <- DB.entity <$> repositoryOf service project
     (Repository.repositoryPath current == Repository.repositoryPath (DB.entity seen)) @?= False
     case Repository.repositorySetup current of
@@ -420,9 +433,12 @@ oldRefusalAfterRetry =
     _ <- applyFolders service
     ready service project
 
-{- | The adopted repository's folder is emptied and another repository is made
-in the same directory: trying again refuses it; saving the configuration
-again authorizes it.
+{- | The project stays ready across a normal restart (and while the launcher's
+answer is pending). Then, while Lockstep is stopped, the adopted repository's
+Git directory is replaced by a clone's, which holds the old commit too, at the
+same common-directory path in the same folder: after the restart it is
+refused; trying again still refuses it; saving the configuration again
+authorizes it. The original Git directory is left as it was.
 -}
 replacementRepository :: Assertion
 replacementRepository =
@@ -430,24 +446,39 @@ replacementRepository =
     cookie <- openSession service
     let
       path = serviceRoot service <> "/shared-name"
+      clone = serviceRoot service <> "/a-clone"
       kept = serviceRoot service <> "/original-git"
     createDirectoryIfMissing True path
     _ <- git path ["init", "-q", "-b", "main"]
     commitIn path "original"
+    original <- git path ["rev-parse", "HEAD"]
     project <- createProject service cookie (adoptForm "Same Name" path)
     _ <- applyFolders service
     ready service project
-    -- The repository goes (moved aside, kept) while Lockstep is stopped; another takes its place.
-    renameDirectory (path <> "/.git") kept
+    -- A normal restart: still ready, waiting for the answer and after it.
     serviceRestart service
-    failedWith service project (T.pack "not available")
-    _ <- git path ["init", "-q", "-b", "main"]
-    commitIn path "replacement"
-    replacement <- git path ["rev-parse", "HEAD"]
+    threadDelay 3000000
+    stillReady service project
+    _ <- applyFolders service
+    threadDelay 3000000
+    stillReady service project
+    recognized <- Repository.repositoryGitIdentity . DB.entity <$> repositoryOf service project
+    assertBool "the Git directory is recognized" (isJust recognized)
+    -- While stopped: the Git directory is replaced by a clone's, which shares the old commit.
+    _ <- git (serviceRoot service) ["clone", "-q", path, clone]
+    commitIn clone "theirs"
+    replacement <- git clone ["rev-parse", "HEAD"]
+    git clone ["cat-file", "-t", T.unpack original] >>= (@?= T.pack "commit")
+    renameDirectory (path <> "/.git") kept
+    renameDirectory (clone <> "/.git") (path <> "/.git")
+    serviceRestart service
+    _ <- applyFolders service
+    failedWith service project (T.pack "different repository")
     retried <- post service (Just cookie) (projectPath project <> "/repository/retry") []
     replyStatus retried @?= 303
     _ <- applyFolders service
     failedWith service project (T.pack "different repository")
+    git (serviceRoot service) ["--git-dir", kept, "rev-parse", "HEAD"] >>= (@?= original)
     -- The owner confirms this is the repository they want.
     authorized <- post service (Just cookie) (projectPath project <> "/configuration") (adoptForm "Same Name" path)
     replyStatus authorized @?= 303
@@ -455,6 +486,130 @@ replacementRepository =
     ready service project
     inspected <- Repository.repositoryInspection . DB.entity <$> repositoryOf service project
     (inspected >>= Repository.inspectionHead) @?= Just replacement
+
+stillReady :: Service -> ProjectId -> Assertion
+stillReady service project =
+  setupState service project >>= \s -> case s of
+    Repository.SetupReady -> pure ()
+    Repository.SetupFailed reason -> assertFailure ("an intact repository was failed: " <> T.unpack reason)
+    Repository.AwaitingAccess -> assertFailure "an intact repository is waiting"
+
+{- | An authorization that is never committed (the request handling it is
+interrupted) is never published: while it is open, and after it is rolled
+back, the launcher is asked for nothing new and its folder is not created.
+-}
+uncommittedChange :: Assertion
+uncommittedChange =
+  withService $ \service -> do
+    cookie <- openSession service
+    let
+      committed = serviceRoot service <> "/committed"
+      uncommitted = serviceRoot service <> "/uncommitted"
+    project <- newIn service cookie "Committed" committed
+    _ <- applyFolders service
+    ready service project
+    view <- loadView service project
+    before <- BS.readFile (serviceState service <> "/mounts.desired")
+    target <- either (assertFailure . (<>) "path: ") pure (hostPathFromText Nothing (T.pack uncommitted))
+    let
+      p = DB.entity (viewProject view)
+      setup =
+        ValidSetup
+          { validName = Project.projectName p
+          , validDescription = Project.projectDescription p
+          , validConfiguration = Project.projectConfiguration p
+          , validFolder = target
+          , validOrigin = Repository.CreatedByLockstep
+          }
+    authorized <- newEmptyMVar
+    release <- newEmptyMVar
+    interrupted <-
+      UnliftIO.async . UnliftIO.tryAny . O.runOrville (servicePool service) . O.withTransaction $ do
+        _ <- authorizeChange project (DB.entityKey (viewRepository view)) setup
+        liftIO $ do
+          putMVar authorized ()
+          takeMVar release
+          UnliftIO.throwString "the request was interrupted"
+    takeMVar authorized
+    -- Open: the reconciler and the launcher see nothing of it.
+    threadDelay 3000000
+    _ <- applyFolders service
+    BS.readFile (serviceState service <> "/mounts.desired") >>= (@?= before)
+    putMVar release ()
+    outcome <- UnliftIO.wait interrupted
+    assertBool "the authorization was rolled back" (either (const True) (const False) outcome)
+    -- Rolled back: still nothing, after the reconciler's rounds.
+    threadDelay 3000000
+    _ <- applyFolders service
+    BS.readFile (serviceState service <> "/mounts.desired") >>= (@?= before)
+    exists <- doesDirectoryExist uncommitted
+    exists @?= False
+    stillReady service project
+
+{- | A retry committed by a request that was interrupted before publishing is
+still published (by the reconciler, from the committed records) and answered.
+-}
+committedRetry :: Assertion
+committedRetry =
+  withService $ \service -> do
+    cookie <- openSession service
+    refuseSharing service "interrupted-retry"
+    project <- newIn service cookie "Interrupted" (serviceRoot service <> "/interrupted-retry")
+    _ <- applyFolders service
+    failedWith service project (T.pack "Docker could not share")
+    repository <- DB.entityKey <$> repositoryOf service project
+    -- Committed; the request publishing it never ran.
+    O.runOrville (servicePool service) (authorizeRetry repository)
+    awaited <- Repository.repositoryAwaits . DB.entity <$> repositoryOf service project
+    eventually "the committed retry to be published" $ do
+      published <- desiredGeneration service
+      pure (maybe False (>= awaited) published)
+    refuseSharing service ""
+    _ <- applyFolders service
+    ready service project
+
+-- | The generation of the request in @mounts.desired@.
+desiredGeneration :: Service -> IO (Maybe Repository.MountGeneration)
+desiredGeneration service = do
+  contents <- BS.readFile (serviceState service <> "/mounts.desired")
+  pure $ do
+    value <- T.stripPrefix (T.pack "request\t") (T.takeWhile (/= '\n') (TE.decodeUtf8 contents))
+    requestGeneration <$> parseRequestId value
+
+{- | Docker refuses a new folder reached through a link; the link is then
+changed to lead to another folder. Trying again (the same authorization) does
+not bind or share the other folder: the directory found the first time stays
+bound to that authorization.
+-}
+refusedThenRetargeted :: Assertion
+refusedThenRetargeted =
+  withService $ \service -> do
+    cookie <- openSession service
+    let
+      link = serviceRoot service <> "/latest"
+      first = serviceRoot service <> "/refused-first"
+      second = serviceRoot service <> "/accepted-second"
+    createDirectoryIfMissing True first
+    createDirectoryIfMissing True (second <> "/app")
+    createDirectoryLink first link
+    refuseSharing service "refused-first"
+    project <- newIn service cookie "Refused First" (link <> "/app")
+    _ <- applyFolders service
+    failedWith service project (T.pack "Docker could not share")
+    bindings <- BS.readFile (serviceState service <> "/mounts.grants")
+    assertBool "the directory found is bound" (T.pack (first <> "/app") `T.isInfixOf` TE.decodeUtf8 bindings)
+    removeDirectoryLink link
+    createDirectoryLink second link
+    refuseSharing service ""
+    retried <- post service (Just cookie) (projectPath project <> "/repository/retry") []
+    replyStatus retried @?= 303
+    _ <- applyFolders service
+    failed service project
+    answer <- launcherAnswer service (link <> "/app")
+    assertBool (T.unpack answer) (T.pack "no longer the one you authorized" `T.isInfixOf` answer)
+    shared <- lastShared service
+    assertBool "the other folder is not shared" (L.all (\(source, _, _) -> not (T.pack second `T.isPrefixOf` source)) shared)
+    listDirectory (second <> "/app") >>= (@?= [])
 
 {- | A project created through a link; the link is changed to lead to another
 existing folder. The next request refuses the folder (and shares nothing new)

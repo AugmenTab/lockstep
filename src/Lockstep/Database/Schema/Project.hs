@@ -75,6 +75,7 @@ repositoryTable =
       <*> O.marshallField Repository.repositoryInspection inspectionField
       <*> O.marshallField Repository.repositoryAwaits Repository.mountGenerationField
       <*> O.marshallField Repository.repositoryGrant Repository.folderGrantField
+      <*> O.marshallField Repository.repositoryGitIdentity Repository.gitIdentityField
       <* O.marshallField (keyOf (Repository.physicalKey . observedPhysical . Repository.inspectionObservation)) (uniqueKeyField "physical_key")
       <* O.marshallField (keyOf (observedCommonDir . Repository.inspectionObservation)) (uniqueKeyField "common_dir")
       <* O.marshallField (Repository.repositoryInspection >=> Repository.remoteKey) (uniqueKeyField "remote_key")

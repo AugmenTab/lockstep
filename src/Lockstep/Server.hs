@@ -38,8 +38,7 @@ import Lockstep.Components.Page (bareDocument, renderPage)
 import Lockstep.Config qualified as Config
 import Lockstep.Data.HostPath (HostPath, hostPathFromText)
 import Lockstep.Database.Migrate (migrate, renderMigrationRefusal)
-import Lockstep.Mounts (Refresh (..))
-import Lockstep.Projects (reconcile, syncMounts)
+import Lockstep.Projects (recheckFolders, reconcile)
 import Lockstep.Routes qualified as Routes
 import Lockstep.Session (ensureOwner, findOwner)
 import Lockstep.Static qualified as Static
@@ -67,7 +66,7 @@ serve config = do
     (Right (), Right projectsDirectory) -> do
       O.runOrville pool $ do
         void (ensureOwner projectsDirectory)
-        syncMounts stateDirectory IfChanged
+        recheckFolders stateDirectory
       (logger, finishLogger) <- FL.newFastLogger (FL.LogStdout FL.defaultBufSize)
       let
         orvilleState = O.newOrvilleState O.defaultErrorDetailLevel pool

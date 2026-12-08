@@ -16,7 +16,9 @@ then renamed), so the launcher never reads half of one.
 
 The launcher answers in @mounts.status@: @request TAB id@ (the request it
 decided, from the copy it took), then @ok TAB path@ or
-@error TAB path TAB reason@ for each folder. Only an answer to the current
+@error TAB path TAB reason@ for each folder; @ok@ is followed by @TAB git@, the
+host device and inode of the Git directory in the folder (empty if it has
+none). Only an answer to the current
 request counts; an answer to an older one is ignored. Paths never contain tabs
 or line breaks ('Lockstep.Data.HostPath' refuses control characters).
 -}
@@ -28,7 +30,6 @@ module Lockstep.Mounts
   , requestGeneration
   , parseRequestId
   , renderDesired
-  , Refresh (..)
   , publishDesired
   , MountStatus (..)
   , Decisions (..)
@@ -37,6 +38,7 @@ module Lockstep.Mounts
   ) where
 
 import Control.Exception (IOException, try)
+import Control.Monad (unless)
 import Crypto.Random (getRandomBytes)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
@@ -53,7 +55,7 @@ import System.IO (FilePath)
 import Text.Show (show)
 
 import Lockstep.Data.HostPath (HostPath, hostPathFromText, hostPathToText)
-import Lockstep.Data.Repository (Access, MountGeneration (..), accessToText)
+import Lockstep.Data.Repository (Access, GitIdentity (..), MountGeneration (..), accessToText)
 
 data MountIntent
   = MountCreate
@@ -116,34 +118,34 @@ renderDesired :: RequestId -> [MountRequest] -> T.Text
 renderDesired request requests =
   T.pack "request\t" <> requestIdText request <> T.pack "\n" <> renderFolders requests
 
--- | Whether publishing asks again when the folders have not changed.
-data Refresh
-  = -- | Publish only if the folders differ from the current request's.
-    IfChanged
-  | -- | Publish a new request even for the same folders (trying again).
-    AskAgain
-  deriving (Eq)
-
-{- | Publishes the folder list as a new request numbered by the given action,
-unless it is unchanged and 'IfChanged' was asked (a restart of the service
-then asks for nothing new). The current request's generation.
+{- | Publishes the folder list (read from committed records) as a new request
+when the current one does not serve it: the folders differ, or some
+repository awaits a request newer than the current one (the given generation,
+the newest any repository awaits; that request is then numbered with it).
+Otherwise nothing is written, so publishing again changes nothing. A request
+for other folders alone is numbered by the given action.
 -}
-publishDesired :: MonadIO m => FilePath -> Refresh -> m MountGeneration -> [MountRequest] -> m MountGeneration
-publishDesired stateDirectory refresh nextGeneration requests = do
+publishDesired :: MonadIO m => FilePath -> MountGeneration -> m MountGeneration -> [MountRequest] -> m ()
+publishDesired stateDirectory awaited nextGeneration requests = do
   current <- liftIO (readDesired stateDirectory)
-  case current of
-    Just (request, folders)
-      | refresh == IfChanged && folders == renderFolders requests -> pure (requestGeneration request)
-    _ -> do
-      generation <- nextGeneration
-      liftIO $ do
-        request <- newRequestId generation
-        let
-          target = stateDirectory <> "/mounts.desired"
-          partial = target <> "." <> T.unpack (requestIdText request) <> ".partial"
-        BS.writeFile partial (TE.encodeUtf8 (renderDesired request requests))
-        renameFile partial target
-      pure generation
+  let
+    behind =
+      case current of
+        Just (request, _) -> requestGeneration request < awaited
+        Nothing -> awaited > MountGeneration 0
+    unchanged =
+      case current of
+        Just (_, folders) -> folders == renderFolders requests
+        Nothing -> False
+  unless (unchanged && not behind) $ do
+    generation <- if behind then pure awaited else nextGeneration
+    liftIO $ do
+      request <- newRequestId generation
+      let
+        target = stateDirectory <> "/mounts.desired"
+        partial = target <> "." <> T.unpack (requestIdText request) <> ".partial"
+      BS.writeFile partial (TE.encodeUtf8 (renderDesired request requests))
+      renameFile partial target
 
 -- | The current request's id and its folder lines.
 readDesired :: FilePath -> IO (Maybe (RequestId, T.Text))
@@ -156,9 +158,11 @@ readDesired stateDirectory = do
       request <- requestHeader first
       pure (request, rest)
 
--- | What the launcher decided about one folder.
+{- | What the launcher decided about one folder: shared (with the host
+identity of the Git directory in it, if it had one), or refused.
+-}
 data MountStatus
-  = MountReady
+  = MountReady (Maybe GitIdentity)
   | MountRefused T.Text
   deriving (Eq)
 
@@ -177,7 +181,10 @@ parseStatus contents = do
   let
     entry line =
       case T.splitOn (T.pack "\t") line of
-        [state, path] | state == T.pack "ok" -> withPath path MountReady
+        [state, path] | state == T.pack "ok" -> withPath path (MountReady Nothing)
+        [state, path, git]
+          | state == T.pack "ok" ->
+              withPath path (MountReady (if T.null git then Nothing else Just (GitIdentity git)))
         state : path : reason | state == T.pack "error" -> withPath path (MountRefused (T.intercalate (T.pack " ") reason))
         _ -> Nothing
     withPath path status =
