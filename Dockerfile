@@ -78,3 +78,11 @@ RUN apt-get update \
            python3 \
       && apt-get clean \
       && rm -rf /var/lib/apt/lists/*
+
+# The service reaches its execution VMs over SSH (R2: runtime/vm), with the
+# key and pinned host keys the launcher mounts read-only at /vm.
+RUN apt-get update \
+      && apt-get install -y --no-install-recommends \
+           openssh-client \
+      && apt-get clean \
+      && rm -rf /var/lib/apt/lists/*

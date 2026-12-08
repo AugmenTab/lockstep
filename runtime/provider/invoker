@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# The provider container's invoker: runs the Claude Code CLI for the Lockstep service.
+#
+# The service and this container share one volume, /exchange, and nothing else: the service never
+# sees the provider's credentials (the CLI keeps them in /auth, a volume only this container
+# mounts), and this container never sees the database, the owner's folders or the VMs. Each
+# invocation is a directory /exchange/invocations/<id>/ the service prepares:
+#
+#   request.json   what to run (written last, by rename): {"v":1,"kind":"run"|"status"|"login", ...}
+#   prompt.txt     the CLI's input (kind "run")
+#   channel/       the tool bridge's requests/ and results/ (kind "run")
+#   code           the sign-in code the owner pasted (kind "login"; written when the owner sends it)
+#   cancel         written by the service: stop the invocation
+#
+# and this program writes:
+#
+#   claimed        the invocation was taken (exclusive create; never run twice)
+#   events.jsonl   the CLI's standard output (stream-json for "run")
+#   stderr.txt     the CLI's standard error, at most 1 MiB kept
+#   exit.json      how it ended: {"outcome":"exited","code":N} | {"outcome":"cancelled"} |
+#                  {"outcome":"timed-out"} | {"outcome":"lost"} | {"outcome":"refused","detail":...}
+#
+# An invocation that was claimed but has no exit.json when this program starts was running when
+# the container stopped: its process is gone, so it is recorded as lost, never started again.
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = "/exchange/invocations"
+CLI = "/usr/local/bin/claude"
+BRIDGE = "/opt/lockstep/tool-bridge"
+TOOLS = ("read", "list", "search", "write", "edit", "exec")
+MODEL = re.compile(r"[a-z0-9][a-z0-9.\-]{0,63}")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+STDERR_LIMIT = 1024 * 1024
+
+
+def write_json(directory, name, value):
+    tmp = os.path.join(directory, "." + name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(value, f)
+    os.rename(tmp, os.path.join(directory, name))
+
+
+def claim(directory):
+    try:
+        os.close(os.open(os.path.join(directory, "claimed"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660))
+        return True
+    except FileExistsError:
+        return False
+
+
+def environment():
+    home = "/tmp/agent-home"
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    return {
+        "HOME": home,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "CLAUDE_CONFIG_DIR": "/auth",
+        "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+        "ENABLE_TOOL_SEARCH": "false",
+        "MCP_TOOL_TIMEOUT": "1800000",
+    }
+
+
+def run_argv(directory, request):
+    """The CLI's arguments for a role's run, or a refusal."""
+    model = request.get("model")
+    tools = request.get("tools")
+    schema = request.get("schema")
+    system = request.get("system")
+    effort = request.get("effort")
+    if not isinstance(model, str) or not MODEL.fullmatch(model):
+        return None, "model"
+    if not isinstance(tools, list) or not tools or any(t not in TOOLS for t in tools):
+        return None, "tools"
+    if not isinstance(schema, dict) or not isinstance(system, str):
+        return None, "schema"
+    if effort is not None and effort not in EFFORTS:
+        return None, "effort"
+    channel = os.path.join(directory, "channel")
+    mcp = {"mcpServers": {"lockstep": {"command": BRIDGE, "args": ["--channel", channel, "--tools", ",".join(tools)]}}}
+    write_json(directory, "mcp.json", mcp)
+    argv = [CLI, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+            "--model", model, "--tools", "", "--strict-mcp-config",
+            "--mcp-config", os.path.join(directory, "mcp.json"),
+            "--allowedTools", ",".join("mcp__lockstep__" + t for t in tools),
+            "--permission-mode", "dontAsk", "--setting-sources", "user",
+            "--json-schema", json.dumps(schema), "--append-system-prompt", system]
+    if effort is not None:
+        argv += ["--effort", effort]
+    return argv, None
+
+
+class Running:
+    def __init__(self, directory, process, deadline, stdin=None):
+        self.directory = directory
+        self.process = process
+        self.deadline = deadline
+        self.stdin = stdin
+        self.outcome = None
+
+
+def start(directory):
+    try:
+        with open(os.path.join(directory, "request.json"), encoding="utf-8") as f:
+            request = json.load(f)
+    except (OSError, ValueError):
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": "unreadable request"})
+        return None
+    kind = request.get("kind")
+    timeout = request.get("timeout_seconds")
+    if not isinstance(timeout, int) or not 1 <= timeout <= 86400:
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": "timeout"})
+        return None
+    stdin = subprocess.DEVNULL
+    if kind == "run":
+        argv, problem = run_argv(directory, request)
+        stdin = open(os.path.join(directory, "prompt.txt"), "rb")
+    elif kind == "status":
+        argv, problem = [CLI, "auth", "status", "--json"], None
+    elif kind == "login":
+        argv, problem = [CLI, "auth", "login", "--claudeai"], None
+        stdin = subprocess.PIPE
+    else:
+        argv, problem = None, "kind"
+    if argv is None:
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": problem})
+        return None
+    out = open(os.path.join(directory, "events.jsonl"), "wb")
+    err = open(os.path.join(directory, "stderr.txt"), "wb")
+    work = os.path.join("/tmp/work", os.path.basename(directory))
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    process = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=err, cwd=work, env=environment(),
+                               start_new_session=True)
+    out.close()
+    err.close()
+    if stdin not in (subprocess.DEVNULL, subprocess.PIPE):
+        stdin.close()
+    write_json(directory, "started.json", {"pid": process.pid})
+    return Running(directory, process, time.monotonic() + timeout, process.stdin if kind == "login" else None)
+
+
+def stop_group(process):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            return
+        for _ in range(50):
+            if process.poll() is not None:
+                return
+            time.sleep(0.1)
+
+
+def tend(running):
+    """One look at a running invocation; True when it has ended."""
+    directory = running.directory
+    if running.stdin is not None and os.path.exists(os.path.join(directory, "code")):
+        with open(os.path.join(directory, "code"), encoding="utf-8") as f:
+            code = f.read().strip()
+        try:
+            running.stdin.write((code + "\n").encode())
+            running.stdin.close()
+        except OSError:
+            pass
+        running.stdin = None
+    if running.process.poll() is None:
+        if os.path.exists(os.path.join(directory, "cancel")):
+            running.outcome = "cancelled"
+        elif time.monotonic() > running.deadline:
+            running.outcome = "timed-out"
+        if running.outcome is not None:
+            stop_group(running.process)
+        else:
+            return False
+    try:
+        # The whole process group, including any tool bridge left behind.
+        os.killpg(running.process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    path = os.path.join(directory, "stderr.txt")
+    if os.path.getsize(path) > STDERR_LIMIT:
+        os.truncate(path, STDERR_LIMIT)
+    if running.outcome is None:
+        write_json(directory, "exit.json", {"outcome": "exited", "code": running.process.returncode})
+    else:
+        write_json(directory, "exit.json", {"outcome": running.outcome})
+    return True
+
+
+def main():
+    os.umask(0o007)
+    os.makedirs(ROOT, exist_ok=True)
+    # Whatever was running when this container stopped is gone.
+    for name in os.listdir(ROOT):
+        directory = os.path.join(ROOT, name)
+        if os.path.exists(os.path.join(directory, "claimed")) and not os.path.exists(os.path.join(directory, "exit.json")):
+            write_json(directory, "exit.json", {"outcome": "lost"})
+    running = {}
+    while True:
+        for name in sorted(os.listdir(ROOT)):
+            directory = os.path.join(ROOT, name)
+            if name in running or not os.path.exists(os.path.join(directory, "request.json")):
+                continue
+            if claim(directory):
+                started = start(directory)
+                if started is not None:
+                    running[name] = started
+        for name in list(running):
+            if tend(running[name]):
+                del running[name]
+        time.sleep(0.2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

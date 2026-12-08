@@ -50,6 +50,18 @@ case $port in
 esac
 address=http://127.0.0.1:$port
 tab=$(printf '\t')
+# The provider (runtime/provider): the Claude Code CLI with the owner's sign-in
+# volume, which only this container mounts, and the exchange it shares with the
+# service (owned by the group exchange_gid, which both join).
+provider=lockstep-reset-provider
+provider_image=lockstep-provider:r2
+provider_auth=lockstep-provider-auth-main
+provider_user=2000000000:2000000000
+exchange=lockstep-reset-exchange
+exchange_gid=4380
+
+# shellcheck source=runtime/vm/vms.sh
+. "$root/runtime/vm/vms.sh"
 
 say() { printf '%s\n' "$*"; }
 complain() { printf 'lockstep: %s\n' "$*" >&2; }
@@ -295,19 +307,59 @@ run_app() { # LIST_FILE
     [ "$access" = ro ] && readonly=",readonly"
     args+=(--mount "type=bind,source=$source,target=$path$readonly")
   done < "$list"
+  vm_prepare_access
+  prepare_exchange
   docker rm -f "$app" >/dev/null 2>&1 || true
   docker run -d \
     --name "$app" \
     --network "$network" \
     --publish "127.0.0.1:$port:8080" \
     --user "$(id -u):$(id -g)" \
+    --group-add "$exchange_gid" \
+    --add-host host.docker.internal:host-gateway \
     --env HOME=/tmp \
     --env LOCKSTEP_CONFIG=/config/config.json \
     --volume "$config:/config/config.json:ro" \
     --volume "$state_dir:/state" \
     --volume "$bin_dir:/opt/lockstep:ro" \
+    --volume "$vm_dir/access:/vm:ro" \
+    --volume "$exchange:/exchange" \
     ${args[@]+"${args[@]}"} \
     "$image" /opt/lockstep/lockstep serve > "$log_dir/docker-run.log" 2>&1
+}
+
+# The exchange volume: group exchange_gid, setgid, no access for others.
+prepare_exchange() {
+  docker run --rm --network none --volume "$exchange:/exchange" "$provider_image" \
+    sh -c "mkdir -p /exchange/invocations && chgrp -R $exchange_gid /exchange && chmod 2770 /exchange /exchange/invocations" \
+    >> "$log_dir/docker-run.log" 2>&1
+}
+
+provider_running() {
+  [ "$(docker container inspect -f '{{.State.Running}}' "$provider" 2>/dev/null || echo false)" = true ]
+}
+
+# The provider container, started if it is not running (it is independent of
+# the service's folders, so a folder change never interrupts an invocation).
+# It reaches the internet (the model provider) and nothing of Lockstep's but
+# the exchange; it runs without capabilities, as the sign-in volume's owner.
+run_provider() {
+  provider_running && return 0
+  docker image inspect "$provider_image" >/dev/null 2>&1 ||
+    { "$root/scripts/provider-image" > "$log_dir/provider-image.log" 2>&1 || fail "The provider image could not be built; see $log_dir/provider-image.log"; }
+  prepare_exchange
+  docker rm -f "$provider" >/dev/null 2>&1 || true
+  docker run -d \
+    --name "$provider" \
+    --user "$provider_user" \
+    --group-add "$exchange_gid" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --read-only \
+    --tmpfs /tmp:rw,mode=1777 \
+    --volume "$provider_auth:/auth" \
+    --volume "$exchange:/exchange" \
+    "$provider_image" > "$log_dir/provider-run.log" 2>&1 || fail "The provider did not start; see $log_dir/provider-run.log"
 }
 
 running() {
@@ -545,6 +597,10 @@ cmd_tick() {
     say "$(date -u +%FT%TZ) applying request $(request_of "$state_dir/mounts.desired")"
   fi
   sync_folders
+  if vms_changed; then
+    say "$(date -u +%FT%TZ) applying VM request $(request_of "$state_dir/vms.desired")"
+    apply_vms
+  fi
 }
 
 # ---------------------------------------------------------------- commands
@@ -574,9 +630,11 @@ cmd_start() {
   else
     scripts/db up > "$log_dir/db.log" 2>&1 || fail "The database did not start; see $log_dir/db.log"
     write_config
+    run_provider
     apply_folders
     wait_healthy
   fi
+  run_provider
   # The service publishes its folder list as it starts; apply it before opening.
   for _ in 1 2 3 4 5; do
     [ -f "$state_dir/mounts.desired" ] && break
@@ -608,6 +666,8 @@ cmd_folders() {
 cmd_stop() {
   own_installation
   docker rm -f "$app" >/dev/null 2>&1 || true
+  docker rm -f "$provider" >/dev/null 2>&1 || true
+  stop_vms
   scripts/db down >/dev/null 2>&1 || true
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
 }
@@ -635,6 +695,8 @@ cmd_diagnose() {
   check "the service container is running" running
   check "the service answers at $address/health" sh -c "curl -fsS '$address/health' | grep -qx ok"
   check "the folder watcher is running" watcher_running
+  check "the provider container is running" provider_running
+  check "QEMU is installed (qemu-system-aarch64)" command -v qemu-system-aarch64
   if [ -f "$state_dir/mounts.status" ]; then
     say "Project folders:"
     while IFS="$tab" read -r verdict path reason; do
@@ -657,6 +719,7 @@ case "${1:-}" in
   folders) cmd_folders ;;
   watch) cmd_watch ;;
   tick) cmd_tick ;;
+  vms) own_installation; apply_vms; cat "$state_dir/vms.status" ;;
   build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
   "" | help | -h | --help) usage ;;
   *) complain "unknown command: $1"; usage >&2; exit 64 ;;

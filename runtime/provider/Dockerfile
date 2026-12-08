@@ -1,14 +1,14 @@
-# The provider image (contract C-P4.L L1, L2): the pinned Claude Code CLI for
-# the live role runs, and the egress proxy, built from the same pinned Debian
-# as the dev image. Built by scripts/provider-image; the helper runs it only
-# for run-live-readonly and run-live-write (the role's container, no network
-# but the proxy's, the CLI and its tools as two identities) and for the proxy
-# itself. Nothing here holds a credential.
+# The provider image: the pinned Claude Code CLI, the invoker that runs it for
+# the Lockstep service and the tool bridge it starts as its only tool source.
+# Built by scripts/provider-image; the launcher runs one container of it, with
+# the provider's sign-in volume (/auth) and the exchange volume shared with the
+# service (/exchange). Nothing here holds a credential.
 #
-# The CLI is the platform package of @anthropic-ai/claude-code 2.1.312, its
-# npm tarball checked against the registry's published SHA-512 integrity
-# before it is unpacked. Claude Code is Anthropic's proprietary software; this
-# image is built and used locally only and is never published.
+# The CLI is the platform package of @anthropic-ai/claude-code 2.1.312 (the
+# standalone native build), its tarball checked against the registry's
+# published SHA-512 integrity before it is unpacked; no package manager runs.
+# Claude Code is Anthropic's proprietary software; this image is built and
+# used locally only and is never published.
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS download
 
 ARG TARGETARCH
@@ -32,13 +32,11 @@ RUN set -eu; \
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
 
 RUN apt-get update \
-      && apt-get install -y --no-install-recommends ca-certificates git python3 \
+      && apt-get install -y --no-install-recommends ca-certificates python3 \
       && apt-get clean \
       && rm -rf /var/lib/apt/lists/*
 COPY --from=download /usr/local/bin/claude /usr/local/bin/claude
-COPY egress-proxy /opt/lockstep/egress-proxy
-# The two identities of a live role's container (contract C-P4.L.R3): the CLI's
-# start, and the shell prefix that runs each tool call as the host's user.
-COPY agent-entry tool-shell /opt/lockstep/
+COPY --chmod=0755 invoker tool-bridge /opt/lockstep/
 ENV LANG=C.UTF-8 \
     TZ=UTC
+CMD ["/opt/lockstep/invoker"]
