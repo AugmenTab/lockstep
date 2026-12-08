@@ -1,6 +1,8 @@
 # Third-party components in Lockstep v2
 
-- Generated from `scripts/licenses` (evidence: `docs/gates/P1.2/evidence/licenses.txt`)
+- Generated from `scripts/licenses` (evidence: `docs/gates/P1.2/evidence/licenses.txt`);
+  checked again for the Product Reset R1 on 2026-12-07: the same packages and
+  native libraries, and the license policy passes
 - Scope: the `lockstep` library and executable (test suites excluded), built in the
   dev container (Debian 12, GHC 9.10.3, Stackage lts-24.12)
 - Lockstep v2 is private and not distributed. This file records notices; it does
@@ -13,11 +15,17 @@ Copyright (c) 2023 Tyler Baum. Full text: `LICENSE-LAUNCHPAD`.
 
 ## Shipped browser assets
 
-`static/lockstep.css`, `static/control.js` and `static/app.js` are Lockstep's own.
+`static/lockstep.css`, `static/lockstep.js`, `static/theme.js` and `static/session.js`
+are Lockstep's own. The others are served unchanged from the executable, never from
+a CDN, and were fetched once from each project's tagged release; there is no npm.
+License texts are in `static/licenses/`.
 
 | Asset | Version | License | Source | SHA-256 |
 |---|---|---|---|---|
 | `static/htmx.min.js` | htmx.org 2.0.4, `dist/htmx.min.js` | 0BSD (Zero-Clause BSD; no notice required) | npm package `htmx.org@2.0.4`, identical from unpkg.com and cdn.jsdelivr.net (C-P3.4 A4) | `e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447` |
+| `static/pico.min.css` | Pico CSS 2.1.1, `css/pico.min.css` | MIT (`static/licenses/pico-LICENSE.md`) | github.com/picocss/pico, tag `v2.1.1` | `fbc9a63fc9fc9f72d12fd7fc9806e11fa9f77ae4f9cad146b27003a1119ba3db` |
+| `static/_hyperscript.min.js` | _hyperscript 0.9.14, `dist/_hyperscript.min.js` | BSD-2-Clause (`static/licenses/hyperscript-LICENSE`) | github.com/bigskysoftware/_hyperscript, tag `0.9.14` | `3e834a3ffc0334fee54ecff4e37a6ae951cd83e6daa96651ca7cfd8f751ad4d2` |
+| `static/Sortable.min.js` | SortableJS 1.15.6, `Sortable.min.js` | MIT (`static/licenses/sortablejs-LICENSE`) | github.com/SortableJS/Sortable, tag `1.15.6` | `6d0a831fc19b4bae851797ad3393157e861afb7862459c11226359b27e2c4337` |
 
 ## PostgreSQL server (separate process, not linked)
 
@@ -201,7 +209,7 @@ before any distribution decision, together with GMP.
 | libphonenumber | 0.1.3.0 | MIT |  |
 | lifted-async | 0.10.2.7 | BSD3 |  |
 | lifted-base | 0.2.3.12 | BSD3 |  |
-| lockstep | 0.2.0.0 | AllRightsReserved | this package; no license chosen (ADR-0001 C2) |
+| lockstep | 0.3.0.0 | AllRightsReserved | this package; no license chosen (ADR-0001 C2) |
 | megaparsec | 9.7.0 | BSD2 |  |
 | memory | 0.18.0 | BSD3 |  |
 | mime-types | 0.1.2.0 | MIT |  |

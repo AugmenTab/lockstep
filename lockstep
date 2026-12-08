@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# Lockstep's one command (contract C-P3.1).
+# Lockstep's launcher.
 #
-#   lockstep                 open Lockstep in your browser (starts what is needed)
-#   lockstep stop            close the control pane and its helper; the Lockstep
-#                            service and database keep running
-#   lockstep setup-path      make `lockstep` work from any folder (asks first)
-#   lockstep rebuild-pane    rebuild the control pane from this checkout
-#   lockstep help            this text
-#   lockstep ARGS...         anything else: the Lockstep command line
-#                            (scripts/lockstep ARGS...)
-#   lockstep --instance NAME [COMMAND]
-#                            the same for a qualification instance
+#   ./lockstep start      start Lockstep (if it is not running) and open it in
+#                         your browser; the terminal is free again at once
+#   ./lockstep open       open Lockstep in your browser with a new session
+#   ./lockstep stop       stop Lockstep (your data is kept)
+#   ./lockstep diagnose   check what Lockstep needs and say what is wrong
+#   ./lockstep build      rebuild the Lockstep service from this checkout
+#   ./lockstep folders    apply the project folders Lockstep asked for now
+#                         (start keeps doing this in the background)
+#
+# Lockstep runs in Docker. It sees only the project folders you authorize when
+# you create or adopt a project, each at its own path; never your whole home
+# folder, the system's folders, this checkout, or the Docker socket. Opening
+# Lockstep always needs a one-time link from this command: reaching its
+# address is not enough.
+#
+# Settings: LOCKSTEP_PORT (default 4380) is the browser port on 127.0.0.1;
+# LOCKSTEP_DATA (default .local/reset in this checkout) holds the state,
+# configuration and logs.
 set -euo pipefail
 umask 077
 
@@ -24,488 +32,612 @@ while [ -L "$self" ]; do
   esac
 done
 root=$(cd "$(dirname "$self")" && pwd -P)
+launcher=$root/lockstep
+cd "$root"
 
-usage() {
-  sed -n '3,14p' "$root/lockstep" | sed 's/^# \{0,1\}//'
-  echo
-  echo "This Lockstep lives in $root."
-}
+image=lockstep-dev:p1
+network=lockstep-reset
+app=lockstep-reset-app
+database=lockstep-reset-postgres
+data_dir=${LOCKSTEP_DATA:-$root/.local/reset}
+state_dir=$data_dir/state
+bin_dir=$data_dir/bin
+log_dir=$data_dir/logs
+config=$data_dir/config.json
+port=${LOCKSTEP_PORT:-4380}
+case $port in
+  "" | *[!0-9]*) port=4380 ;;
+esac
+address=http://127.0.0.1:$port
+tab=$(printf '\t')
 
 say() { printf '%s\n' "$*"; }
 complain() { printf 'lockstep: %s\n' "$*" >&2; }
-
-instance=""
-if [ "${1:-}" = --instance ]; then
-  if [ $# -lt 2 ]; then
-    complain "--instance needs a name"
-    exit 64
-  fi
-  instance=$2
-  case $instance in
-    "" | service | *[!abcdefghijklmnopqrstuvwxyz0123456789-]*)
-      complain "--instance takes lower-case letters, digits and '-' (not 'service')"
-      exit 64
-      ;;
-  esac
-  shift 2
-fi
-
-service_port=${LOCKSTEP_SERVICE_PORT:-8000}
-case $service_port in
-  "" | *[!0-9]*) service_port=8000 ;;
-esac
-state=$root/.local/control${instance:+-$instance}
-pane_name=lockstep-control${instance:+-$instance}
-image=lockstep-dev:p1
-marker='# Added by Lockstep (lockstep setup-path)'
-path_line='export PATH="$HOME/.local/bin:$PATH"'
-
-# ---------------------------------------------------------------- PATH (L16)
-
-ask() { # QUESTION -> 0 for yes
-  local answer=""
-  printf '%s [y/N] ' "$1"
-  read -r answer || answer=""
-  case $answer in
-    y | Y | yes | Yes | YES) return 0 ;;
-    *) return 1 ;;
-  esac
+fail() {
+  complain "$*"
+  complain "For details, run: ./lockstep diagnose"
+  exit 1
 }
 
-# The program `lockstep` runs in this terminal when it is not this Lockstep, else nothing.
-path_conflict() {
-  local found target link dir n=0
-  found=$(command -v lockstep 2>/dev/null || true)
-  case $found in
+usage() {
+  sed -n '3,21p' "$launcher" | sed 's/^# \{0,1\}//'
+}
+
+# ---------------------------------------------------------------- prerequisites
+
+require_docker() {
+  command -v docker >/dev/null 2>&1 || fail "Docker is not installed. Install Docker Desktop, start it, and try again."
+  docker info >/dev/null 2>&1 || fail "Docker is not running. Start Docker Desktop and try again."
+}
+
+# The build image holds GHC and the tools; it is built once, on first use.
+ensure_image() {
+  docker image inspect "$image" >/dev/null 2>&1 && return 0
+  say "Preparing Lockstep's build image (the first time takes a while)..."
+  docker build -t "$image" "$root" > "$log_dir/image.log" 2>&1 || fail "The build image could not be built; see $log_dir/image.log"
+}
+
+build() {
+  mkdir -p "$bin_dir"
+  ensure_image
+  say "Building the Lockstep service (this can take a few minutes the first time)..."
+  docker run --rm \
+    -v "$root:/work" \
+    -v lockstep-stack-root:/stack-root \
+    -w /work \
+    "$image" \
+    stack build lockstep:exe:lockstep --copy-bins --local-bin-path /work/.local/reset/bin \
+    > "$log_dir/build.log" 2>&1 || fail "The build failed; see $log_dir/build.log"
+  if [ "$bin_dir" != "$root/.local/reset/bin" ]; then
+    cp "$root/.local/reset/bin/lockstep" "$bin_dir/lockstep"
+  fi
+}
+
+write_config() {
+  [ -f "$config" ] && return 0
+  printf '{"database":{"host":"%s","port":5432,"name":"lockstep","username":"lockstep","password":"%s"},"server":{"listen_port":8080,"public_port":%s,"state_directory":"/state","host_home":"%s"}}\n' \
+    "$database" "$(cat "$root/.local/reset/pg-password")" "$port" "$HOME" > "$config"
+  chmod 600 "$config"
+}
+
+# ---------------------------------------------------------------- one owner at a time
+#
+# Commands that start, stop or change the service hold the installation's lock
+# while they do (start, open, folders, stop); a second one waits. The folder
+# watcher holds a lock of its own for as long as it runs, so there is at most
+# one. These are the kernel's file locks (flock on Linux, lockf on macOS): they
+# end with the process that holds them, so a crash never leaves one behind.
+
+# Locks the open descriptor, waiting at most SECONDS (0: not at all).
+hold() { # FD SECONDS
+  if command -v flock >/dev/null 2>&1; then
+    if [ "$2" = 0 ]; then flock -n "$1"; else flock -w "$2" "$1"; fi
+  else
+    lockf -s -t "$2" "$1"
+  fi
+}
+
+# The installation's lock, for the rest of this command.
+own_installation() {
+  mkdir -p "$state_dir" "$log_dir"
+  exec 9>> "$state_dir/launcher.lock"
+  hold 9 600 || fail "Another ./lockstep command has been busy for 10 minutes. Try again when it has finished."
+}
+
+# ---------------------------------------------------------------- folder checks
+#
+# Every folder is checked as it physically is on this computer: links are
+# followed (for a folder that does not exist yet, its nearest existing parent's
+# links), and letter case is ignored, as on the usual Mac disk. A folder is
+# resolved once; that physical directory is what is checked, created if new,
+# and mounted, at the path Lockstep knows it by.
+#
+# Each authorization of a folder (its grant, from Lockstep) is bound to the
+# directory found for it the first time (its physical path and its device and
+# inode, in mounts.grants). Later, the same grant must still lead to that very
+# directory: one that is missing is not created again (a drive that is not
+# connected is not a new project), and a link that now leads elsewhere, or
+# another directory put in its place, is refused until the folder is
+# authorized again in Lockstep.
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# The physical form of a path, or nothing for a link that leads nowhere or a
+# path through something that is not a folder.
+physical() { # PATH
+  local path=$1 rest="" resolved
+  while [ ! -e "$path" ]; do
+    [ -L "$path" ] && return 1
+    rest="/${path##*/}$rest"
+    path=${path%/*}
+    [ -n "$path" ] || path=/
+  done
+  resolved=$(cd "$path" 2>/dev/null && pwd -P) || return 1
+  [ "$resolved" = / ] && resolved=""
+  printf '%s%s' "$resolved" "$rest"
+  [ -n "$resolved$rest" ] || printf '/'
+}
+
+# The directory's device and inode.
+identity_of() { # DIR
+  stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
+}
+
+# The device and inode of the Git directory in a folder (links followed), or
+# nothing when it has none. Another Git directory put there, even a clone
+# holding the same commits, has another.
+git_identity_of() { # DIR
+  [ -e "$1/.git" ] || return 0
+  stat -L -c '%d:%i' "$1/.git" 2>/dev/null || stat -L -f '%d:%i' "$1/.git" 2>/dev/null || true
+}
+
+# Whether the first path is the second or inside it.
+within() { # INNER OUTER
+  [ "$1" = "$2" ] && return 0
+  [ "$2" = / ] && return 0
+  case $1 in
+    "$2"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Folders no project may be, be inside or contain: the system's and the
+# service container's own.
+system_dirs="/bin /boot /dev /etc /lib /lib32 /lib64 /libx32 /proc /run /sbin /sys /usr /var /private/etc /private/var /system /library /applications"
+container_dirs="/config /state /opt/lockstep"
+# Folders that hold others' or the system's files: never a project themselves.
+parent_dirs="/ /tmp /home /root /opt /mnt /media /srv /users /volumes /private /private/tmp"
+
+# Why a folder Lockstep has not been given before cannot be shared, or
+# nothing. PATH is Lockstep's name for it, SOURCE its physical form (empty when
+# it could not be resolved). Changes nothing.
+folder_problem() { # ACCESS INTENT PATH SOURCE
+  local access=$1 intent=$2 path=$3 source=$4 key dest home_key d
+  case "$access:$intent" in
+    rw:create | ro:adopt) ;;
+    *) say "Lockstep asked for this folder in a way the launcher does not accept ($access, $intent)."; return ;;
+  esac
+  case $path in
     /*) ;;
-    *) return 0 ;;
+    *) say "The folder's path is not a full path."; return ;;
   esac
-  # Follow every link (absolute or relative, at most 20) to the file that actually runs.
-  target=$found
-  while [ -L "$target" ] && [ "$n" -lt 20 ]; do
-    link=$(readlink "$target")
-    case $link in
-      /*) target=$link ;;
-      *) target=$(dirname -- "$target")/$link ;;
-    esac
-    n=$((n + 1))
+  [ -n "$source" ] || { say "The folder is a link to something that does not exist, or its path goes through something that is not a folder."; return; }
+  case "$path$source" in
+    *:* | *,* | *\"*) say "Folders whose path (or the place a link in it leads) contains ':', ',' or '\"' cannot be shared with Lockstep. Rename the folder or choose another."; return ;;
+  esac
+  key=$(lower "$source")
+  dest=$(lower "$path")
+  home_key=$(lower "$(physical "$HOME")")
+  for d in $parent_dirs; do
+    if [ "$key" = "$d" ] || [ "$dest" = "$d" ]; then
+      say "This folder holds other people's or the system's files and is never shared whole. Choose the project's own folder inside it."
+      return
+    fi
   done
-  dir=$(cd -P -- "$(dirname -- "$target")" 2>/dev/null && pwd -P || true)
-  [ "$dir/$(basename -- "$target")" != "$root/lockstep" ] || return 0
-  printf '%s\n' "$found"
+  if within "$home_key" "$key"; then
+    say "This is your home folder, or a folder that contains it (links followed). Lockstep is never given your whole home folder; choose the project's own folder."
+    return
+  fi
+  for d in "$(lower "$root")" "$(lower "$(physical "$data_dir")")"; do
+    if within "$key" "$d" || within "$d" "$key"; then
+      say "This is Lockstep's own folder, or is inside or contains it (links followed). Choose a folder outside the Lockstep checkout."
+      return
+    fi
+  done
+  for d in $system_dirs; do
+    if within "$key" "$d" || within "$d" "$key" || within "$dest" "$d" || within "$d" "$dest"; then
+      say "This folder is, or contains, one of the system's folders (links followed). Choose the project's own folder."
+      return
+    fi
+  done
+  for d in $container_dirs; do
+    if within "$dest" "$d" || within "$d" "$dest" || within "$key" "$d" || within "$d" "$key"; then
+      say "Lockstep uses this path for itself. Choose another folder."
+      return
+    fi
+  done
+  if [ "$intent" = adopt ] && [ ! -d "$source" ]; then
+    say "The folder does not exist, or is not a folder."
+    return
+  fi
+  if [ -e "$source" ] && [ ! -d "$source" ]; then
+    say "This is a file, not a folder."
+    return
+  fi
 }
 
-# C-C.R1 R12: says so when typing lockstep runs another program; true when it does.
-# Nothing is changed: the other program is only named.
-warn_path_conflict() {
-  local other
-  other=$(path_conflict)
-  [ -n "$other" ] || return 1
-  say "Typing lockstep in this terminal runs another program, not this Lockstep: $other"
-  if [ -n "${VIRTUAL_ENV:-}" ]; then
-    case $other in
-      "$VIRTUAL_ENV"/*) say "It comes from the active Python virtual environment ($VIRTUAL_ENV). Run deactivate, or open a new terminal, and it is no longer found first." ;;
-    esac
+# Why a folder bound to a directory earlier cannot be shared now, or nothing.
+bound_problem() { # PATH SOURCE BOUND_SOURCE BOUND_IDENTITY
+  local path=$1 source=$2
+  if [ ! -d "$path" ]; then
+    say "The folder is not there: a drive that is not connected, or a folder that was moved or removed. Connect or restore it, then choose Try again. Lockstep does not create it again."
+  elif [ "$source" != "$3" ] || [ "$(identity_of "$source")" != "$4" ]; then
+    say "The folder is no longer the one you authorized: a link in its path now leads elsewhere, or another folder was put in its place. If this is the folder you want, save the project's configuration again to authorize it."
   fi
-  say "Lockstep left it alone. To run this Lockstep, use $root/lockstep (or ./lockstep in $root)."
-  return 0
 }
 
-setup_path() {
-  local bindir=$HOME/.local/bin link file shell
-  link=$bindir/lockstep
-  if [ -L "$link" ] && [ "$(readlink "$link")" = "$root/lockstep" ]; then
-    say "lockstep is already available as $link."
-  elif [ -e "$link" ] || [ -L "$link" ]; then
-    say "Something else is already called lockstep in $bindir; Lockstep left it alone."
-    say "To use this Lockstep from any folder, run: $root/lockstep"
-    return 73
-  elif ask "Make the lockstep command work from any folder, by adding a link in $bindir?"; then
-    mkdir -p "$bindir"
-    ln -s "$root/lockstep" "$link"
-    say "Added $link."
-  else
-    say "Nothing was changed. You can always run $root/lockstep."
-    return 0
-  fi
-  case ":${PATH:-}:" in
-    *":$bindir:"*)
-      warn_path_conflict || say "You can now type lockstep in a terminal."
+# The fields of the line in FILE whose first field is KEY.
+line_for() { # FILE KEY
+  [ -f "$1" ] || return 0
+  awk -F '\t' -v key="$2" '$1 == key { print; exit }' "$1"
+}
+
+# ---------------------------------------------------------------- applying folders
+
+# Starts the service with exactly the folders in the list (GRANT TAB IDENTITY
+# TAB ACCESS TAB SOURCE TAB PATH). Bind mounts refuse a source that is missing
+# rather than create one.
+run_app() { # LIST_FILE
+  local list=$1 grant identity access source path readonly
+  local args=()
+  while IFS="$tab" read -r grant identity access source path; do
+    [ -n "$path" ] || continue
+    readonly=""
+    [ "$access" = ro ] && readonly=",readonly"
+    args+=(--mount "type=bind,source=$source,target=$path$readonly")
+  done < "$list"
+  docker rm -f "$app" >/dev/null 2>&1 || true
+  docker run -d \
+    --name "$app" \
+    --network "$network" \
+    --publish "127.0.0.1:$port:8080" \
+    --user "$(id -u):$(id -g)" \
+    --env HOME=/tmp \
+    --env LOCKSTEP_CONFIG=/config/config.json \
+    --volume "$config:/config/config.json:ro" \
+    --volume "$state_dir:/state" \
+    --volume "$bin_dir:/opt/lockstep:ro" \
+    ${args[@]+"${args[@]}"} \
+    "$image" /opt/lockstep/lockstep serve > "$log_dir/docker-run.log" 2>&1
+}
+
+running() {
+  [ "$(docker container inspect -f '{{.State.Running}}' "$app" 2>/dev/null || echo false)" = true ]
+}
+
+wait_healthy() {
+  local i
+  for i in $(seq 1 60); do
+    if [ "$(curl -fsS "$address/health" 2>/dev/null || true)" = ok ]; then
       return 0
-      ;;
-  esac
-  warn_path_conflict || true
-  shell=$(basename "${SHELL:-sh}")
-  case $shell in
-    zsh) file=$HOME/.zprofile ;;
-    bash)
-      if [ "$(uname -s)" = Darwin ]; then file=$HOME/.bash_profile; else file=$HOME/.bashrc; fi
-      ;;
-    *) file="" ;;
-  esac
-  if [ -z "$file" ]; then
-    if [ "$shell" = fish ]; then
-      say "Your shell is fish. To use lockstep in new terminals, run this once in fish:"
-      say "  fish_add_path \$HOME/.local/bin"
+    fi
+    if ! running && [ "$i" -gt 3 ]; then
+      docker logs "$app" > "$log_dir/app.log" 2>&1 || true
+      fail "The Lockstep service stopped while starting; see $log_dir/app.log"
+    fi
+    sleep 1
+  done
+  docker logs "$app" > "$log_dir/app.log" 2>&1 || true
+  fail "The Lockstep service did not become ready within 60 s; see $log_dir/app.log"
+}
+
+# The id of the request in a folder list (its first line: request TAB id).
+request_of() { # FILE
+  [ -f "$1" ] || return 0
+  sed -n "1s/^request$tab//p" "$1"
+}
+
+# Decides one request for folders, from a copy taken first (the installation
+# is owned): every folder is resolved once and checked, and overlaps between
+# them, before any folder is created or shared. A folder that overlaps one
+# already bound is refused; the bound one stays. Then new projects' folders are
+# created, every directory found is bound to its grant (recorded before it is
+# shared, and kept if Docker refuses it), the service is restarted with the
+# folders accepted (only if they changed), and the answer is published for
+# exactly the request decided.
+apply_folders() {
+  local desired=$state_dir/mounts.desired shared=$state_dir/mounts.running grants=$state_dir/mounts.grants
+  local snapshot status accepted bindings request reason
+  local access intent grant path bound problem i j n
+  local -a accs ints grnts paths srcs keys ids bsrcs bids verdicts
+  snapshot=$(mktemp "$state_dir/mounts.snapshot.XXXXXX")
+  status=$(mktemp "$state_dir/mounts.status.XXXXXX")
+  accepted=$(mktemp "$state_dir/mounts.accepted.XXXXXX")
+  bindings=$(mktemp "$state_dir/mounts.grants.XXXXXX")
+  [ -f "$desired" ] && cp "$desired" "$snapshot"
+  [ -f "$shared" ] || : > "$shared"
+  request=$(request_of "$snapshot")
+
+  # 1. Each folder on its own, resolved once.
+  n=0
+  while IFS="$tab" read -r access intent grant path; do
+    [ -n "$path" ] || continue
+    accs[n]=$access
+    ints[n]=$intent
+    grnts[n]=$grant
+    paths[n]=$path
+    srcs[n]=$(physical "$path" || true)
+    keys[n]=$(lower "${srcs[n]}")
+    ids[n]=""
+    bound=$(line_for "$grants" "$grant")
+    if [ -n "$bound" ]; then
+      bsrcs[n]=$(printf '%s' "$bound" | cut -f3)
+      bids[n]=$(printf '%s' "$bound" | cut -f2)
+      verdicts[n]=$(bound_problem "$path" "${srcs[n]}" "${bsrcs[n]}" "${bids[n]}")
+      [ -n "${verdicts[n]}" ] || verdicts[n]=$(folder_problem "$access" "$intent" "$path" "${srcs[n]}")
+      [ -n "${verdicts[n]}" ] || ids[n]=${bids[n]}
     else
-      say "Your shell is $shell. To use lockstep in new terminals, add $bindir to your PATH"
-      say "in your shell's start-up file, for example with this line:"
-      say "  $path_line"
+      bsrcs[n]=""
+      bids[n]=""
+      verdicts[n]=$(folder_problem "$access" "$intent" "$path" "${srcs[n]}")
     fi
-    return 0
-  fi
-  if [ -f "$file" ] && grep -qxF "$marker" "$file"; then
-    say "$file already adds $bindir to your PATH. Open a new terminal window to use lockstep."
-    return 0
-  fi
-  if ask "Your terminal does not look in $bindir yet. Add one line to $file so it does?"; then
-    printf '\n%s\n%s\n' "$marker" "$path_line" >> "$file"
-    say "Added. Open a new terminal window to use lockstep."
-  else
-    say "Nothing else was changed. To use lockstep in new terminals, add this line to $file:"
-    say "  $path_line"
-  fi
-}
+    n=$((n + 1))
+  done < <(sed 1d "$snapshot")
 
-# ---------------------------------------------------------------- helpers
-
-need_docker() {
-  if ! command -v docker >/dev/null 2>&1; then
-    complain "Lockstep needs Docker. Install Docker Desktop, start it, then run lockstep again."
-    exit 69
-  fi
-  if ! docker info >/dev/null 2>&1; then
-    complain "Docker is not running. Start Docker Desktop, then run lockstep again."
-    exit 69
-  fi
-}
-
-private_dir() { # create if missing; always mode 0700
-  mkdir -p "$1"
-  chmod 700 "$1"
-}
-
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256() { sha256sum | cut -d ' ' -f 1; }
-else
-  sha256() { shasum -a 256 | cut -d ' ' -f 1; }
-fi
-
-random_hex() { # BYTES
-  head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'
-}
-
-write_secret() { # FILE CONTENT: atomically, mode 0600
-  local tmp
-  tmp=$(mktemp "$1.XXXXXX")
-  printf '%s\n' "$2" > "$tmp"
-  chmod 600 "$tmp"
-  mv -f "$tmp" "$1"
-}
-
-lock_dir=""
-take_lock() { # the launch lock (L13)
-  lock_dir=$state/launch.lock
-  local waited=0 owner
-  while ! mkdir "$lock_dir" 2>/dev/null; do
-    owner=$(cat "$lock_dir/pid" 2>/dev/null || true)
-    case $owner in
-      "" | *[!0-9]*) ;;
-      *) kill -0 "$owner" 2>/dev/null || rm -rf "$lock_dir" ;;
-    esac
-    if [ "$waited" -ge 600 ]; then
-      complain "another lockstep is still starting; try again in a minute"
-      exit 75
-    fi
-    [ "$waited" = 10 ] && say "Waiting for another lockstep that is starting…"
-    sleep 0.2
-    waited=$((waited + 1))
-  done
-  echo $$ > "$lock_dir/pid"
-  trap 'rm -rf "$lock_dir"' EXIT
-}
-
-prepare_state() {
-  private_dir "$root/.local"
-  private_dir "$state"
-  private_dir "$state/pane"
-  private_dir "$state/pane/signin"
-  private_dir "$state/pane/requests"
-  private_dir "$state/pane/results"
-  private_dir "$state/helper"
-  private_dir "$state/install"
-}
-
-# ---------------------------------------------------------------- the pane build (L11)
-
-build_pane() {
-  local log=$state/install/build.log rel=${state#"$root"/}
-  : > "$log"
-  if ! docker build --quiet --tag "$image" "$root" >> "$log" 2>&1; then
-    complain "Lockstep could not be prepared (building its environment failed). Details: $log"
-    exit 70
-  fi
-  if ! docker run --rm --volume "$root:/work" --volume lockstep-stack-root:/stack-root --workdir /work "$image" \
-    sh -c "stack build --copy-bins --local-bin-path '$rel/install/bin'" >> "$log" 2>&1; then
-    complain "Lockstep could not be prepared (building it failed). Details: $log"
-    exit 70
-  fi
-  local commit dirty=false digest
-  commit=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)
-  [ -z "$(git -C "$root" status --porcelain 2>/dev/null)" ] || dirty=true
-  digest=$(sha256 < "$state/install/bin/lockstep")
-  printf 'commit %s\ndirty %s\nsha256 %s\ninstalled_at %s\n' "$commit" "$dirty" "$digest" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state/install/VERSION"
-}
-
-# ---------------------------------------------------------------- automatic start (L12)
-
-container_state() { # NAME -> running | stopped | absent
-  local running
-  if running=$(docker container inspect --format '{{.State.Running}}' "$1" 2>/dev/null); then
-    if [ "$running" = true ]; then echo running; else echo stopped; fi
-  else
-    echo absent
-  fi
-}
-
-autostart() {
-  local install config service readiness
-  local -a svc
-  if [ -n "$instance" ]; then
-    install=$root/.local/$instance-install
-    config=$root/.local/config/lockstep-$instance.json
-    service=lockstep-$instance
-    svc=("$root/scripts/service" --instance "$instance")
-  else
-    install=$root/.local/install
-    config=$root/.local/config/lockstep.json
-    service=lockstep-service
-    svc=("$root/scripts/service")
-  fi
-  [ -x "$install/bin/lockstep" ] && [ -f "$config" ] || return 0
-  if [ -z "$instance" ] && [ "$(container_state lockstep-postgres)" != running ]; then
-    say "Starting the Lockstep database…"
-    "$root/scripts/db" up >/dev/null 2>&1 || return 0
-  fi
-  [ "$(container_state "$service")" = running ] && return 0
-  readiness=$("${svc[@]}" cli db status < /dev/null 2>/dev/null | head -n 1 || true)
-  case $readiness in
-    "readiness ready "*) ;;
-    *) return 0 ;; # not compatible: nothing is migrated here; the pane shows why
-  esac
-  say "Starting the Lockstep service…"
-  if [ "$(container_state "$service")" = stopped ]; then
-    "${svc[@]}" restart --port "$service_port" >/dev/null 2>&1 || true
-  else
-    "${svc[@]}" start --port "$service_port" >/dev/null 2>&1 || true
-  fi
-}
-
-# ---------------------------------------------------------------- the helper (L8)
-
-helper_pid() { # the running helper's PID, or nothing
-  local pid
-  pid=$(cat "$state/helper/lock/pid" 2>/dev/null || true)
-  case $pid in
-    "" | *[!0-9]*) return 0 ;;
-  esac
-  if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= 2>/dev/null | grep -q control-helper; then
-    echo "$pid"
-  fi
-}
-
-ensure_helper() {
-  [ -n "$(helper_pid)" ] && return 0
-  local key
-  key=$(random_hex 32)
-  write_secret "$state/helper/channel.key" "$key"
-  write_secret "$state/pane/channel.key" "$key"
-  key=""
-  if [ -n "$instance" ]; then
-    nohup "$root/scripts/control-helper" --state "$state" --instance "$instance" --service-port "$service_port" < /dev/null > /dev/null 2>&1 &
-  else
-    # C-P3.5 J5: the operator's own Lockstep keeps new projects in ~/lockstep-projects.
-    nohup "$root/scripts/control-helper" --state "$state" --service-port "$service_port" --projects "$HOME/lockstep-projects" < /dev/null > /dev/null 2>&1 &
-  fi
-  local waited=0
-  while [ -z "$(helper_pid)" ]; do
-    if [ "$waited" -ge 50 ]; then
-      complain "Lockstep's helper did not start. Details: $state/helper/helper.log"
-      exit 70
-    fi
-    sleep 0.1
-    waited=$((waited + 1))
-  done
-}
-
-# ---------------------------------------------------------------- the pane (L3, L4, L10)
-
-health_id() { # PORT -> the X-Lockstep-Control identity answered there, or nothing
-  curl -s -o /dev/null -D - --max-time 2 "http://127.0.0.1:$1/api/health" 2>/dev/null |
-    tr -d '\r' | awk 'tolower($1) == "x-lockstep-control:" { print $2; exit }'
-}
-
-our_pane_on() { # PORT
-  local want
-  want=$(cat "$state/pane/pane.id" 2>/dev/null || true)
-  [ -n "$want" ] && [ "$(health_id "$1")" = "$want" ]
-}
-
-answers() { # PORT -> something already listens there
-  curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$1/" 2>/dev/null
-}
-
-pane_port=""
-ensure_pane() {
-  local preferred=${LOCKSTEP_CONTROL_PORT:-8100} port p tries
-  case $preferred in
-    "" | *[!0-9]*) preferred=8100 ;;
-  esac
-  if [ "$(container_state "$pane_name")" = running ]; then
-    port=$(cat "$state/port" 2>/dev/null || true)
-    if [ -n "$port" ] && our_pane_on "$port"; then
-      pane_port=$port
-      return 0
-    fi
-  fi
-  docker rm -f "$pane_name" >/dev/null 2>&1 || true
-  write_secret "$state/pane/pane.id" "$(random_hex 16)"
-  p=$preferred
-  while [ "$p" -lt $((preferred + 10)) ]; do
-    if ! answers "$p"; then
-      docker run --detach --name "$pane_name" --network host \
-        --user "$(id -u):$(id -g)" --read-only --cap-drop ALL --security-opt no-new-privileges \
-        --volume "$state/install:/opt/lockstep-control:ro" \
-        --volume "$state/pane:/state" \
-        "$image" /opt/lockstep-control/bin/lockstep control serve --port "$p" --state /state >/dev/null 2>&1 || true
-      tries=0
-      while [ "$tries" -lt 50 ]; do
-        if our_pane_on "$p"; then
-          echo "$p" > "$state/port"
-          pane_port=$p
-          return 0
+  # 2. Folders that are one folder, or one inside the other, as they physically are.
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    j=$((i + 1))
+    while [ "$j" -lt "$n" ]; do
+      if [ -z "${verdicts[i]}" ] && [ -z "${verdicts[j]}" ] \
+        && { within "${keys[i]}" "${keys[j]}" || within "${keys[j]}" "${keys[i]}"; }; then
+        problem="This folder is, or overlaps, another project's folder (${paths[i]} and ${paths[j]}, links followed). Each project needs its own folder."
+        if [ -n "${bids[i]}" ] && [ -z "${bids[j]}" ]; then
+          verdicts[j]=$problem
+        elif [ -n "${bids[j]}" ] && [ -z "${bids[i]}" ]; then
+          verdicts[i]=$problem
+        else
+          verdicts[i]=$problem
+          verdicts[j]=$problem
         fi
-        [ "$(container_state "$pane_name")" = running ] || break
-        sleep 0.2
-        tries=$((tries + 1))
-      done
-      docker rm -f "$pane_name" >/dev/null 2>&1 || true
-    fi
-    p=$((p + 1))
+      fi
+      j=$((j + 1))
+    done
+    i=$((i + 1))
   done
-  complain "the control pane could not start on ports $preferred-$((preferred + 9)). Details: docker logs $pane_name"
-  exit 70
+
+  # 3. Only now: a new project's folder, never given before, is created where it
+  #    physically belongs; then each folder is bound to the directory found.
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ -z "${verdicts[i]}" ] && [ -z "${bids[i]}" ]; then
+      if [ "${ints[i]}" = create ] && [ ! -e "${srcs[i]}" ]; then
+        mkdir -p "${srcs[i]}" 2>/dev/null || verdicts[i]="The folder could not be created. Check that its parent folder exists and that you can write to it."
+      fi
+      if [ -z "${verdicts[i]}" ]; then
+        if [ "$(physical "${paths[i]}" || true)" != "${srcs[i]}" ] || [ -L "${srcs[i]}" ] || [ ! -d "${srcs[i]}" ]; then
+          verdicts[i]="The folder changed while it was being checked. Choose Try again."
+        else
+          ids[i]=$(identity_of "${srcs[i]}")
+        fi
+      fi
+    fi
+    if [ -z "${verdicts[i]}" ] && [ "${accs[i]}" = rw ] && [ ! -w "${srcs[i]}" ]; then
+      verdicts[i]="You cannot write to this folder, so Lockstep cannot either."
+    fi
+    if [ -z "${verdicts[i]}" ]; then
+      printf '%s\t%s\t%s\t%s\t%s\n' "${grnts[i]}" "${ids[i]}" "${accs[i]}" "${srcs[i]}" "${paths[i]}" >> "$accepted"
+    fi
+    i=$((i + 1))
+  done
+
+  # 4. Bindings, recorded before anything is shared: every grant whose directory
+  #    has been found keeps it (bound before, or identified now), whatever Docker
+  #    then says, until the folder is authorized again (a new grant).
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ -n "${bids[i]}" ]; then
+      printf '%s\t%s\t%s\t%s\n' "${grnts[i]}" "${bids[i]}" "${bsrcs[i]}" "${paths[i]}" >> "$bindings"
+    elif [ -n "${ids[i]}" ]; then
+      printf '%s\t%s\t%s\t%s\n' "${grnts[i]}" "${ids[i]}" "${srcs[i]}" "${paths[i]}" >> "$bindings"
+    fi
+    i=$((i + 1))
+  done
+  mv "$bindings" "$grants"
+
+  # 5. The service sees exactly the accepted folders; Docker may still refuse one.
+  if ! running || ! cmp -s "$accepted" "$shared"; then
+    if run_app "$accepted"; then
+      cp "$accepted" "$shared"
+    else
+      # Keep the folders that were already shared, as they were; refuse the new ones with Docker's reason.
+      reason=$(tr '\n' ' ' < "$log_dir/docker-run.log")
+      : > "$accepted"
+      i=0
+      while [ "$i" -lt "$n" ]; do
+        if [ -z "${verdicts[i]}" ]; then
+          bound=$(line_for "$shared" "${grnts[i]}")
+          if [ -n "$bound" ]; then
+            printf '%s\n' "$bound" >> "$accepted"
+          else
+            verdicts[i]="Docker could not share this folder: $reason In Docker Desktop, share it under Settings > Resources > File sharing, then choose Try again."
+          fi
+        fi
+        i=$((i + 1))
+      done
+      run_app "$accepted" || fail "The Lockstep service could not be started; see $log_dir/docker-run.log"
+      cp "$accepted" "$shared"
+    fi
+  fi
+
+  # 6. The answer, for the request decided: with each shared folder, the host
+  #    identity of the Git directory in it (empty if there is none yet).
+  printf 'request\t%s\n' "$request" > "$status"
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ -z "${verdicts[i]}" ]; then
+      printf 'ok\t%s\t%s\n' "${paths[i]}" "$(git_identity_of "${srcs[i]}")" >> "$status"
+    else
+      printf 'error\t%s\t%s\n' "${paths[i]}" "${verdicts[i]}" >> "$status"
+    fi
+    i=$((i + 1))
+  done
+  mv "$status" "$state_dir/mounts.status"
+  printf '%s\n' "$request" > "$snapshot"
+  mv "$snapshot" "$state_dir/mounts.applied"
+  rm -f "$accepted"
 }
 
-# ---------------------------------------------------------------- sign-in and browser (L5, L14)
-
-open_browser() {
-  local token digest url launcher file
-  find "$state/pane/signin" -type f -mmin +10 -exec rm -f {} + 2>/dev/null || true
-  our_pane_on "$pane_port" || {
-    complain "the control pane on port $pane_port did not identify itself; no sign-in link was sent"
-    exit 70
-  }
-  token=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
-  digest=$(printf '%s' "$token" | sha256)
-  file=$state/pane/signin/$digest
-  write_secret "$file" "expires $(($(date +%s) + 300))"
-  url="http://127.0.0.1:$pane_port/sign-in#$token"
-  token=""
-  if [ -n "${LOCKSTEP_BROWSER:-}" ]; then
-    launcher=$LOCKSTEP_BROWSER
-  elif [ "$(uname -s)" = Darwin ]; then
-    launcher=open
-  else
-    launcher=xdg-open
-  fi
-  if ! command -v "$launcher" >/dev/null 2>&1; then
-    url=""
-    rm -f "$file"
-    complain "no way to open a browser was found ($launcher). Set LOCKSTEP_BROWSER to a command that opens a web address."
-    exit 70
-  fi
-  # The launcher's own output is discarded: an error message could repeat the address.
-  if ! "$launcher" "$url" >/dev/null 2>&1; then
-    url=""
-    rm -f "$file"
-    complain "your browser could not be opened ($launcher failed). Nothing was left behind; run lockstep again."
-    exit 70
-  fi
-  url=""
+# Whether the service has made a request that has not been decided yet.
+folders_changed() {
+  [ -f "$state_dir/mounts.desired" ] || return 1
+  [ "$(request_of "$state_dir/mounts.desired")" != "$(cat "$state_dir/mounts.applied" 2>/dev/null || true)" ]
 }
 
-offer_path() { # once, only in a terminal, only for the operator's own Lockstep
-  [ -z "$instance" ] && [ -t 0 ] && [ -t 1 ] || return 0
-  if [ -e "$state/path-offer" ]; then
-    warn_path_conflict || true
-    return 0
+# Decides the current request, if it is new (the installation is owned).
+sync_folders() {
+  if folders_changed; then
+    apply_folders
+    wait_healthy
   fi
-  if [ "$(command -v lockstep 2>/dev/null || true)" = "$HOME/.local/bin/lockstep" ]; then return 0; fi
-  : > "$state/path-offer"
-  echo
-  setup_path || true
+}
+
+# ---------------------------------------------------------------- the watcher
+#
+# One background process per installation applies the folder requests the
+# service makes while it runs; it ends once the service has been stopped. Each
+# look (./lockstep tick) owns the installation, so it waits for any other
+# command and never sees a service in the middle of being restarted.
+
+start_watcher() {
+  nohup "$launcher" watch >> "$log_dir/watch.log" 2>&1 < /dev/null 9>&- &
+}
+
+watcher_running() {
+  ! (exec 8>> "$state_dir/watcher.lock" && hold 8 0)
+}
+
+cmd_watch() {
+  mkdir -p "$state_dir" "$log_dir"
+  exec 8>> "$state_dir/watcher.lock"
+  # Another watcher already runs: leave.
+  hold 8 0 || exit 0
+  say "$(date -u +%FT%TZ) watching for folder requests"
+  while true; do
+    outcome=0
+    "$launcher" tick 8>&- || outcome=$?
+    case $outcome in
+      0) ;;
+      3) break ;;
+      *) say "$(date -u +%FT%TZ) the request could not be applied" ;;
+    esac
+    sleep 1
+  done
+  say "$(date -u +%FT%TZ) the service stopped; watcher done"
+}
+
+# One look of the watcher: 3 when the service is stopped; otherwise the
+# current request is decided if it is new.
+cmd_tick() {
+  own_installation
+  running || exit 3
+  if folders_changed; then
+    say "$(date -u +%FT%TZ) applying request $(request_of "$state_dir/mounts.desired")"
+  fi
+  sync_folders
 }
 
 # ---------------------------------------------------------------- commands
 
-launch() {
-  need_docker
-  prepare_state
-  take_lock
-  if [ ! -x "$state/install/bin/lockstep" ]; then
-    say "Preparing Lockstep for first use. This happens once and takes a few minutes."
-    build_pane
+open_browser() {
+  local token url
+  token=$(docker exec "$app" /opt/lockstep/lockstep grant 2>> "$log_dir/grant.log") \
+    || fail "Lockstep could not start a session; see $log_dir/grant.log"
+  url="$address/session/new#$token"
+  if command -v open >/dev/null 2>&1 && open "$url" >/dev/null 2>&1; then
+    return 0
   fi
-  autostart
-  ensure_helper
-  ensure_pane
+  if command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1; then
+    return 0
+  fi
+  say "Open this address in your browser (it works once, for two minutes):"
+  say "$url"
+}
+
+cmd_start() {
+  require_docker
+  own_installation
+  mkdir -p "$bin_dir"
+  [ -x "$bin_dir/lockstep" ] || build
+  if running; then
+    say "Lockstep is already running."
+  else
+    scripts/db up > "$log_dir/db.log" 2>&1 || fail "The database did not start; see $log_dir/db.log"
+    write_config
+    apply_folders
+    wait_healthy
+  fi
+  # The service publishes its folder list as it starts; apply it before opening.
+  for _ in 1 2 3 4 5; do
+    [ -f "$state_dir/mounts.desired" ] && break
+    sleep 1
+  done
+  sync_folders
+  start_watcher
   open_browser
-  say "Lockstep is open in your browser (http://127.0.0.1:$pane_port/)."
-  offer_path
+  say "Lockstep is running at $address. ./lockstep open opens another window; ./lockstep stop stops it."
 }
 
-stop_all() {
-  need_docker
-  [ -d "$state" ] || { say "Lockstep's control pane is not running."; return 0; }
-  take_lock
-  local pid waited=0
-  docker stop --time 5 "$pane_name" >/dev/null 2>&1 || true
-  docker rm -f "$pane_name" >/dev/null 2>&1 || true
-  pid=$(helper_pid)
-  if [ -n "$pid" ]; then
-    kill -TERM "$pid" 2>/dev/null || true
-    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 1000 ]; do
-      sleep 0.1
-      waited=$((waited + 1))
-    done
-    kill -KILL "$pid" 2>/dev/null || true
+cmd_open() {
+  require_docker
+  own_installation
+  running || fail "Lockstep is not running. Start it with: ./lockstep start"
+  start_watcher
+  open_browser
+}
+
+cmd_folders() {
+  require_docker
+  own_installation
+  running || fail "Lockstep is not running. Start it with: ./lockstep start"
+  sync_folders
+}
+
+# Waits for any command in progress, then stops the service and the database;
+# the watcher sees that and ends.
+cmd_stop() {
+  own_installation
+  docker rm -f "$app" >/dev/null 2>&1 || true
+  scripts/db down >/dev/null 2>&1 || true
+  say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
+}
+
+cmd_diagnose() {
+  local ok=true verdict path reason
+  mkdir -p "$state_dir" "$log_dir"
+  check() { # DESCRIPTION COMMAND...
+    local description=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+      say "  ok      $description"
+    else
+      say "  PROBLEM $description"
+      ok=false
+    fi
+  }
+  say "Lockstep diagnosis ($root)"
+  check "Docker is installed" command -v docker
+  check "Docker is running" docker info
+  check "the build image $image exists" docker image inspect "$image"
+  check "the service has been built ($bin_dir/lockstep)" test -x "$bin_dir/lockstep"
+  check "the configuration file exists and is private" test -f "$config"
+  check "the database container is running and ready" scripts/db status
+  check "the service container is running" running
+  check "the service answers at $address/health" sh -c "curl -fsS '$address/health' | grep -qx ok"
+  check "the folder watcher is running" watcher_running
+  if [ -f "$state_dir/mounts.status" ]; then
+    say "Project folders:"
+    while IFS="$tab" read -r verdict path reason; do
+      case $verdict in
+        ok) say "  ok      $path" ;;
+        error) say "  PROBLEM $path: $reason" ;;
+      esac
+    done < "$state_dir/mounts.status"
   fi
-  rm -f "$state/pane/channel.key" "$state/helper/channel.key"
-  find "$state/pane/signin" -type f -exec rm -f {} + 2>/dev/null || true
-  say "Stopped the Lockstep control pane. The Lockstep service and database keep running."
-}
-
-rebuild_pane() {
-  need_docker
-  prepare_state
-  take_lock
-  say "Rebuilding the control pane from $root. This takes a few minutes."
-  build_pane
-  docker rm -f "$pane_name" >/dev/null 2>&1 || true
-  say "Done. Run lockstep to open it."
+  docker logs "$app" > "$log_dir/app.log" 2>&1 || true
+  say "Logs: $log_dir (app.log, db.log, build.log, docker-run.log, watch.log)"
+  $ok || say "Fix the first PROBLEM above, then run ./lockstep start."
 }
 
 case "${1:-}" in
-  "") launch ;;
-  stop) [ $# -eq 1 ] || { complain "stop takes no arguments"; exit 64; }; stop_all ;;
-  setup-path) [ $# -eq 1 ] || { complain "setup-path takes no arguments"; exit 64; }; setup_path ;;
-  rebuild-pane) [ $# -eq 1 ] || { complain "rebuild-pane takes no arguments"; exit 64; }; rebuild_pane ;;
-  help | --help | -h) usage ;;
-  *)
-    if [ -n "$instance" ]; then
-      exec "$root/scripts/lockstep" --instance "$instance" "$@"
-    fi
-    exec "$root/scripts/lockstep" "$@"
-    ;;
+  start) cmd_start ;;
+  open) cmd_open ;;
+  stop) cmd_stop ;;
+  diagnose) cmd_diagnose ;;
+  folders) cmd_folders ;;
+  watch) cmd_watch ;;
+  tick) cmd_tick ;;
+  build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
+  "" | help | -h | --help) usage ;;
+  *) complain "unknown command: $1"; usage >&2; exit 64 ;;
 esac

@@ -5,9 +5,8 @@ moduleHeaderDescriptionMustExistNonEmpty = false
 moduleHeaderLicenseMustExistNonEmpty = false
 moduleHeaderMaintainerMustExistNonEmpty = false
 encapsulatedTrees = []
-# Test suites: same import rules as henforcer.toml, without the layering
-# (treeDependencies) rules, because tests exercise layers across boundaries.
-# scripts/lib/check-henforcer-configs keeps the two files otherwise identical.
+# Test suites: the import rules of henforcer.toml without its layering
+# (treeDependencies), because tests exercise layers across boundaries.
 
 [[forAnyModule.allowedQualifications]]
 module = "Flipstone.Prelude"
@@ -44,8 +43,19 @@ qualified = { qualifiedPost = true }
 alias = "O"
 
 [[forAnyModule.allowedQualifications]]
-module = "Data.Vector"
+module = "Lockstep.Database"
+[[forAnyModule.allowedQualifications.importScheme]]
+qualified = { qualifiedPost = true }
+alias = "DB"
+
+[[forAnyModule.allowedQualifications]]
+module = "Lockstep.Validation"
 [[forAnyModule.allowedQualifications.importScheme]]
 qualified = { qualifiedPost = true }
 alias = "V"
 
+[[forAnyModule.allowedQualifications]]
+module = "Lockstep.Components"
+[[forAnyModule.allowedQualifications.importScheme]]
+qualified = { qualifiedPost = true }
+alias = "Components"

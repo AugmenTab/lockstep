@@ -1,0 +1,502 @@
+{- | The page bodies of prototype 07 that this release makes real: Home, a
+project (Overview, Work queue, Settings), installation Settings, Inbox,
+Engineers, and the pages that open or end a session.
+
+Nothing here invents activity: no Engineer runs in this release, so the
+pages say so, and capabilities that do not exist yet are shown as
+unavailable.
+-}
+module Lockstep.Components.Pages
+  ( homePage
+  , ProjectTab (..)
+  , projectPage
+  , repositoryPanel
+  , settingsPage
+  , inboxPage
+  , engineersPage
+  , sessionOpeningPage
+  , sessionEndedPage
+  ) where
+
+import Brigid.HTML.Attributes qualified as A
+import Brigid.HTML.Elements qualified as E
+import Brigid.Types qualified as B
+import Data.List qualified as L
+import Data.Maybe (fromMaybe)
+import Data.Text qualified as T
+import Flipstone.Prelude
+import Text.Show (show)
+
+import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, submitType, valueText)
+import Lockstep.Components.Board (ReturnTo (..), board)
+import Lockstep.Components.Common
+  ( Option (..)
+  , ProjectState (..)
+  , feedback
+  , projectState
+  , selectField
+  , setupState
+  , statusBadge
+  , summaryRow
+  , textField
+  , unavailablePanel
+  )
+import Lockstep.Components.Icon (Icon (..), icon)
+import Lockstep.Data.BranchName (branchNameToText)
+import Lockstep.Data.HostPath (hostPathToText)
+import Lockstep.Data.Human qualified as Human
+import Lockstep.Data.Project qualified as Project
+import Lockstep.Data.ProjectConfiguration
+  ( ProjectConfiguration (..)
+  , ProjectKind (..)
+  , deliveryLabel
+  , environmentChoiceLabel
+  , providerChoiceLabel
+  , workSourceKindLabel
+  )
+import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Data.WorkUnit qualified as WorkUnit
+import Lockstep.Data.Workspace qualified as Workspace
+import Lockstep.Database qualified as DB
+import Lockstep.Fields qualified as F
+import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Kernel.Queue (Column (..))
+import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
+import Lockstep.Routes.Common (SettingsSection (..), settingsSectionLabel)
+import Lockstep.Routes.Common qualified as Common
+import Lockstep.Session (Owner (..))
+import Lockstep.Static qualified as Static
+import Lockstep.WorkQueue (Queue (..), nextEligible, unitsIn)
+
+type Content = [E.ChildHTML E.Division E.Main]
+
+projectName :: ProjectView -> T.Text
+projectName =
+  Project.projectNameToText . Project.projectName . DB.entity . viewProject
+
+projectDescription :: ProjectView -> T.Text
+projectDescription =
+  Project.projectDescription . DB.entity . viewProject
+
+projectKey :: ProjectView -> ProjectId
+projectKey =
+  DB.entityKey . viewProject
+
+count :: [a] -> T.Text
+count =
+  T.pack . show . L.length
+
+-- | The title of the next eligible Work Unit, from the full queue.
+nextTitle :: Queue -> Maybe T.Text
+nextTitle queue = do
+  key <- nextEligible queue
+  unit <- L.find ((== key) . DB.entityKey) (queueUnits queue)
+  pure (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))
+
+homePage :: [(ProjectSummary, Queue)] -> Content
+homePage projects =
+  [ E.div
+      [classes "head"]
+      [ E.div [] [E.h1 [] [E.text (T.pack "Your projects")], E.p [] [E.text (T.pack "See what is being built and what needs your attention.")]]
+      , E.a [classes "primary", A.href Common.newProjectLink] [icon Plus, E.text (T.pack " New project")]
+      ]
+  , E.div
+      [classes "stats"]
+      [ stat "Engineers working" (T.pack "0 ") (Just (T.pack ("/ " <> show (L.length projects)))) (T.pack "Engineering is not available yet")
+      , stat "Needs your attention" (count (L.filter ((== SetupNeedsAttention) . setupState . summarySetup . fst) projects)) Nothing (T.pack "Projects whose setup needs you")
+      , stat "Projects" (count projects) Nothing (T.pack "In your personal workspace")
+      , stat "Work units" (count (L.concatMap (queueUnits . snd) projects)) Nothing (T.pack "Across all projects")
+      ]
+  , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Projects")], E.span [] [E.text (count projects <> T.pack " projects")]]
+  , if L.null projects
+      then
+        E.div
+          [classes "panel setup-no-work"]
+          [ E.p [] [E.text (T.pack "You have no projects yet. Create one to choose its folder and set up its repository.")]
+          , E.a [classes "primary", A.href Common.newProjectLink] [icon Plus, E.text (T.pack " Create your first project")]
+          ]
+      else E.div [classes "project-grid"] (fmap projectCard projects)
+  ]
+
+stat :: String -> T.Text -> Maybe T.Text -> T.Text -> E.ChildHTML E.Division E.Division
+stat label value suffix sub =
+  E.div
+    [classes "stat"]
+    [ E.div [classes "label"] [E.text (T.pack label)]
+    , E.div [classes "value"] [E.text value, maybe E.noElement (\s -> E.span [classes "small"] [E.text s]) suffix]
+    , E.div [classes "sub"] [E.text sub]
+    ]
+
+projectCard :: (ProjectSummary, Queue) -> E.ChildHTML E.Division E.Division
+projectCard (summary, queue) =
+  let
+    project = DB.entity (summaryProject summary)
+    units = queueUnits queue
+    done = unitsIn Done queue
+  in
+    E.a
+      [classes "project-card", A.href (Common.projectLink (DB.entityKey (summaryProject summary)))]
+      [ E.div
+          [classes "cardhead"]
+          [ E.span [classes "proj-symbol"] [E.text (Project.projectInitial (Project.projectName project))]
+          , E.h2 [] [E.text (Project.projectNameToText (Project.projectName project))]
+          , statusBadge (setupState (summarySetup summary))
+          ]
+      , E.div
+          [classes "cardbody"]
+          [ E.div [classes "small"] [E.text (Project.projectDescription project)]
+          , E.strong [] [E.text (fromMaybe (T.pack "No eligible work") (nextTitle queue))]
+          , E.span [classes "small"] [E.text (repositoryLine (summarySetup summary))]
+          ]
+      , E.div
+          [classes "progress"]
+          [ E.progress [A.customAttribute (T.pack "value") (count done), A.customAttribute (T.pack "max") (T.pack (show (max 1 (L.length units))))] []
+          , E.span [classes "small"] [E.text (count done <> T.pack " of " <> count units <> T.pack " done")]
+          ]
+      ]
+
+repositoryLine :: Repository.SetupState -> T.Text
+repositoryLine setup =
+  case setup of
+    Repository.AwaitingAccess -> T.pack "Preparing the repository\8230"
+    Repository.SetupFailed _ -> T.pack "Repository setup needs attention"
+    Repository.SetupReady -> T.pack "Repository ready \183 engineering not started"
+
+-- | The project's tabs.
+data ProjectTab
+  = OverviewTab
+  | QueueTab
+  | SettingsTab
+  deriving (Eq)
+
+projectPage :: ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
+projectPage view tab message =
+  [ E.div
+      [classes "head"]
+      [ E.div
+          []
+          [ E.div [classes "label"] [E.text (T.pack "Project")]
+          , E.h1 [] [E.text (projectName view)]
+          , E.p [] [E.text (projectDescription view)]
+          ]
+      , E.div
+          [classes "actions"]
+          [ statusBadge (projectState view)
+          , E.span [classes "outline unavailable", A.title (T.pack "Talking to the Engineer is not available yet")] [icon Chat, E.text (T.pack " Talk to Engineer"), E.span [classes "unavailable-note"] [E.text (T.pack "Not available yet")]]
+          ]
+      ]
+  , E.nav
+      [classes "tabs", ariaLabel (T.pack "Project navigation")]
+      [ tabLink (tab == OverviewTab) (Common.projectLink (projectKey view)) "Overview"
+      , tabLink (tab == QueueTab) (Common.projectQueueLink (projectKey view)) "Work queue"
+      , E.span [classes "unavailable", A.title (T.pack "Not available yet")] [E.text (T.pack "Requirements & plan")]
+      , E.span [classes "unavailable", A.title (T.pack "Not available yet")] [E.text (T.pack "Review & delivery")]
+      , tabLink (tab == SettingsTab) (Common.projectSettingsLink (projectKey view)) "Settings"
+      ]
+  ]
+    <> case tab of
+      OverviewTab -> overview view message
+      QueueTab ->
+        [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
+          <> board ReturnQueue (projectKey view) (viewQueue view) message
+      SettingsTab -> projectSettings view message
+
+tabLink :: Bool -> B.RelativeURL B.Get -> String -> E.ChildHTML E.Nav E.Division
+tabLink current link label =
+  E.a
+    ([A.href link] <> (if current then [classes "active", A.customAttribute (T.pack "aria-current") (T.pack "page")] else []))
+    [E.text (T.pack label)]
+
+overview :: ProjectView -> Maybe (Bool, T.Text) -> Content
+overview view message =
+  [ E.div
+      [classes "dash"]
+      [ E.section
+          [classes "panel run"]
+          [ E.div [classes "run-top"] [E.span [classes "label"] [E.text (T.pack "Engineer activity")], statusBadge (projectState view)]
+          , E.h2 [] [E.text (T.pack "No engineering has run")]
+          , E.p [classes "small"] [E.text (T.pack "Creating a project and adding work never starts an Engineer. Engineering is not available in this release.")]
+          , E.div
+              [classes "next-summary"]
+              [ E.span [classes "label"] [E.text (T.pack "Next eligible work")]
+              , E.strong [] [E.text (fromMaybe (T.pack "None available") (nextTitle (viewQueue view)))]
+              ]
+          ]
+      , repositoryPanel view
+      ]
+  , E.div
+      [classes "section"]
+      [ E.h2 [] [E.text (T.pack "Work queue")]
+      , E.a [classes "small", A.href (Common.projectQueueLink (projectKey view))] [E.text (T.pack "Open full board "), icon Arrow]
+      ]
+  ]
+    <> board ReturnOverview (projectKey view) (viewQueue view) message
+
+{- | The repository's setup state. While Lockstep waits for access, the panel
+asks the server again every two seconds and replaces itself.
+-}
+repositoryPanel :: ProjectView -> E.ChildHTML E.Division grandparent
+repositoryPanel view =
+  let
+    repository = DB.entity (viewRepository view)
+    path = hostPathToText (Repository.repositoryPath repository)
+    origin =
+      case Repository.repositoryOrigin repository of
+        Repository.CreatedByLockstep -> T.pack "Created by Lockstep"
+        Repository.AdoptedExisting -> T.pack "Existing folder, adopted as it was"
+    common =
+      [ E.div [classes "run-top"] [E.span [classes "label"] [E.text (T.pack "Repository")], statusBadge (projectState view)]
+      , summaryRow (T.pack "Folder") path
+      , summaryRow (T.pack "Origin") origin
+      ]
+  in
+    case Repository.repositorySetup repository of
+      Repository.AwaitingAccess ->
+        E.section
+          [ classes "panel repo-state"
+          , A.id (elementId 'r' "epository-status")
+          , hx "get" (Common.linkText (Common.projectLink (projectKey view)))
+          , hx "trigger" (T.pack "every 2s")
+          , hx "select" (T.pack "#repository-status")
+          , hx "swap" (T.pack "outerHTML")
+          ]
+          ( common
+              <> [ E.progress [ariaLabel (T.pack "Preparing the repository")] []
+                 , E.p [classes "small"] [E.text (T.pack "Lockstep is being given access to this folder and is preparing the repository. This page updates by itself.")]
+                 ]
+          )
+      Repository.SetupFailed reason ->
+        E.section
+          [classes "panel repo-state", A.id (elementId 'r' "epository-status")]
+          ( common
+              <> [ E.p [classes "setup-error", A.customAttribute (T.pack "role") (T.pack "alert")] [E.text reason]
+                 , E.div
+                     [classes "actions"]
+                     [ E.form
+                         [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.repositoryRetryLink (projectKey view))]
+                         [E.button [submitType, classes "primary"] [E.text (T.pack "Try again")]]
+                     , E.a [classes "outline", A.href (Common.projectConfigurationLink (projectKey view))] [E.text (T.pack "Edit configuration")]
+                     ]
+                 , E.p [classes "small"] [E.text (T.pack "Fix the problem described above, then try again. Run ./lockstep diagnose for details.")]
+                 ]
+          )
+      Repository.SetupReady ->
+        E.section
+          [classes "panel repo-state", A.id (elementId 'r' "epository-status")]
+          ( common
+              <> case Repository.repositoryInspection repository of
+                Nothing -> []
+                Just inspection ->
+                  [ summaryRow (T.pack "Branch") (fromMaybe (T.pack "No branch checked out") (Repository.inspectionBranch inspection))
+                  , summaryRow (T.pack "Latest commit") (maybe (T.pack "No commits yet") (T.take 12) (Repository.inspectionHead inspection))
+                  , summaryRow (T.pack "Uncommitted changes") (T.pack (if Repository.inspectionDirty inspection then "Yes, kept as they are" else "None"))
+                  ]
+          )
+
+projectSettings :: ProjectView -> Maybe (Bool, T.Text) -> Content
+projectSettings view message =
+  let
+    config = Project.projectConfiguration (DB.entity (viewProject view))
+  in
+    [ E.div
+        [classes "subpage"]
+        [ E.div
+            [classes "run-top"]
+            [ E.h2 [] [E.text (T.pack "Project configuration")]
+            , E.a [classes "outline", A.href (Common.projectConfigurationLink (projectKey view))] [E.text (T.pack "Edit configuration "), icon Arrow]
+            ]
+        , feedback "feedback" message
+        , E.div
+            [classes "panel"]
+            [ summaryRow (T.pack "Name") (projectName view)
+            , summaryRow (T.pack "Project type") (T.pack (if configKind config == NewProject then "New project" else "Existing project"))
+            , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
+            , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
+            , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
+            , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
+            , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
+            , summaryRow (T.pack "Delivery") (deliveryLabel (configDelivery config))
+            ]
+        , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Engineer")]]
+        , E.div
+            [classes "panel"]
+            [ summaryRow (T.pack "Engineer") (projectName view <> T.pack " Engineer")
+            , summaryRow (T.pack "Responsible for") (T.pack "This project's repository only")
+            , summaryRow (T.pack "State") (T.pack "Not started \183 engineering is not available yet")
+            ]
+        ]
+    ]
+
+settingsPage :: Owner -> SettingsSection -> Maybe (Bool, T.Text) -> Content
+settingsPage owner section message =
+  [ E.div
+      [classes "head"]
+      [ E.div [] [E.h1 [] [E.text (T.pack "Settings")], E.p [] [E.text (T.pack "Manage your Lockstep installation and engineering defaults.")]]
+      , E.span [classes "pill"] [E.text (Human.displayNameToText (Human.humanDisplayName (DB.entity (ownerHuman owner))) <> T.pack " \183 Owner")]
+      ]
+  , E.div
+      [classes "settings-layout"]
+      [ E.nav
+          [classes "panel settings-menu", ariaLabel (T.pack "Settings navigation")]
+          ( E.span [classes "label"] [E.text (T.pack "Installation")]
+              : fmap (sectionLink section) Common.allSettingsSections
+          )
+      , E.div
+          [classes "settings-main"]
+          (feedback "setting-result" message : settingsBody owner section)
+      ]
+  ]
+
+sectionLink :: SettingsSection -> SettingsSection -> E.ChildHTML E.Nav E.Division
+sectionLink current s =
+  E.a
+    ( [A.href (Common.settingsSectionLink s)]
+        <> (if s == current then [classes "active", A.customAttribute (T.pack "aria-current") (T.pack "page")] else [])
+    )
+    [ icon (sectionIcon s)
+    , E.text (settingsSectionLabel s)
+    , if sectionAvailable s then E.noElement else E.span [classes "unavailable-note"] [E.text (T.pack "Not available yet")]
+    ]
+
+sectionIcon :: SettingsSection -> Icon
+sectionIcon s =
+  case s of
+    General -> Home
+    Providers -> EngineerIcon
+    Models -> EngineerIcon
+    Resources -> EngineerIcon
+    Engineering -> SettingsIcon
+    Integrations -> External
+    Notifications -> Inbox
+    People -> SettingsIcon
+
+sectionAvailable :: SettingsSection -> Bool
+sectionAvailable s =
+  s == General || s == People
+
+settingsBody :: Owner -> SettingsSection -> [E.ChildHTML E.Division E.Division]
+settingsBody owner section =
+  let
+    workspace = DB.entity (ownerWorkspace owner)
+    human = DB.entity (ownerHuman owner)
+  in
+    case section of
+      General ->
+        [ E.section
+            [classes "panel"]
+            [ E.h2 [] [E.text (T.pack "General")]
+            , E.p [classes "settings-intro"] [E.text (T.pack "Choose the defaults for projects and how you interact with Lockstep.")]
+            , E.form
+                [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.saveSettingsSectionLink General)]
+                [ E.div
+                    [classes "setting-fields"]
+                    [ textField F.projectsDirectoryField (T.pack "Default projects directory") (hostPathToText (Workspace.workspaceProjectsDirectory workspace)) (T.pack "New projects use this folder unless you choose another. Projects can live anywhere on this computer.") T.empty [A.required]
+                    , selectField
+                        F.setupPreferenceField
+                        (T.pack "Project creation")
+                        (Workspace.setupPreferenceToText (Workspace.workspaceSetupPreference workspace))
+                        (fmap (\p -> Option (Workspace.setupPreferenceToText p) (Workspace.setupPreferenceLabel p) True) Workspace.allSetupPreferences)
+                        T.empty
+                        []
+                    , E.label
+                        [classes "setup-field"]
+                        [ E.span [] [E.text (T.pack "Appearance")]
+                        , E.select
+                            [A.customData (T.pack "theme-select") T.empty, ariaLabel (T.pack "Appearance")]
+                            [E.option [valueText (T.pack "dark")] [E.text (T.pack "Dark")], E.option [valueText (T.pack "light")] [E.text (T.pack "Light")]]
+                        , E.small [] [E.text (T.pack "Saved in this browser.")]
+                        ]
+                    ]
+                , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text (T.pack "Save preferences")]]
+                ]
+            ]
+        , E.section
+            [classes "panel"]
+            [ E.h2 [] [E.text (T.pack "Installation")]
+            , summaryRow (T.pack "Deployment") (T.pack "Local \183 Personal")
+            , summaryRow (T.pack "Version") (T.pack "Product reset R1")
+            ]
+        ]
+      People ->
+        [ E.section
+            [classes "panel"]
+            [ E.h2 [] [E.text (T.pack "Your workspace")]
+            , E.p [classes "settings-intro"] [E.text (T.pack "Identity and authority are distinct from the computer where engineering runs.")]
+            , E.form
+                [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.saveSettingsSectionLink People)]
+                [ E.div
+                    [classes "setting-fields"]
+                    [ textField F.workspaceNameField (T.pack "Workspace name") (Workspace.workspaceNameToText (Workspace.workspaceName workspace)) T.empty T.empty [A.required]
+                    , textField F.displayNameField (T.pack "Display name") (Human.displayNameToText (Human.humanDisplayName human)) T.empty T.empty [A.required]
+                    ]
+                , summaryRow (T.pack "Role") (T.pack "Owner")
+                , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text (T.pack "Save profile")]]
+                ]
+            ]
+        , E.section
+            [classes "panel"]
+            [ E.h2 [] [E.text (T.pack "Sessions")]
+            , E.p [classes "settings-intro"] [E.text (T.pack "Signing out everywhere ends every browser session, including this one. Run ./lockstep open to open Lockstep again.")]
+            , E.form
+                [A.customAttribute (T.pack "method") (T.pack "post"), A.action Common.sessionRevokeLink]
+                [E.button [submitType, classes "outline"] [E.text (T.pack "Sign out everywhere")]]
+            ]
+        ]
+      _ ->
+        [ unavailablePanel (settingsSectionLabel section) (T.pack "This part of Lockstep is not available in this release. Nothing here can be changed yet.")
+        ]
+
+inboxPage :: Content
+inboxPage =
+  [ E.div
+      [classes "head"]
+      [E.div [] [E.h1 [] [E.text (T.pack "Inbox")], E.p [] [E.text (T.pack "Questions, updates and briefings from your Engineers.")]]]
+  , E.div
+      [classes "panel setup-no-work"]
+      [E.p [] [E.text (T.pack "No messages. Engineers are not available in this release, so nothing is waiting for you here.")]]
+  ]
+
+engineersPage :: [ProjectSummary] -> Content
+engineersPage projects =
+  [ E.div
+      [classes "head"]
+      [E.div [] [E.h1 [] [E.text (T.pack "Engineers")], E.p [] [E.text (T.pack "One Engineer per project, responsible for that project's repository.")]]]
+  , E.div
+      [classes "panel subpage"]
+      ( if L.null projects
+          then [E.p [] [E.text (T.pack "Each project you create gets its own Engineer.")]]
+          else
+            fmap
+              ( \summary ->
+                  E.div
+                    [classes "listrow"]
+                    [ E.div [] [E.strong [] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject summary))) <> T.pack " Engineer")], E.div [classes "small"] [E.text (T.pack "Not started \183 engineering is not available yet")]]
+                    , statusBadge (setupState (summarySetup summary))
+                    , E.a [classes "outline", A.href (Common.projectLink (DB.entityKey (summaryProject summary)))] [E.text (T.pack "Open project")]
+                    ]
+              )
+              projects
+      )
+  ]
+
+-- | The page the launcher opens: it trades the one-time link for a session.
+sessionOpeningPage :: [E.ChildHTML E.Body E.Html]
+sessionOpeningPage =
+  [ E.main
+      [classes "panel session-page"]
+      [ E.h1 [] [E.text (T.pack "Opening Lockstep\8230")]
+      , E.p [A.id (elementId 's' "ession-status"), A.customAttribute (T.pack "role") (T.pack "status")] [E.text (T.pack "Starting your session.")]
+      , E.script [A.src (Common.staticLink (Static.assetName Static.sessionJs))] Nothing
+      ]
+  ]
+
+sessionEndedPage :: [E.ChildHTML E.Body E.Html]
+sessionEndedPage =
+  [ E.main
+      [classes "panel session-page"]
+      [ E.h1 [] [E.text (T.pack "Your session has ended")]
+      , E.p [] [E.text (T.pack "Lockstep needs a session started from this computer. In a terminal, in the Lockstep folder, run:")]
+      , E.pre [] [E.text (T.pack "./lockstep open")]
+      , E.p [classes "small"] [E.text (T.pack "If Lockstep is not running, ./lockstep start starts it and opens this page for you.")]
+      ]
+  ]

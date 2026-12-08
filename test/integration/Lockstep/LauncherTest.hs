@@ -1,148 +1,132 @@
-{- | The root launcher's host-independent behaviour (contract C-P3.1 L16, L17):
-@lockstep help@ through a symlink from another directory, and @lockstep
-setup-path@ with a temporary @HOME@. Nothing here needs Docker, and nothing is
-written outside the temporary directory.
+{- | The launcher owns the installation one command at a time (R1-B3, B6):
+with Docker made slow, commands that overlap wait for each other instead of
+interleaving their Docker operations, a stop waits for a folder change in
+progress, and at most one folder watcher runs. The real launcher and service;
+only Docker is stood in for.
 -}
 module Lockstep.LauncherTest
   ( tests
   ) where
 
+import Control.Concurrent (threadDelay)
 import Data.List qualified as L
+import Data.Text qualified as T
 import Flipstone.Prelude
-import System.Directory (createDirectoryIfMissing, doesFileExist, doesPathExist, getCurrentDirectory, listDirectory)
-import System.Environment (getEnvironment)
-import System.Exit (ExitCode (ExitFailure, ExitSuccess))
-import System.IO (FilePath, readFile, writeFile)
-import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (createSymbolicLink, getSymbolicLinkStatus, isSymbolicLink, readSymbolicLink)
-import System.Process qualified as Process
-import System.Timeout (timeout)
+import System.Exit (ExitCode (..))
+import System.IO (IOMode (WriteMode), withFile)
+import System.Process (CreateProcess (..), StdStream (..), terminateProcess, waitForProcess, withCreateProcess)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import Text.Show (show)
+import UnliftIO qualified
 
-marker :: String
-marker =
-  "# Added by Lockstep (lockstep setup-path)"
-
--- | Runs the launcher with a temporary HOME, the given SHELL and PATH, standard input and working directory.
-runLauncher :: FilePath -> FilePath -> String -> String -> [String] -> String -> IO (ExitCode, String, String)
-runLauncher launcher home shell path args input = do
-  base <- getEnvironment
-  let
-    env = [("HOME", home), ("SHELL", shell), ("PATH", path)] <> L.filter (\(k, _) -> k `L.notElem` ["HOME", "SHELL", "PATH"]) base
-  result <-
-    timeout 30000000 $
-      Process.readCreateProcessWithExitCode ((Process.proc launcher args) {Process.env = Just env, Process.cwd = Just home}) input
-  maybe (assertFailure ("lockstep " <> show args <> " did not finish within 30 s")) pure result
-
-withHome :: (FilePath -> FilePath -> IO a) -> IO a
-withHome action = do
-  checkout <- getCurrentDirectory
-  withSystemTempDirectory "lockstep-home" $ \home -> action (checkout <> "/lockstep") home
-
-plainPath :: String
-plainPath =
-  "/usr/local/bin:/usr/bin:/bin"
-
-readOr :: FilePath -> IO String
-readOr path = do
-  exists <- doesFileExist path
-  if exists then readFile path else pure ""
-
-linkTarget :: FilePath -> IO (Maybe FilePath)
-linkTarget path = do
-  exists <- doesPathExist path
-  if not exists
-    then pure Nothing
-    else do
-      status <- getSymbolicLinkStatus path
-      if isSymbolicLink status then Just <$> readSymbolicLink path else pure Nothing
+import Lockstep.Support.Project (createProject)
+import Lockstep.Support.Service
+  ( Service (..)
+  , appRunning
+  , appStops
+  , dockerCalls
+  , eventually
+  , launcherProcess
+  , openSession
+  , runLauncher
+  , slowDocker
+  , watcherRuns
+  , withService
+  )
 
 tests :: TestTree
 tests =
   testGroup
-    "root launcher (C-P3.1 L16, L17)"
-    [ testCase "help works through a symlink from another directory and names the checkout" $
-        withHome $ \launcher home -> do
-          createDirectoryIfMissing True (home <> "/bin")
-          createSymbolicLink launcher (home <> "/bin/lockstep")
-          (code, out, _) <- runLauncher (home <> "/bin/lockstep") home "/bin/sh" plainPath ["help"] ""
-          code @?= ExitSuccess
-          checkout <- getCurrentDirectory
-          assertBool ("help does not name the checkout " <> checkout <> ":\n" <> out) (checkout `L.isInfixOf` out)
-          traverse_ (\w -> assertBool ("help lacks " <> w) (w `L.isInfixOf` out)) ["lockstep stop", "lockstep setup-path"]
-    , testCase "setup-path for zsh: with consent, a symlink and one marked line in ~/.zprofile" $
-        withHome $ \launcher home -> do
-          (code, out, _) <- runLauncher launcher home "/bin/zsh" plainPath ["setup-path"] "y\ny\n"
-          code @?= ExitSuccess
-          target <- linkTarget (home <> "/.local/bin/lockstep")
-          target @?= Just launcher
-          profile <- readOr (home <> "/.zprofile")
-          L.length (L.filter (== marker) (L.lines profile)) @?= 1
-          assertBool ("no PATH line: " <> profile) ("export PATH=\"$HOME/.local/bin:$PATH\"" `L.isInfixOf` profile)
-          assertBool ("does not tell to open a new terminal: " <> out) ("new terminal" `L.isInfixOf` out)
-    , testCase "setup-path for bash on Linux uses ~/.bashrc" $
-        withHome $ \launcher home -> do
-          (code, _, _) <- runLauncher launcher home "/bin/bash" plainPath ["setup-path"] "y\ny\n"
-          code @?= ExitSuccess
-          profile <- readOr (home <> "/.bashrc")
-          L.length (L.filter (== marker) (L.lines profile)) @?= 1
-          zprofile <- doesFileExist (home <> "/.zprofile")
-          assertBool "wrote ~/.zprofile for bash" (not zprofile)
-    , testCase "declining changes nothing" $
-        withHome $ \launcher home -> do
-          (code, _, _) <- runLauncher launcher home "/bin/zsh" plainPath ["setup-path"] "n\n"
-          code @?= ExitSuccess
-          entries <- listDirectory home
-          entries @?= []
-    , testCase "a symlink but no start-up change: the exact line is printed instead" $
-        withHome $ \launcher home -> do
-          (code, out, _) <- runLauncher launcher home "/bin/zsh" plainPath ["setup-path"] "y\nn\n"
-          code @?= ExitSuccess
-          target <- linkTarget (home <> "/.local/bin/lockstep")
-          target @?= Just launcher
-          zprofile <- doesFileExist (home <> "/.zprofile")
-          assertBool "wrote ~/.zprofile after a no" (not zprofile)
-          assertBool ("the line to add is not shown: " <> out) ("export PATH=\"$HOME/.local/bin:$PATH\"" `L.isInfixOf` out)
-    , testCase "another shell: the symlink with consent, start-up files untouched, instructions shown" $
-        withHome $ \launcher home -> do
-          (code, out, _) <- runLauncher launcher home "/usr/bin/fish" plainPath ["setup-path"] "y\ny\n"
-          code @?= ExitSuccess
-          target <- linkTarget (home <> "/.local/bin/lockstep")
-          target @?= Just launcher
-          entries <- listDirectory home
-          entries @?= [".local"]
-          assertBool ("no instructions: " <> out) (".local/bin" `L.isInfixOf` out && "fish" `L.isInfixOf` out)
-    , testCase "an existing ~/.local/bin/lockstep that Lockstep did not create is left alone" $
-        withHome $ \launcher home -> do
-          createDirectoryIfMissing True (home <> "/.local/bin")
-          writeFile (home <> "/.local/bin/lockstep") "#!/bin/sh\necho mine\n"
-          (code, out, _) <- runLauncher launcher home "/bin/zsh" plainPath ["setup-path"] "y\ny\n"
-          code @?= ExitFailure 73
-          content <- readFile (home <> "/.local/bin/lockstep")
-          content @?= "#!/bin/sh\necho mine\n"
-          assertBool ("does not explain: " <> out) ("already" `L.isInfixOf` out)
-    , testCase "running setup-path again changes nothing" $
-        withHome $ \launcher home -> do
-          _ <- runLauncher launcher home "/bin/zsh" plainPath ["setup-path"] "y\ny\n"
-          before <- readOr (home <> "/.zprofile")
-          (code, out, _) <- runLauncher launcher home "/bin/zsh" plainPath ["setup-path"] "y\ny\n"
-          code @?= ExitSuccess
-          after <- readOr (home <> "/.zprofile")
-          after @?= before
-          assertBool ("does not say it is set up: " <> out) ("already" `L.isInfixOf` out)
-    , testCase "with ~/.local/bin already on PATH only the symlink is offered" $
-        withHome $ \launcher home -> do
-          (code, _, _) <- runLauncher launcher home "/bin/zsh" (home <> "/.local/bin:" <> plainPath) ["setup-path"] "y\n"
-          code @?= ExitSuccess
-          zprofile <- doesFileExist (home <> "/.zprofile")
-          assertBool "wrote ~/.zprofile although ~/.local/bin is on PATH" (not zprofile)
-          target <- linkTarget (home <> "/.local/bin/lockstep")
-          target @?= Just launcher
-    , testCase "a bad instance name is a usage error" $
-        withHome $ \launcher home -> do
-          (code, _, err) <- runLauncher launcher home "/bin/sh" plainPath ["--instance", "Bad!"] ""
-          code @?= ExitFailure 64
-          assertBool ("no reason: " <> err) ("--instance" `L.isInfixOf` err)
+    "The launcher owns the installation one command at a time"
+    [ testCase "overlapping folders and open commands never interleave Docker operations" overlappingCommands
+    , testCase "stop waits for a folder change in progress, and the service ends stopped" stopWaits
+    , testCase "a second watcher leaves at once; the watcher ends when the service is stopped" oneWatcher
     ]
+
+{- | The Docker operations, without @docker info@ (checked before the
+installation is owned), as (begin or end, arguments).
+-}
+ownedCalls :: Service -> IO [(T.Text, T.Text)]
+ownedCalls service = do
+  calls <- dockerCalls service
+  pure
+    [ (phase, arguments)
+    | call <- calls
+    , let
+        (phase, rest) = T.breakOn (T.pack " ") call
+        arguments = T.drop 1 rest
+    , not (T.pack "info" `T.isPrefixOf` arguments)
+    ]
+
+-- | Each operation ends before the next begins.
+inTurn :: [(T.Text, T.Text)] -> Bool
+inTurn calls =
+  case calls of
+    [] -> True
+    (begin, a) : (end, b) : rest -> begin == T.pack "begin" && end == T.pack "end" && a == b && inTurn rest
+    _ -> False
+
+succeeded :: (ExitCode, T.Text) -> Assertion
+succeeded (code, out) =
+  case code of
+    ExitSuccess -> pure ()
+    ExitFailure n -> assertFailure ("the launcher failed (" <> show n <> "): " <> T.unpack out)
+
+overlappingCommands :: Assertion
+overlappingCommands =
+  withService $ \service -> do
+    cookie <- openSession service
+    _ <- createProject service cookie [("name", "Busy"), ("kind", "new"), ("repository", "create")]
+    slowDocker service 1
+    results <- UnliftIO.pooledMapConcurrently (runLauncher service) [["folders"], ["open"], ["folders"]]
+    traverse_ succeeded results
+    calls <- ownedCalls service
+    assertBool ("interleaved: " <> show calls) (inTurn calls)
+    -- The service was started once with the new folder; the other commands found nothing new to do.
+    L.length (L.filter (\(phase, arguments) -> phase == T.pack "begin" && T.pack "run " `T.isPrefixOf` arguments) calls) @?= 1
+    slowDocker service 0
+    -- The open command started the watcher; stopping ends it.
+    succeeded =<< runLauncher service ["stop"]
+    eventually "the watcher to end" (not <$> watcherRuns service)
+
+stopWaits :: Assertion
+stopWaits =
+  withService $ \service -> do
+    cookie <- openSession service
+    _ <- createProject service cookie [("name", "Stopping"), ("kind", "new"), ("repository", "create")]
+    slowDocker service 1
+    results <-
+      UnliftIO.concurrently
+        (runLauncher service ["folders"])
+        -- After the folder change has checked Docker (1 s) and owns the installation.
+        (threadDelay 1500000 >> runLauncher service ["stop"])
+    succeeded (fst results)
+    succeeded (snd results)
+    calls <- ownedCalls service
+    assertBool ("interleaved: " <> show calls) (inTurn calls)
+    let
+      appCalls = L.filter (\(phase, arguments) -> phase == T.pack "begin" && (T.pack "run " `T.isPrefixOf` arguments || T.pack "rm -f lockstep-reset-app" `T.isPrefixOf` arguments)) calls
+    -- The folder change started the service; the stop removed it afterwards.
+    fmap (T.takeWhile (/= ' ') . snd) (L.drop (L.length appCalls - 2) appCalls) @?= [T.pack "run", T.pack "rm"]
+    appRunning service >>= (@?= False)
+
+oneWatcher :: Assertion
+oneWatcher =
+  withService $ \service -> do
+    first <- launcherProcess service ["watch"]
+    withFile "/dev/null" WriteMode $ \devNull ->
+      withCreateProcess first {std_out = UseHandle devNull, std_err = UseHandle devNull} $ \_ _ _ watcher -> do
+        eventually "the first watcher to start" (watcherRuns service)
+        second <- UnliftIO.timeout 10000000 (runLauncher service ["watch"])
+        case second of
+          Just result -> succeeded result
+          Nothing -> terminateProcess watcher >> assertFailure "a second watcher did not leave"
+        stillRuns <- watcherRuns service
+        assertBool "the first watcher still runs" stillRuns
+        appStops service
+        ended <- UnliftIO.timeout 15000000 (waitForProcess watcher)
+        case ended of
+          Just ExitSuccess -> pure ()
+          Just (ExitFailure n) -> assertFailure ("the watcher failed: " <> show n)
+          Nothing -> terminateProcess watcher >> assertFailure "the watcher did not end when the service stopped"

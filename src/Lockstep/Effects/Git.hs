@@ -5,26 +5,31 @@ refusal. Paths are never case-folded: aliases are detected by the physical
 identity (device, inode) of the directories, so one directory with two
 spellings on a case-insensitive filesystem is one repository, and two
 directories on a case-sensitive one are two.
+
+The repository is the owner's, not Lockstep's, so its configuration is not
+trusted: every command runs through 'protectedGit', with the repository's
+file-system monitor, hooks, content filters and other configured programs
+switched off, a fixed environment and a time limit.
 -}
 module Lockstep.Effects.Git
   ( observeRepository
-  , gitEnvironment
+  , WorktreeState (..)
+  , observeWorktreeState
   ) where
 
 import Control.Exception (IOException, try)
 import Data.List qualified as L
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Flipstone.Prelude
 import System.Directory (canonicalizePath, doesDirectoryExist, doesPathExist)
-import System.Environment (getEnvironment)
-import System.Exit (ExitCode (ExitSuccess))
 import System.IO (FilePath)
 import System.Posix.Files (deviceID, fileID, getFileStatus, getSymbolicLinkStatus, isDirectory)
-import System.Process qualified as Process
-import System.Timeout (timeout)
 import Text.Show (show)
 
+import Lockstep.Effects.GitSupervisor (filtersOff, protectedGit)
 import Lockstep.Kernel.Repository
   ( AuthoritativeRemote (..)
   , PhysicalId (..)
@@ -45,7 +50,6 @@ operator's choice of authoritative remote (I4).
 -}
 observeRepository :: FilePath -> Maybe T.Text -> IO (Either RegistrationRefusal RepositoryObservation)
 observeRepository path choice = do
-  env <- gitEnvironment
   exists <- doesPathExist path
   isDir <- doesDirectoryExist path
   if not exists
@@ -55,7 +59,7 @@ observeRepository path choice = do
         then pure (Left NotADirectory)
         else do
           -- A directory that changes while it is observed is a refusal, not a crash.
-          observed <- tryIO (observeDirectory env path choice)
+          observed <- tryIO (observeDirectory path choice)
           pure $
             case observed of
               Right result -> result
@@ -65,19 +69,19 @@ tryIO :: IO a -> IO (Either IOException a)
 tryIO =
   try
 
-observeDirectory :: [(String, String)] -> FilePath -> Maybe T.Text -> Observe RepositoryObservation
-observeDirectory env path choice =
-  chain (git env path ["rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--is-shallow-repository"]) $ \flags ->
+observeDirectory :: FilePath -> Maybe T.Text -> Observe RepositoryObservation
+observeDirectory path choice =
+  chain (git path ["rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--is-shallow-repository"]) $ \flags ->
     case flags of
       [bare, insideGitDir, shallow]
         | bare == "true" -> pure (Left BareRepository)
         | insideGitDir == "true" -> pure (Left NotTopLevel)
-        | otherwise -> observeWorktree env path choice (shallow == "true")
+        | otherwise -> observeWorktree path choice (shallow == "true")
       _ -> pure (Left (GitFailed (T.pack "unexpected rev-parse output")))
 
-observeWorktree :: [(String, String)] -> FilePath -> Maybe T.Text -> Bool -> Observe RepositoryObservation
-observeWorktree env path choice shallow =
-  chain (git env path ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"]) $ \dirs ->
+observeWorktree :: FilePath -> Maybe T.Text -> Bool -> Observe RepositoryObservation
+observeWorktree path choice shallow =
+  chain (git path ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"]) $ \dirs ->
     case dirs of
       [top, gitDir, commonDir] -> do
         pathId <- physicalOf path
@@ -89,7 +93,7 @@ observeWorktree env path choice shallow =
           else
             if gitDirId /= commonId
               then pure (Left LinkedWorktree)
-              else chain (git env path ["rev-parse", "--show-superproject-working-tree"]) $ \super ->
+              else chain (git path ["rev-parse", "--show-superproject-working-tree"]) $ \super ->
                 if not (L.null (L.filter (not . L.null) super))
                   then pure (Left Submodule)
                   else do
@@ -101,7 +105,7 @@ observeWorktree env path choice shallow =
                           then pure (Left ShallowRepository)
                           else do
                             canonical <- canonicalizePath commonDir
-                            observeRemotes env top choice canonical commonId
+                            observeRemotes top choice canonical commonId
       _ -> pure (Left (GitFailed (T.pack "unexpected rev-parse output")))
 
 -- | @<top>/.git@ must be a real directory (not a file or symlink) that is the common directory.
@@ -112,10 +116,10 @@ ownGitDirectory dotGit commonId = do
     Right s | isDirectory s -> (== commonId) <$> physicalOf dotGit
     _ -> pure False
 
-observeRemotes :: [(String, String)] -> FilePath -> Maybe T.Text -> FilePath -> PhysicalId -> Observe RepositoryObservation
-observeRemotes env top choice canonical commonId =
-  chain (git env top ["remote"]) $ \names ->
-    chain (fmap sequenceA (traverse (remoteConfig env top) (L.filter (not . L.null) names))) $ \configs ->
+observeRemotes :: FilePath -> Maybe T.Text -> FilePath -> PhysicalId -> Observe RepositoryObservation
+observeRemotes top choice canonical commonId =
+  chain (git top ["remote"]) $ \names ->
+    chain (fmap sequenceA (traverse (remoteConfig top) (L.filter (not . L.null) names))) $ \configs ->
       case selectAuthoritative choice configs of
         Left refusal ->
           pure (Left refusal)
@@ -124,7 +128,7 @@ observeRemotes env top choice canonical commonId =
             case selection of
               Nothing -> pure (Right Nothing)
               Just (name, locators) -> do
-                identities <- traverse (resolveLocator env top name) locators
+                identities <- traverse (resolveLocator top name) locators
                 pure (fmap Just (sequenceA identities >>= settleAuthoritative name))
           pure $ do
             authoritative <- settled
@@ -138,10 +142,10 @@ observeRemotes env top choice canonical commonId =
                 , observedOtherRemotes = others
                 }
 
-remoteConfig :: [(String, String)] -> FilePath -> String -> Observe RemoteConfig
-remoteConfig env top name =
-  chain (git env top ["remote", "get-url", "--all", name]) $ \fetch ->
-    chain (git env top ["remote", "get-url", "--push", "--all", name]) $ \push ->
+remoteConfig :: FilePath -> String -> Observe RemoteConfig
+remoteConfig top name =
+  chain (git top ["remote", "get-url", "--all", name]) $ \fetch ->
+    chain (git top ["remote", "get-url", "--push", "--all", name]) $ \push ->
       pure
         ( Right
             RemoteConfig
@@ -157,8 +161,8 @@ the named directory itself (a bare repository or a .git directory) or a main
 worktree's top level: a plain directory inside some other repository does not
 count.
 -}
-resolveLocator :: [(String, String)] -> FilePath -> T.Text -> RemoteLocator -> Observe RemoteIdentity
-resolveLocator env top name locator =
+resolveLocator :: FilePath -> T.Text -> RemoteLocator -> Observe RemoteIdentity
+resolveLocator top name locator =
   case locator of
     NetworkLocator host path ->
       pure (Right (NetworkIdentity host path))
@@ -170,7 +174,7 @@ resolveLocator env top name locator =
       if not isDir
         then pure unresolvable
         else do
-          answer <- git env target ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"]
+          answer <- git target ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"]
           targetId <- physicalOf target
           case answer of
             Right (commonDir : rest) -> do
@@ -188,6 +192,42 @@ physicalOf path = do
   status <- getFileStatus path
   pure (PhysicalId (toInteger (deviceID status)) (toInteger (fileID status)))
 
+-- | The checked-out branch (none when detached), the HEAD commit (none before the first commit) and whether anything is uncommitted.
+data WorktreeState
+  = WorktreeState
+  { worktreeBranch :: Maybe T.Text
+  , worktreeHead :: Maybe T.Text
+  , worktreeDirty :: Bool
+  }
+
+{- | Reads the worktree's state without changing anything: no optional locks,
+so the index is not refreshed, and untracked files count as changes. Every
+content filter the repository names is switched off, so files are compared as
+raw bytes. Changes inside submodules' own worktrees are not looked at (that
+would run Git in the submodule under its own configuration); a submodule moved
+to another commit still counts.
+-}
+observeWorktreeState :: FilePath -> IO (Either RegistrationRefusal WorktreeState)
+observeWorktreeState dir = do
+  let
+    optional args = either (const Nothing) (fmap (T.strip . T.pack) . L.find (not . L.null)) <$> git dir args
+  branch <- optional ["symbolic-ref", "--quiet", "--short", "HEAD"]
+  headCommit <- optional ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"]
+  neutral <- filtersOff dir
+  status <-
+    case neutral of
+      Left code -> pure (Left (GitFailed code))
+      Right off -> git dir (off <> ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=dirty"])
+  pure $ case status of
+    Left refusal -> Left refusal
+    Right changes ->
+      Right
+        WorktreeState
+          { worktreeBranch = branch
+          , worktreeHead = headCommit
+          , worktreeDirty = not (L.all L.null changes)
+          }
+
 -- | Runs the next step only when the previous one succeeded.
 chain :: Observe a -> (a -> Observe b) -> Observe b
 chain step next = do
@@ -196,57 +236,25 @@ chain step next = do
     Left refusal -> pure (Left refusal)
     Right value -> next value
 
-{- | Runs @git -C dir args@ with a 10 s limit and returns its stdout lines. A
-missing git, a timeout, "not a git repository" and other failures are
-distinct refusals.
+{- | Runs Git through 'protectedGit' and returns its stdout lines. A missing
+git, a timeout, "not a git repository" and other failures are distinct
+refusals.
 -}
-git :: [(String, String)] -> FilePath -> [String] -> Observe [String]
-git env dir args = do
-  result <-
-    try
-      ( timeout 10000000 $
-          Process.readCreateProcessWithExitCode
-            ((Process.proc "git" ("-C" : dir : args)) {Process.env = Just env})
-            ""
-      )
+git :: FilePath -> [String] -> Observe [String]
+git dir args = do
+  result <- protectedGit dir args
   pure $
     case result of
-      Left (_ :: IOException) -> Left GitUnavailable
-      Right Nothing -> Left GitTimedOut
-      Right (Just (ExitSuccess, out, _)) -> Right (L.lines out)
-      Right (Just (_, _, err))
-        | "not a git repository" `L.isInfixOf` err -> Left NotAGitRepository
-        | otherwise -> Left (GitFailed (failureLine err))
+      Right out -> Right (L.lines (T.unpack (TE.decodeUtf8With lenientDecode out)))
+      Left code
+        | T.pack "git-unavailable" `T.isPrefixOf` code -> Left GitUnavailable
+        | code == T.pack "git-timed-out" -> Left GitTimedOut
+        | T.pack "not a git repository" `T.isInfixOf` code -> Left NotAGitRepository
+        | otherwise -> Left (GitFailed (failureLine code))
 
-failureLine :: String -> T.Text
-failureLine err =
+failureLine :: T.Text -> T.Text
+failureLine code =
   let
-    line = T.strip (T.pack (L.takeWhile (/= '\n') err))
+    line = fromMaybe code (T.stripPrefix (T.pack "git-failed: ") code)
   in
     T.take 200 (fromMaybe line (T.stripPrefix (T.pack "fatal: ") line))
-
-{- | The caller's environment without the variables that select a repository,
-with a fixed locale and no prompts or optional locks. The operator's Git
-configuration (including GIT_CONFIG_* and insteadOf rules) is kept.
--}
-gitEnvironment :: IO [(String, String)]
-gitEnvironment = do
-  base <- getEnvironment
-  let
-    removed =
-      [ "GIT_DIR"
-      , "GIT_WORK_TREE"
-      , "GIT_COMMON_DIR"
-      , "GIT_INDEX_FILE"
-      , "GIT_OBJECT_DIRECTORY"
-      , "GIT_ALTERNATE_OBJECT_DIRECTORIES"
-      , "GIT_NAMESPACE"
-      , "LC_ALL"
-      , "LANGUAGE"
-      , "GIT_TERMINAL_PROMPT"
-      , "GIT_OPTIONAL_LOCKS"
-      ]
-  pure
-    ( [("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")]
-        <> L.filter (\(k, _) -> k `L.notElem` removed) base
-    )

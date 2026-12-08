@@ -1,8 +1,8 @@
 name:                lockstep
-version:             0.2.0.0
+version:             0.3.0.0
 github:              "AugmenTab/lockstep"
-# Lockstep v2 is private and has no chosen license (ADR-0001 C2). Portions
-# derived from Launchpad 11886bf are BSD-3-Clause; see LICENSE-LAUNCHPAD.
+# Lockstep is private and has no chosen license. Portions derived from
+# Launchpad 11886bf are BSD-3-Clause; see LICENSE-LAUNCHPAD.
 license:             NONE
 author:              "Tyler Baum"
 maintainer:          "Tyler Baum"
@@ -14,8 +14,9 @@ extra-source-files:
 - henforcer-tests.toml
 - THIRD_PARTY_LICENSES.md
 - static/*
+- static/licenses/*
 
-description: Lockstep v2 local application (private).
+description: Lockstep local application (private).
 
 dependencies:
   - base
@@ -49,6 +50,7 @@ ghc-options:
 library:
   source-dirs: src
   dependencies:
+    - beeline-http-client
     - beeline-routing
     - brigid
     - bytestring
@@ -64,10 +66,8 @@ library:
     - memory
     - mtl
     - non-empty-text
-    - ogma
     - orb
     - orville-postgresql
-    - postgresql-libpq
     - process
     - safe-exceptions
     - shrubbery
@@ -76,7 +76,6 @@ library:
     - time
     - unix
     - unliftio
-    - uuid
     - uuid-types
     - wai
     - warp
@@ -87,10 +86,8 @@ executables:
     source-dirs: app/lockstep
     dependencies:
       - lockstep
-      - fast-logger
-      - safe-exceptions
+      - orville-postgresql
       - text
-      - warp
     ghc-options:
       - -threaded
       - -rtsopts
@@ -100,23 +97,18 @@ executables:
         other-modules: Paths_lockstep
 
 tests:
+  # Pure: the queue rules (with properties), repository identity, typed values, retained Git/runner rules.
   lockstep-unit:
     main:        Main.hs
     source-dirs: test/unit
     dependencies:
       - lockstep
-      - brigid
-      - bytestring
-      - http-types
+      - containers
       - QuickCheck
       - tasty
       - tasty-hunit
       - tasty-quickcheck
       - text
-      - time
-      - wai
-      - wai-extra
-      - warp
     ghc-options:
       - -threaded
       - -rtsopts
@@ -125,7 +117,37 @@ tests:
     when:
       - condition: false
         other-modules: Paths_lockstep
-  # C-P4.R1 R-S3: run on its own (stack test lockstep:lockstep-stress); a 96 MiB heap.
+  # Real PostgreSQL (LOCKSTEP_TEST_PG_*), real Git and the served application over HTTP.
+  lockstep-integration:
+    main:        Main.hs
+    source-dirs: test/integration
+    dependencies:
+      - lockstep
+      - aeson
+      - bytestring
+      - case-insensitive
+      - directory
+      - http-client
+      - http-types
+      - network
+      - orville-postgresql
+      - process
+      - tasty
+      - tasty-hunit
+      - temporary
+      - text
+      - time
+      - unix
+      - unliftio
+    ghc-options:
+      - -threaded
+      - -rtsopts
+      - -with-rtsopts=-T
+      - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
+    when:
+      - condition: false
+        other-modules: Paths_lockstep
+  # Run on its own (stack test lockstep:lockstep-stress): snapshot memory bounds, a 96 MiB heap.
   lockstep-stress:
     main:        Main.hs
     source-dirs: test/stress
@@ -142,150 +164,6 @@ tests:
       - -threaded
       - -rtsopts
       - "\"-with-rtsopts=-M96m -T\""
-      - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-    when:
-      - condition: false
-        other-modules: Paths_lockstep
-  # Stack-compliance pass (2026-11-07): behaviour checks for the Orville and
-  # Fleece conversions, kept apart from the frozen suites. Needs LOCKSTEP_TEST_PG_*.
-  lockstep-compliance:
-    main:        Main.hs
-    source-dirs: test/compliance
-    dependencies:
-      - lockstep
-      - brigid
-      - bytestring
-      - http-types
-      - containers
-      - crypton
-      - json-fleece-aeson
-      - memory
-      - orville-postgresql
-      - should-not-typecheck
-      - tasty
-      - tasty-hunit
-      - text
-      - time
-    ghc-options:
-      - -threaded
-      - -rtsopts
-      - -with-rtsopts=-T
-      - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-    when:
-      - condition: false
-        other-modules: Paths_lockstep
-  # Phase 5 (docs/architecture/dev-capsules.md): the Capsule Runtime's typed vocabulary against the
-  # runtime script's own words; run from the checkout's root. Apart from the frozen suites.
-  lockstep-capsule:
-    main:        Main.hs
-    source-dirs: test/capsule
-    dependencies:
-      - lockstep
-      - bytestring
-      - directory
-      - process
-      - tasty
-      - tasty-hunit
-      - temporary
-      - text
-      - unix
-    ghc-options:
-      - -threaded
-      - -rtsopts
-      - -with-rtsopts=-T
-      - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-    when:
-      - condition: false
-        other-modules: Paths_lockstep
-  # Phase 5 P5.11: the Gate C-EXEC journey with every run in real Dev Capsules; needs the host helper in
-  # capsule mode (scripts/lib/check-capsule-e2e), so it is not part of scripts/check.
-  lockstep-capsule-e2e:
-    main:        Main.hs
-    source-dirs:
-      - test/capsule-e2e
-      - test/integration
-    other-modules:
-      - Lockstep.Support.Postgres
-      - Lockstep.Support.Process
-    dependencies:
-      - lockstep
-      - bytestring
-      - directory
-      - http-client
-      - http-types
-      - network
-      - orville-postgresql
-      - process
-      - tasty
-      - tasty-hunit
-      - temporary
-      - text
-      - time
-      - unix
-    build-tools:
-      - lockstep:lockstep
-    ghc-options:
-      - -threaded
-      - -rtsopts
-      - -with-rtsopts=-T
-      - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-    when:
-      - condition: false
-        other-modules: Paths_lockstep
-  # Phase 6 Update 8C (F-U8B-3): the Supervisor's positive admission through the real helper in the real capsules;
-  # run by D-11 V21 (scripts/capsule/u8c-admission) on the Mac, so it is not part of scripts/check.
-  lockstep-u8c-admission:
-    main:        Main.hs
-    source-dirs:
-      - test/u8c-admission
-      - test/integration
-    other-modules:
-      - Lockstep.Support.Postgres
-      - Lockstep.Support.Scheduling
-    dependencies:
-      - lockstep
-      - bytestring
-      - directory
-      - orville-postgresql
-      - process
-      - tasty
-      - tasty-hunit
-      - temporary
-      - text
-      - time
-      - unix
-    ghc-options:
-      - -threaded
-      - -rtsopts
-      - -with-rtsopts=-T
-      - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-    when:
-      - condition: false
-        other-modules: Paths_lockstep
-  lockstep-integration:
-    main:        Main.hs
-    source-dirs: test/integration
-    build-tools:
-      - lockstep:lockstep
-    dependencies:
-      - lockstep
-      - bytestring
-      - directory
-      - http-client
-      - http-types
-      - network
-      - orville-postgresql
-      - process
-      - tasty
-      - tasty-hunit
-      - temporary
-      - text
-      - time
-      - unix
-    ghc-options:
-      - -threaded
-      - -rtsopts
-      - -with-rtsopts=-T
       - -fplugin-opt=Henforcer:--config=henforcer-tests.toml
     when:
       - condition: false

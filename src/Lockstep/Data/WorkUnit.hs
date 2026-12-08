@@ -1,0 +1,135 @@
+{-# LANGUAGE TypeFamilies #-}
+
+{- | The canonical Work Unit: one identity, one place in its project's ordered
+queue, one lifecycle column, and where it came from. A revision number guards
+against saving over someone else's newer edit.
+-}
+module Lockstep.Data.WorkUnit
+  ( WorkUnit (..)
+  , WorkUnitId (..)
+  , WorkUnitTitle
+  , workUnitTitleFromText
+  , workUnitTitleToText
+  , workUnitTitleField
+  , workUnitTitleValidator
+  , Position (..)
+  , positionField
+  , Revision (..)
+  , revisionField
+  , initialRevision
+  , nextRevision
+  , revisionValidator
+  , WorkSource (..)
+  , workSourceLabel
+  , workSourceDetail
+  , columnField
+  , columnValidator
+  , editableColumn
+  ) where
+
+import Data.NonEmptyText qualified as NET
+import Data.Text qualified as T
+import Flipstone.Prelude
+import Orb qualified
+import Orville.PostgreSQL qualified as O
+
+import Lockstep.Data.Text (boundedName, enumField)
+import Lockstep.Database.Entity qualified as Entity
+import Lockstep.Kernel.Identity (HumanId, ProjectId, WorkUnitId (..))
+import Lockstep.Kernel.Queue (Column (..), columnText)
+import Lockstep.Validation qualified as V
+
+data WorkUnit
+  = WorkUnit
+  { workUnitProjectId :: ProjectId
+  , workUnitTitle :: WorkUnitTitle
+  , workUnitDescription :: T.Text
+  , workUnitAcceptance :: T.Text
+  , workUnitColumn :: Column
+  , workUnitPosition :: Position
+  , workUnitRevision :: Revision
+  , workUnitSource :: WorkSource
+  }
+
+type instance Entity.EntityKey WorkUnit = WorkUnitId
+
+newtype WorkUnitTitle
+  = WorkUnitTitle NET.NonEmptyText
+
+workUnitTitleFromText :: T.Text -> Either String WorkUnitTitle
+workUnitTitleFromText =
+  fmap WorkUnitTitle . boundedName "Title" 200
+
+workUnitTitleToText :: WorkUnitTitle -> T.Text
+workUnitTitleToText (WorkUnitTitle net) =
+  NET.toText net
+
+workUnitTitleField :: O.FieldDefinition O.NotNull WorkUnitTitle
+workUnitTitleField =
+  O.convertField
+    (O.tryConvertSqlType workUnitTitleToText workUnitTitleFromText)
+    (O.boundedTextField "title" 200)
+
+workUnitTitleValidator :: V.Validator Orb.FormField WorkUnitTitle
+workUnitTitleValidator =
+  V.text `V.chain` V.eitherValidator workUnitTitleFromText
+
+-- | The unit's place within its column; lower comes first.
+newtype Position
+  = Position Int32
+  deriving (Eq, Ord)
+
+positionField :: O.FieldDefinition O.NotNull Position
+positionField =
+  O.coerceField (O.integerField "position")
+
+-- | Incremented by every change a person saves.
+newtype Revision
+  = Revision Int32
+  deriving (Eq, Ord)
+
+revisionField :: O.FieldDefinition O.NotNull Revision
+revisionField =
+  O.coerceField (O.integerField "revision")
+
+initialRevision :: Revision
+initialRevision =
+  Revision 1
+
+nextRevision :: Revision -> Revision
+nextRevision (Revision n) =
+  Revision (n + 1)
+
+revisionValidator :: V.Validator Orb.FormField Revision
+revisionValidator =
+  Revision <$> V.integral
+
+{- | Where the unit came from. Direct requests are the first source; plans and
+other sources will be further constructors with their own references.
+-}
+newtype WorkSource
+  = DirectRequest HumanId
+  deriving (Eq)
+
+workSourceLabel :: WorkSource -> T.Text
+workSourceLabel source =
+  case source of
+    DirectRequest _ -> T.pack "Direct request"
+
+workSourceDetail :: WorkSource -> T.Text
+workSourceDetail source =
+  case source of
+    DirectRequest _ -> T.pack "Entered in Lockstep as a request from a person."
+
+columnField :: O.FieldDefinition O.NotNull Column
+columnField =
+  enumField columnText "queue_column"
+
+-- | The columns a person may choose directly.
+columnValidator :: V.Validator Orb.FormField Column
+columnValidator =
+  V.boundedEnum columnText
+
+editableColumn :: Column -> Bool
+editableColumn column =
+  column == Backlog || column == Ready

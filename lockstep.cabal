@@ -5,8 +5,8 @@ cabal-version: 2.2
 -- see: https://github.com/sol/hpack
 
 name:           lockstep
-version:        0.2.0.0
-description:    Lockstep v2 local application (private).
+version:        0.3.0.0
+description:    Lockstep local application (private).
 homepage:       https://github.com/AugmenTab/lockstep#readme
 bug-reports:    https://github.com/AugmenTab/lockstep/issues
 author:         Tyler Baum
@@ -19,10 +19,17 @@ extra-source-files:
     henforcer.toml
     henforcer-tests.toml
     THIRD_PARTY_LICENSES.md
-    static/app.js
-    static/control.js
+    static/_hyperscript.min.js
     static/htmx.min.js
     static/lockstep.css
+    static/lockstep.js
+    static/pico.min.css
+    static/session.js
+    static/Sortable.min.js
+    static/theme.js
+    static/licenses/hyperscript-LICENSE
+    static/licenses/pico-LICENSE.md
+    static/licenses/sortablejs-LICENSE
 
 source-repository head
   type: git
@@ -30,189 +37,68 @@ source-repository head
 
 library
   exposed-modules:
-      Lockstep.Application.Activity
-      Lockstep.Application.Backlog
-      Lockstep.Application.BacklogDocument
-      Lockstep.Application.BacklogJira
-      Lockstep.Application.Cancellation
-      Lockstep.Application.CapsuleStatus
-      Lockstep.Application.Clarification
-      Lockstep.Application.Command
-      Lockstep.Application.CommandCenter
-      Lockstep.Application.ControlPane
-      Lockstep.Application.Conversation
-      Lockstep.Application.Database
-      Lockstep.Application.Decisions
-      Lockstep.Application.Dispatch
-      Lockstep.Application.Dispatcher
-      Lockstep.Application.EffectiveChecks
-      Lockstep.Application.Engine
-      Lockstep.Application.EngineCandidate
-      Lockstep.Application.EngineEvidence
-      Lockstep.Application.EngineRecords
-      Lockstep.Application.EngineWorker
-      Lockstep.Application.Execution
-      Lockstep.Application.Executor
-      Lockstep.Application.Identity
-      Lockstep.Application.Inbox
-      Lockstep.Application.Invalidations
-      Lockstep.Application.Ledger
-      Lockstep.Application.LedgerRefusal
-      Lockstep.Application.LedgerView
-      Lockstep.Application.OperatorTrust
-      Lockstep.Application.PhaseGates
-      Lockstep.Application.PhaseSignoffs
-      Lockstep.Application.PlanDocument
-      Lockstep.Application.Plans
-      Lockstep.Application.ProfileDocument
-      Lockstep.Application.Profiles
-      Lockstep.Application.Progress
-      Lockstep.Application.ProjectChecks
-      Lockstep.Application.Projects
-      Lockstep.Application.Proposals
-      Lockstep.Application.Reconciler
-      Lockstep.Application.Repositories
-      Lockstep.Application.Sandbox
-      Lockstep.Application.Summary
-      Lockstep.Application.Tasks
-      Lockstep.Effects.Executor
+      Lockstep.Components.Attributes
+      Lockstep.Components.Board
+      Lockstep.Components.Common
+      Lockstep.Components.Icon
+      Lockstep.Components.Page
+      Lockstep.Components.Pages
+      Lockstep.Components.Setup
+      Lockstep.Config
+      Lockstep.Data.BranchName
+      Lockstep.Data.Dependency
+      Lockstep.Data.Engineer
+      Lockstep.Data.Fleece
+      Lockstep.Data.HostPath
+      Lockstep.Data.Human
+      Lockstep.Data.Identity
+      Lockstep.Data.Project
+      Lockstep.Data.ProjectConfiguration
+      Lockstep.Data.Repository
+      Lockstep.Data.Session
+      Lockstep.Data.Text
+      Lockstep.Data.Workspace
+      Lockstep.Data.WorkUnit
+      Lockstep.Database
+      Lockstep.Database.Entity
+      Lockstep.Database.Functions
+      Lockstep.Database.Migrate
+      Lockstep.Database.Schema
+      Lockstep.Database.Schema.Human
+      Lockstep.Database.Schema.Project
+      Lockstep.Database.Schema.Session
+      Lockstep.Database.Schema.WorkUnit
+      Lockstep.Database.Triggers
       Lockstep.Effects.Git
       Lockstep.Effects.GitSupervisor
-      Lockstep.Effects.HelperRunner
-      Lockstep.Effects.HostBoundary
       Lockstep.Effects.Process
-      Lockstep.Effects.ProjectFolders
-      Lockstep.Effects.Provider.Claude
-      Lockstep.Effects.Provider.Live
-      Lockstep.Effects.Reconciler
-      Lockstep.Effects.Roles
-      Lockstep.Effects.Scripted
-      Lockstep.Foundation.Cli
-      Lockstep.Foundation.Config
-      Lockstep.Foundation.ControlProtocol
-      Lockstep.Foundation.Digest
-      Lockstep.Foundation.EvidenceModel
+      Lockstep.Fields
       Lockstep.Foundation.Filesystem
-      Lockstep.Foundation.Fleece
-      Lockstep.Foundation.FolderProtocol
-      Lockstep.Foundation.InstallProtocol
-      Lockstep.Foundation.Json
-      Lockstep.Foundation.LifecycleProtocol
-      Lockstep.Foundation.OperatorToken
-      Lockstep.Foundation.RunnerProtocol
-      Lockstep.Foundation.SessionProtocol
-      Lockstep.Foundation.SystemConfig
-      Lockstep.Kernel.Activation
-      Lockstep.Kernel.Activity
-      Lockstep.Kernel.Backlog
-      Lockstep.Kernel.Cancellation
-      Lockstep.Kernel.Candidate
-      Lockstep.Kernel.Capsule
-      Lockstep.Kernel.Conversation
-      Lockstep.Kernel.Decision
-      Lockstep.Kernel.Delivery
-      Lockstep.Kernel.Dispatch
-      Lockstep.Kernel.Effect
-      Lockstep.Kernel.EffectView
+      Lockstep.Handler
       Lockstep.Kernel.Enum
-      Lockstep.Kernel.EventCodec
-      Lockstep.Kernel.Evidence
-      Lockstep.Kernel.Execution
       Lockstep.Kernel.GitBasis
-      Lockstep.Kernel.HostBoundary
       Lockstep.Kernel.Identity
-      Lockstep.Kernel.Inbox
-      Lockstep.Kernel.Invalidation
-      Lockstep.Kernel.KeyLifetime
-      Lockstep.Kernel.PhaseGate
-      Lockstep.Kernel.Plan
-      Lockstep.Kernel.Policy
-      Lockstep.Kernel.Profile
-      Lockstep.Kernel.Progress
-      Lockstep.Kernel.Project
-      Lockstep.Kernel.Proposal
-      Lockstep.Kernel.Reconciliation
-      Lockstep.Kernel.Recovery
+      Lockstep.Kernel.Queue
       Lockstep.Kernel.Repository
-      Lockstep.Kernel.Roles
       Lockstep.Kernel.Runner
-      Lockstep.Kernel.Scheduler
-      Lockstep.Kernel.Summary
-      Lockstep.Kernel.Task
-      Lockstep.Kernel.Ticket
-      Lockstep.Kernel.Transaction
-      Lockstep.Kernel.Transition
-      Lockstep.Kernel.WorkOrder
-      Lockstep.Kernel.WorkPolicy
-      Lockstep.Kernel.WorkUnit
-      Lockstep.Kernel.WorkUnitLifecycle
-      Lockstep.Persistence.Backlog
-      Lockstep.Persistence.Cancellations
-      Lockstep.Persistence.Clarification
-      Lockstep.Persistence.CommandCenter
-      Lockstep.Persistence.Commands
-      Lockstep.Persistence.Connection
-      Lockstep.Persistence.Conversation
-      Lockstep.Persistence.DecisionReceipts
-      Lockstep.Persistence.Dispatch
-      Lockstep.Persistence.Entity
-      Lockstep.Persistence.Execution
-      Lockstep.Persistence.Fields
-      Lockstep.Persistence.Integrity
-      Lockstep.Persistence.Jobs
-      Lockstep.Persistence.Ledger
-      Lockstep.Persistence.Migrate
-      Lockstep.Persistence.Migration
-      Lockstep.Persistence.Migrations
-      Lockstep.Persistence.OperatorSessions
-      Lockstep.Persistence.PhaseSignoffs
-      Lockstep.Persistence.Plans
-      Lockstep.Persistence.Profiles
-      Lockstep.Persistence.Projects
-      Lockstep.Persistence.Proposals
-      Lockstep.Persistence.Queries
-      Lockstep.Persistence.Repositories
-      Lockstep.Persistence.Sandbox
-      Lockstep.Persistence.SessionLocks
-      Lockstep.Persistence.Tasks
-      Lockstep.Persistence.Transactions
-      Lockstep.Web.ActivityPage
-      Lockstep.Web.App
-      Lockstep.Web.Application
-      Lockstep.Web.ChecksPages
-      Lockstep.Web.CommandCenter
-      Lockstep.Web.Common
-      Lockstep.Web.Components.Page
-      Lockstep.Web.Components.Page404
-      Lockstep.Web.Components.Shell
-      Lockstep.Web.Control
-      Lockstep.Web.DecisionPages
-      Lockstep.Web.ExecutionPages
-      Lockstep.Web.Fields
-      Lockstep.Web.Form
-      Lockstep.Web.Fragment
-      Lockstep.Web.Handler.NoPermissionError
-      Lockstep.Web.Handler.NoUser
-      Lockstep.Web.Health
-      Lockstep.Web.Json
-      Lockstep.Web.LedgerPage
-      Lockstep.Web.Liveness
-      Lockstep.Web.Operator
-      Lockstep.Web.PlanPage
-      Lockstep.Web.ProgressPage
-      Lockstep.Web.Readiness
-      Lockstep.Web.RequestGuard
-      Lockstep.Web.Routes
-      Lockstep.Web.Routes.App
-      Lockstep.Web.Routes.Control
-      Lockstep.Web.Routes.Operator
-      Lockstep.Web.Routes.Params
-      Lockstep.Web.SecureResponse
-      Lockstep.Web.Server
-      Lockstep.Web.Static
-      Lockstep.Web.TaskPages
-      Lockstep.Web.Types
-      Lockstep.Web.Validation
+      Lockstep.Mounts
+      Lockstep.Projects
+      Lockstep.Routes
+      Lockstep.Routes.Common
+      Lockstep.Routes.Home
+      Lockstep.Routes.Projects
+      Lockstep.Routes.Respond
+      Lockstep.Routes.Session
+      Lockstep.Routes.Settings
+      Lockstep.Routes.Work
+      Lockstep.Server
+      Lockstep.Session
+      Lockstep.Settings
+      Lockstep.Setup
+      Lockstep.Static
+      Lockstep.Types
+      Lockstep.Validation
+      Lockstep.WorkQueue
   other-modules:
       Paths_lockstep
   autogen-modules:
@@ -224,6 +110,7 @@ library
   ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer
   build-depends:
       base
+    , beeline-http-client
     , beeline-routing
     , brigid
     , bytestring
@@ -241,10 +128,8 @@ library
     , memory
     , mtl
     , non-empty-text
-    , ogma
     , orb
     , orville-postgresql
-    , postgresql-libpq
     , process
     , safe-exceptions
     , shrubbery
@@ -253,7 +138,6 @@ library
     , time
     , unix
     , unliftio
-    , uuid
     , uuid-types
     , wai
     , warp
@@ -268,259 +152,38 @@ executable lockstep
   ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer -threaded -rtsopts -with-rtsopts=-T
   build-depends:
       base
-    , fast-logger
     , flipstone-prelude
     , henforcer
     , lockstep
-    , safe-exceptions
-    , text
-    , warp
-  default-language: GHC2021
-
-test-suite lockstep-capsule
-  type: exitcode-stdio-1.0
-  main-is: Main.hs
-  other-modules:
-      Lockstep.CapsuleGitTest
-      Lockstep.CapsuleStatusTest
-  hs-source-dirs:
-      test/capsule
-  default-extensions:
-      NoImplicitPrelude
-  ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer -threaded -rtsopts -with-rtsopts=-T -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-  build-depends:
-      base
-    , bytestring
-    , directory
-    , flipstone-prelude
-    , henforcer
-    , lockstep
-    , process
-    , tasty
-    , tasty-hunit
-    , temporary
-    , text
-    , unix
-  default-language: GHC2021
-
-test-suite lockstep-capsule-e2e
-  type: exitcode-stdio-1.0
-  main-is: Main.hs
-  other-modules:
-      Lockstep.Support.Postgres
-      Lockstep.Support.Process
-  hs-source-dirs:
-      test/capsule-e2e
-      test/integration
-  default-extensions:
-      NoImplicitPrelude
-  ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer -threaded -rtsopts -with-rtsopts=-T -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-  build-tool-depends:
-      lockstep:lockstep
-  build-depends:
-      base
-    , bytestring
-    , directory
-    , flipstone-prelude
-    , henforcer
-    , http-client
-    , http-types
-    , lockstep
-    , network
     , orville-postgresql
-    , process
-    , tasty
-    , tasty-hunit
-    , temporary
     , text
-    , time
-    , unix
-  default-language: GHC2021
-
-test-suite lockstep-compliance
-  type: exitcode-stdio-1.0
-  main-is: Main.hs
-  other-modules:
-      Lockstep.Compliance.DefectsTest
-      Lockstep.Compliance.FailureTest
-      Lockstep.Compliance.IdentityTest
-      Lockstep.Compliance.JsonTest
-      Lockstep.Compliance.NegativeTypesTest
-      Lockstep.Compliance.PersistenceTest
-      Lockstep.Compliance.StateTest
-      Lockstep.Compliance.Support
-      Lockstep.Compliance.WebTest
-  hs-source-dirs:
-      test/compliance
-  default-extensions:
-      NoImplicitPrelude
-  ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer -threaded -rtsopts -with-rtsopts=-T -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-  build-depends:
-      base
-    , brigid
-    , bytestring
-    , containers
-    , crypton
-    , flipstone-prelude
-    , henforcer
-    , http-types
-    , json-fleece-aeson
-    , lockstep
-    , memory
-    , orville-postgresql
-    , should-not-typecheck
-    , tasty
-    , tasty-hunit
-    , text
-    , time
   default-language: GHC2021
 
 test-suite lockstep-integration
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
-      Lockstep.ActivityBrowserTest
-      Lockstep.ActivityPageTest
-      Lockstep.AppShellTest
-      Lockstep.AuthoritativeBasisTest
-      Lockstep.BacklogReviewTest
-      Lockstep.BacklogTest
-      Lockstep.BoundaryHoldTest
-      Lockstep.BrowserFormTest
-      Lockstep.CancelLivenessTest
-      Lockstep.CommandCenterTest
-      Lockstep.ControlBrowserTest
-      Lockstep.ControlHelperTest
-      Lockstep.ControlPaneTest
-      Lockstep.ConversationTest
-      Lockstep.DecisionsBrowserTest
-      Lockstep.DecisionsPageTest
-      Lockstep.DecisionsTest
-      Lockstep.DispatcherTest
-      Lockstep.DispatchReviewTest
-      Lockstep.DispatchTest
-      Lockstep.EndToEndTest
-      Lockstep.EngineAttemptPageTest
-      Lockstep.EngineCandidateTest
-      Lockstep.EngineHelperPathTest
-      Lockstep.EngineHumanTest
-      Lockstep.EngineImplementTest
-      Lockstep.EngineOwnershipTest
-      Lockstep.EnginePageTest
-      Lockstep.EngineRecoveryTest
-      Lockstep.EngineRecoveryTwoTest
-      Lockstep.EngineTest
-      Lockstep.ExecutionBrowserTest
-      Lockstep.ExecutionPageTest
-      Lockstep.ExecutionTest
-      Lockstep.ExecutorTest
-      Lockstep.FaultPlanTest
-      Lockstep.FirstUseJourneyTest
-      Lockstep.FolderHelperTest
-      Lockstep.GateCRemediationAddendumTest
-      Lockstep.GateCRemediationBrowserTest
-      Lockstep.GateCRemediationFolderRaceTest
-      Lockstep.GateCRemediationFolderTest
-      Lockstep.GateCRemediationIdentityTest
-      Lockstep.GateCRemediationPageTest
-      Lockstep.GateCRemediationRetainTest
-      Lockstep.GateCRemediationTest
-      Lockstep.GateDBrowserTest
-      Lockstep.GateDPagesTest
-      Lockstep.GateDRecoveryTest
-      Lockstep.GateDScenariosTest
-      Lockstep.GateDThreeUnitTest
+      Lockstep.BrowserSmokeTest
+      Lockstep.FolderTest
+      Lockstep.GitInspectionTest
       Lockstep.GitSupervisorTest
-      Lockstep.HandoverTest
-      Lockstep.HelperRunnerTest
-      Lockstep.InboxPageTest
-      Lockstep.InboxReviewTest
-      Lockstep.InboxTest
-      Lockstep.InstallBrowserTest
-      Lockstep.InstallHelperTest
-      Lockstep.InstallPaneTest
       Lockstep.LauncherTest
-      Lockstep.LedgerTest
-      Lockstep.LedgerTraceTest
-      Lockstep.LifecycleBrowserTest
-      Lockstep.LifecycleHelperTest
-      Lockstep.LifecyclePaneTest
-      Lockstep.LiveAdapterTest
-      Lockstep.MigrationDbTest
-      Lockstep.OperatorCommandTest
-      Lockstep.OperatorLedgerTest
-      Lockstep.OperatorTrustTest
-      Lockstep.PhaseGateInvariantTest
-      Lockstep.PhaseGateTest
-      Lockstep.PhaseGateWideTest
-      Lockstep.PhaseSignoffTest
-      Lockstep.PlanPageTest
-      Lockstep.PlanProfileTest
-      Lockstep.PlanReviewTest
-      Lockstep.PlanTest
       Lockstep.ProcessRunnerTest
-      Lockstep.ProcessTest
-      Lockstep.ProfileFloorTest
-      Lockstep.ProfileParityReviewTest
-      Lockstep.ProfileParityTest
-      Lockstep.ProfileRegistryTest
-      Lockstep.ProgressPageTest
-      Lockstep.ProjectChecksBrowserTest
-      Lockstep.ProjectChecksPageTest
-      Lockstep.ProjectChecksTest
-      Lockstep.ProjectsBrowserTest
-      Lockstep.ProjectsPageTest
-      Lockstep.ProjectsTest
-      Lockstep.ProposalIntegrityTest
-      Lockstep.ProposalReviewTest
-      Lockstep.ProposalTest
-      Lockstep.ProvisionalReviewTest
-      Lockstep.ProvisionalTest
-      Lockstep.R5AdmissionTest
-      Lockstep.ReconciliationTest
-      Lockstep.RemediationFinalReviewTest
-      Lockstep.RemediationReviewTest
-      Lockstep.RemediationTest
-      Lockstep.RemediationThirdReviewTest
-      Lockstep.RepositoryOwnershipTest
-      Lockstep.RolesTest
-      Lockstep.ServeWorkerTest
-      Lockstep.ServiceDbTest
+      Lockstep.QueueOrderTest
+      Lockstep.ServiceTest
       Lockstep.SnapshotBoundsTest
-      Lockstep.StabilizationReproductionTest
-      Lockstep.StabilizationReviewTest
-      Lockstep.StabilizationSessionTest
-      Lockstep.StaleAuthorityTest
-      Lockstep.SummaryReviewTest
-      Lockstep.SummaryTest
-      Lockstep.SupervisorAttestationTest
-      Lockstep.Support.App
-      Lockstep.Support.Control
-      Lockstep.Support.Decisions
-      Lockstep.Support.Folders
-      Lockstep.Support.Http
-      Lockstep.Support.Install
-      Lockstep.Support.Ledger
-      Lockstep.Support.Lifecycle
-      Lockstep.Support.Postgres
-      Lockstep.Support.Process
-      Lockstep.Support.Scheduling
-      Lockstep.TasksBrowserTest
-      Lockstep.TasksPageTest
-      Lockstep.TasksTest
-      Lockstep.UpdateThreeReviewTest
-      Lockstep.UpdateTwoReviewTest
-      Lockstep.UsageEvidenceTest
+      Lockstep.Support.Project
+      Lockstep.Support.Service
   hs-source-dirs:
       test/integration
   default-extensions:
       NoImplicitPrelude
   ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer -threaded -rtsopts -with-rtsopts=-T -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-  build-tool-depends:
-      lockstep:lockstep
   build-depends:
-      base
+      aeson
+    , base
     , bytestring
+    , case-insensitive
     , directory
     , flipstone-prelude
     , henforcer
@@ -536,6 +199,7 @@ test-suite lockstep-integration
     , text
     , time
     , unix
+    , unliftio
   default-language: GHC2021
 
 test-suite lockstep-stress
@@ -560,141 +224,16 @@ test-suite lockstep-stress
     , text
   default-language: GHC2021
 
-test-suite lockstep-u8c-admission
-  type: exitcode-stdio-1.0
-  main-is: Main.hs
-  other-modules:
-      Lockstep.Support.Postgres
-      Lockstep.Support.Scheduling
-  hs-source-dirs:
-      test/u8c-admission
-      test/integration
-  default-extensions:
-      NoImplicitPrelude
-  ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer -threaded -rtsopts -with-rtsopts=-T -fplugin-opt=Henforcer:--config=henforcer-tests.toml
-  build-depends:
-      base
-    , bytestring
-    , directory
-    , flipstone-prelude
-    , henforcer
-    , lockstep
-    , orville-postgresql
-    , process
-    , tasty
-    , tasty-hunit
-    , temporary
-    , text
-    , time
-    , unix
-  default-language: GHC2021
-
 test-suite lockstep-unit
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
-      Lockstep.Application.BacklogDocumentTest
-      Lockstep.Application.CommandTest
-      Lockstep.Application.NoopCommandTest
-      Lockstep.Application.PlanDocumentTest
-      Lockstep.Application.ProfileDocumentTest
-      Lockstep.Application.ReadinessTest
-      Lockstep.Effects.ClaudeAdapterTest
-      Lockstep.Effects.ExecutorTest
-      Lockstep.Effects.HelperAttestationTest
-      Lockstep.Effects.ReconcilerTest
-      Lockstep.Effects.ReviewScopeTest
-      Lockstep.Effects.RoleCrashTest
-      Lockstep.Foundation.CliControlTest
-      Lockstep.Foundation.CliDbTest
-      Lockstep.Foundation.CliFinalReviewTest
-      Lockstep.Foundation.CliJobTest
-      Lockstep.Foundation.CliLedgerTest
-      Lockstep.Foundation.CliOperatorTest
-      Lockstep.Foundation.CliProfileTest
-      Lockstep.Foundation.CliRepositoryTest
-      Lockstep.Foundation.CliTest
-      Lockstep.Foundation.CliWorkspaceTest
-      Lockstep.Foundation.ControlProtocolTest
-      Lockstep.Foundation.EvidenceModelTest
-      Lockstep.Foundation.FolderProtocolTest
-      Lockstep.Foundation.InstallProtocolTest
-      Lockstep.Foundation.LifecycleProtocolTest
-      Lockstep.Foundation.OperatorTokenTest
-      Lockstep.Foundation.RunnerProtocolTest
-      Lockstep.Foundation.SessionProtocolTest
-      Lockstep.Foundation.SystemConfigTest
-      Lockstep.Kernel.ActivityTest
-      Lockstep.Kernel.BacklogTest
-      Lockstep.Kernel.BasisAuthorityTest
-      Lockstep.Kernel.CancellationTest
-      Lockstep.Kernel.CandidateTest
-      Lockstep.Kernel.ConversationTest
-      Lockstep.Kernel.DecisionTest
-      Lockstep.Kernel.DeliveryTest
-      Lockstep.Kernel.DispatchTest
-      Lockstep.Kernel.EffectTest
-      Lockstep.Kernel.EffectViewTest
-      Lockstep.Kernel.EventCodecTest
-      Lockstep.Kernel.ExecutionTest
-      Lockstep.Kernel.FloorStrengthTest
       Lockstep.Kernel.GitBasisTest
-      Lockstep.Kernel.HostBoundaryTest
-      Lockstep.Kernel.IdentityTest
-      Lockstep.Kernel.InboxTest
-      Lockstep.Kernel.InvalidationReviewTest
-      Lockstep.Kernel.InvalidationTest
-      Lockstep.Kernel.LifecycleFixtures
-      Lockstep.Kernel.LifecyclePropertyTest
-      Lockstep.Kernel.PhaseGateTest
-      Lockstep.Kernel.PhaseGateWideTest
-      Lockstep.Kernel.PhaseSignoffTest
-      Lockstep.Kernel.PlanTest
-      Lockstep.Kernel.PolicyTest
-      Lockstep.Kernel.ProfileTest
-      Lockstep.Kernel.ProgressTest
-      Lockstep.Kernel.ProjectTest
-      Lockstep.Kernel.ProposalReviewTest
-      Lockstep.Kernel.ProposalTest
-      Lockstep.Kernel.ReconciliationTest
-      Lockstep.Kernel.RecoveryTest
-      Lockstep.Kernel.RemediationReviewTest
-      Lockstep.Kernel.RemediationTest
-      Lockstep.Kernel.RemediationThirdReviewTest
+      Lockstep.Kernel.QueueTest
       Lockstep.Kernel.RemoteTest
       Lockstep.Kernel.RepositoryTest
-      Lockstep.Kernel.ReproductionRetryTest
-      Lockstep.Kernel.RequestStandingTest
-      Lockstep.Kernel.RolesTest
       Lockstep.Kernel.RunnerTest
-      Lockstep.Kernel.SchedulerFixtures
-      Lockstep.Kernel.SchedulerPropertyTest
-      Lockstep.Kernel.SchedulerTest
-      Lockstep.Kernel.SummaryReviewTest
-      Lockstep.Kernel.SummaryTest
-      Lockstep.Kernel.TaskTest
-      Lockstep.Kernel.TicketTest
-      Lockstep.Kernel.TraceTest
-      Lockstep.Kernel.TransactionTest
-      Lockstep.Kernel.TransitionTest
-      Lockstep.Kernel.UsageEvidenceTest
-      Lockstep.Kernel.WorkOrderTest
-      Lockstep.Kernel.WorkPolicyReviewTest
-      Lockstep.Kernel.WorkPolicyTest
-      Lockstep.Kernel.WorkUnitLifecycleTest
-      Lockstep.Kernel.WorkUnitTest
-      Lockstep.Persistence.MigrationTest
-      Lockstep.Web.ApplicationTest
-      Lockstep.Web.CommandCenterViewTest
-      Lockstep.Web.CommandRoutesTest
-      Lockstep.Web.LedgerPageTest
-      Lockstep.Web.LivenessPageTest
-      Lockstep.Web.OperatorRoutesTest
-      Lockstep.Web.ProgressPageTest
-      Lockstep.Web.ProgressReviewTest
-      Lockstep.Web.ReadinessRouteTest
-      Lockstep.Web.RequestGuardTest
-      Lockstep.Web.ServerTest
+      Lockstep.SetupTest
   hs-source-dirs:
       test/unit
   default-extensions:
@@ -703,18 +242,12 @@ test-suite lockstep-unit
   build-depends:
       QuickCheck
     , base
-    , brigid
-    , bytestring
+    , containers
     , flipstone-prelude
     , henforcer
-    , http-types
     , lockstep
     , tasty
     , tasty-hunit
     , tasty-quickcheck
     , text
-    , time
-    , wai
-    , wai-extra
-    , warp
   default-language: GHC2021
