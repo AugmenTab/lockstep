@@ -20,6 +20,8 @@ module Lockstep.Support.Service
   , adminPool
   , Service (..)
   , withService
+  , withServiceUsing
+  , inertMachinery
   , Reply (..)
   , header
   , get
@@ -73,7 +75,8 @@ import Text.Show (show)
 import UnliftIO qualified
 
 import Lockstep.Config (SystemConfig (..), connectionOptions, decodeSystemConfig, renderConfigError)
-import Lockstep.Server (serve)
+import Lockstep.Engine.Machinery (Machinery (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Server (serveWith)
 import Lockstep.Session (findOwner, mintLaunchGrant, sessionCookieName)
 
 data AdminSettings
@@ -153,9 +156,37 @@ stubDirectory :: Service -> FilePath
 stubDirectory service =
   serviceRoot service <> "/stub"
 
--- | Runs the real service (migration, owner, reconciler, HTTP) for the action.
+{- | Runs the real service (migration, owner, reconciler, engine, HTTP) for
+the action. Its engine has no VMs and no provider ('inertMachinery').
+-}
 withService :: (Service -> IO a) -> IO a
-withService action = do
+withService =
+  withServiceUsing (const (pure inertMachinery))
+
+-- | Machinery that refuses everything: tests that do not engineer never reach a VM or a provider.
+inertMachinery :: Machinery
+inertMachinery =
+  Machinery
+    { holdDevelopment = const (pure (Left none))
+    , releaseDevelopment = const (pure ())
+    , acquireVerifier = pure (Left none)
+    , releaseVerifier = pure ()
+    , restoreIn = \_ _ -> pure (Left none)
+    , collectFrom = const (pure (Left none))
+    , ignoredIn = const (pure [])
+    , checkIn = \_ _ -> pure (Left none)
+    , fetchFrom = const (pure (Left none))
+    , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) Nothing [])
+    , abandonInvocation = const (pure ())
+    }
+ where
+  none = T.pack "this test has no engineering machinery"
+
+{- | 'withService' with the engine's machinery made by the given action (from
+the state directory).
+-}
+withServiceUsing :: (FilePath -> IO Machinery) -> (Service -> IO a) -> IO a
+withServiceUsing makeMachinery action = do
   admin <- requireAdmin
   withFreshDatabase admin $ \database ->
     withSystemTempDirectory "lockstep-it" $ \root -> do
@@ -200,7 +231,7 @@ withService action = do
         stopCurrent =
           UnliftIO.readIORef current >>= traverse_ UnliftIO.cancel
         startServer = do
-          server <- UnliftIO.async (serve config)
+          server <- UnliftIO.async (serveWith makeMachinery config)
           UnliftIO.writeIORef current (Just server)
           started <- waitHealthy server service (100 :: Int)
           unless started (assertFailure "the service did not answer /health within 10 s")

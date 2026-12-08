@@ -32,6 +32,8 @@ module Lockstep.Mounts
   , requestGeneration
   , parseRequestId
   , renderDesired
+  , renderFolders
+  , readDesired
   , publishDesired
   , MountStatus (..)
   , Staged (..)

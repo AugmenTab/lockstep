@@ -30,6 +30,7 @@ module Lockstep.WorkQueue
   , moveUnit
   , addDependency
   , removeDependency
+  , engineeringMove
   ) where
 
 import Data.Foldable (for_)
@@ -248,6 +249,24 @@ removeDependency unit revision dependency =
         O.deleteEntity DB.dependencyTable dependency
         bumpRevision unit revision
         pure Applied
+
+{- | Moves a unit to the end of a column for the Supervisor: engineering
+taking it (In progress), a question (Needs attention), technical acceptance
+(In review), the person's acceptance (Done) or a correction (Ready). These
+are the moves 'moveRefusal' keeps from people; the Supervisor makes them only
+from its own recorded transitions. Runs in the caller's transaction.
+-}
+engineeringMove :: O.MonadOrville m => WorkUnitId -> Column -> m ()
+engineeringMove unit column = do
+  found <- O.findEntity DB.workUnitTable unit
+  for_ found $ \current -> do
+    let
+      project = WorkUnit.workUnitProjectId (DB.entity current)
+    lockProject project
+    queue <- loadQueue project
+    reposition queue unit column (L.length (L.filter ((/= unit) . DB.entityKey) (unitsIn column queue)))
+    bumpRevision unit (WorkUnit.workUnitRevision (DB.entity current))
+    advanceQueue project queue
 
 -- Internals ----------------------------------------------------------------------
 

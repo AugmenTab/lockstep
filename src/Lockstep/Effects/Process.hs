@@ -1,7 +1,8 @@
 {- | The direct finite runner (contract C-P4.2 R2). Runs one checked
 'RunSpec' as a local process group: the argument vector as given (no shell),
-exactly the given environment, standard input from @/dev/null@, no inherited
-file descriptors, standard output and error captured up to their limits.
+exactly the given environment, standard input from @/dev/null@ (or the given
+bytes, 'runDirectInput'), no inherited file descriptors, standard output and
+error captured up to their limits.
 
 The run ends at the first of: the program exits, the wall clock runs out,
 a stream passes its limit, or the caller cancels. Whatever ends it, every
@@ -20,6 +21,7 @@ module Lockstep.Effects.Process
   , cancelRun
   , RunResult (..)
   , runDirect
+  , runDirectInput
   ) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
@@ -79,6 +81,18 @@ data Event
 -}
 runDirect :: Cancel -> RunSpec -> IO (Either T.Text RunResult)
 runDirect cancel spec =
+  runWith cancel spec Nothing
+
+{- | 'runDirect' with these bytes as the program's standard input (written
+while it runs, then closed; a program that stops reading early is not an
+error of the runner).
+-}
+runDirectInput :: Cancel -> RunSpec -> BS.ByteString -> IO (Either T.Text RunResult)
+runDirectInput cancel spec input =
+  runWith cancel spec (Just input)
+
+runWith :: Cancel -> RunSpec -> Maybe BS.ByteString -> IO (Either T.Text RunResult)
+runWith cancel spec input =
   case checkSpec spec of
     Left code -> pure (Left code)
     Right checked -> do
@@ -87,7 +101,7 @@ runDirect cancel spec =
       case (directoryExists, program) of
         (False, _) -> pure (Left (T.pack "directory-missing"))
         (_, Nothing) -> pure (Left (T.pack "executable-missing"))
-        (True, Just path) -> Right <$> launch cancel checked path
+        (True, Just path) -> Right <$> launch cancel checked path input
 
 -- | An absolute program as it is; a bare name in the run's own PATH.
 resolve :: RunSpec -> IO (Maybe FilePath)
@@ -112,23 +126,26 @@ resolve spec =
       Right _ -> Nothing
       Left (_ :: IOException) -> Nothing
 
-launch :: Cancel -> RunSpec -> FilePath -> IO RunResult
-launch (Cancel cancelled) spec program = do
+launch :: Cancel -> RunSpec -> FilePath -> Maybe BS.ByteString -> IO RunResult
+launch (Cancel cancelled) spec program input = do
   started <- getMonotonicTimeNSec
-  opened <- try (openFile "/dev/null" ReadMode)
-  case opened of
-    Left (e :: IOException) -> failedLaunch (T.take 200 (T.pack (displayException e))) <$> since started
-    Right devNull -> spawn cancelled spec program started devNull
+  case input of
+    Just bytes -> spawn cancelled spec program started Process.CreatePipe (Just bytes)
+    Nothing -> do
+      opened <- try (openFile "/dev/null" ReadMode)
+      case opened of
+        Left (e :: IOException) -> failedLaunch (T.take 200 (T.pack (displayException e))) <$> since started
+        Right devNull -> spawn cancelled spec program started (Process.UseHandle devNull) Nothing
 
-spawn :: MVar () -> RunSpec -> FilePath -> Word64 -> Handle -> IO RunResult
-spawn cancelled spec program started devNull = do
+spawn :: MVar () -> RunSpec -> FilePath -> Word64 -> Process.StdStream -> Maybe BS.ByteString -> IO RunResult
+spawn cancelled spec program started stdin input = do
   created <-
     try $
       Process.createProcess
         (Process.proc program (fmap T.unpack (L.drop 1 (runArgv spec))))
           { Process.cwd = Just (T.unpack (runDirectory spec))
           , Process.env = Just [(T.unpack k, T.unpack v) | (k, v) <- runEnvironment spec]
-          , Process.std_in = Process.UseHandle devNull
+          , Process.std_in = stdin
           , Process.std_out = Process.CreatePipe
           , Process.std_err = Process.CreatePipe
           , Process.close_fds = True
@@ -137,9 +154,14 @@ spawn cancelled spec program started devNull = do
           }
   case created of
     Left (e :: IOException) -> do
-      hClose devNull
+      case stdin of
+        Process.UseHandle h -> hClose h
+        _ -> pure ()
       failedLaunch (T.take 200 (T.pack (displayException e))) <$> since started
-    Right (_, Just out, Just err, handle) -> do
+    Right (inHandle, Just out, Just err, handle) -> do
+      case (inHandle, input) of
+        (Just h, Just bytes) -> void (forkIO (feed h bytes))
+        _ -> pure ()
       pid <- Process.getPid handle
       case pid of
         Nothing -> do
@@ -148,6 +170,11 @@ spawn cancelled spec program started devNull = do
           exitedEarly code <$> since started
         Just p -> supervise cancelled (runLimits spec) started p handle out err
     Right _ -> failedLaunch (T.pack "no pipes") <$> since started
+
+-- | Writes the input and closes it; a reader that has gone away ends the writing quietly.
+feed :: Handle -> BS.ByteString -> IO ()
+feed h bytes =
+  void (try (BS.hPut h bytes `finally` hClose h) :: IO (Either IOException ()))
 
 -- | Milliseconds since a monotonic start.
 since :: Word64 -> IO Int

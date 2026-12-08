@@ -84,7 +84,10 @@ overlappingCommands =
     calls <- ownedCalls service
     assertBool ("interleaved: " <> show calls) (inTurn calls)
     -- The service was started once with the new folder; the other commands found nothing new to do.
-    L.length (L.filter (\(phase, arguments) -> phase == T.pack "begin" && T.pack "run " `T.isPrefixOf` arguments) calls) @?= 1
+    -- (Open also starts the provider's container, which is not the service.)
+    let
+      serviceRun arguments = T.pack "run " `T.isPrefixOf` arguments && T.pack "--name lockstep-reset-app" `T.isInfixOf` arguments
+    L.length (L.filter (\(phase, arguments) -> phase == T.pack "begin" && serviceRun arguments) calls) @?= 1
     slowDocker service 0
     -- The open command started the watcher; stopping ends it.
     succeeded =<< runLauncher service ["stop"]

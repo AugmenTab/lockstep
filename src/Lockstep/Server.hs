@@ -9,6 +9,7 @@ enough.
 -}
 module Lockstep.Server
   ( serve
+  , serveWith
   , defaultProjectsDirectory
   , guard
   , securityHeaders
@@ -16,10 +17,12 @@ module Lockstep.Server
 
 import Beeline.Routing qualified as R
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (newMVar)
 import Control.Monad (forever)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.List qualified as L
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.String (fromString)
 import Data.Text qualified as T
@@ -38,6 +41,8 @@ import Lockstep.Components.Page (bareDocument, renderPage)
 import Lockstep.Config qualified as Config
 import Lockstep.Data.HostPath (HostPath, hostPathFromText)
 import Lockstep.Database.Migrate (migrate, renderMigrationRefusal)
+import Lockstep.Engine (Engine (..), recoverRuns, runEngine)
+import Lockstep.Engine.Machinery (Machinery, liveMachinery)
 import Lockstep.Projects (recheckFolders, reconcile)
 import Lockstep.Routes qualified as Routes
 import Lockstep.Session (ensureOwner, findOwner)
@@ -54,7 +59,14 @@ safely, or an installation without the owner's home directory, stops it at
 once with the reason.
 -}
 serve :: Config.SystemConfig -> IO (Either T.Text ())
-serve config = do
+serve =
+  serveWith liveMachinery
+
+{- | 'serve' with the engine's machinery made by the given action (from the
+state directory): the live one, or a test's.
+-}
+serveWith :: (FilePath -> IO Machinery) -> Config.SystemConfig -> IO (Either T.Text ())
+serveWith makeMachinery config = do
   pool <- O.createConnectionPool (Config.connectionOptions (Config.databaseConfig config))
   let
     server = Config.serverConfig config
@@ -64,10 +76,22 @@ serve config = do
     (Left refusal, _) -> pure (Left (renderMigrationRefusal refusal))
     (_, Left problem) -> pure (Left (T.pack ("The default projects directory cannot be set: " <> problem)))
     (Right (), Right projectsDirectory) -> do
-      O.runOrville pool $ do
-        void (ensureOwner projectsDirectory)
-        recheckFolders stateDirectory
       (logger, finishLogger) <- FL.newFastLogger (FL.LogStdout FL.defaultBufSize)
+      machinery <- makeMachinery stateDirectory
+      driving <- newMVar Map.empty
+      let
+        engine =
+          Engine
+            { enginePool = pool
+            , engineState = stateDirectory
+            , engineMachinery = machinery
+            , engineLog = \line -> logger (FL.toLogStr (line <> T.pack "\n"))
+            , engineDriving = driving
+            }
+      void (O.runOrville pool (ensureOwner projectsDirectory))
+      -- What a stopped service left running is settled before anything else.
+      recoverRuns engine
+      O.runOrville pool (recheckFolders stateDirectory)
       let
         orvilleState = O.newOrvilleState O.defaultErrorDetailLevel pool
         settings =
@@ -75,8 +99,9 @@ serve config = do
             . Warp.setGracefulShutdownTimeout (Just 3)
             $ Warp.defaultSettings
       UnliftIO.withAsync (reconciler logger pool stateDirectory) $ \_ ->
-        Warp.runSettings settings (securityHeaders (guard server (app config orvilleState logger pool)))
-          `UnliftIO.finally` finishLogger
+        UnliftIO.withAsync (runEngine engine) $ \_ ->
+          Warp.runSettings settings (securityHeaders (guard server (app config orvilleState logger pool)))
+            `UnliftIO.finally` finishLogger
       pure (Right ())
 
 {- | Prepares repositories whose folders have become available, every two

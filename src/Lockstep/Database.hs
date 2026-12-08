@@ -3,6 +3,7 @@ module Lockstep.Database
   ) where
 
 import Lockstep.Database.Entity as Export
+import Lockstep.Database.Schema.Engineering as Export
 import Lockstep.Database.Schema.Human as Export
 import Lockstep.Database.Schema.Project as Export
 import Lockstep.Database.Schema.Session as Export

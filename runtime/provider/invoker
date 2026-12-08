@@ -94,7 +94,7 @@ def run_argv(directory, request):
             "--model", model, "--tools", "", "--strict-mcp-config",
             "--mcp-config", os.path.join(directory, "mcp.json"),
             "--allowedTools", ",".join("mcp__lockstep__" + t for t in tools),
-            "--permission-mode", "dontAsk", "--setting-sources", "user",
+            "--permission-mode", "dontAsk", "--setting-sources", "user", "--disable-slash-commands",
             "--json-schema", json.dumps(schema), "--append-system-prompt", system]
     if effort is not None:
         argv += ["--effort", effort]

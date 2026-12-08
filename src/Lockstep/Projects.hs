@@ -49,6 +49,9 @@ module Lockstep.Projects
   , Answer (..)
   , settleSetup
   , reconcile
+  , sameRepository
+  , activeRunExists
+  , lockFolders
   ) where
 
 import Control.Applicative ((<|>))
@@ -58,7 +61,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, mapMaybe)
+import Data.Maybe (catMaybes, isJust, mapMaybe)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
@@ -80,6 +83,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorktreeState)
 import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, publishStaged, stageRepository, startedBy, startingDirectory, startingName)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
+import Lockstep.Kernel.Engineering (Stage (..))
 import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, WorkspaceId, identityText)
 import Lockstep.Kernel.Repository
   ( OwnedRepository (..)
@@ -90,7 +94,7 @@ import Lockstep.Kernel.Repository
   , decideRegistration
   , renderRefusal
   )
-import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), publishDesired, readDecisions)
+import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), publishDesired, readDecisions, readDesired, renderFolders)
 import Lockstep.Setup (ValidSetup (..))
 import Lockstep.WorkQueue (Queue, loadQueue, queueFrom)
 
@@ -373,15 +377,36 @@ when the current one does not serve them (see 'publishDesired'); the launcher
 applies it. Called after every authorization commits and on every round of
 'reconcile', so an authorization committed just before an interruption is
 still published; an authorization that was not committed never is.
+
+While an engineering run is active, a request for other folders than the
+current one is not published: the launcher applies a change of folders by
+restarting the service, which would interrupt the run. It is published by the
+first round after the run ends. A request for the same folders (asking about
+them again, as after a restart) is published as usual: the launcher answers it
+without restarting anything. A run starts with folders locked too, so it never
+starts between the check and the publication.
 -}
 publishFolders :: O.MonadOrville m => FilePath -> m ()
 publishFolders stateDirectory =
   O.withTransaction $ do
     lockFolders
+    active <- activeRunExists
     repositories <- O.findEntitiesBy DB.repositoryTable mempty
+    current <- liftIO (readDesired stateDirectory)
     let
+      requests = fmap folderRequest repositories
+      sameFolders = fmap snd current == Just (renderFolders requests)
       awaited = L.foldl' max (Repository.MountGeneration 0) (fmap (Repository.repositoryAwaits . DB.entity) repositories)
-    publishDesired stateDirectory awaited newRequest (fmap folderRequest repositories)
+    when (not active || sameFolders) $
+      publishDesired stateDirectory awaited newRequest requests
+
+-- | Whether any engineering run is in an active stage (it holds its project's repository).
+activeRunExists :: O.MonadOrville m => m Bool
+activeRunExists =
+  isJust
+    <$> O.findFirstEntityBy
+      DB.runTable
+      (O.where_ (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting])))
 
 folderRequest :: DB.Entity Repository.Repository -> MountRequest
 folderRequest r =

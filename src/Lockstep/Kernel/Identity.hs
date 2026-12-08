@@ -14,6 +14,11 @@ module Lockstep.Kernel.Identity
   , RepositoryId (..)
   , WorkUnitId (..)
   , DependencyId (..)
+  , RunId (..)
+  , ContractId (..)
+  , InvocationId (..)
+  , CheckResultId (..)
+  , ProviderSettingId (..)
   , parseUuid
   , uuidText
   , uuidFromWords
@@ -62,6 +67,26 @@ newtype WorkUnitId
 
 newtype DependencyId
   = DependencyId UUID
+  deriving (Eq, Ord, Show)
+
+newtype RunId
+  = RunId UUID
+  deriving (Eq, Ord, Show)
+
+newtype ContractId
+  = ContractId UUID
+  deriving (Eq, Ord, Show)
+
+newtype InvocationId
+  = InvocationId UUID
+  deriving (Eq, Ord, Show)
+
+newtype CheckResultId
+  = CheckResultId UUID
+  deriving (Eq, Ord, Show)
+
+newtype ProviderSettingId
+  = ProviderSettingId UUID
   deriving (Eq, Ord, Show)
 
 {- | The canonical form only: lowercase hex in 8-4-4-4-12 groups. The library

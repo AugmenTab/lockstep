@@ -37,6 +37,7 @@ source-repository head
 
 library
   exposed-modules:
+      Lockstep.Admission
       Lockstep.Components.Attributes
       Lockstep.Components.Board
       Lockstep.Components.Common
@@ -49,13 +50,16 @@ library
       Lockstep.Data.Commit
       Lockstep.Data.Dependency
       Lockstep.Data.Engineer
+      Lockstep.Data.Engineering
       Lockstep.Data.Fleece
       Lockstep.Data.HostPath
       Lockstep.Data.Human
       Lockstep.Data.Identity
+      Lockstep.Data.JsonSchema
       Lockstep.Data.Project
       Lockstep.Data.ProjectConfiguration
       Lockstep.Data.Repository
+      Lockstep.Data.Roles
       Lockstep.Data.Session
       Lockstep.Data.Text
       Lockstep.Data.Workspace
@@ -65,6 +69,7 @@ library
       Lockstep.Database.Functions
       Lockstep.Database.Migrate
       Lockstep.Database.Schema
+      Lockstep.Database.Schema.Engineering
       Lockstep.Database.Schema.Human
       Lockstep.Database.Schema.Project
       Lockstep.Database.Schema.Session
@@ -73,9 +78,16 @@ library
       Lockstep.Effects.Git
       Lockstep.Effects.GitSupervisor
       Lockstep.Effects.Process
+      Lockstep.Effects.Provider
+      Lockstep.Effects.Vm
+      Lockstep.Engine
+      Lockstep.Engine.Machinery
+      Lockstep.Engine.Prompts
       Lockstep.Fields
       Lockstep.Foundation.Filesystem
       Lockstep.Handler
+      Lockstep.Kernel.Candidate
+      Lockstep.Kernel.Engineering
       Lockstep.Kernel.Enum
       Lockstep.Kernel.GitBasis
       Lockstep.Kernel.Identity
@@ -110,7 +122,8 @@ library
       NoImplicitPrelude
   ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer
   build-depends:
-      base
+      aeson
+    , base
     , beeline-http-client
     , beeline-routing
     , brigid
@@ -121,6 +134,7 @@ library
     , directory
     , fast-logger
     , file-embed
+    , filepath
     , flipstone-prelude
     , henforcer
     , http-types
@@ -133,6 +147,7 @@ library
     , orville-postgresql
     , process
     , safe-exceptions
+    , scientific
     , shrubbery
     , string-interpolate
     , text
@@ -140,6 +155,7 @@ library
     , unix
     , unliftio
     , uuid-types
+    , vector
     , wai
     , warp
   default-language: GHC2021
@@ -165,6 +181,7 @@ test-suite lockstep-integration
   main-is: Main.hs
   other-modules:
       Lockstep.BrowserSmokeTest
+      Lockstep.EngineTest
       Lockstep.FolderTest
       Lockstep.GitInspectionTest
       Lockstep.GitSupervisorTest
@@ -173,6 +190,7 @@ test-suite lockstep-integration
       Lockstep.QueueOrderTest
       Lockstep.ServiceTest
       Lockstep.SnapshotBoundsTest
+      Lockstep.Support.Engine
       Lockstep.Support.Project
       Lockstep.Support.Service
   hs-source-dirs:
@@ -186,6 +204,7 @@ test-suite lockstep-integration
     , bytestring
     , case-insensitive
     , directory
+    , filepath
     , flipstone-prelude
     , henforcer
     , http-client
