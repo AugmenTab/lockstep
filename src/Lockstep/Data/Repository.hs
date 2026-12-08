@@ -31,9 +31,13 @@ module Lockstep.Data.Repository
   , grantToken
   , GitIdentity (..)
   , gitIdentityField
+  , StagedDirectory (..)
+  , stagedDirectoryField
+  , developmentHeadField
+  , writable
   ) where
 
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Fleece.Core ((#+))
 import Fleece.Core qualified as FC
@@ -41,9 +45,11 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Text.Show (show)
 
+import Lockstep.Data.Commit (commitIdField)
 import Lockstep.Data.HostPath (HostPath)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
+import Lockstep.Kernel.GitBasis (CommitId)
 import Lockstep.Kernel.Identity (EngineerId, HumanId, RepositoryId (..), identityText)
 import Lockstep.Kernel.Repository
   ( AuthoritativeRemote (..)
@@ -64,9 +70,35 @@ data Repository
   , repositoryAwaits :: MountGeneration
   , repositoryGrant :: FolderGrant
   , repositoryGitIdentity :: Maybe GitIdentity
+  , repositoryStaged :: Maybe StagedDirectory
+  , repositoryWriteGrant :: Maybe HumanId
+  {- ^ who allowed Lockstep to write to an adopted repository (its development
+  branch and the objects it needs, never the checkout); an adopted repository
+  is shared read-only until then, and again once that is revoked
+  -}
+  , repositoryDevelopmentHead :: Maybe CommitId
   }
 
 type instance Entity.EntityKey Repository = RepositoryId
+
+{- | The directory in which Lockstep built a new project's repository and has
+not yet published it, identified as the service sees it
+('Lockstep.Foundation.Filesystem.directoryIdentity'). The host's identity of
+that same directory is bound as the repository's 'GitIdentity' before the
+directory becomes the folder's @.git@.
+-}
+newtype StagedDirectory
+  = StagedDirectory T.Text
+  deriving (Eq)
+
+stagedDirectoryField :: O.FieldDefinition O.Nullable (Maybe StagedDirectory)
+stagedDirectoryField =
+  O.nullableField (O.coerceField (O.unboundedTextField "staged_directory"))
+
+-- | The last commit Lockstep accepted on the development branch, which the branch must still be at.
+developmentHeadField :: O.FieldDefinition O.Nullable (Maybe CommitId)
+developmentHeadField =
+  O.nullableField (commitIdField "development_head")
 
 {- | The repository's Git directory as the host knows it (its device and inode
 there, as the launcher reports them): a different Git directory put in the
@@ -144,14 +176,23 @@ accessToText access =
       ReadWrite -> "rw"
       ReadOnly -> "ro"
 
-{- | A new project's folder is written (its first commit); an adopted
-repository is only inspected in this release, so it is mounted read-only.
+{- | A new project's folder is written (its first commit, then Lockstep's
+development branch); an adopted repository is only inspected, so it is
+mounted read-only, until the owner allows Lockstep to write its development
+branch there.
 -}
 originAccess :: RepositoryOrigin -> Access
 originAccess origin =
   case origin of
     CreatedByLockstep -> ReadWrite
     AdoptedExisting -> ReadOnly
+
+-- | Whether Lockstep may write to the repository (its development branch and objects).
+writable :: Repository -> Bool
+writable repository =
+  case repositoryOrigin repository of
+    CreatedByLockstep -> True
+    AdoptedExisting -> isJust (repositoryWriteGrant repository)
 
 data SetupState
   = AwaitingAccess

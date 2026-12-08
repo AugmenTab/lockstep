@@ -18,7 +18,9 @@ The launcher answers in @mounts.status@: @request TAB id@ (the request it
 decided, from the copy it took), then @ok TAB path@ or
 @error TAB path TAB reason@ for each folder; @ok@ is followed by @TAB git@, the
 host device and inode of the Git directory in the folder (empty if it has
-none). Only an answer to the current
+none), and @TAB name/identity@, the name and host device and inode of the one
+directory in the folder where Lockstep is starting a repository
+(@.lockstep-start-…@; empty if there is none). Only an answer to the current
 request counts; an answer to an older one is ignored. Paths never contain tabs
 or line breaks ('Lockstep.Data.HostPath' refuses control characters).
 -}
@@ -32,6 +34,7 @@ module Lockstep.Mounts
   , renderDesired
   , publishDesired
   , MountStatus (..)
+  , Staged (..)
   , Decisions (..)
   , parseStatus
   , readDecisions
@@ -159,11 +162,19 @@ readDesired stateDirectory = do
       pure (request, rest)
 
 {- | What the launcher decided about one folder: shared (with the host
-identity of the Git directory in it, if it had one), or refused.
+identity of the Git directory in it, if it had one, and of the repository
+Lockstep is starting there, if there was one), or refused.
 -}
 data MountStatus
-  = MountReady (Maybe GitIdentity)
+  = MountReady (Maybe GitIdentity) (Maybe Staged)
   | MountRefused T.Text
+  deriving (Eq)
+
+{- | A repository being started in the folder ('Lockstep.Effects.GitSupervisor.stageRepository'):
+the name of its directory and that directory's host identity.
+-}
+data Staged
+  = Staged T.Text GitIdentity
   deriving (Eq)
 
 -- | The launcher's answer to the current request, if it has answered it, and the request's generation.
@@ -179,12 +190,21 @@ parseStatus contents = do
   (first, rest) <- headerLine contents
   request <- requestHeader first
   let
+    identity text =
+      if T.null text then Nothing else Just (GitIdentity text)
+    staged text =
+      case T.breakOnEnd (T.pack "/") text of
+        (name, value) | not (T.null name) && not (T.null value) -> Just (Staged (T.dropEnd 1 name) (GitIdentity value))
+        _ -> Nothing
     entry line =
       case T.splitOn (T.pack "\t") line of
-        [state, path] | state == T.pack "ok" -> withPath path (MountReady Nothing)
+        [state, path] | state == T.pack "ok" -> withPath path (MountReady Nothing Nothing)
         [state, path, git]
           | state == T.pack "ok" ->
-              withPath path (MountReady (if T.null git then Nothing else Just (GitIdentity git)))
+              withPath path (MountReady (identity git) Nothing)
+        [state, path, git, starting]
+          | state == T.pack "ok" ->
+              withPath path (MountReady (identity git) (staged starting))
         state : path : reason | state == T.pack "error" -> withPath path (MountRefused (T.intercalate (T.pack " ") reason))
         _ -> Nothing
     withPath path status =

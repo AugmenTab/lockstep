@@ -35,7 +35,7 @@ import Lockstep.Kernel.Identity (ProjectId, WorkUnitId, identityText, parseIdent
 import Lockstep.Kernel.Queue (Column (..), allColumns)
 import Lockstep.Projects (ProjectView (..), loadProject)
 import Lockstep.Session (Owner (..), findOwner)
-import Lockstep.Support.Service (Reply (..), Service (..), eventually, header, post)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, eventually, header, post)
 import Lockstep.WorkQueue (Queue (..), nextEligible, unitsIn)
 
 utf8 :: String -> BS.ByteString
@@ -87,10 +87,14 @@ setupState :: Service -> ProjectId -> IO Repository.SetupState
 setupState service project =
   Repository.repositorySetup . DB.entity . viewRepository <$> loadView service project
 
--- | The repository's setup state once it is no longer waiting for access.
+{- | The repository's setup state once it is no longer waiting for access.
+The launcher answers each request meanwhile: a new project's repository is
+bound in three answers (built, bound, confirmed).
+-}
 waitForSetup :: Service -> ProjectId -> IO Repository.SetupState
 waitForSetup service project = do
   eventually "the repository setup to finish" $ do
+    _ <- applyFolders service
     state <- setupState service project
     pure $ case state of
       Repository.AwaitingAccess -> False

@@ -31,7 +31,7 @@ import Lockstep.Effects.GitSupervisor
   , blobId
   , branchHead
   , commitChanges
-  , createWorkBranch
+  , createBranch
   , observeBasis
   , snapshotChanges
   , treeEntries
@@ -166,16 +166,16 @@ workBranch :: Assertion
 workBranch =
   withRepo $ \_ repo -> do
     first <- headOf repo
-    ready (createWorkBranch repo "lockstep/wo-1" first)
-    ready (createWorkBranch repo "lockstep/wo-1" first)
+    ready (createBranch repo "lockstep/wo-1" first)
+    ready (createBranch repo "lockstep/wo-1" first)
     branchHead repo "lockstep/wo-1" >>= (@?= Right (Just first))
     writeFile (repo <> "/b.txt") "beta\n"
     void (gitIn repo ["add", "b.txt"])
     void (gitIn repo ["commit", "-q", "-m", "second"])
     second <- headOf repo
-    elsewhere <- refusal (createWorkBranch repo "lockstep/wo-1" second)
+    elsewhere <- refusal (createBranch repo "lockstep/wo-1" second)
     elsewhere @?= "branch-exists"
-    bad <- refusal (createWorkBranch repo "lockstep/wo..1" first)
+    bad <- refusal (createBranch repo "lockstep/wo..1" first)
     bad @?= "branch-invalid"
     branchHead repo "lockstep/absent" >>= (@?= Right Nothing)
     current <- line1 <$> gitIn repo ["symbolic-ref", "HEAD"]
@@ -356,7 +356,7 @@ branchMove :: Assertion
 branchMove =
   withRepo $ \tmp repo -> do
     basis <- headOf repo
-    ready (createWorkBranch repo "lockstep/wo-2" basis)
+    ready (createBranch repo "lockstep/wo-2" basis)
     c1 <- ready (commitChanges repo basis [Change "a.txt" (Just (ModeFile, "one\n"))] meta)
     c2 <- ready (commitChanges repo basis [Change "a.txt" (Just (ModeFile, "two\n"))] meta)
     ready (advanceBranch repo "lockstep/wo-2" basis c1)
@@ -388,7 +388,7 @@ inertConfiguration =
     writeFile (tmp <> "/snap/a.txt") "changed\n"
     found <- ready (snapshotChanges entries (tmp <> "/snap"))
     commit <- ready (commitChanges repo basis found meta)
-    ready (createWorkBranch repo "lockstep/wo-3" basis)
+    ready (createBranch repo "lockstep/wo-3" basis)
     ready (advanceBranch repo "lockstep/wo-3" basis commit)
     ran <- doesFileExist marker
     ran @?= False

@@ -26,9 +26,9 @@ recognized again after each restart by the host identity of its Git directory,
 as the launcher reports it; until that answer comes it stays as it was. A setup settles
 with its repository's row locked and only if the attempt is still current, so
 a change of folder or a retry is never undone by an older attempt's result.
-A new project's repository is built where it cannot be mistaken for finished
-and bound to this repository ('initializeRepository'); no other repository is
-ever written to.
+A new project's repository is built where it cannot be mistaken for finished,
+and its directory's host identity is bound to the project before it is
+published ('startRepository'); no other repository is ever written to.
 -}
 module Lockstep.Projects
   ( ProjectView (..)
@@ -78,7 +78,8 @@ import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorktreeState)
-import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, initializeRepository, startedBy, startingName)
+import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, publishStaged, stageRepository, startedBy, startingDirectory, startingName)
+import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, WorkspaceId, identityText)
 import Lockstep.Kernel.Repository
   ( OwnedRepository (..)
@@ -89,7 +90,7 @@ import Lockstep.Kernel.Repository
   , decideRegistration
   , renderRefusal
   )
-import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), publishDesired, readDecisions)
+import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), publishDesired, readDecisions)
 import Lockstep.Setup (ValidSetup (..))
 import Lockstep.WorkQueue (Queue, loadQueue, queueFrom)
 
@@ -206,6 +207,9 @@ authorizeProject human workspace setup =
             , Repository.repositoryAwaits = request
             , Repository.repositoryGrant = Repository.FolderGrant 0
             , Repository.repositoryGitIdentity = Nothing
+            , Repository.repositoryStaged = Nothing
+            , Repository.repositoryWriteGrant = Nothing
+            , Repository.repositoryDevelopmentHead = Nothing
             }
         pure (Right (DB.entityKey project))
 
@@ -310,6 +314,11 @@ authorizeChange project repository setup =
               , Repository.repositoryAwaits = request
               , Repository.repositoryGrant = Repository.nextFolderGrant (Repository.repositoryGrant (DB.entity r))
               , Repository.repositoryGitIdentity = Nothing
+              , Repository.repositoryStaged = Nothing
+              , -- Another folder or repository: writing to it needs its own permission, and
+                -- Lockstep's development branch starts again from what it holds.
+                Repository.repositoryWriteGrant = Nothing
+              , Repository.repositoryDevelopmentHead = Nothing
               }
         pure (Right ())
 
@@ -381,7 +390,7 @@ folderRequest r =
   in
     MountRequest
       { mountPath = Repository.repositoryPath repository
-      , mountAccess = Repository.originAccess (Repository.repositoryOrigin repository)
+      , mountAccess = if Repository.writable repository then Repository.ReadWrite else Repository.ReadOnly
       , mountIntent =
           case Repository.repositoryOrigin repository of
             Repository.CreatedByLockstep -> MountCreate
@@ -430,46 +439,61 @@ answer to a request older than the one the attempt waits for is ignored. A
 change of folder or a retry waits for the lock, so this result cannot undo it.
 -}
 settleSetup :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Answer -> m ()
-settleSetup seen answer =
-  O.withTransaction $ do
-    -- In the order authorizations take them: folders, then the row.
-    lockFolders
-    current <- lockRepository (DB.entityKey seen)
-    for_ current $ \r -> do
-      let
-        repository = DB.entity r
-        path = Repository.repositoryPath repository
-        attempt x =
-          ( Repository.repositoryPath x
-          , Repository.repositoryOrigin x
-          , Repository.repositoryGrant x
-          , Repository.repositoryAwaits x
-          , Repository.setupStatus (Repository.repositorySetup x)
-          )
-        decision =
-          case answer of
-            Just (Answer generation status) | generation >= Repository.repositoryAwaits repository -> Just status
-            _ -> Nothing
-      when (attempt (DB.entity seen) == attempt repository) $
-        case Repository.repositorySetup repository of
-          Repository.AwaitingAccess -> do
-            visible <- liftIO (doesDirectoryExist (hostPathToFilePath path))
-            case decision of
-              Just (MountRefused reason) -> recordFailure r reason
-              Just (MountReady git) | visible -> setUp r git
-              _ -> pure ()
-          Repository.SetupReady ->
-            case decision of
-              Just (MountRefused reason) -> recordFailure r (T.pack "The folder is no longer available. " <> reason)
-              Just (MountReady git) -> do
-                present <- liftIO (doesPathExist (hostPathToFilePath path <> "/.git"))
-                case (Repository.repositoryGitIdentity repository, git) of
-                  _ | not present -> recordFailure r (T.pack "The folder is not available, or no longer holds the repository. Connect the drive or restore the folder, then try again.")
-                  (Just recognized, Just seenNow) | recognized /= seenNow -> recordFailure r differentRepository
-                  (Nothing, Just seenNow) -> O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositoryGitIdentity = Just seenNow}
-                  _ -> pure ()
-              Nothing -> pure ()
-          Repository.SetupFailed _ -> pure ()
+settleSetup seen answer = do
+  followUp <-
+    O.withTransaction $ do
+      -- In the order authorizations take them: folders, then the row.
+      lockFolders
+      current <- lockRepository (DB.entityKey seen)
+      case current of
+        Nothing -> pure NothingMore
+        Just r -> do
+          let
+            repository = DB.entity r
+            path = Repository.repositoryPath repository
+            attempt x =
+              ( Repository.repositoryPath x
+              , Repository.repositoryOrigin x
+              , Repository.repositoryGrant x
+              , Repository.repositoryAwaits x
+              , Repository.setupStatus (Repository.repositorySetup x)
+              )
+            decision =
+              case answer of
+                Just (Answer generation status) | generation >= Repository.repositoryAwaits repository -> Just status
+                _ -> Nothing
+          if attempt (DB.entity seen) /= attempt repository
+            then pure NothingMore
+            else case Repository.repositorySetup repository of
+              Repository.AwaitingAccess -> do
+                visible <- liftIO (doesDirectoryExist (hostPathToFilePath path))
+                case decision of
+                  Just (MountRefused reason) -> NothingMore <$ recordFailure r reason
+                  Just (MountReady git staged) | visible -> setUp r git staged
+                  _ -> pure NothingMore
+              Repository.SetupReady ->
+                NothingMore <$ case decision of
+                  Just (MountRefused reason) -> recordFailure r (T.pack "The folder is no longer available. " <> reason)
+                  Just (MountReady git _) -> do
+                    present <- liftIO (doesPathExist (hostPathToFilePath path <> "/.git"))
+                    case (Repository.repositoryGitIdentity repository, git) of
+                      _ | not present -> recordFailure r (T.pack "The folder is not available, or no longer holds the repository. Connect the drive or restore the folder, then try again.")
+                      (Just recognized, Just seenNow) | recognized /= seenNow -> recordFailure r differentRepository
+                      (Nothing, Just seenNow) -> O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositoryGitIdentity = Just seenNow}
+                      _ -> pure ()
+                  Nothing -> pure ()
+              Repository.SetupFailed _ -> pure NothingMore
+  case followUp of
+    NothingMore -> pure ()
+    PublishStaged path token -> void (liftIO (publishStaged path token))
+
+{- | What a settled setup leaves to do once its transaction is committed:
+publishing the repository Lockstep built, now that its directory's host
+identity is recorded (so a crash between the two finds the binding).
+-}
+data FollowUp
+  = NothingMore
+  | PublishStaged FilePath T.Text
 
 differentRepository :: T.Text
 differentRepository =
@@ -477,38 +501,101 @@ differentRepository =
     <> T.pack "If that is the repository you want, save the project's configuration again to authorize it; otherwise restore the original repository and try again."
 
 {- | Sets the repository up: a new project's folder first gets its repository
-(unless it was set up before); then the repository is observed, and if it was
-seen before it must be the same repository (the same Git directory on the
-host, which holds the commit it had); then its ownership is decided, and only
-then is its worktree read. Nothing in the folder is written to, except to
-create a new project's repository.
+('startRepository'); then the repository is observed, and if it was seen
+before it must be the same repository (the same Git directory on the host,
+which holds the commit it had); then its ownership is decided, and only then
+is its worktree read. Nothing in the folder is written to, except to create a
+new project's repository.
 -}
-setUp :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Repository.GitIdentity -> m ()
-setUp r git = do
+setUp :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Repository.GitIdentity -> Maybe Staged -> m FollowUp
+setUp r git staged =
+  case (Repository.repositoryInspection (DB.entity r), Repository.repositoryOrigin (DB.entity r)) of
+    (Nothing, Repository.CreatedByLockstep) -> startRepository r git staged
+    _ -> NothingMore <$ inspect r git
+
+{- | A new project's repository, bound to the start that built it before
+anything can take its place. Each step is one answer of the launcher's:
+
+1. The folder (empty, or holding only this start's unfinished build) gets the
+   repository, built in its starting directory and not yet published; the
+   directory is identified as the service sees it, and a new answer is asked
+   for.
+2. The answer names that starting directory and its host identity. If the
+   directory the service sees is still the one it built, that host identity is
+   recorded as the repository's 'Repository.GitIdentity', and once that is
+   committed the directory is renamed to @.git@ (a rename keeps the identity).
+3. The answer after that must find @.git@ with that very identity; only then
+   is the repository observed and recorded as ready. Anything else in its place
+   (another repository, even a copy) is refused.
+
+An interrupted start resumes from what was recorded: an unbound build is
+begun again; a bound one that was not renamed yet is renamed, if the answer
+still finds it.
+-}
+startRepository :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Repository.GitIdentity -> Maybe Staged -> m FollowUp
+startRepository r git staged = do
   let
     repository = DB.entity r
     path = hostPathToFilePath (Repository.repositoryPath repository)
-  project <- projectOfRepository repository
-  prepared <-
-    case (Repository.repositoryInspection repository, Repository.repositoryOrigin repository) of
-      (Nothing, Repository.CreatedByLockstep) -> liftIO (createRepository path (identityText (DB.entityKey r)) project)
-      _ -> pure (Right ())
-  case prepared of
-    Left reason -> recordFailure r reason
-    Right () -> do
-      observed <- liftIO (observeRepository path Nothing)
-      case observed of
-        Left refusal -> recordFailure r =<< refusalText refusal
-        Right observation -> do
-          same <- liftIO (sameRepository path observation (Repository.repositoryInspection repository))
-          let
-            sameGitDirectory =
-              case (Repository.repositoryGitIdentity repository, git) of
-                (Just recognized, Just seenNow) -> recognized == seenNow
-                _ -> True
-          if same && sameGitDirectory
-            then register r observation git
-            else recordFailure r differentRepository
+    token = identityText (DB.entityKey r)
+    starting = startingDirectory path token
+    ours (Staged name _) = name == T.pack (startingName token)
+    askAgain changed = do
+      request <- newRequest
+      O.updateEntity DB.repositoryTable (DB.entityKey r) changed {Repository.repositoryAwaits = request}
+  published <- liftIO (doesPathExist (path <> "/.git"))
+  case (Repository.repositoryGitIdentity repository, published) of
+    (Just bound, True) ->
+      case git of
+        Just seenNow | seenNow == bound -> NothingMore <$ inspect r git
+        Just _ -> NothingMore <$ recordFailure r replacedWhileStarting
+        Nothing -> NothingMore <$ askAgain repository
+    (Just bound, False) ->
+      case staged of
+        Just s@(Staged _ identity) | ours s && identity == bound -> PublishStaged path token <$ askAgain repository
+        _ -> NothingMore <$ recordFailure r replacedWhileStarting
+    (Nothing, _) -> do
+      seenHere <- liftIO (directoryIdentity starting)
+      case (Repository.repositoryStaged repository, staged) of
+        (Just (Repository.StagedDirectory recorded), Just s@(Staged _ identity))
+          | ours s && seenHere == Just recorded && not published ->
+              PublishStaged path token
+                <$ askAgain repository {Repository.repositoryGitIdentity = Just identity, Repository.repositoryStaged = Nothing}
+        _ -> do
+          project <- projectOfRepository repository
+          built <- liftIO (createRepository path token project)
+          case built of
+            Left reason -> NothingMore <$ recordFailure r reason
+            Right () -> do
+              made <- liftIO (directoryIdentity starting)
+              case made of
+                Nothing -> NothingMore <$ recordFailure r (T.pack "Lockstep could not prepare the repository in the folder. Choose Try again.")
+                Just identity -> NothingMore <$ askAgain repository {Repository.repositoryStaged = Just (Repository.StagedDirectory identity)}
+
+replacedWhileStarting :: T.Text
+replacedWhileStarting =
+  T.pack "Something else took the place of the repository Lockstep was creating in this folder, so it was not used. "
+    <> T.pack "Choose a new, empty folder for the project (or empty this one), then save the project's configuration again."
+
+-- | The repository as it is now: observed, recognized and registered (see 'setUp').
+inspect :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Repository.GitIdentity -> m ()
+inspect r git = do
+  let
+    repository = DB.entity r
+    path = hostPathToFilePath (Repository.repositoryPath repository)
+  observed <- liftIO (observeRepository path Nothing)
+  case observed of
+    Left refusal -> recordFailure r =<< refusalText refusal
+    Right observation -> do
+      same <- liftIO (sameRepository path observation (Repository.repositoryInspection repository))
+      let
+        sameGitDirectory =
+          case (Repository.repositoryGitIdentity repository, git) of
+            (Just recognized, Just seenNow) -> recognized == seenNow
+            _ -> True
+      if same && sameGitDirectory
+        then register r observation git
+        else recordFailure r differentRepository
 
 {- | Whether the observed repository is the one seen before, if any: the same
 Git directory, holding the commit that was checked out then. One seen without
@@ -563,11 +650,13 @@ register r observation git = do
                       }
               }
 
-{- | A new project's folder must be empty; it becomes a repository with one
-empty commit. What an interrupted start of this repository left (the token is
-the repository's id) is finished: an unfinished build is begun again, a
-finished one is accepted as it is. Anything else, including any other
-repository, is refused and never written to.
+{- | A new project's folder must be empty; its repository, with one empty
+commit, is built in its starting directory ('stageRepository') and left
+there for 'startRepository' to bind and publish. What an interrupted start of
+this repository left (the token is the repository's id) that was never bound
+is begun again. Anything else, including any other repository and a
+repository this start published but never bound, is refused and never
+written to.
 -}
 createRepository :: FilePath -> T.Text -> Maybe (DB.Entity Project.Project) -> IO (Either T.Text ())
 createRepository path token project = do
@@ -582,7 +671,10 @@ createRepository path token project = do
     Right [entry] | entry == startingName token -> start branch
     Right [entry] | entry == ".git" -> do
       ours <- startedBy path token
-      pure (if ours then Right () else notEmpty)
+      pure $
+        if ours
+          then Left (T.pack "This folder holds a repository Lockstep began but could not confirm as the one it built, so it is not used. Empty the folder or choose another, then save the project's configuration again.")
+          else notEmpty
     Right _ -> pure notEmpty
  where
   gitProblem code =
@@ -596,7 +688,7 @@ createRepository path token project = do
           { metaMessage = T.pack "Start " <> name <> T.pack "\n\nCreated by Lockstep.\n"
           , metaEpoch = floor (utcTimeToPOSIXSeconds now)
           }
-    made <- initializeRepository path token branch meta
+    made <- stageRepository path token branch meta
     pure (either (Left . gitProblem) (const (Right ())) made)
 
 recordFailure :: O.MonadOrville m => DB.Entity Repository.Repository -> T.Text -> m ()

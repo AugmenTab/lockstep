@@ -46,6 +46,7 @@ library
       Lockstep.Components.Setup
       Lockstep.Config
       Lockstep.Data.BranchName
+      Lockstep.Data.Commit
       Lockstep.Data.Dependency
       Lockstep.Data.Engineer
       Lockstep.Data.Fleece

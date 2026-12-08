@@ -18,7 +18,7 @@ import Text.Show (show)
 import Lockstep.Data.HostPath (HostPath, authorizableDirectory, hostPathFromText, hostPathToText, hostPathsOverlap)
 import Lockstep.Data.ProjectConfiguration (ProjectKind (..), RepositoryChoice (..))
 import Lockstep.Data.Repository (Access (..), GitIdentity (..), MountGeneration (..))
-import Lockstep.Mounts (MountIntent (..), MountRequest (..), MountStatus (..), parseRequestId, parseStatus, renderDesired, requestGeneration, requestIdText)
+import Lockstep.Mounts (MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), parseRequestId, parseStatus, renderDesired, requestGeneration, requestIdText)
 import Lockstep.Setup (SetupDraft (..), ValidSetup (..), branchProblem, completeSetup, emptyDraft, folderName)
 
 home :: Maybe T.Text
@@ -96,16 +96,22 @@ tests =
         (hostPathsOverlap <$> hostPath "/Volumes/Work/App" <*> hostPath "/volumes/work/app/sub") @?= Right True
     , testCase "the launcher's decisions are read by folder for the request they answer; unreadable lines are ignored" $ do
         let
-          status = parseStatus (T.pack "request\t7-abc123\nok\t/a/b\t16777229:42\nerror\t/c\tNot shared\nok\t/d\t\nnonsense\nerror\trelative\tx\n")
+          status = parseStatus (T.pack "request\t7-abc123\nok\t/a/b\t16777229:42\t\nerror\t/c\tNot shared\nok\t/d\t\t.lockstep-start-x/16777229:7\nnonsense\nerror\trelative\tx\nok\t/e\t\n")
+          identity (GitIdentity t) = t
           answer s =
             case s of
-              MountReady git -> Right (fmap (\(GitIdentity t) -> t) git)
+              MountReady git staged -> Right (fmap identity git, fmap (\(Staged name i) -> (name, identity i)) staged)
               MountRefused reason -> Left reason
         fmap (\(request, decisions) -> (requestIdText request, requestGeneration request == MountGeneration 7, fmap (bimap hostPathToText answer) (Map.toList decisions))) status
           @?= Just
             ( T.pack "7-abc123"
             , True
-            , [(T.pack "/a/b", Right (Just (T.pack "16777229:42"))), (T.pack "/c", Left (T.pack "Not shared")), (T.pack "/d", Right Nothing)]
+            ,
+              [ (T.pack "/a/b", Right (Just (T.pack "16777229:42"), Nothing))
+              , (T.pack "/c", Left (T.pack "Not shared"))
+              , (T.pack "/d", Right (Nothing, Just (T.pack ".lockstep-start-x", T.pack "16777229:7")))
+              , (T.pack "/e", Right (Nothing, Nothing))
+              ]
             )
         -- An answer that does not say which request (and generation) it decides is no answer.
         assertBool "no request line" (isNothing (parseStatus (T.pack "ok\t/a/b\n")))

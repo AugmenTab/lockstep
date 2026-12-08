@@ -15,7 +15,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.List qualified as L
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
@@ -67,7 +67,8 @@ tests =
     , testCase "two projects asking for one folder at once: one is created, one refused" concurrentCreates
     , testCase "an answer to an older request is ignored" staleAnswer
     , testCase "a project set up in the wrong folder is moved; the wrong folder is left as it was and no longer shared" wrongFolder
-    , testCase "Lockstep's own interrupted start is finished, published or not" interruptedStart
+    , testCase "Lockstep's own interrupted start is begun again; one published without being bound is refused" interruptedStart
+    , testCase "a new repository replaced before the host confirms it, even by one holding its commit, is refused" substitutedBeforeConfirmation
     , testCase "an unrelated repository without commits or refs is never taken over" unrelatedUnborn
     , testCase "an unrelated repository with a detached HEAD and no refs is never taken over" unrelatedDetached
     , testCase "a ready project whose folder disappears is reported after a restart, and found again" folderRemoved
@@ -274,8 +275,9 @@ wrongFolder =
     BS.readFile (wrong <> "/holiday.jpg") >>= (@?= utf8 "not a repository")
 
 {- | Two interruptions of Lockstep's own start, with the real initializer: one
-before the repository was published (its unfinished build is begun again), one
-after (the published repository is accepted as it is, not made again).
+before the repository was bound (its unfinished build is begun again and
+bound), one that published a repository it never bound (it cannot be told
+from a replacement, so it is refused and left as it is).
 -}
 interruptedStart :: Assertion
 interruptedStart =
@@ -283,7 +285,7 @@ interruptedStart =
     cookie <- openSession service
     let
       unpublished = serviceRoot service <> "/half-built"
-      published = serviceRoot service <> "/built-not-recorded"
+      published = serviceRoot service <> "/built-not-bound"
       meta = CommitMeta {metaMessage = T.pack "Start\n", metaEpoch = 1700000000}
     createDirectoryIfMissing True unpublished
     createDirectoryIfMissing True published
@@ -291,21 +293,71 @@ interruptedStart =
     second <- newIn service cookie "Built" published
     firstToken <- identityText . DB.entityKey <$> repositoryOf service first
     secondToken <- identityText . DB.entityKey <$> repositoryOf service second
-    -- What a start that stopped before publishing leaves: its build directory, unfinished.
+    -- What a start that stopped before binding leaves: its build directory, unfinished.
     let
       building = unpublished <> "/.lockstep-start-" <> T.unpack firstToken
     createDirectoryIfMissing True building
     _ <- git building ["init", "-q", "--bare"]
-    -- What a start that stopped after publishing, before recording, leaves.
+    -- A repository published for this start without its identity ever being bound.
     made <- initializeRepository published secondToken (T.pack "main") meta
     commit <- either (assertFailure . T.unpack) pure made
     _ <- applyFolders service
     ready service first
-    ready service second
+    failedWith service second (T.pack "could not confirm")
     git unpublished ["rev-list", "--count", "HEAD"] >>= (@?= T.pack "1")
     listDirectory unpublished >>= (@?= [".git"])
+    recognized <- Repository.repositoryGitIdentity . DB.entity <$> repositoryOf service first
+    assertBool "the new repository's Git directory is bound" (isJust recognized)
     git published ["rev-parse", "HEAD"] >>= (@?= commit)
-    git published ["rev-list", "--count", "HEAD"] >>= (@?= T.pack "1")
+
+{- | The new repository's Git directory is replaced after Lockstep published
+it and before the host confirmed it, by a repository holding the very same
+commit: it is refused, not taken as Lockstep's. The same happens to the
+directory Lockstep built while it is still unpublished: the impostor is never
+bound, and the build is begun again.
+-}
+substitutedBeforeConfirmation :: Assertion
+substitutedBeforeConfirmation =
+  withService $ \service -> do
+    cookie <- openSession service
+    let
+      path = serviceRoot service <> "/fresh"
+      kept = serviceRoot service <> "/lockstep-built-git"
+      impostor = serviceRoot service <> "/impostor"
+    project <- newIn service cookie "Fresh" path
+    token <- identityText . DB.entityKey <$> repositoryOf service project
+    let
+      starting = path <> "/.lockstep-start-" <> T.unpack token
+    -- 1. Built, not published; its directory recorded as the service sees it.
+    _ <- applyFolders service
+    eventually "the repository to be built" (isJust . Repository.repositoryStaged . DB.entity <$> repositoryOf service project)
+    firstBuild <- Repository.repositoryStaged . DB.entity <$> repositoryOf service project
+    -- The built directory is swapped for a copy before the launcher reports it: never bound.
+    _ <- git (serviceRoot service) ["clone", "-q", "--bare", starting, impostor]
+    renameDirectory starting (serviceRoot service <> "/swapped-out")
+    renameDirectory impostor starting
+    _ <- applyFolders service
+    eventually "the build to begin again" $ do
+      current <- DB.entity <$> repositoryOf service project
+      pure (Repository.repositoryStaged current /= firstBuild && isJust (Repository.repositoryStaged current))
+    unbound <- Repository.repositoryGitIdentity . DB.entity <$> repositoryOf service project
+    assertBool "the copy was not bound" (isNothing unbound)
+    -- 2. The rebuilt directory is reported and bound, then published as .git.
+    _ <- applyFolders service
+    eventually "the repository to be bound and published" $ do
+      current <- DB.entity <$> repositoryOf service project
+      published <- doesDirectoryExist (path <> "/.git")
+      pure (published && isJust (Repository.repositoryGitIdentity current))
+    commit <- git path ["rev-parse", "HEAD"]
+    -- Replaced before the host confirms it, by a clone holding the same commit.
+    _ <- git (serviceRoot service) ["clone", "-q", path, serviceRoot service <> "/clone"]
+    renameDirectory (path <> "/.git") kept
+    renameDirectory (serviceRoot service <> "/clone/.git") (path <> "/.git")
+    git path ["rev-parse", "HEAD"] >>= (@?= commit)
+    _ <- applyFolders service
+    failedWith service project (T.pack "took the place")
+    -- Lockstep's own repository was left where the test put it, untouched.
+    git (serviceRoot service) ["--git-dir", kept, "rev-parse", "HEAD"] >>= (@?= commit)
 
 -- | Git's own record of a repository, compared before and after.
 gitState :: FilePath -> IO (BS.ByteString, BS.ByteString, T.Text, [FilePath])
@@ -396,7 +448,7 @@ staleSetupAfterChange =
       move = setupForm [("name", "Moving"), ("kind", "new"), ("repository", "create"), ("location", new)]
     changed <- post service (Just cookie) (projectPath project <> "/configuration") move
     replyStatus changed @?= 303
-    O.runOrville (servicePool service) (settleSetup seen (Just (Answer oldRequest (MountReady Nothing))))
+    O.runOrville (servicePool service) (settleSetup seen (Just (Answer oldRequest (MountReady Nothing Nothing))))
     current <- DB.entity <$> repositoryOf service project
     (Repository.repositoryPath current == Repository.repositoryPath (DB.entity seen)) @?= False
     case Repository.repositorySetup current of

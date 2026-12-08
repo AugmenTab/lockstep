@@ -9,8 +9,9 @@ repository's configuration names (C-P4.R1 R-G1), the one command that reads
 the person's working tree.
 
 * 'observeBasis': the repository is clean and @HEAD@ is a commit.
-* 'createWorkBranch', 'advanceBranch': the Work Order's branch, created only
-  if absent, moved only from the expected commit (compare-and-swap).
+* 'createBranch', 'advanceBranch': a Supervisor branch (the project's
+  development branch, 'Lockstep.Kernel.GitBasis.developmentBranch'), created
+  only if absent, moved only from the expected commit (compare-and-swap).
 * 'writeSnapshot': the exact tree of a commit written into an empty directory,
   without @.git@, never through a link, within aggregate limits.
 * 'snapshotChanges': what changed in such a directory, refusing anything but
@@ -24,7 +25,7 @@ module Lockstep.Effects.GitSupervisor
   , observeBasis
   , commitBasis
   , isAncestor
-  , createWorkBranch
+  , createBranch
   , branchHead
   , treeEntries
   , writeSnapshot
@@ -36,6 +37,9 @@ module Lockstep.Effects.GitSupervisor
   , CommitMeta (..)
   , commitChanges
   , initializeRepository
+  , stageRepository
+  , publishStaged
+  , startingDirectory
   , startingName
   , startedBy
   , holdsCommit
@@ -308,8 +312,8 @@ checkedOut repo branch = do
 {- | G3: creates the branch at the commit only if it does not exist
 (@branch-exists@ if it points elsewhere; the same commit again is accepted).
 -}
-createWorkBranch :: FilePath -> T.Text -> T.Text -> IO (Either T.Text ())
-createWorkBranch repo branch commit
+createBranch :: FilePath -> T.Text -> T.Text -> IO (Either T.Text ())
+createBranch repo branch commit
   | not (isCommitId commit) = pure (Left (T.pack "commit-invalid"))
   | otherwise = do
       current <- branchHead repo branch
@@ -319,7 +323,7 @@ createWorkBranch repo branch commit
           | c == commit -> pure (Right ())
           | otherwise -> pure (Left (T.pack "branch-exists"))
         Right Nothing -> do
-          made <- git [] repo ["update-ref", "-m", "lockstep: work branch", "refs/heads/" <> T.unpack branch, T.unpack commit, zeroId]
+          made <- git [] repo ["update-ref", "-m", "lockstep: development basis", "refs/heads/" <> T.unpack branch, T.unpack commit, zeroId]
           case made of
             Right _ -> pure (Right ())
             Left _ -> pure (Left (T.pack "branch-exists"))
@@ -640,6 +644,19 @@ a refusal code.
 -}
 initializeRepository :: FilePath -> T.Text -> T.Text -> CommitMeta -> IO (Either T.Text T.Text)
 initializeRepository repo token branch meta = do
+  staged <- stageRepository repo token branch meta
+  case staged of
+    Left code -> pure (Left code)
+    Right commit -> fmap (const commit) <$> publishStaged repo token
+
+{- | The first half of 'initializeRepository': the repository is built and
+marked in 'startingDirectory', and left there, unpublished, so that its
+directory can be identified before it becomes the folder's @.git@
+('publishStaged' renames it, which keeps that identity). The commit's id, or
+a refusal code.
+-}
+stageRepository :: FilePath -> T.Text -> T.Text -> CommitMeta -> IO (Either T.Text T.Text)
+stageRepository repo token branch meta = do
   tmpRoot <- getTemporaryDirectory
   suffix <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 12 :: IO BS.ByteString)
   let
@@ -666,7 +683,6 @@ initializeRepository repo token branch meta = do
         then pure (Left (T.pack "git-exists"))
         else do
           BS.writeFile (startedMarker staging) (TE.encodeUtf8 token)
-          renameDirectory staging (repo <> "/.git")
           pure (Right commit)
     steps = do
       initialized <- run ["init", "--quiet", "--bare", "--initial-branch=" <> T.unpack branch]
@@ -704,7 +720,31 @@ initializeRepository repo token branch meta = do
     Right result -> result
     Left (e :: IOException) -> Left (T.pack "init-failed: " <> T.take 200 (T.pack (show e)))
 
--- | Where 'initializeRepository' builds the repository for the token, inside the directory.
+{- | Publishes the repository 'stageRepository' built for the token as the
+directory's @.git@, in one rename, if it is there, marked for the token, and
+nothing else is the directory's @.git@ yet (@git-exists@, @not-staged@
+otherwise).
+-}
+publishStaged :: FilePath -> T.Text -> IO (Either T.Text ())
+publishStaged repo token = do
+  let
+    staging = startingDirectory repo token
+  taken <- doesPathExist (repo <> "/.git")
+  status <- try (getSymbolicLinkStatus staging)
+  marker <- try (BS.readFile (startedMarker staging))
+  case (taken, status, marker) of
+    (True, _, _) -> pure (Left (T.pack "git-exists"))
+    (False, Right s, Right bytes)
+      | isDirectory s && bytes == TE.encodeUtf8 token -> do
+          renamed <- try (renameDirectory staging (repo <> "/.git"))
+          pure $ case renamed of
+            Right () -> Right ()
+            Left (e :: IOException) -> Left (T.pack "publish-failed: " <> T.take 200 (T.pack (show e)))
+    (False, Left (_ :: IOException), _) -> pure (Left (T.pack "not-staged"))
+    (False, _, Left (_ :: IOException)) -> pure (Left (T.pack "not-staged"))
+    _ -> pure (Left (T.pack "not-staged"))
+
+-- | Where 'stageRepository' builds the repository for the token, inside the directory.
 startingDirectory :: FilePath -> T.Text -> FilePath
 startingDirectory repo token =
   repo <> "/" <> startingName token

@@ -171,6 +171,23 @@ git_identity_of() { # DIR
   stat -L -c '%d:%i' "$1/.git" 2>/dev/null || stat -L -f '%d:%i' "$1/.git" 2>/dev/null || true
 }
 
+# The name and device and inode of the one directory (not a link) in a folder
+# where Lockstep is starting a repository, as NAME/IDENTITY; nothing when there
+# is none or more than one. Lockstep makes that directory .git by renaming it,
+# which keeps the identity, so it can bind the repository it built to the
+# identity the host reports before the repository is published.
+staged_identity_of() { # DIR
+  local found="" candidate
+  for candidate in "$1"/.lockstep-start-*; do
+    if [ -d "$candidate" ] && [ ! -L "$candidate" ]; then
+      [ -z "$found" ] || return 0
+      found=$candidate
+    fi
+  done
+  [ -n "$found" ] || return 0
+  printf '%s/%s' "${found##*/}" "$(identity_of "$found")"
+}
+
 # Whether the first path is the second or inside it.
 within() { # INNER OUTER
   [ "$1" = "$2" ] && return 0
@@ -193,8 +210,10 @@ parent_dirs="/ /tmp /home /root /opt /mnt /media /srv /users /volumes /private /
 # it could not be resolved). Changes nothing.
 folder_problem() { # ACCESS INTENT PATH SOURCE
   local access=$1 intent=$2 path=$3 source=$4 key dest home_key d
+  # An adopted folder is shared read-only unless its owner allowed Lockstep to
+  # write its development branch there (rw adopt); a new project's is written.
   case "$access:$intent" in
-    rw:create | ro:adopt) ;;
+    rw:create | ro:adopt | rw:adopt) ;;
     *) say "Lockstep asked for this folder in a way the launcher does not accept ($access, $intent)."; return ;;
   esac
   case $path in
@@ -451,12 +470,13 @@ apply_folders() {
   fi
 
   # 6. The answer, for the request decided: with each shared folder, the host
-  #    identity of the Git directory in it (empty if there is none yet).
+  #    identity of the Git directory in it (empty if there is none yet) and of
+  #    a repository Lockstep is starting there (empty if none).
   printf 'request\t%s\n' "$request" > "$status"
   i=0
   while [ "$i" -lt "$n" ]; do
     if [ -z "${verdicts[i]}" ]; then
-      printf 'ok\t%s\t%s\n' "${paths[i]}" "$(git_identity_of "${srcs[i]}")" >> "$status"
+      printf 'ok\t%s\t%s\t%s\n' "${paths[i]}" "$(git_identity_of "${srcs[i]}")" "$(staged_identity_of "${srcs[i]}")" >> "$status"
     else
       printf 'error\t%s\t%s\n' "${paths[i]}" "${verdicts[i]}" >> "$status"
     fi
