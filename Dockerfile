@@ -79,6 +79,12 @@ RUN apt-get update \
       && apt-get clean \
       && rm -rf /var/lib/apt/lists/*
 
+# The VM accounts the guest executor runs a role as (runtime/vm/vms.sh): the
+# Supervisor's integration tests run it here with the same accounts, without
+# sudo, so a role's read-only and protected-input boundaries are real there too.
+RUN useradd --create-home --shell /bin/bash engineer \
+      && useradd --create-home --shell /bin/bash check
+
 # The service reaches its execution VMs over SSH (R2: runtime/vm), with the
 # key and pinned host keys the launcher mounts read-only at /vm.
 RUN apt-get update \

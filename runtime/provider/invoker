@@ -111,6 +111,10 @@ class Running:
 
 
 def start(directory):
+    # Cancelled before it was claimed (the service gave up on it): it never starts late.
+    if os.path.exists(os.path.join(directory, "cancel")):
+        write_json(directory, "exit.json", {"outcome": "cancelled"})
+        return None
     try:
         with open(os.path.join(directory, "request.json"), encoding="utf-8") as f:
             request = json.load(f)

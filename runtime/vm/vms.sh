@@ -4,22 +4,30 @@
 # for folders: a first line "request TAB id", then one line per VM it needs
 # running, "dev TAB name TAB cpus TAB memory-mib TAB disk-gib" (a project's
 # development VM, whose disk persists while the project exists) or
-# "verify TAB name TAB cpus TAB memory-mib TAB disk-gib" (the shared verifier,
-# whose disk is made fresh from the base image every time it starts and thrown
-# away when it stops). Every VM not named is stopped. The watcher applies a new
-# request (apply_vms) and answers in vms.status: "request TAB id", then
-# "vm TAB name TAB started TAB port" or "vm TAB name TAB failed TAB reason".
-# Started means QEMU runs; the service waits for the VM's SSH itself.
+# "verify TAB name TAB cpus TAB memory-mib TAB disk-gib TAB token" (the shared
+# verifier, whose disk is made fresh from the base image every time it starts
+# and thrown away when it stops; the token, new for each start, is written
+# into it so the service can confirm it reached this start's VM). Every VM not
+# named is stopped. The watcher applies a new request (apply_vms) and answers
+# in vms.status: "request TAB id", then "vm TAB name TAB started TAB port" or
+# "vm TAB name TAB failed TAB reason" for each VM named, and
+# "vm TAB name TAB stopped" or "vm TAB name TAB stop-failed TAB reason" for each
+# one it stopped. Started means QEMU runs; the service waits for the VM's SSH
+# itself. A VM's QEMU is only ever signalled after its identity is checked (the
+# process's command line names this VM's disk), never on a PID file alone.
 #
 # Each VM: QEMU with hardware virtualization, a copy-on-write disk over the
 # pinned Ubuntu image, user-mode networking with restrict=on (no route out of
 # the VM: no internet, no host services) and one forwarded port, 127.0.0.1 to
 # the VM's SSH, for the service. Its first boot (cloud-init) creates the user
-# lockstep (the service's, with the Engineer's sudo in its own VM), the user
-# check (no sudo; the verifier runs checks as check), installs the guest
-# executor and a host key made here, so the service knows the key before it
-# connects. Nothing of the owner's (folders, credentials, Docker) is given to a
-# VM; the provider's sign-in never leaves the provider container.
+# lockstep (the service's own SSH account, with sudo; no role runs as it), the
+# user engineer (the Implementer's tools; no sudo) and the user check (the
+# Planner's and Reviewer's read-only tools and the checks; no sudo), installs
+# the guest executor and a host key made here, so the service knows the key
+# before it connects. Since no role's account can become another, killing an
+# account's processes ends everything a role started. Nothing of the owner's
+# (folders, credentials, Docker) is given to a VM; the provider's sign-in never
+# leaves the provider container.
 #
 # Derived from the Phase 5/6 QEMU backend (scripts/capsule/qemu-backend.sh),
 # without its egress proxy, Docker provisioning and audit records.
@@ -101,8 +109,8 @@ vm_write_access() {
   mv "$config" "$vm_dir/access/ssh_config"
 }
 
-vm_write_seed() { # NAME
-  local d=$vm_dir/$1 s client private public instance
+vm_write_seed() { # NAME [TOKEN]
+  local d=$vm_dir/$1 s client private public instance token=${2:-none}
   s=$d/seed
   rm -rf "$s" "$d/seed.iso"
   mkdir -m 700 "$s"
@@ -118,6 +126,9 @@ users:
     lock_passwd: true
     ssh_authorized_keys:
       - $client
+  - name: engineer
+    shell: /bin/bash
+    lock_passwd: true
   - name: check
     shell: /bin/bash
     lock_passwd: true
@@ -136,6 +147,9 @@ write_files:
     permissions: "0755"
     encoding: b64
     content: $(base64 < "$root/runtime/vm/guest-exec" | tr -d '\n')
+  - path: /opt/lockstep/instance
+    permissions: "0644"
+    content: $token
 EOF
   instance=$(vm_sha "$s/user-data" | cut -c 1-16)
   printf 'instance-id: lockstep-%s-%s\nlocal-hostname: lockstep-%s\n' "$1" "$instance" "$1" > "$s/meta-data"
@@ -149,16 +163,28 @@ EOF
   [ -f "$d/seed.iso" ]
 }
 
-vm_pid() { # NAME -> the live QEMU pid, or nothing
-  local p
+# The live QEMU pid of the VM, or nothing: the PID file's process only if it
+# is still this VM's QEMU (its command line names this VM and its disk), so a
+# number another process took over is never signalled.
+vm_pid() { # NAME
+  local p args
   p=$(head -n 1 "$vm_dir/$1/qemu.pid" 2>/dev/null | tr -cd '0-9' || true)
-  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "$p"; fi
+  [ -n "$p" ] || return 0
+  args=$(ps -ww -p "$p" -o args= 2>/dev/null || true)
+  case "$args" in
+    *qemu-system-*" -name lockstep-$1 "*"file=$vm_dir/$1/disk.qcow2"*) echo "$p" ;;
+  esac
 }
 
-# Starts the VM (its disk made first if it has none). Prints ok or a reason.
-vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB
-  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 d=$vm_dir/$2 why accel
+# Starts the VM (its disk made first if it has none). Prints ok or a reason. A
+# verifier is only ever started fresh: one still running is refused, not reused.
+vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
+  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel
   [[ $cpus =~ ^[0-9]{1,2}$ ]] && [[ $mem =~ ^[0-9]{3,6}$ ]] && [[ $disk =~ ^[0-9]{1,4}$ ]] || { echo "the VM's resources are invalid"; return; }
+  if [ "$kind" = verify ]; then
+    [[ $token =~ ^[0-9a-f]{16,64}$ ]] || { echo "the verifier's token is invalid"; return; }
+    [ -z "$(vm_pid "$name")" ] || { echo "a previous verifier is still running"; return; }
+  fi
   [ -n "$(vm_pid "$name")" ] && { echo ok; return; }
   command -v qemu-system-aarch64 > /dev/null 2>&1 || { echo "QEMU is not installed (qemu-system-aarch64)"; return; }
   accel=$(vm_accel) || { echo "this computer has no supported hypervisor"; return; }
@@ -166,7 +192,7 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB
   [ "$why" = ok ] || { echo "$why"; return; }
   vm_prepare "$name"
   vm_write_access
-  vm_write_seed "$name" || { echo "the VM's first-boot configuration could not be made"; return; }
+  vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
   # A verifier always starts from the clean image.
   [ "$kind" = verify ] && rm -f "$d/disk.qcow2"
   if [ ! -f "$d/disk.qcow2" ]; then
@@ -186,7 +212,10 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB
 }
 
 # Stops the VM: a development VM is asked to power off first (its disk is
-# kept); a verifier is ended and its disk thrown away.
+# kept); a verifier is ended and its disk thrown away. Only this VM's own QEMU
+# is signalled (vm_pid), and only once it is confirmed gone is the VM stopped:
+# prints ok, or a reason (its disk and PID file are then kept, so nothing new
+# starts over it).
 vm_stop() { # NAME
   local d=$vm_dir/$1 pid i
   pid=$(vm_pid "$1")
@@ -195,21 +224,27 @@ vm_stop() { # NAME
       ssh -i "$vm_dir/access/client" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 \
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_dir/access/known_hosts" -o HostKeyAlias="$1" \
         -p "$(cat "$d/port")" lockstep@127.0.0.1 sudo -n systemctl poweroff < /dev/null > /dev/null 2>&1 || true
-      for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      for i in $(seq 1 30); do [ -n "$(vm_pid "$1")" ] || break; sleep 1; done
     fi
-    kill "$pid" 2>/dev/null || true
-    for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-    kill -9 "$pid" 2>/dev/null || true
+    [ -n "$(vm_pid "$1")" ] && kill "$pid" 2>/dev/null
+    for i in $(seq 1 50); do [ -n "$(vm_pid "$1")" ] || break; sleep 0.1; done
+    [ -n "$(vm_pid "$1")" ] && kill -9 "$pid" 2>/dev/null
+    for i in $(seq 1 50); do [ -n "$(vm_pid "$1")" ] || break; sleep 0.1; done
+    if [ -n "$(vm_pid "$1")" ]; then
+      echo "its QEMU process $pid did not end"
+      return
+    fi
   fi
   rm -f "$d/qemu.pid"
   if [ -f "$d/kind" ] && [ "$(cat "$d/kind")" = verify ]; then
     rm -f "$d/disk.qcow2"
   fi
+  echo ok
 }
 
 # Decides the current VM request: every VM named is started, every other stopped.
 apply_vms() {
-  local desired=$state_dir/vms.desired snapshot status request kind name cpus mem disk why d
+  local desired=$state_dir/vms.desired snapshot status request kind name cpus mem disk token why d
   local -a wanted=()
   snapshot=$(mktemp "$state_dir/vms.snapshot.XXXXXX")
   status=$(mktemp "$state_dir/vms.status.XXXXXX")
@@ -217,7 +252,30 @@ apply_vms() {
   request=$(request_of "$snapshot")
   vm_prepare_access
   printf 'request\t%s\n' "$request" > "$status"
-  while IFS="$tab" read -r kind name cpus mem disk; do
+  # Every VM not wanted is stopped first, so a verifier's new start never meets the old one.
+  while IFS="$tab" read -r kind name _; do
+    case "$kind:$name" in
+      dev:dev-[0-9a-f]* | verify:verify) wanted+=("$name") ;;
+    esac
+  done < <(sed 1d "$snapshot")
+  for d in "$vm_dir"/*/; do
+    name=$(basename "$d")
+    [ "$name" = access ] && continue
+    case " ${wanted[*]-} " in
+      *" $name "*) ;;
+      *)
+        [ -f "$d/qemu.pid" ] || continue
+        why=$(vm_stop "$name")
+        if [ "$why" = ok ]; then
+          printf 'vm\t%s\tstopped\n' "$name" >> "$status"
+        else
+          printf 'vm\t%s\tstop-failed\t%s\n' "$name" "$why" >> "$status"
+        fi
+        ;;
+    esac
+  done
+  wanted=()
+  while IFS="$tab" read -r kind name cpus mem disk token; do
     case "$kind:$name" in
       dev:dev-[0-9a-f]* | verify:verify) ;;
       *) continue ;;
@@ -226,21 +284,13 @@ apply_vms() {
     wanted+=("$name")
     mkdir -p "$vm_dir/$name"
     printf '%s\n' "$kind" > "$vm_dir/$name/kind"
-    why=$(vm_start "$kind" "$name" "$cpus" "$mem" "$disk")
+    why=$(vm_start "$kind" "$name" "$cpus" "$mem" "$disk" "$token")
     if [ "$why" = ok ]; then
       printf 'vm\t%s\tstarted\t%s\n' "$name" "$(cat "$vm_dir/$name/port")" >> "$status"
     else
       printf 'vm\t%s\tfailed\t%s\n' "$name" "$why" >> "$status"
     fi
   done < <(sed 1d "$snapshot")
-  for d in "$vm_dir"/*/; do
-    name=$(basename "$d")
-    [ "$name" = access ] && continue
-    case " ${wanted[*]-} " in
-      *" $name "*) ;;
-      *) vm_stop "$name" ;;
-    esac
-  done
   mv "$status" "$state_dir/vms.status"
   printf '%s\n' "$request" > "$snapshot"
   mv "$snapshot" "$state_dir/vms.applied"
@@ -256,7 +306,7 @@ stop_vms() {
   local d
   [ -d "$vm_dir" ] || return 0
   for d in "$vm_dir"/*/; do
-    [ "$(basename "$d")" = access ] || vm_stop "$(basename "$d")"
+    [ "$(basename "$d")" = access ] || vm_stop "$(basename "$d")" > /dev/null
   done
   rm -f "$state_dir/vms.applied"
 }

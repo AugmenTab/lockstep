@@ -5,26 +5,38 @@
 # Lockstep service (the trusted executor) pipes one request ({"v":1,"seq":N,"op":OP,"args":{...}})
 # over SSH to
 #
-#   guest-exec --workspace DIR --op OP --limit-seconds N --output-limit BYTES
+#   guest-exec --workspace DIR --invocation ID --op OP --limit-seconds N --output-limit BYTES
 #
-# and relays the JSON result it prints. This program runs INSIDE the untrusted VM: nothing it prints
-# is trusted. The service takes the outcome, deadline and size from its own observation and only
-# relays this program's JSON to the provider as tool output.
+# as the role's own account (engineer: the Implementer; check: the Planner, the Reviewer and the
+# checks; neither has sudo) and relays the JSON result it prints. This program runs INSIDE the
+# untrusted VM: nothing it prints is trusted. The service takes the outcome, deadline and size from
+# its own observation and only relays this program's JSON to the provider as tool output.
 #
-#   guest-exec --cancel SEQ     ends the process group of the running call SEQ (the service's cancel)
+#   guest-exec --cancel ID SEQ   ends the process group of the running call SEQ of invocation ID, if
+#                                the recorded process is still that call's (its start time), and
+#                                says whether it is gone
+#   guest-exec --settle USER...  (root) kills every process of these accounts and says whether none
+#                                is left: a role's processes cannot outlive its turn
 #
 # and the workspace's transfer, in the frame format of Lockstep.Kernel.Candidate (a kind byte f, x
 # or l, the path, NUL, the length in decimal, NUL, the bytes):
 #
-#   guest-exec --restore --workspace DIR   replaces DIR with the frames on stdin, as its Git baseline
+#   guest-exec --restore --workspace DIR [--owner USER | --protect]
+#       (root) settles the role accounts, then replaces DIR with the frames on stdin, as its Git
+#       baseline; --owner gives it to the account that may change it, --protect makes every file
+#       root's and every directory sticky and writable: a check can add outputs, never change,
+#       remove or rename a file of the candidate
 #   guest-exec --collect --workspace DIR   prints the files Git would consider (tracked, and new
 #                                          files not ignored) as frames
-#   guest-exec --ignored --workspace DIR   lists the ignored files and directories (build outputs)
+#   guest-exec --generated --workspace DIR (root) lists what is not part of the baseline (outputs)
+#   guest-exec --intact --workspace DIR    (root) refuses (exit 5, the paths) if a file of the
+#                                          baseline was changed or removed
 #   guest-exec --fetch PATH --workspace DIR  prints one regular file of the workspace
 #
 # Derived from the Phase 5 capsule guest executor (scripts/capsule/guest-exec at 2e71f9a).
 import json
 import os
+import pwd
 import re
 import signal
 import stat
@@ -34,6 +46,10 @@ import time
 
 # Per-user state for cancellation (the guest user runs both the call and its cancel).
 STATE = os.path.join(os.path.expanduser("~"), ".cache", "lockstep-exec")
+# The accounts a role's processes run as.
+ROLE_ACCOUNTS = ("engineer", "check")
+NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+INVOCATION = re.compile(r"[0-9a-f]{1,64}")
 
 
 def no_duplicates(pairs):
@@ -142,7 +158,23 @@ def op_edit(ws, a, _limit):
     return {"stdout": "edited %s" % p}
 
 
-def op_exec(ws, a, limit, deadline, seq):
+def start_time(pid):
+    """The kernel's start time of the process (clock ticks since boot), or None if it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            raw = f.read()
+    except OSError:
+        return None
+    # The command name is in parentheses and may hold spaces: the fields follow its last ")".
+    fields = raw[raw.rindex(")") + 2:].split()
+    return fields[19]
+
+
+def call_state(invocation, seq):
+    return os.path.join(STATE, "%s-%d" % (invocation, seq))
+
+
+def op_exec(ws, a, limit, deadline, invocation, seq):
     cmd = a.get("command")
     if not isinstance(cmd, str) or cmd == "":
         raise ValueError("bad command")
@@ -154,54 +186,133 @@ def op_exec(ws, a, limit, deadline, seq):
     started = time.monotonic()
     proc = subprocess.Popen(["/bin/bash", "-c", cmd], cwd=ws, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    with open(os.path.join(STATE, "%d.pgid" % seq), "w") as f:
-        f.write(str(proc.pid))
+    record = call_state(invocation, seq)
+    with open(record + ".pgid", "w") as f:
+        f.write("%d %s" % (proc.pid, start_time(proc.pid)))
     outcome = "exited"
     try:
-        out, err = proc.communicate(timeout=max(budget, 1))
-    except subprocess.TimeoutExpired:
-        outcome = "timed-out"
-        kill_group(proc.pid)
-        out, err = proc.communicate()
-    if os.path.exists(os.path.join(STATE, "%d.cancelled" % seq)):
-        outcome = "cancelled"
+        try:
+            out, err = proc.communicate(timeout=max(budget, 1))
+        except subprocess.TimeoutExpired:
+            outcome = "timed-out"
+            kill_group(proc.pid)
+            out, err = proc.communicate()
+        if os.path.exists(record + ".cancelled"):
+            outcome = "cancelled"
+    finally:
+        for suffix in (".pgid", ".cancelled"):
+            try:
+                os.unlink(record + suffix)
+            except FileNotFoundError:
+                pass
     o, t1 = cut(out, limit)
     e, t2 = cut(err, limit)
     return {"outcome": outcome, "exit": proc.returncode, "stdout": o, "stderr": e, "truncated": t1 or t2,
             "elapsed_ms": int((time.monotonic() - started) * 1000)}
 
 
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def kill_group(pgid):
+    """TERM, then KILL; True once no process of the group is left (within about 5 s)."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pgid, sig)
         except ProcessLookupError:
-            return
-        time.sleep(0.5)
+            return True
+        for _ in range(25):
+            if not group_alive(pgid):
+                return True
+            time.sleep(0.1)
+    return not group_alive(pgid)
 
 
-def cancel(seq):
-    path = os.path.join(STATE, "%d.pgid" % seq)
+def cancel(invocation, seq):
+    record = call_state(invocation, seq)
     try:
-        with open(path) as f:
-            pgid = int(f.read().strip())
+        with open(record + ".pgid") as f:
+            pid_text, recorded = f.read().split()
+        pgid = int(pid_text)
     except (OSError, ValueError):
         print("not-running")
         return 0
-    with open(os.path.join(STATE, "%d.cancelled" % seq), "w") as f:
+    # A recorded process whose start time differs is another process that took the number.
+    if start_time(pgid) != recorded:
+        print("not-running")
+        return 0
+    with open(record + ".cancelled", "w") as f:
         f.write("1")
-    kill_group(pgid)
-    print("cancelled")
-    return 0
+    if kill_group(pgid):
+        print("cancelled")
+        return 0
+    print("still-running")
+    return 6
+
+
+def uid_of(name):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+
+def processes_of(uids):
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + entry).st_uid in uids:
+                found.append(int(entry))
+        except OSError:
+            pass
+    return found
+
+
+def settle(names):
+    """Kills every process of the accounts; 0 once none is left (within about 10 s), else 6."""
+    uids = set()
+    for name in names:
+        if not NAME.fullmatch(name) or name not in ROLE_ACCOUNTS:
+            sys.stderr.write("not a role account: %s\n" % name)
+            return 64
+        uid = uid_of(name)
+        if uid is not None and uid != 0:
+            uids.add(uid)
+    for _ in range(100):
+        left = [p for p in processes_of(uids) if p != os.getpid()]
+        if not left:
+            return 0
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.1)
+    sys.stderr.write("still running: %s\n" % " ".join(str(p) for p in processes_of(uids)))
+    return 6
 
 
 GIT_ENV = {"GIT_AUTHOR_NAME": "Lockstep", "GIT_AUTHOR_EMAIL": "basis@lockstep.invalid",
            "GIT_COMMITTER_NAME": "Lockstep", "GIT_COMMITTER_EMAIL": "basis@lockstep.invalid"}
 
 
+# The workspace's own repository is Lockstep's baseline: nothing a candidate holds may run from it.
+GIT_SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
+              "-c", "core.pager=cat", "-c", "safe.directory=*"]
+
+
 def git(ws, *args, check=True):
     env = dict(os.environ, **GIT_ENV)
-    return subprocess.run(["git", "-C", ws] + list(args), env=env, check=check,
+    return subprocess.run(["git", "--no-pager", "-C", ws] + GIT_SAFETY + list(args), env=env, check=check,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
 
@@ -225,9 +336,16 @@ def frame(kind, path, body):
     return kind.encode() + path.encode("utf-8") + b"\0" + str(len(body)).encode() + b"\0" + body
 
 
-def restore(ws):
+def restore(ws, owner, protect):
     frames = read_frames(sys.stdin.buffer.read())
-    os.makedirs(ws, exist_ok=True)
+    # No process of a role's earlier turn may outlive it into this workspace.
+    if settle(ROLE_ACCOUNTS) != 0:
+        sys.stderr.write("an earlier role's process is still running\n")
+        return 6
+    os.umask(0o022)
+    os.makedirs(ws, mode=0o755, exist_ok=True)
+    os.chown(ws, 0, 0)
+    os.chmod(ws, 0o755)
     for name in os.listdir(ws):
         full = os.path.join(ws, name)
         if os.path.isdir(full) and not os.path.islink(full):
@@ -246,6 +364,41 @@ def restore(ws):
     git(ws, "init", "-q", "-b", "basis")
     git(ws, "add", "-A", "-f")
     git(ws, "commit", "-q", "--allow-empty", "--no-verify", "-m", "Lockstep basis")
+    if owner is not None:
+        account = pwd.getpwnam(owner)
+        for here, dirs, files in os.walk(ws):
+            for name in dirs + files:
+                os.lchown(os.path.join(here, name), account.pw_uid, account.pw_gid)
+        os.chown(ws, account.pw_uid, account.pw_gid)
+    elif protect:
+        # Every file stays root's; every directory but the baseline's own repository becomes sticky
+        # and writable, so a check adds outputs beside the candidate but cannot touch the candidate.
+        for here, dirs, _ in os.walk(ws):
+            if here == os.path.join(ws, ".git") or here.startswith(os.path.join(ws, ".git") + os.sep):
+                continue
+            for name in dirs:
+                full = os.path.join(here, name)
+                if name != ".git" or here != ws:
+                    if not os.path.islink(full):
+                        os.chmod(full, 0o1777)
+        os.chmod(ws, 0o1777)
+    return 0
+
+
+def generated(ws):
+    """What is not part of the baseline: every untracked file or directory, ignored or not."""
+    listed = git(ws, "ls-files", "-z", "-o", "--directory")
+    for raw in sorted(p for p in listed.split(b"\0") if p):
+        print(raw.decode("utf-8", "replace"))
+    return 0
+
+
+def intact(ws):
+    changed = git(ws, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "HEAD", "--")
+    paths = [p.decode("utf-8", "replace") for p in changed.split(b"\0") if p]
+    if paths:
+        sys.stdout.write("\n".join(paths) + "\n")
+        return 5
     return 0
 
 
@@ -273,14 +426,6 @@ def collect(ws):
     return 0
 
 
-def ignored(ws):
-    listed = git(ws, "ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory")
-    for raw in listed.split(b"\0"):
-        if raw:
-            print(raw.decode("utf-8", "replace"))
-    return 0
-
-
 def fetch(ws, path):
     real_ws = os.path.realpath(ws)
     full = os.path.realpath(os.path.join(ws, path))
@@ -295,32 +440,47 @@ def fetch(ws, path):
 def transfer(argv):
     mode, rest = argv[0], argv[1:]
     target = None
+    owner = None
+    protect = False
     if mode == "--fetch" and rest:
         target = rest.pop(0)
+    if mode == "--restore" and rest and rest[0] == "--protect":
+        protect = True
+        rest.pop(0)
+    if mode == "--restore" and len(rest) == 4 and rest[2] == "--owner" and NAME.fullmatch(rest[3]) \
+            and rest[3] in ROLE_ACCOUNTS:
+        owner = rest[3]
+        rest = rest[:2]
     if len(rest) != 2 or rest[0] != "--workspace":
         sys.stderr.write("usage\n")
         return 64
     ws = rest[1]
     if mode == "--restore":
-        return restore(ws)
+        return restore(ws, owner, protect)
     if mode == "--collect":
         return collect(ws)
-    if mode == "--ignored":
-        return ignored(ws)
+    if mode == "--generated":
+        return generated(ws)
+    if mode == "--intact":
+        return intact(ws)
     return fetch(ws, target)
 
 
 def main():
     argv = sys.argv[1:]
-    if len(argv) == 2 and argv[0] == "--cancel" and re.fullmatch(r"[0-9]{1,9}", argv[1]):
-        return cancel(int(argv[1]))
-    if argv and argv[0] in ("--restore", "--collect", "--ignored", "--fetch"):
+    if len(argv) == 3 and argv[0] == "--cancel" and INVOCATION.fullmatch(argv[1]) \
+            and re.fullmatch(r"[0-9]{1,9}", argv[2]):
+        return cancel(argv[1], int(argv[2]))
+    if len(argv) >= 2 and argv[0] == "--settle":
+        return settle(argv[1:])
+    if argv and argv[0] in ("--restore", "--collect", "--generated", "--intact", "--fetch"):
         try:
             return transfer(argv)
-        except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
             sys.stderr.write("%s: %s\n" % (type(e).__name__, e))
             return 1
-    opts = {"--workspace": None, "--op": None, "--limit-seconds": "600", "--output-limit": "1048576"}
+    opts = {"--workspace": None, "--invocation": None, "--op": None, "--limit-seconds": "600",
+            "--output-limit": "1048576"}
     while argv:
         k = argv.pop(0)
         if k not in opts or not argv:
@@ -328,6 +488,10 @@ def main():
             return 64
         opts[k] = argv.pop(0)
     ws = opts["--workspace"]
+    invocation = opts["--invocation"]
+    if ws is None or invocation is None or not INVOCATION.fullmatch(invocation):
+        print(json.dumps(result(None, "refused", detail="usage")))
+        return 64
     try:
         os.makedirs(ws, exist_ok=True)
     except OSError:
@@ -360,7 +524,7 @@ def main():
         elif op == "edit":
             body = op_edit(ws, args, limit)
         elif op == "exec":
-            body = op_exec(ws, args, limit, deadline, seq)
+            body = op_exec(ws, args, limit, deadline, invocation, seq)
         else:
             print(json.dumps(result(seq, "refused", detail="unknown-op")))
             return 0
