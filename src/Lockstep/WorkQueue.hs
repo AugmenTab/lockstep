@@ -258,15 +258,17 @@ from its own recorded transitions. Runs in the caller's transaction.
 -}
 engineeringMove :: O.MonadOrville m => WorkUnitId -> Column -> m ()
 engineeringMove unit column = do
-  found <- O.findEntity DB.workUnitTable unit
-  for_ found $ \current -> do
+  before <- O.findEntity DB.workUnitTable unit
+  for_ before $ \found -> do
     let
-      project = WorkUnit.workUnitProjectId (DB.entity current)
+      project = WorkUnit.workUnitProjectId (DB.entity found)
     lockProject project
+    -- Read again with the project locked (R2-B8): the revision bumped is the one now stored.
     queue <- loadQueue project
-    reposition queue unit column (L.length (L.filter ((/= unit) . DB.entityKey) (unitsIn column queue)))
-    bumpRevision unit (WorkUnit.workUnitRevision (DB.entity current))
-    advanceQueue project queue
+    for_ (L.find ((== unit) . DB.entityKey) (queueUnits queue)) $ \current -> do
+      reposition queue unit column (L.length (L.filter ((/= unit) . DB.entityKey) (unitsIn column queue)))
+      bumpRevision unit (WorkUnit.workUnitRevision (DB.entity current))
+      advanceQueue project queue
 
 -- Internals ----------------------------------------------------------------------
 

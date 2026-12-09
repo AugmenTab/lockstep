@@ -35,6 +35,8 @@ import System.IO (FilePath)
 import System.Posix.Files (fileMode, getFileStatus, groupModes, otherModes)
 import Text.Show (Show (show))
 
+import Lockstep.Effects.Vm (VmAllocation (..), allocationProblem, defaultAllocation)
+
 -- | A secret value. 'show' never reveals it.
 newtype Secret
   = Secret T.Text
@@ -81,6 +83,8 @@ data ServerConfig
   -- ^ where the service and the launcher exchange the folder access list
   , hostHome :: Maybe T.Text
   -- ^ the owner's home directory on the host, which is never mounted whole
+  , vmAllocation :: VmAllocation
+  -- ^ what each development VM and the verifier get (bounded by 'allocationProblem')
   }
   deriving (Show)
 
@@ -126,8 +130,28 @@ data RawServer
   , rawPublicPort :: Integer
   , rawStateDirectory :: T.Text
   , rawHostHome :: Maybe T.Text
+  , rawVm :: Maybe RawVm
   , rawServerExtra :: Map.Map T.Text FC.AnyJSON
   }
+
+data RawVm
+  = RawVm
+  { rawCpus :: Integer
+  , rawMemoryMib :: Integer
+  , rawDiskGib :: Integer
+  , rawVmExtra :: Map.Map T.Text FC.AnyJSON
+  }
+
+rawVmSchema :: FC.Fleece t => FC.Schema t RawVm
+rawVmSchema =
+  FC.object $
+    FC.additional
+      ( FC.constructor RawVm
+          #+ FC.required "cpus" rawCpus FC.integer
+          #+ FC.required "memory_mib" rawMemoryMib FC.integer
+          #+ FC.required "disk_gib" rawDiskGib FC.integer
+      )
+      (FC.additionalFields rawVmExtra FC.anyJSON)
 
 data RawSystem
   = RawSystem
@@ -158,6 +182,7 @@ rawServerSchema =
           #+ FC.required "public_port" rawPublicPort FC.integer
           #+ FC.required "state_directory" rawStateDirectory FC.text
           #+ FC.optional "host_home" rawHostHome FC.text
+          #+ FC.optional "vm" rawVm rawVmSchema
       )
       (FC.additionalFields rawServerExtra FC.anyJSON)
 
@@ -196,6 +221,17 @@ validate raw =
       databasePort <- port "database.port" (rawPort db)
       listen <- port "server.listen_port" (rawListenPort server)
       public <- port "server.public_port" (rawPublicPort server)
+      allocation <-
+        case rawVm server of
+          Nothing -> Right defaultAllocation
+          Just vm -> do
+            unknown (rawVmExtra vm)
+            let
+              inInt n = if n >= 0 && n <= 1048576 then Just (fromInteger n) else Nothing
+              chosen = VmAllocation <$> inInt (rawCpus vm) <*> inInt (rawMemoryMib vm) <*> inInt (rawDiskGib vm)
+            case chosen of
+              Nothing -> Left (ConfigInvalid "server.vm is out of range")
+              Just a -> maybe (Right a) (\problem -> Left (ConfigInvalid ("server.vm: " <> T.unpack problem))) (allocationProblem a)
       pure
         SystemConfig
           { databaseConfig =
@@ -212,6 +248,7 @@ validate raw =
                 , publicPort = public
                 , stateDirectory = T.unpack (rawStateDirectory server)
                 , hostHome = rawHostHome server
+                , vmAllocation = allocation
                 }
           }
 

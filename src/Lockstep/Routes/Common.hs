@@ -155,6 +155,8 @@ data EngineeringAction
   | StopAction
   | PauseAction
   | ResumeAction
+  | -- | approve the Contract revision the run waits on, and resume
+    ApproveAction
   deriving (Bounded, Enum, Eq)
 
 engineeringActionText :: EngineeringAction -> T.Text
@@ -164,6 +166,7 @@ engineeringActionText action =
     StopAction -> "stop"
     PauseAction -> "pause"
     ResumeAction -> "resume"
+    ApproveAction -> "approve"
 
 -- | What a person decides about technically accepted work.
 data WorkDecision

@@ -2,26 +2,33 @@
 
 {- | A deterministic machinery for the Supervisor's integration tests.
 
-Its "VMs" are directories of this machine, and every workspace operation is
-the real guest executor (@runtime/vm/guest-exec@) run on them: restore,
-collect, ignored files, fetch. Checks run with bash in the verifier's
-directory and report their real exit status. Only the roles are scripted:
-each invocation takes the next step scripted for its role, which may change
-the workspace as a role's tools would, and answers as the provider would.
+Its "VMs" are directories of this machine (in the test container), and every
+workspace operation is the real guest executor (@runtime/vm/guest-exec@) run
+on them as the VM runs it: restore, the integrity check and the list of
+generated files as root; collection as @engineer@; checks and fetches as
+@check@ (by @setpriv@), so a check cannot change the candidate here either.
+Checks report their real exit status. Only the roles are scripted: each
+invocation takes the next step scripted for its role, which may change the
+workspace as a role's tools would, and answers as the provider would.
 -}
 module Lockstep.Support.Engine
   ( Fixture (..)
   , newFixture
   , fixtureMachinery
+  , holdAt
   , Step
   , script
   , answering
   , answeringCostly
+  , answeringUnmetered
   , writing
   , unreadableAnswer
   , waitingForCancel
   , providerFailure
+  , unsettledEnd
   , promptsTo
+  , ContractSpec (..)
+  , contract
   , contractJson
   , implementerJson
   , reviewJson
@@ -29,6 +36,7 @@ module Lockstep.Support.Engine
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Monad (forever)
 import Data.Aeson ((.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as BS
@@ -42,11 +50,12 @@ import Flipstone.Prelude
 import System.Directory (createDirectoryIfMissing, makeAbsolute, removePathForcibly)
 import System.FilePath (takeDirectory)
 import System.IO (FilePath)
+import System.Posix.Files (setFileMode)
 import Text.Show (show)
 
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Effects.Provider (RoleRequest (..))
-import Lockstep.Engine.Machinery (Machinery (..), Place (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Role (..), Usage (..))
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -60,22 +69,41 @@ data Fixture
   { fixtureRoot :: FilePath
   , fixtureSteps :: IORef [(Role, Step)]
   , fixturePrompts :: IORef [(Role, T.Text)]
+  , fixtureTools :: IORef [(Role, [T.Text])]
+  -- ^ the tools each invocation was given
   , fixtureVerifiers :: IORef Int
   -- ^ how many times a fresh verifier was made
-  , fixtureAbandoned :: IORef [T.Text]
+  , fixtureEnded :: IORef [T.Text]
+  -- ^ the invocations the Supervisor asked to confirm ended, in order
+  , fixtureConfirms :: IORef Bool
+  -- ^ whether such an end is confirmed (the provider and the VM say so)
+  , fixtureHoldAt :: IORef (Maybe Checkpoint)
+  -- ^ a checkpoint the Supervisor is held at, once, until its thread is stopped
+  , fixtureHeld :: IORef Bool
+  -- ^ whether it reached that checkpoint
   , fixtureGuest :: FilePath
   }
 
+{- | The fixture's VMs live under the directory, which is made traversable
+(as @/srv/lockstep@ is in a VM) so the role accounts reach their workspaces.
+-}
 newFixture :: FilePath -> IO Fixture
 newFixture root = do
   createDirectoryIfMissing True root
+  setFileMode root 0o755
   guest <- makeAbsolute "runtime/vm/guest-exec"
-  Fixture root <$> newIORef [] <*> newIORef [] <*> newIORef 0 <*> newIORef [] <*> pure guest
+  Fixture root <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef 0 <*> newIORef [] <*> newIORef True <*> newIORef Nothing <*> newIORef False <*> pure guest
 
 -- | Adds steps for roles, taken in order (each role's own steps in the order given).
 script :: Fixture -> [(Role, Step)] -> IO ()
 script fixture steps =
   atomicModifyIORef' (fixtureSteps fixture) (\s -> (s <> steps, ()))
+
+-- | Holds the Supervisor at the checkpoint the next time it reaches it.
+holdAt :: Fixture -> Checkpoint -> IO ()
+holdAt fixture checkpoint = do
+  atomicModifyIORef' (fixtureHeld fixture) (const (False, ()))
+  atomicModifyIORef' (fixtureHoldAt fixture) (const (Just checkpoint, ()))
 
 -- | The prompts the role was given, in order.
 promptsTo :: Fixture -> Role -> IO [T.Text]
@@ -97,16 +125,34 @@ fixtureMachinery fixture =
         removePathForcibly (workspace fixture Verifier)
         atomicModifyIORef' (fixtureVerifiers fixture) (\n -> (n + 1, ()))
         pure (Right ())
-    , releaseVerifier = removePathForcibly (workspace fixture Verifier)
+    , releaseVerifier = do
+        settled <- asRoot ["--settle", "check"] Nothing
+        removePathForcibly (workspace fixture Verifier)
+        pure (() <$ settled)
     , restoreIn = \place frames -> do
-        result <- guest place ["--restore"] (Just frames)
+        let
+          directory = workspace fixture place
+          mode =
+            case place of
+              DevelopmentOf _ -> ["--restore", "--workspace", directory, "--owner", "engineer"]
+              Verifier -> ["--restore", "--protect", "--workspace", directory]
+        createDirectoryIfMissing True directory
+        result <- asRoot mode (Just frames)
         pure (() <$ result)
-    , collectFrom = \place -> guest place ["--collect"] Nothing
-    , ignoredIn = \place -> either (const []) (T.lines . TE.decodeUtf8With lenientDecode) <$> guest place ["--ignored"] Nothing
+    , collectFrom = \place -> guest (Just "engineer") ["--collect", "--workspace", workspace fixture place] Nothing
+    , generatedIn = \place -> either (const []) (T.lines . TE.decodeUtf8With lenientDecode) <$> asRoot ["--generated", "--workspace", workspace fixture place] Nothing
+    , intactIn = \place -> do
+        result <- run ["python3", fixtureGuest fixture, "--intact", "--workspace", workspace fixture place] Nothing
+        pure $ case result of
+          Right r
+            | resultOutcome r == Exited 0 -> Right []
+            | resultOutcome r == Exited 5 -> Right (T.lines (TE.decodeUtf8With lenientDecode (resultStdout r)))
+          other -> Left (either id (T.pack . show . resultOutcome) other)
     , checkIn = \command seconds -> do
-        createDirectoryIfMissing True (workspace fixture Verifier)
-        run ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture Verifier <> " && " <> T.unpack command] Nothing
-    , fetchFrom = \path -> guest Verifier ["--fetch", T.unpack path] Nothing
+        result <- as (Just "check") ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture Verifier <> " && " <> T.unpack command] Nothing
+        settled <- asRoot ["--settle", "check"] Nothing
+        pure (either (\reason -> Left ("the check's processes could not be ended: " <> reason)) (const result) settled)
+    , fetchFrom = \path -> guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture Verifier] Nothing
     , invoke = \place request shouldCancel -> do
         let
           role
@@ -114,6 +160,7 @@ fixtureMachinery fixture =
             | requestSystem request == implementerSystem = Implementer
             | otherwise = Reviewer
         atomicModifyIORef' (fixturePrompts fixture) (\p -> (p <> [(role, requestPrompt request)], ()))
+        atomicModifyIORef' (fixtureTools fixture) (\p -> (p <> [(role, requestTools request)], ()))
         next <-
           atomicModifyIORef' (fixtureSteps fixture) $ \steps ->
             case L.break ((== role) . fst) steps of
@@ -122,18 +169,30 @@ fixtureMachinery fixture =
         case next of
           Just s -> s (workspace fixture place) shouldCancel
           Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) Nothing [])
-    , abandonInvocation = \name -> atomicModifyIORef' (fixtureAbandoned fixture) (\a -> (a <> [name], ()))
+    , confirmEnded = \_ name -> do
+        atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [name], ()))
+        confirms <- readIORef (fixtureConfirms fixture)
+        pure (Ended confirms Nothing)
+    , reached = \checkpoint -> do
+        hold <- atomicModifyIORef' (fixtureHoldAt fixture) $ \armed ->
+          if armed == Just checkpoint then (Nothing, True) else (armed, False)
+        when hold $ do
+          atomicModifyIORef' (fixtureHeld fixture) (const (True, ()))
+          -- Held as a service stopped at this moment is: until its thread is stopped.
+          forever (threadDelay 1000000)
     }
  where
-  guest place args input = do
-    let
-      directory = workspace fixture place
-    createDirectoryIfMissing True directory
-    result <- run (["python3", fixtureGuest fixture] <> args <> ["--workspace", directory]) input
+  asRoot =
+    guest Nothing
+  guest account args input = do
+    result <- as account (["python3", fixtureGuest fixture] <> args) input
     pure $ case result of
       Right r | resultOutcome r == Exited 0 -> Right (resultStdout r)
       Right r -> Left (T.pack (show (resultOutcome r)) <> ": " <> TE.decodeUtf8With lenientDecode (resultStderr r))
       Left reason -> Left reason
+  -- As root (this test's own user), or as the account, as sudo -u makes it in the VM.
+  as account argv =
+    run (maybe argv (\a -> ["setpriv", "--reuid=" <> a, "--regid=" <> a, "--init-groups", "--"] <> argv) account)
   run argv input = do
     cancel <- newCancel
     let
@@ -159,6 +218,11 @@ answering value _ _ =
 answeringCostly :: Int -> Aeson.Value -> Step
 answeringCostly tokens value _ _ =
   pure (RoleResult (RoleAnswered value) (Just (Usage 0 tokens 0 0)) ["answered"])
+
+-- | Answers at once, the provider reporting no usage.
+answeringUnmetered :: Aeson.Value -> Step
+answeringUnmetered value _ _ =
+  pure (RoleResult (RoleAnswered value) Nothing ["answered"])
 
 -- | Writes the files into the workspace (as the Implementer's tools would), then answers.
 writing :: [(FilePath, T.Text)] -> Aeson.Value -> Step
@@ -190,18 +254,57 @@ providerFailure :: T.Text -> Step
 providerFailure reason _ _ =
   pure (RoleResult (RoleFailed reason) Nothing [])
 
-contractJson :: [(T.Text, T.Text)] -> [(T.Text, T.Text)] -> Maybe T.Text -> Aeson.Value
-contractJson checks tests artifact =
+-- | The invocation's end could not be confirmed (the provider, or a process it started, did not stop).
+unsettledEnd :: Step
+unsettledEnd _ _ =
+  pure (RoleResult (RoleUnsettled "a process of the role did not end") (Just usage) [])
+
+{- | A Contract as a test writes it. With protected tests, its one
+requirement (fulfilling the Work Unit's first criterion) is a behavior change
+with a positive and a negative case, both shown by the first check and
+encoded by every test; without, it is not a behavior change. The scope names
+the files the Implementer may change.
+-}
+data ContractSpec
+  = ContractSpec
+  { specChecks :: [(T.Text, T.Text)]
+  , specTests :: [(T.Text, T.Text)]
+  , specArtifact :: Maybe T.Text
+  , specScope :: [T.Text]
+  , specSupersessions :: [(T.Text, T.Text)]
+  , specFulfils :: [T.Text]
+  }
+
+contract :: [(T.Text, T.Text)] -> [(T.Text, T.Text)] -> [T.Text] -> ContractSpec
+contract checks tests scope =
+  ContractSpec
+    { specChecks = checks
+    , specTests = tests
+    , specArtifact = Nothing
+    , specScope = scope
+    , specSupersessions = []
+    , specFulfils = ["W1"]
+    }
+
+contractJson :: ContractSpec -> Aeson.Value
+contractJson spec =
   Aeson.object $
     [ "summary" .= ("Do the work." :: T.Text)
-    , "scope" .= (["everything"] :: [T.Text])
-    , "requirements" .= (["it works"] :: [T.Text])
-    , "acceptance" .= (["the checks pass", "bad input is refused"] :: [T.Text])
-    , "tests" .= [Aeson.object ["path" .= p, "content" .= c] | (p, c) <- tests]
-    , "checks" .= [Aeson.object ["name" .= n, "command" .= c] | (n, c) <- checks]
+    , "requirements" .= [Aeson.object ["id" .= ("R1" :: T.Text), "text" .= ("it works" :: T.Text), "behavior" .= behavior, "fulfils" .= specFulfils spec]]
+    , "cases"
+        .= [ Aeson.object ["id" .= ("A1" :: T.Text), "requirement" .= ("R1" :: T.Text), "polarity" .= ("positive" :: T.Text), "text" .= ("the checks pass" :: T.Text)]
+           , Aeson.object ["id" .= ("A2" :: T.Text), "requirement" .= ("R1" :: T.Text), "polarity" .= ("negative" :: T.Text), "text" .= ("bad input is refused" :: T.Text)]
+           ]
+    , "tests" .= [Aeson.object ["path" .= p, "content" .= c, "covers" .= cases] | (p, c) <- specTests spec]
+    , "checks" .= [Aeson.object ["name" .= n, "command" .= c, "covers" .= (if i == (0 :: Int) then cases else [])] | (i, (n, c)) <- L.zip [0 ..] (specChecks spec)]
+    , "scope" .= specScope spec
     , "notes" .= ("" :: T.Text)
+    , "supersessions" .= [Aeson.object ["obligation" .= o, "justification" .= j] | (o, j) <- specSupersessions spec]
     ]
-      <> maybe [] (\a -> ["artifact" .= a]) artifact
+      <> maybe [] (\a -> ["artifact" .= a]) (specArtifact spec)
+ where
+  behavior = not (L.null (specTests spec))
+  cases = ["A1", "A2"] :: [T.Text]
 
 implementerJson :: T.Text -> T.Text -> Aeson.Value
 implementerJson outcome detail =

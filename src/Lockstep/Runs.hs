@@ -15,9 +15,15 @@ module Lockstep.Runs
   , runEvidence
   , changeDiff
   , artifactPath
+  , runArtifactOf
+  , sha256Hex
+  , plainName
   , repositoryPathOf
   ) where
 
+import Control.Applicative ((<|>))
+import Crypto.Hash qualified as Hash
+import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.List qualified as L
 import Data.Text qualified as T
@@ -129,6 +135,8 @@ data RunEvidence
   -- ^ in the order they ran
   , evidenceDiff :: Maybe T.Text
   -- ^ the change from the basis to the candidate, once there is one
+  , evidenceArtifact :: Maybe E.Artifact
+  -- ^ the artifact of the result's verification, as 'runArtifactOf' finds it
   }
 
 -- | The run, if it is the project's.
@@ -157,6 +165,7 @@ runEvidence project key = do
         case (path, E.runCandidate run) of
           (Just repository, Just candidate) -> Just <$> liftIO (changeDiff repository (E.runBasis run) candidate)
           _ -> pure Nothing
+      artifact <- runArtifactOf r
       pure . Just $
         RunEvidence
           { evidenceSummary = summary
@@ -164,6 +173,7 @@ runEvidence project key = do
           , evidenceInvocations = fmap DB.entity invocations
           , evidenceChecks = fmap DB.entity checks
           , evidenceDiff = diff
+          , evidenceArtifact = artifact
           }
     _ -> pure Nothing
 
@@ -177,17 +187,43 @@ changeDiff path basis candidate = do
       | BS.length bytes > 200000 -> TE.decodeUtf8With lenientDecode (BS.take 200000 bytes) <> "\n(the diff is longer; it was cut here)"
       | otherwise -> TE.decodeUtf8With lenientDecode bytes
 
-{- | Where the run's artifact is kept, if it has one: under the state
-directory, by run, with the file name the checks gave it.
+{- | Where one verification's artifact is kept: under the state directory,
+by run, by its SHA-256 (so a later verification never overwrites it).
 -}
-artifactPath :: FilePath -> RunId -> E.Run -> Maybe FilePath
-artifactPath stateDirectory key run = do
-  name <- E.runArtifact run
+artifactPath :: FilePath -> RunId -> T.Text -> Maybe FilePath
+artifactPath stateDirectory key digest =
+  if T.length digest == 64 && T.all (`L.elem` ("0123456789abcdef" :: String)) digest
+    then Just (stateDirectory <> "/artifacts/" <> T.unpack (identityText key) <> "/" <> T.unpack digest)
+    else Nothing
+
+{- | The run's artifact a person may download (R2-B4): the one built by the
+verification of the result (accepted, or else the latest candidate), with its
+file name; Nothing when there is none.
+-}
+runArtifactOf :: O.MonadOrville m => DB.Entity E.Run -> m (Maybe E.Artifact)
+runArtifactOf r =
+  case E.runAccepted (DB.entity r) <|> E.runCandidate (DB.entity r) of
+    Nothing -> pure Nothing
+    Just result ->
+      fmap DB.entity
+        <$> O.findFirstEntityBy
+          DB.artifactTable
+          ( O.where_ (O.andExpr (O.fieldEquals DB.artifactRunField (DB.entityKey r)) (O.fieldEquals DB.artifactCandidateField result))
+              <> O.orderBy (O.orderByField DB.insertedAtField O.descendingOrder)
+          )
+
+-- | Lowercase hex SHA-256.
+sha256Hex :: BS.ByteString -> T.Text
+sha256Hex bytes =
+  TE.decodeLatin1 (convertToBase Base16 (Hash.hash bytes :: Hash.Digest Hash.SHA256))
+
+-- | A file name that is one plain name, or Nothing.
+plainName :: T.Text -> Maybe T.Text
+plainName name =
   let
     file = T.unpack name
-  if takeFileName file == file && not (L.null file)
-    then Just (stateDirectory <> "/artifacts/" <> T.unpack (identityText key) <> "/" <> file)
-    else Nothing
+  in
+    if takeFileName file == file && not (L.null file) && file /= "." && file /= ".." then Just name else Nothing
 
 -- | The project's repository folder, as the service sees it.
 repositoryPathOf :: O.MonadOrville m => ProjectId -> m (Maybe FilePath)

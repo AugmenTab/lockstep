@@ -16,11 +16,16 @@ module Lockstep.Database.Schema.Engineering
   , contractTable
   , contractRunField
   , contractRevisionField
+  , contractPendingField
   , invocationTable
   , invocationRunField
   , invocationStateFields
   , checkResultTable
   , checkRunField
+  , artifactTable
+  , artifactRunField
+  , artifactCandidateField
+  , runBindingField
   , providerSettingTable
   , providerWorkspaceField
   , providerModelField
@@ -39,7 +44,7 @@ import Lockstep.Data.Commit (commitIdField)
 import Lockstep.Data.Engineering qualified as Engineering
 import Lockstep.Data.Fleece (fleeceField)
 import Lockstep.Data.Identity (identityField)
-import Lockstep.Data.Roles (contractSchema)
+import Lockstep.Data.Roles (storedContractSchema)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
@@ -79,6 +84,8 @@ runTable =
       <*> O.marshallField Engineering.runArtifact (O.nullableField (O.boundedTextField "artifact" 255))
       <*> O.marshallField Engineering.runOutputs (O.unboundedTextField "outputs")
       <*> O.marshallField Engineering.runFinishedAt runFinishedField
+      <*> O.marshallField Engineering.runBinding Engineering.bindingField
+      <*> O.marshallField Engineering.runPendingRevision (O.nullableField (O.integerField "pending_revision"))
 
 runIdField :: O.FieldDefinition O.NotNull RunId
 runIdField =
@@ -145,6 +152,10 @@ runResumeField :: O.FieldDefinition O.Nullable (Maybe Stage)
 runResumeField =
   O.nullableField (enumField stageText "resume_stage")
 
+runBindingField :: O.FieldDefinition O.Nullable (Maybe Engineering.RunBinding)
+runBindingField =
+  Engineering.bindingField
+
 runFinishedField :: O.FieldDefinition O.Nullable (Maybe Time.UTCTime)
 runFinishedField =
   O.nullableField (O.utcTimestampField "finished_at")
@@ -165,8 +176,18 @@ contractTable =
     $ Engineering.ContractRevision
       <$> O.marshallField Engineering.contractRunId contractRunField
       <*> O.marshallField Engineering.contractRevision contractRevisionField
-      <*> O.marshallField Engineering.contractBody (fleeceField contractSchema "body")
+      <*> O.marshallField Engineering.contractBody (fleeceField storedContractSchema "body")
       <*> O.marshallField Engineering.contractReason (O.unboundedTextField "reason")
+      <*> O.marshallField Engineering.contractTestFirst (textWithDefault "test_first")
+      <*> O.marshallField Engineering.contractScrutiny (textWithDefault "scrutiny")
+      <*> O.marshallField Engineering.contractPending contractPendingField
+      <*> O.marshallField Engineering.contractApprovedBy (O.nullableField (O.prefixField "approved_by" humanIdField))
+ where
+  textWithDefault name = O.setDefaultValue (O.textDefault (T.pack "")) (O.unboundedTextField name)
+
+contractPendingField :: O.FieldDefinition O.NotNull Bool
+contractPendingField =
+  O.setDefaultValue (O.booleanDefault False) (O.booleanField "pending")
 
 contractRunField :: O.FieldDefinition O.NotNull RunId
 contractRunField =
@@ -244,6 +265,27 @@ checkResultTable =
 checkRunField :: O.FieldDefinition O.NotNull RunId
 checkRunField =
   runIdField
+
+artifactTable :: Entity.Table Engineering.Artifact
+artifactTable =
+  O.addTableIndexes [O.nonUniqueIndex (O.fieldName artifactRunField :| [])]
+    . Entity.mkEntityTable "artifact" (O.coerceField Entity.entityIdField)
+    $ Engineering.Artifact
+      <$> O.marshallField Engineering.artifactRunId artifactRunField
+      <*> O.marshallField Engineering.artifactAttempt (O.integerField "attempt")
+      <*> O.marshallField Engineering.artifactCandidate artifactCandidateField
+      <*> O.marshallField Engineering.artifactContract (O.integerField "contract_revision")
+      <*> O.marshallField Engineering.artifactName (O.boundedTextField "name" 255)
+      <*> O.marshallField Engineering.artifactSha256 (O.boundedTextField "sha256" 64)
+      <*> O.marshallField Engineering.artifactSize (O.bigIntegerField "size")
+
+artifactRunField :: O.FieldDefinition O.NotNull RunId
+artifactRunField =
+  runIdField
+
+artifactCandidateField :: O.FieldDefinition O.NotNull CommitId
+artifactCandidateField =
+  commitIdField "candidate"
 
 providerSettingTable :: Entity.Table Engineering.ProviderSetting
 providerSettingTable =

@@ -23,6 +23,11 @@ module Lockstep.Data.Engineering
   , invocationUsage
   , CheckResult (..)
   , CheckResultId (..)
+  , Artifact (..)
+  , ArtifactId (..)
+  , RunBinding (..)
+  , Prerequisite (..)
+  , bindingField
   , ProviderSetting (..)
   , ProviderSettingId (..)
   , settingPolicy
@@ -33,25 +38,34 @@ module Lockstep.Data.Engineering
 import Data.Char qualified as Char
 import Data.Text qualified as T
 import Data.Time qualified as Time
+import Fleece.Core ((#+))
+import Fleece.Core qualified as FC
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 
+import Lockstep.Data.Commit (commitIdSchema)
+import Lockstep.Data.Fleece (fleeceField)
+import Lockstep.Data.Identity (identitySchema)
+import Lockstep.Data.ProjectConfiguration (ProjectConfiguration, configurationSchema)
 import Lockstep.Data.Roles (Contract)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Kernel.Engineering (Counters (..), Policy (..), Role, Stage, Usage (..), roleText, stageText)
 import Lockstep.Kernel.GitBasis (CommitId)
 import Lockstep.Kernel.Identity
-  ( CheckResultId (..)
+  ( ArtifactId (..)
+  , CheckResultId (..)
   , ContractId (..)
-  , HumanId
+  , HumanId (..)
   , InvocationId (..)
   , ProjectId
   , ProviderSettingId (..)
+  , RepositoryId (..)
   , RunId (..)
-  , WorkUnitId
+  , WorkUnitId (..)
   , WorkspaceId
   )
+import Lockstep.Kernel.Queue (DependencyKind, dependencyKindText)
 
 {- | One run of one Work Unit, from its explicit Start to where it ends. The
 limits it runs under and the provider configuration are fixed when it starts.
@@ -89,6 +103,9 @@ data Run
   , runOutputs :: T.Text
   -- ^ the generated files (ignored by Git) the checks left, one per line
   , runFinishedAt :: Maybe Time.UTCTime
+  , runBinding :: Maybe RunBinding
+  , runPendingRevision :: Maybe Int32
+  -- ^ a Contract revision that changes what was agreed, waiting for a person's approval
   }
 
 type instance Entity.EntityKey Run = RunId
@@ -122,13 +139,27 @@ data ContractRevision
   { contractRunId :: RunId
   , contractRevision :: Int32
   , contractBody :: Contract
+  -- ^ as it binds: the Planner's answer with the project's own checks
   , contractReason :: T.Text
+  , contractTestFirst :: T.Text
+  -- ^ the behavior checks' results on the basis with the protected tests (each had to fail)
+  , contractScrutiny :: T.Text
+  -- ^ the refinements of the Contract it replaces, one per line, for the Reviewer
+  , contractPending :: Bool
+  -- ^ it changes what was agreed and does not bind until a person approves it
+  , contractApprovedBy :: Maybe HumanId
   }
 
 type instance Entity.EntityKey ContractRevision = ContractId
 
+{- | Running: dispatched and not yet ended. Unsettled (R2-B6): its end, or
+the end of a process it started, could not be confirmed; it is quarantined,
+and nothing new is dispatched while any invocation is, until the Supervisor
+confirms it ended. Settled: ended, and known to have.
+-}
 data InvocationState
   = InvocationRunning
+  | InvocationUnsettled
   | InvocationSettled
   deriving (Bounded, Enum, Eq)
 
@@ -137,6 +168,7 @@ invocationStateText state =
   T.pack $
     case state of
       InvocationRunning -> "running"
+      InvocationUnsettled -> "unsettled"
       InvocationSettled -> "settled"
 
 invocationStateField :: O.FieldDefinition O.NotNull InvocationState
@@ -197,6 +229,86 @@ data CheckResult
   }
 
 type instance Entity.EntityKey CheckResult = CheckResultId
+
+{- | The artifact one verification built (R2-B4): the bytes kept under the
+state directory are bound to the candidate, Contract revision and attempt
+that made them by their SHA-256, and are served only while they still have
+it.
+-}
+data Artifact
+  = Artifact
+  { artifactRunId :: RunId
+  , artifactAttempt :: Int32
+  , artifactCandidate :: CommitId
+  , artifactContract :: Int32
+  , artifactName :: T.Text
+  , artifactSha256 :: T.Text
+  , artifactSize :: Int64
+  }
+
+type instance Entity.EntityKey Artifact = ArtifactId
+
+{- | What a run was started against and must still hold whenever it writes
+(R2-B7): the repository (folder, its authorization, its Git directory, who
+allowed writing), the project's configuration, the Work Unit as it was, and
+each prerequisite with the run that delivered it. Recorded when the run
+starts; checked again before every step, every write and every recovery. A
+run made before bindings existed has none and is not resumed.
+-}
+data RunBinding
+  = RunBinding
+  { bindingRepository :: RepositoryId
+  , bindingFolder :: T.Text
+  , bindingGrant :: T.Text
+  , bindingGitIdentity :: T.Text
+  , bindingWriter :: Maybe HumanId
+  , bindingConfiguration :: ProjectConfiguration
+  , bindingTitle :: T.Text
+  , bindingDescription :: T.Text
+  , bindingAcceptance :: T.Text
+  , bindingPrerequisites :: [Prerequisite]
+  }
+  deriving (Eq)
+
+{- | A prerequisite of the run's Work Unit, how it must be satisfied, and the
+run that delivered it (its last accepted run, if any).
+-}
+data Prerequisite
+  = Prerequisite
+  { prerequisiteUnit :: WorkUnitId
+  , prerequisiteKind :: DependencyKind
+  , prerequisiteRun :: Maybe RunId
+  , prerequisiteResult :: Maybe CommitId
+  }
+  deriving (Eq)
+
+bindingSchema :: FC.Fleece t => FC.Schema t RunBinding
+bindingSchema =
+  FC.object $
+    FC.constructor RunBinding
+      #+ FC.required "repository" bindingRepository identitySchema
+      #+ FC.required "folder" bindingFolder FC.text
+      #+ FC.required "grant" bindingGrant FC.text
+      #+ FC.required "git_identity" bindingGitIdentity FC.text
+      #+ FC.optional "writer" bindingWriter identitySchema
+      #+ FC.required "configuration" bindingConfiguration configurationSchema
+      #+ FC.required "title" bindingTitle FC.text
+      #+ FC.required "description" bindingDescription FC.text
+      #+ FC.required "acceptance" bindingAcceptance FC.text
+      #+ FC.required "prerequisites" bindingPrerequisites (FC.list prerequisiteSchema)
+
+prerequisiteSchema :: FC.Fleece t => FC.Schema t Prerequisite
+prerequisiteSchema =
+  FC.object $
+    FC.constructor Prerequisite
+      #+ FC.required "unit" prerequisiteUnit identitySchema
+      #+ FC.required "kind" prerequisiteKind (FC.boundedEnum dependencyKindText)
+      #+ FC.optional "run" prerequisiteRun identitySchema
+      #+ FC.optional "result" prerequisiteResult commitIdSchema
+
+bindingField :: O.FieldDefinition O.Nullable (Maybe RunBinding)
+bindingField =
+  O.nullableField (fleeceField bindingSchema "binding")
 
 -- | The installation's provider configuration and engineering limits.
 data ProviderSetting

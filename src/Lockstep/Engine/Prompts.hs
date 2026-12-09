@@ -20,9 +20,19 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
 
-import Lockstep.Data.Roles (CheckSpec (..), Contract (..), TestSpec (..))
+import Lockstep.Data.Roles (Contract (..))
+import Lockstep.Kernel.Engineering
+  ( AcceptanceCase (..)
+  , ContractCheck (..)
+  , ContractTest (..)
+  , ObligationId
+  , Requirement (..)
+  , Supersession (..)
+  , obligationIdText
+  , polarityText
+  )
 
--- | The Work Unit and the project, as every role sees them.
+-- | The Work Unit and the project, as every role sees them (as the run was started on them).
 data UnitBrief
   = UnitBrief
   { briefProject :: T.Text
@@ -32,7 +42,7 @@ data UnitBrief
   , briefTest :: T.Text
   , briefTitle :: T.Text
   , briefDescription :: T.Text
-  , briefAcceptance :: T.Text
+  , briefCriteria :: [(ObligationId, T.Text)]
   }
 
 environment :: T.Text
@@ -48,33 +58,38 @@ plannerSystem =
   T.unlines
     [ "You are the Planner of a Lockstep Engineer. You turn one Work Unit into a binding Contract that a separate Implementer will fulfil and that the Supervisor will verify independently."
     , environment
-    , "Read the repository first (list, read, search; exec for read-only commands). You cannot change files."
+    , "The workspace holds exactly the project as accepted so far (everything earlier Work Units added, and the code that was there before), nothing else. Read it first (list, read, search). You cannot change files or run commands."
     , "The Contract must be precise and minimal: only what this Work Unit asks for, consistent with the existing code and its conventions."
-    , "Write the protected tests now: complete test files that encode every requirement and acceptance criterion, including negative cases (invalid input, errors). They must fail before the work is done and pass after it. The Implementer may not change them."
-    , "Give verification commands (checks) that run those tests and any other necessary verification from the repository root, and exit 0 only when the work is right. They run as an unprivileged user in a fresh VM holding exactly the candidate."
-    , "If the work produces something a person would try (a program, a package), name it as the artifact and make a check build it. Keep build outputs out of version control (a .gitignore)."
+    , "Name each requirement (R1, …) and say which of the Work Unit's criteria (W1, …) it fulfils; together they must fulfil every criterion. Mark a requirement as a behavior change when it changes what the project does."
+    , "Give acceptance cases (A1, …) for each requirement. A behavior change needs a positive case (it does what is asked) and a negative case (what it must refuse or must not do)."
+    , "Write the protected tests now: complete test files that encode the cases. A behavior change needs at least one. The Implementer may not change them."
+    , "Give verification commands (checks) that run those tests and any other necessary verification from the repository root, each naming the cases it shows; every case must be shown by a check. A check must be able to fail: never `true`, `|| true` or the like."
+    , "Test first: before the Contract binds, the Supervisor runs the checks that show a behavior change on the project as it is now with your tests added. Each must fail there; a check that passes before the work is done shows nothing and the Contract is refused."
+    , "The project's own build and test commands, if it has any, are added as binding checks by the Supervisor; do not repeat them."
+    , "Name the scope: the files and directories the Implementer may change. A candidate that changes anything else is refused."
+    , "If the work produces something a person would try (a program, a package), name it as the artifact and make a check build it. Keep build outputs out of version control (a .gitignore in scope)."
     , "Answer only with the structured output."
     ]
 
+{- | The Work Unit; when revising, the Contract in force, why it must change
+(the Implementer's evidence of a defect, or a person's answer) and the rules
+of a revision.
+-}
 plannerPrompt :: UnitBrief -> Maybe Contract -> T.Text -> T.Text
 plannerPrompt brief previous feedback =
   T.unlines $
     [unitSection brief]
       <> case previous of
-        Nothing -> []
+        Nothing -> ["## Feedback" | not (T.null feedback)] <> [feedback | not (T.null feedback)]
         Just contract ->
           [ "## The Contract in force"
           , renderContract contract
-          , "## Why it must be revised"
+          , "## Why it must be revised (the evidence)"
           , feedback
-          , "Revise it. Keep every check (by name) and every protected test (by path) of the Contract in force; you may change how one is done, and add others, but never drop one."
+          , "## How to revise it"
+          , "Write the whole revised Contract. Adding obligations is free. For every obligation you change or remove (a requirement or case by id, a check by name, a protected test by path, the scope, the artifact) add a supersession saying why the Work Unit's intent is still met."
+          , "Changing how an obligation is met (wording, a command, a test's content, a narrower scope) binds, and the Reviewer scrutinizes each change. Removing an obligation, changing what a case shows, making a behavior change a non-behavior one or widening the scope needs a person's approval: the run waits for it."
           ]
-      <> ["## Feedback" | isFirst, not (T.null feedback)]
-      <> [feedback | isFirst, not (T.null feedback)]
- where
-  isFirst = case previous of
-    Nothing -> True
-    Just _ -> False
 
 implementerSystem :: T.Text
 implementerSystem =
@@ -82,8 +97,9 @@ implementerSystem =
     [ "You are the Implementer of a Lockstep Engineer. You make the change the Contract describes in the workspace, using your tools."
     , environment
     , "The protected test files are already in the workspace. Do not change, move or delete them: a candidate that does is refused."
+    , "Change only what is in the Contract's scope: a candidate that changes any other file is refused."
     , "Run the Contract's checks yourself (exec) and make them pass before you answer candidate. Do not commit: Lockstep collects the workspace itself, and verifies it again in a clean VM."
-    , "Stay within the Contract's scope. Keep generated files (build outputs, caches) out of version control with .gitignore."
+    , "Keep generated files (build outputs, caches) out of version control with .gitignore."
     , "If you cannot do the work, say exactly why: implementation-problem if it is yours to solve but you could not; contract-defect if a protected test or check is wrong (name it and explain); missing-prerequisite, scope-issue or decision-needed if a person must act."
     , "Answer only with the structured output."
     ]
@@ -105,22 +121,29 @@ reviewerSystem =
   T.unlines
     [ "You are the independent Reviewer of a Lockstep Engineer. You did not write this change. You decide whether it may be accepted."
     , environment
-    , "The workspace holds exactly the candidate, in a clean VM, after the Contract's checks ran there (their results are below). You can read the files and run commands (exec), for example the program itself, but your changes are never kept."
-    , "Accept only if the candidate is correct, meets every requirement and acceptance criterion of the Contract, has meaningful tests, stays in scope and is simple. Otherwise ask for changes with precise, actionable findings."
+    , "The workspace holds exactly the candidate, in a clean VM, after the Contract's checks ran there (their results are below). You can read, list and search; you cannot change files or run commands."
+    , "Accept only if the candidate is correct, meets every requirement and acceptance case of the Contract, has meaningful tests (the test-first run below shows they failed before the work), stays in scope and is simple."
+    , "If the Contract was refined, judge each refinement: does the Contract still ask for what the Work Unit asks? A refinement that weakens a test or check, or drops intent, is a blocking finding."
+    , "Look at the generated files too: a file the checks produced must not change what the checks show (for example a new test configuration that skips tests)."
+    , "Otherwise ask for changes with precise, actionable findings."
     , "Answer only with the structured output."
     ]
 
-reviewerPrompt :: UnitBrief -> Contract -> T.Text -> T.Text -> T.Text -> T.Text
-reviewerPrompt brief contract diff checks outputs =
+reviewerPrompt :: UnitBrief -> Contract -> [T.Text] -> T.Text -> T.Text -> T.Text -> T.Text -> T.Text
+reviewerPrompt brief contract refinements redRun diff checks outputs =
   T.unlines
     [ unitSection brief
     , "## The Contract"
     , renderContract contract
+    , "## Refinements of the Contract to scrutinize"
+    , if L.null refinements then "none" else T.unlines (fmap ("- " <>) refinements)
+    , "## Test first: the behavior checks on the project before the work (each had to fail)"
+    , if T.null redRun then "no behavior checks" else redRun
     , "## The change (git diff from the accepted project)"
     , diff
     , "## Independent checks (all passed)"
     , checks
-    , "## Generated files left by the checks (ignored by Git, never committed)"
+    , "## Generated files left by the checks (not part of the candidate, never committed)"
     , if T.null outputs then "none" else outputs
     ]
 
@@ -130,11 +153,12 @@ unitSection brief =
     [ "# Project: " <> briefProject brief
     , briefProjectDescription brief
     , optional "Constraints" (briefConstraints brief)
-    , optional "The project's build command" (briefBuild brief)
-    , optional "The project's test command" (briefTest brief)
+    , optional "The project's build command (a binding check)" (briefBuild brief)
+    , optional "The project's test command (a binding check)" (briefTest brief)
     , "# Work Unit: " <> briefTitle brief
     , briefDescription brief
-    , optional "Acceptance criteria" (briefAcceptance brief)
+    , "## Criteria"
+    , T.unlines [obligationIdText w <> ": " <> text | (w, text) <- briefCriteria brief]
     ]
  where
   optional heading text =
@@ -144,18 +168,22 @@ renderContract :: Contract -> T.Text
 renderContract contract =
   T.unlines $
     [ contractSummary contract
-    , "Scope:"
+    , "Requirements:"
     ]
-      <> bullets (contractScope contract)
-      <> ["Requirements:"]
-      <> bullets (contractRequirements contract)
-      <> ["Acceptance:"]
-      <> bullets (contractAcceptance contract)
+      <> [ "- " <> obligationIdText (requirementId r) <> (if requirementBehavior r then " (behavior)" else "") <> " fulfils " <> ids (requirementFulfils r) <> ": " <> requirementText r
+         | r <- contractRequirements contract
+         ]
+      <> ["Acceptance cases:"]
+      <> ["- " <> obligationIdText (caseId c) <> " (" <> polarityText (casePolarity c) <> ", " <> obligationIdText (caseRequirement c) <> "): " <> caseText c | c <- contractCases contract]
+      <> ["Scope:"]
+      <> fmap ("- " <>) (contractScope contract)
       <> ["Checks (each must exit 0):"]
-      <> ["- " <> checkSpecName c <> ": " <> checkSpecCommand c | c <- contractCheckList contract]
+      <> ["- " <> checkName c <> " (shows " <> ids (checkCovers c) <> "): " <> checkCommand c | c <- contractChecks contract]
       <> ["Protected tests:"]
-      <> L.concat [["### " <> testSpecPath t, "```", testSpecContent t, "```"] | t <- contractTestFiles contract]
+      <> L.concat [["### " <> testPath t <> " (encodes " <> ids (testCovers t) <> ")", "```", testContent t, "```"] | t <- contractTests contract]
       <> maybe [] (\a -> ["Artifact: " <> a]) (contractArtifact contract)
+      <> ["Supersessions:" | not (L.null (contractSupersessions contract))]
+      <> ["- " <> supersededName s <> ": " <> supersededJustification s | s <- contractSupersessions contract]
       <> ["Notes:", contractNotes contract]
  where
-  bullets = fmap ("- " <>)
+  ids xs = if L.null xs then "none" else T.intercalate ", " (fmap obligationIdText xs)

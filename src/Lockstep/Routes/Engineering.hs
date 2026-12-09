@@ -44,15 +44,16 @@ import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
 import Lockstep.Database qualified as DB
-import Lockstep.Engine (acceptWork, activeRunOf, correctWork, requestPause, requestStop, resumeRun, startRun)
+import Lockstep.Engine (Decided (..), acceptWork, activeRunOf, approveRevision, correctWork, requestPause, requestStop, resumeRun, startRun)
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
+import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId (..))
 import Lockstep.Projects (ProjectView (..), loadProject)
 import Lockstep.Routes.Common (EngineeringAction (..), WorkDecision (..))
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
-import Lockstep.Runs (RunSummary (..), artifactPath, projectRuns, runEvidence)
+import Lockstep.Runs (RunSummary (..), artifactPath, projectRuns, runArtifactOf, runEvidence, sha256Hex)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
@@ -107,6 +108,7 @@ instance Orb.HasHandler EngineeringPost where
               (StopAction, Just r) -> Right () <$ requestStop (DB.entityKey r)
               (PauseAction, Just r) -> Right () <$ requestPause (DB.entityKey r)
               (ResumeAction, Just r) -> resumeRun directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey r) (formAnswer body)
+              (ApproveAction, Just r) -> approveRevision directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey (ownerHuman owner)) (DB.entityKey r)
               (_, Nothing) -> pure (Left (T.pack "The Engineer is not working on this project now."))
           case outcome of
             Right () -> redirect (Common.projectLink project)
@@ -200,28 +202,45 @@ workDecisionPost :: R.Router r => R.Builder r WorkDecisionPost WorkDecisionPost
 workDecisionPost =
   Common.workDecisionPath WorkDecisionPost decisionUnit decisionChoice
 
+-- | The result a decision is about (the run and its result revision), and a correction's text.
+data DecisionForm
+  = DecisionForm
+  { formRun :: RunId
+  , formResult :: CommitId
+  , formCorrection :: T.Text
+  }
+
 instance Orb.HasHandler WorkDecisionPost where
-  type HandlerRequestBody WorkDecisionPost = T.Text
+  type HandlerRequestBody WorkDecisionPost = DecisionForm
   type HandlerResponses WorkDecisionPost = PageResponses
   type HandlerPermissionAction WorkDecisionPost = OwnerSession
   type HandlerMonad WorkDecisionPost = Lockstep
 
   routeHandler =
-    formHandler "Engineering.Decision" (V.optionalText F.correctionField) $ \req owner -> do
-      let
-        route = Orb.reqRoute req
-        unit = decisionUnit route
-      owned <- findOwnedUnit (DB.entityKey (ownerWorkspace owner)) unit
-      case owned of
-        Nothing -> notFound owner
-        Just (project, _) -> do
-          outcome <-
-            case decisionChoice route of
-              AcceptDecision -> acceptWork unit
-              CorrectDecision -> correctWork unit (Orb.reqBody req)
-          case outcome of
-            Right () -> redirect (Common.projectQueueLink (DB.entityKey project))
-            Left reason -> reviewResponse Orb.return409 owner (DB.entityKey project) Nothing (Just (True, reason))
+    formHandler
+      "Engineering.Decision"
+      ( DecisionForm
+          <$> V.required F.runField identityValidator
+          <*> V.required F.resultField (V.text `V.chain` V.maybeValidator commitIdFromText (T.pack "Not a result revision."))
+          <*> V.optionalText F.correctionField
+      )
+      $ \req owner -> do
+        let
+          route = Orb.reqRoute req
+          body = Orb.reqBody req
+          unit = decisionUnit route
+          result = Decided (formRun body) (formResult body)
+        owned <- findOwnedUnit (DB.entityKey (ownerWorkspace owner)) unit
+        case owned of
+          Nothing -> notFound owner
+          Just (project, _) -> do
+            outcome <-
+              case decisionChoice route of
+                AcceptDecision -> acceptWork unit result
+                CorrectDecision -> correctWork unit result (formCorrection body)
+            case outcome of
+              Right () -> redirect (Common.projectQueueLink (DB.entityKey project))
+              Left reason -> reviewResponse Orb.return409 owner (DB.entityKey project) Nothing (Just (True, reason))
 
 -- The artifact ---------------------------------------------------------------------
 
@@ -267,17 +286,22 @@ instance Orb.HasHandler RunArtifact where
           view <- loadProject (DB.entityKey (ownerWorkspace owner)) (artifactProject route)
           found <- maybe (pure Nothing) (const (O.findEntity DB.runTable (artifactRun route))) view
           directory <- stateDirectory
-          case found of
-            Just r
-              | Eng.runProjectId (DB.entity r) == artifactProject route
-              , Just path <- artifactPath directory (DB.entityKey r) (DB.entity r)
-              , Just name <- Eng.runArtifact (DB.entity r) -> do
+          recorded <-
+            case found of
+              Just r | Eng.runProjectId (DB.entity r) == artifactProject route -> runArtifactOf r
+              _ -> pure Nothing
+          case recorded of
+            Just artifact
+              | Just path <- artifactPath directory (Eng.artifactRunId artifact) (Eng.artifactSha256 artifact) -> do
                   bytes <- liftIO (try (BS.readFile path))
                   case bytes of
-                    Right content ->
-                      Orb.return200WithHeaders
-                        [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> safeName name <> T.pack "\""))]
-                        (LBS.fromStrict content)
+                    -- Served only while they are still the bytes that verification built (R2-B4).
+                    Right content
+                      | sha256Hex content == Eng.artifactSha256 artifact ->
+                          Orb.return200WithHeaders
+                            [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> safeName (Eng.artifactName artifact) <> T.pack "\""))]
+                            (LBS.fromStrict content)
+                    Right _ -> Orb.return404 =<< missing owner
                     Left (_ :: IOException) -> Orb.return404 =<< missing owner
             _ -> Orb.return404 =<< missing owner
       }

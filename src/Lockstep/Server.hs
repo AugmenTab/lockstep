@@ -59,8 +59,8 @@ safely, or an installation without the owner's home directory, stops it at
 once with the reason.
 -}
 serve :: Config.SystemConfig -> IO (Either T.Text ())
-serve =
-  serveWith liveMachinery
+serve config =
+  serveWith (liveMachinery (Config.vmAllocation (Config.serverConfig config))) config
 
 {- | 'serve' with the engine's machinery made by the given action (from the
 state directory): the live one, or a test's.

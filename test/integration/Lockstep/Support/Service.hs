@@ -75,7 +75,7 @@ import Text.Show (show)
 import UnliftIO qualified
 
 import Lockstep.Config (SystemConfig (..), connectionOptions, decodeSystemConfig, renderConfigError)
-import Lockstep.Engine.Machinery (Machinery (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Engine.Machinery (Ended (..), Machinery (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Server (serveWith)
 import Lockstep.Session (findOwner, mintLaunchGrant, sessionCookieName)
 
@@ -170,14 +170,16 @@ inertMachinery =
     { holdDevelopment = const (pure (Left none))
     , releaseDevelopment = const (pure ())
     , acquireVerifier = pure (Left none)
-    , releaseVerifier = pure ()
+    , releaseVerifier = pure (Right ())
     , restoreIn = \_ _ -> pure (Left none)
     , collectFrom = const (pure (Left none))
-    , ignoredIn = const (pure [])
+    , generatedIn = const (pure [])
+    , intactIn = const (pure (Left none))
     , checkIn = \_ _ -> pure (Left none)
     , fetchFrom = const (pure (Left none))
     , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) Nothing [])
-    , abandonInvocation = const (pure ())
+    , confirmEnded = \_ _ -> pure (Ended True Nothing)
+    , reached = const (pure ())
     }
  where
   none = T.pack "this test has no engineering machinery"

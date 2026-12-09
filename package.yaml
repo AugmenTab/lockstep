@@ -108,6 +108,7 @@ tests:
     source-dirs: test/unit
     dependencies:
       - lockstep
+      - aeson
       - bytestring
       - containers
       - QuickCheck

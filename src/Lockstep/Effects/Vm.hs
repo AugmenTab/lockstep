@@ -3,30 +3,43 @@
 
 The service asks the launcher for the VMs it needs by writing
 @vms.desired@ in its state directory and reads the answer in @vms.status@.
-It then reaches each VM over SSH with the key and pinned host keys the
-launcher mounts read-only at @/vm@, and runs only Lockstep's own programs
-there: the guest executor for a tool call, a workspace restore or collection,
-and a check's command as the unprivileged user @check@. Nothing a VM prints is
-trusted beyond being data: the exit status the service relies on is the one
-SSH reports for the command it ran.
+It then reaches each VM over SSH, as the VM's service account, with the key
+and pinned host keys the launcher mounts read-only at @/vm@, and runs only
+Lockstep's own programs there: the guest executor, as root for the
+Supervisor's own steps (restoring a workspace, listing what checks generated,
+confirming the candidate is intact, ending a role's processes) and as a
+role's account for that role's tool calls: @engineer@ for the Implementer,
+@check@ for the Planner, the Reviewer and every check. Neither role account
+has sudo or can become the other. Nothing a VM prints is trusted beyond being
+data: the exit status the service relies on is the one SSH reports for the
+command it ran.
 -}
 module Lockstep.Effects.Vm
   ( VmName
   , vmNameText
   , developmentVm
   , verifierVm
+  , VmAllocation (..)
+  , defaultAllocation
+  , allocationProblem
   , VmSpec (..)
   , developmentSpec
   , verifierSpec
   , requestVms
   , vmStarted
-  , vmsAnswered
+  , VmsAnswer (..)
+  , vmsAnswer
   , waitReachable
+  , vmInstance
+  , Account (..)
+  , accountName
   , Workspace (..)
   , workspacePath
   , restoreWorkspace
   , collectWorkspace
-  , ignoredOutputs
+  , generatedOutputs
+  , workspaceIntact
+  , settleAccounts
   , toolCall
   , cancelToolCall
   , runCheck
@@ -44,7 +57,7 @@ import Flipstone.Prelude
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Directory (doesFileExist, renameFile)
 import System.IO (FilePath)
-import Text.Show (show)
+import Text.Show (Show, show)
 
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -69,26 +82,47 @@ verifierVm :: VmName
 verifierVm =
   VmName (T.pack "verify")
 
-data VmSpec
-  = VmSpec
-  { specKind :: T.Text
-  , specName :: VmName
-  , specCpus :: Int
-  , specMemoryMib :: Int
-  , specDiskGib :: Int
+-- | What each VM is given (R2-B7: configured, within bounds).
+data VmAllocation
+  = VmAllocation
+  { allocationCpus :: Int
+  , allocationMemoryMib :: Int
+  , allocationDiskGib :: Int
   }
+  deriving (Eq, Show)
 
 {- | Two virtual CPUs, 2 GiB, a 16 GiB copy-on-write disk: measured enough for
 the guest (about 220 MiB used after boot) and a small project's tools, far
 below the 8 GiB the earlier runtime reserved (R2 VM measurements).
 -}
-developmentSpec :: ProjectId -> VmSpec
-developmentSpec project =
-  VmSpec (T.pack "dev") (developmentVm project) 2 2048 16
+defaultAllocation :: VmAllocation
+defaultAllocation =
+  VmAllocation {allocationCpus = 2, allocationMemoryMib = 2048, allocationDiskGib = 16}
 
-verifierSpec :: VmSpec
-verifierSpec =
-  VmSpec (T.pack "verify") verifierVm 2 2048 16
+-- | Why an allocation is refused: 1–8 CPUs, 1024–16384 MiB, 8–256 GiB.
+allocationProblem :: VmAllocation -> Maybe T.Text
+allocationProblem allocation
+  | allocationCpus allocation < 1 || allocationCpus allocation > 8 = Just (T.pack "a VM may have 1 to 8 CPUs")
+  | allocationMemoryMib allocation < 1024 || allocationMemoryMib allocation > 16384 = Just (T.pack "a VM may have 1024 to 16384 MiB of memory")
+  | allocationDiskGib allocation < 8 || allocationDiskGib allocation > 256 = Just (T.pack "a VM's disk may be 8 to 256 GiB")
+  | otherwise = Nothing
+
+data VmSpec
+  = VmSpec
+  { specKind :: T.Text
+  , specName :: VmName
+  , specAllocation :: VmAllocation
+  , specToken :: Maybe T.Text
+  -- ^ a verifier's: new for each start, written into it ('vmInstance')
+  }
+
+developmentSpec :: VmAllocation -> ProjectId -> VmSpec
+developmentSpec allocation project =
+  VmSpec (T.pack "dev") (developmentVm project) allocation Nothing
+
+verifierSpec :: VmAllocation -> T.Text -> VmSpec
+verifierSpec allocation token =
+  VmSpec (T.pack "verify") verifierVm allocation (Just token)
 
 {- | Asks the launcher for exactly these VMs (every other one is stopped), as
 a new request; its id is returned.
@@ -101,12 +135,58 @@ requestVms stateDirectory specs = do
     line spec =
       T.intercalate
         (T.pack "\t")
-        [specKind spec, vmNameText (specName spec), T.pack (show (specCpus spec)), T.pack (show (specMemoryMib spec)), T.pack (show (specDiskGib spec))]
+        ( [ specKind spec
+          , vmNameText (specName spec)
+          , T.pack (show (allocationCpus (specAllocation spec)))
+          , T.pack (show (allocationMemoryMib (specAllocation spec)))
+          , T.pack (show (allocationDiskGib (specAllocation spec)))
+          ]
+            <> maybe [] pure (specToken spec)
+        )
     body = T.unlines ((T.pack "request\t" <> request) : fmap line specs)
     target = stateDirectory <> "/vms.desired"
   BS.writeFile (target <> ".partial") (TE.encodeUtf8 body)
   renameFile (target <> ".partial") target
   pure request
+
+-- | The launcher's answer to one request.
+data VmsAnswer
+  = VmsAnswer
+  { answerStarted :: [(T.Text, Either T.Text ())]
+  -- ^ each VM named: started, or why not
+  , answerStopFailures :: [(T.Text, T.Text)]
+  -- ^ each VM it could not confirm stopped, and why
+  }
+
+-- | The launcher's answer to the request, once it has answered it (Nothing until then).
+vmsAnswer :: FilePath -> T.Text -> IO (Maybe VmsAnswer)
+vmsAnswer stateDirectory request = do
+  let
+    path = stateDirectory <> "/vms.status"
+  exists <- doesFileExist path
+  if not exists
+    then pure Nothing
+    else do
+      fields <- fmap (T.splitOn (T.pack "\t")) . T.lines . TE.decodeUtf8With lenientDecode <$> BS.readFile path
+      pure $ case fields of
+        [k, r] : rest
+          | k == T.pack "request" && r == request ->
+              Just
+                VmsAnswer
+                  { answerStarted =
+                      [ (name, if state == T.pack "started" then Right () else Left (T.intercalate (T.pack " ") detail))
+                      | vm : name : state : detail <- rest
+                      , vm == T.pack "vm"
+                      , state `L.elem` [T.pack "started", T.pack "failed"]
+                      ]
+                  , answerStopFailures =
+                      [ (name, T.intercalate (T.pack " ") detail)
+                      | vm : name : state : detail <- rest
+                      , vm == T.pack "vm"
+                      , state == T.pack "stop-failed"
+                      ]
+                  }
+        _ -> Nothing
 
 {- | The launcher's answer for the request about the VM: @Right True@ once it
 was started, @Left@ the reason it could not be, @Right False@ while the
@@ -114,34 +194,14 @@ request has not been answered.
 -}
 vmStarted :: FilePath -> T.Text -> VmName -> IO (Either T.Text Bool)
 vmStarted stateDirectory request name = do
-  let
-    path = stateDirectory <> "/vms.status"
-  exists <- doesFileExist path
-  if not exists
-    then pure (Right False)
-    else do
-      lines' <- T.lines . TE.decodeUtf8With lenientDecode <$> BS.readFile path
-      let
-        fields = fmap (T.splitOn (T.pack "\t")) lines'
-      pure $ case fields of
-        [k, r] : rest
-          | k == T.pack "request" && r == request ->
-              case L.find (\f -> L.take 2 f == [T.pack "vm", vmNameText name]) rest of
-                Just (_ : _ : state : detail) | state == T.pack "started" -> Right True | otherwise -> Left (T.intercalate (T.pack " ") detail)
-                _ -> Left (T.pack "the launcher did not start it")
-        _ -> Right False
-
--- | Whether the launcher has answered the request (applied it: every VM it does not name is stopped).
-vmsAnswered :: FilePath -> T.Text -> IO Bool
-vmsAnswered stateDirectory request = do
-  let
-    path = stateDirectory <> "/vms.status"
-  exists <- doesFileExist path
-  if not exists
-    then pure False
-    else do
-      contents <- TE.decodeUtf8With lenientDecode <$> BS.readFile path
-      pure (L.take 1 (T.lines contents) == [T.pack "request\t" <> request])
+  answer <- vmsAnswer stateDirectory request
+  pure $ case answer of
+    Nothing -> Right False
+    Just a ->
+      case L.lookup (vmNameText name) (answerStarted a) of
+        Just (Right ()) -> Right True
+        Just (Left reason) -> Left reason
+        Nothing -> Left (T.pack "the launcher did not start it")
 
 -- | Waits until the VM answers over SSH (its first boot can take a minute), or the time runs out.
 waitReachable :: VmName -> Int -> IO (Either T.Text ())
@@ -160,62 +220,112 @@ waitReachable name seconds = do
             else threadDelay 3000000 >> loop
   loop
 
+-- | The token the VM was started with (a verifier's), as it says it.
+vmInstance :: VmName -> IO (Either T.Text T.Text)
+vmInstance name = do
+  result <- ssh name [T.pack "cat", T.pack "/opt/lockstep/instance"] Nothing 30000 4096
+  pure (T.strip . TE.decodeUtf8With lenientDecode . resultStdout <$ ranOk (T.pack "instance") result <*> result)
+
+-- | Whose processes a role's tool call runs as.
+data Account
+  = -- | the Implementer: the only account that may change the workspace
+    Engineer
+  | -- | the Planner, the Reviewer and every check: reads the workspace, adds outputs at most
+    Checker
+  deriving (Eq)
+
+accountName :: Account -> T.Text
+accountName account =
+  T.pack $
+    case account of
+      Engineer -> "engineer"
+      Checker -> "check"
+
 -- | Where a role works in a VM.
 data Workspace
-  = -- | the development VM's persistent workspace, as user @lockstep@
+  = -- | the development VM's persistent workspace, the Implementer's
     DevelopmentWorkspace
-  | -- | the verifier's workspace, owned by the unprivileged user @check@
+  | -- | the verifier's workspace: the candidate, protected; the checks add outputs beside it
     CheckWorkspace
 
+-- | Outside every account's home, so no role can replace it.
 workspacePath :: Workspace -> T.Text
-workspacePath workspace =
-  T.pack $
-    case workspace of
-      DevelopmentWorkspace -> "/home/lockstep/work"
-      CheckWorkspace -> "/home/check/work"
+workspacePath _ =
+  T.pack "/srv/lockstep/work"
 
--- | The guest executor, as the workspace's user.
-guestExec :: Workspace -> [T.Text] -> [T.Text]
-guestExec workspace args =
-  case workspace of
-    DevelopmentWorkspace -> [T.pack "python3", T.pack "/opt/lockstep/guest-exec"] <> args
-    CheckWorkspace -> fmap T.pack ["sudo", "-n", "-u", "check", "-H", "python3", "/opt/lockstep/guest-exec"] <> args
+-- | The guest executor, as root (the Supervisor's own steps) or as an account.
+guestExec :: Maybe Account -> [T.Text] -> [T.Text]
+guestExec account args =
+  case account of
+    Nothing -> fmap T.pack ["sudo", "-n", "python3", "/opt/lockstep/guest-exec"] <> args
+    Just a -> fmap T.pack ["sudo", "-n", "-u"] <> [accountName a] <> fmap T.pack ["-H", "python3", "/opt/lockstep/guest-exec"] <> args
 
 {- | Replaces the workspace with exactly these frames
 ('Lockstep.Kernel.Candidate'), and records them as the workspace's own Git
-baseline (every file, ignored or not), so the roles can see what they changed.
+baseline, after ending every process of a role's account (refused if one
+cannot be ended). The development workspace is then the Implementer's; the
+verifier's is protected: its files stay root's, so a check adds outputs but
+cannot change, remove or rename a file of the candidate.
 -}
 restoreWorkspace :: VmName -> Workspace -> BS.ByteString -> IO (Either T.Text ())
 restoreWorkspace name workspace frames = do
-  result <- ssh name (guestExec workspace [T.pack "--restore", T.pack "--workspace", workspacePath workspace]) (Just frames) 600000 1048576
+  let
+    mode =
+      case workspace of
+        DevelopmentWorkspace -> [T.pack "--workspace", workspacePath workspace, T.pack "--owner", accountName Engineer]
+        CheckWorkspace -> [T.pack "--protect", T.pack "--workspace", workspacePath workspace]
+  result <- ssh name (guestExec Nothing (T.pack "--restore" : mode)) (Just frames) 600000 1048576
   pure (ranOk (T.pack "restore") result)
 
 -- | The workspace as frames: every file Git would consider (tracked, and new files not ignored).
 collectWorkspace :: VmName -> Workspace -> IO (Either T.Text BS.ByteString)
 collectWorkspace name workspace = do
-  result <- ssh name (guestExec workspace [T.pack "--collect", T.pack "--workspace", workspacePath workspace]) Nothing 600000 (64 * 1048576)
+  result <- ssh name (guestExec (Just Engineer) [T.pack "--collect", T.pack "--workspace", workspacePath workspace]) Nothing 600000 (64 * 1048576)
   pure (resultStdout <$ ranOk (T.pack "collect") result <*> result)
 
--- | The files Git ignores in the workspace (build outputs), as a person reads them; at most 200.
-ignoredOutputs :: VmName -> Workspace -> IO [T.Text]
-ignoredOutputs name workspace = do
-  result <- ssh name (guestExec workspace [T.pack "--ignored", T.pack "--workspace", workspacePath workspace]) Nothing 120000 65536
+-- | What is in the workspace but not in its baseline (what checks generated), as a person reads it; at most 200.
+generatedOutputs :: VmName -> Workspace -> IO [T.Text]
+generatedOutputs name workspace = do
+  result <- ssh name (guestExec Nothing [T.pack "--generated", T.pack "--workspace", workspacePath workspace]) Nothing 120000 65536
   pure $ case result of
     Right r | resultOutcome r == Exited 0 -> L.take 200 (T.lines (TE.decodeUtf8With lenientDecode (resultStdout r)))
     _ -> []
 
-{- | One tool call of a role, already checked against the role's tools, run
-in the workspace: the guest executor's answer, or why there is none.
+{- | Whether every file of the workspace's baseline is still exactly there:
+the paths changed or removed, or why it could not be told.
 -}
-toolCall :: VmName -> Workspace -> T.Text -> Int -> BS.ByteString -> IO (Either T.Text BS.ByteString)
-toolCall name workspace op seconds request = do
+workspaceIntact :: VmName -> Workspace -> IO (Either T.Text [T.Text])
+workspaceIntact name workspace = do
+  result <- ssh name (guestExec Nothing [T.pack "--intact", T.pack "--workspace", workspacePath workspace]) Nothing 120000 1048576
+  pure $ case result of
+    Right r
+      | resultOutcome r == Exited 0 -> Right []
+      | resultOutcome r == Exited 5 -> Right (T.lines (TE.decodeUtf8With lenientDecode (resultStdout r)))
+    other -> Left (either id (T.pack . show . resultOutcome) other)
+
+{- | Ends every process of these accounts in the VM: @Right ()@ only once the
+VM says none is left (the exit status SSH reports).
+-}
+settleAccounts :: VmName -> [Account] -> IO (Either T.Text ())
+settleAccounts name accounts = do
+  result <- ssh name (guestExec Nothing (T.pack "--settle" : fmap accountName accounts)) Nothing 60000 65536
+  pure (ranOk (T.pack "settle") result)
+
+{- | One tool call of a role, already checked against the role's tools, run
+in the workspace as the role's account: the guest executor's answer, or why
+there is none.
+-}
+toolCall :: VmName -> Workspace -> Account -> T.Text -> T.Text -> Int -> BS.ByteString -> IO (Either T.Text BS.ByteString)
+toolCall name workspace account invocation op seconds request = do
   result <-
     ssh
       name
       ( guestExec
-          workspace
+          (Just account)
           [ T.pack "--workspace"
           , workspacePath workspace
+          , T.pack "--invocation"
+          , invocation
           , T.pack "--op"
           , op
           , T.pack "--limit-seconds"
@@ -234,41 +344,48 @@ toolCall name workspace op seconds request = do
       TimedOut -> Left (T.pack "timed-out")
       other -> Left (T.pack "failed: " <> T.pack (show other))
 
-cancelToolCall :: VmName -> Workspace -> Int -> IO ()
-cancelToolCall name workspace sequenceNumber =
-  void (ssh name (guestExec workspace [T.pack "--cancel", T.pack (show sequenceNumber)]) Nothing 30000 4096)
+-- | Ends one running call of the invocation: whether the VM says it is gone.
+cancelToolCall :: VmName -> Account -> T.Text -> Int -> IO Bool
+cancelToolCall name account invocation sequenceNumber = do
+  result <- ssh name (guestExec (Just account) [T.pack "--cancel", invocation, T.pack (show sequenceNumber)]) Nothing 30000 4096
+  pure (either (const False) (const True) (ranOk (T.pack "cancel") result))
 
 {- | Runs a check's command in the verifier's workspace as @check@ (no
-sudo), with bash, within the limit. The result is the one SSH reports.
+sudo), with bash, within the limit, and then ends whatever it left running.
+The result is the one SSH reports; a check whose processes cannot be ended is
+refused.
 -}
 runCheck :: VmName -> T.Text -> Int -> IO (Either T.Text RunResult)
-runCheck name command seconds =
-  ssh
-    name
-    [ T.pack "sudo"
-    , T.pack "-n"
-    , T.pack "-u"
-    , T.pack "check"
-    , T.pack "-H"
-    , T.pack "--"
-    , T.pack "timeout"
-    , T.pack "--kill-after=10"
-    , T.pack (show seconds)
-    , T.pack "bash"
-    , T.pack "-c"
-    , T.pack "cd " <> workspacePath CheckWorkspace <> T.pack " && " <> command
-    ]
-    Nothing
-    ((seconds + 60) * 1000)
-    1048576
+runCheck name command seconds = do
+  result <-
+    ssh
+      name
+      [ T.pack "sudo"
+      , T.pack "-n"
+      , T.pack "-u"
+      , accountName Checker
+      , T.pack "-H"
+      , T.pack "--"
+      , T.pack "timeout"
+      , T.pack "--kill-after=10"
+      , T.pack (show seconds)
+      , T.pack "bash"
+      , T.pack "-c"
+      , T.pack "cd " <> workspacePath CheckWorkspace <> T.pack " && " <> command
+      ]
+      Nothing
+      ((seconds + 60) * 1000)
+      1048576
+  settled <- settleAccounts name [Checker]
+  pure (either (\reason -> Left (T.pack "the check's processes could not be ended: " <> reason)) (const result) settled)
 
--- | A file of the verifier's workspace (an artifact a check built), at most 64 MiB.
+-- | A file of the verifier's workspace (an artifact a check built), read as @check@, at most 64 MiB.
 fetchFile :: VmName -> T.Text -> IO (Either T.Text BS.ByteString)
 fetchFile name path = do
   result <-
     ssh
       name
-      (guestExec CheckWorkspace [T.pack "--fetch", path, T.pack "--workspace", workspacePath CheckWorkspace])
+      (guestExec (Just Checker) [T.pack "--fetch", path, T.pack "--workspace", workspacePath CheckWorkspace])
       Nothing
       120000
       (64 * 1048576)

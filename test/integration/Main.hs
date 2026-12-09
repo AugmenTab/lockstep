@@ -10,6 +10,8 @@ import Lockstep.EngineTest qualified as EngineTest
 import Lockstep.FolderTest qualified as FolderTest
 import Lockstep.GitInspectionTest qualified as GitInspectionTest
 import Lockstep.GitSupervisorTest qualified as GitSupervisorTest
+import Lockstep.GuestExecTest qualified as GuestExecTest
+import Lockstep.InvokerTest qualified as InvokerTest
 import Lockstep.LauncherTest qualified as LauncherTest
 import Lockstep.ProcessRunnerTest qualified as ProcessRunnerTest
 import Lockstep.QueueOrderTest qualified as QueueOrderTest
@@ -29,6 +31,8 @@ main =
       , GitInspectionTest.tests
       , BrowserSmokeTest.tests
       , GitSupervisorTest.tests
+      , GuestExecTest.tests
+      , InvokerTest.tests
       , SnapshotBoundsTest.tests
       , ProcessRunnerTest.tests
       ]

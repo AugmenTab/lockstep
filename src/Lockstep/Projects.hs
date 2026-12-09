@@ -51,6 +51,7 @@ module Lockstep.Projects
   , reconcile
   , sameRepository
   , activeRunExists
+  , activeRunExistsBesides
   , setRepositoryWrite
   , lockFolders
   ) where
@@ -76,6 +77,7 @@ import System.IO (FilePath)
 
 import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.Engineer qualified as Engineer
+import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (HostPath, hostPathToFilePath, hostPathToText, hostPathsOverlap)
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
@@ -85,7 +87,7 @@ import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorkt
 import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, publishStaged, stageRepository, startedBy, startingDirectory, startingName)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Engineering (Stage (..))
-import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, WorkspaceId, identityText)
+import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, RunId, WorkspaceId, identityText)
 import Lockstep.Kernel.Repository
   ( OwnedRepository (..)
   , Ownership (..)
@@ -291,8 +293,11 @@ authorizeChange project repository setup =
   O.withTransaction $ do
     lockFolders
     clash <- folderClash (Just repository) (validFolder setup)
+    -- Checked here, with folders locked, as a run starts (R2-B7): never between the check and the change.
+    engaged <- engineeringEngaged project
     case clash of
       Just refusal -> pure (Left refusal)
+      Nothing | engaged -> pure (Left (CreateRefusal 1 (T.pack "The Engineer is working in this repository, or waiting for your answer about it. Stop that run first.")))
       Nothing -> do
         found <- O.findEntity DB.projectTable project
         for_ found $ \p -> do
@@ -458,13 +463,29 @@ engineeringEngaged project =
           )
       )
 
--- | Whether any engineering run is in an active stage (it holds its project's repository).
+{- | Whether anything may still be executing: a run in an active stage (it
+holds its project's repository), or an invocation not known to have ended
+(R2-B6), whatever its run's stage. While so, nothing restarts the service.
+-}
 activeRunExists :: O.MonadOrville m => m Bool
-activeRunExists =
-  isJust
-    <$> O.findFirstEntityBy
-      DB.runTable
-      (O.where_ (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting])))
+activeRunExists = do
+  run <- O.findFirstEntityBy DB.runTable (O.where_ (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting])))
+  invocation <- O.findFirstEntityBy DB.invocationTable (O.where_ openInvocation)
+  pure (isJust run || isJust invocation)
+
+{- | 'activeRunExists', but for the run being resumed: its own invocations
+not known to have ended do not count, since its first step confirms their
+end before anything else runs, and waits for a person again if it cannot.
+-}
+activeRunExistsBesides :: O.MonadOrville m => RunId -> m Bool
+activeRunExistsBesides key = do
+  run <- O.findFirstEntityBy DB.runTable (O.where_ (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting])))
+  invocation <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.andExpr openInvocation (O.fieldNotEquals DB.invocationRunField key)))
+  pure (isJust run || isJust invocation)
+
+openInvocation :: Expr.BooleanExpr
+openInvocation =
+  O.fieldIn E.invocationStateField (E.InvocationRunning :| [E.InvocationUnsettled])
 
 folderRequest :: DB.Entity Repository.Repository -> MountRequest
 folderRequest r =

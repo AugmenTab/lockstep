@@ -18,6 +18,7 @@ recorded once:
 module Lockstep.Admission
   ( Admitted (..)
   , admit
+  , admitMoved
   ) where
 
 import Data.Map.Strict qualified as Map
@@ -51,7 +52,31 @@ data Admitted
   }
 
 admit :: O.MonadOrville m => FilePath -> ProjectId -> m (Either T.Text Admitted)
-admit stateDirectory project = do
+admit stateDirectory project =
+  admitWith stateDirectory project developmentHead
+
+{- | Admission of a repository whose development branch a run already moved
+from its basis to its candidate, before the service could record it (a
+recovery, R2-B7): everything 'admit' checks of the repository and its folder,
+and the branch must hold exactly that candidate while the recorded head is
+still that basis. The admitted head is the candidate.
+-}
+admitMoved :: O.MonadOrville m => FilePath -> ProjectId -> CommitId -> CommitId -> m (Either T.Text Admitted)
+admitMoved stateDirectory project basis candidate =
+  admitWith stateDirectory project $ \p r path _ -> do
+    current <- liftIO (branchHead path developmentBranch)
+    pure $ case (Repository.repositoryDevelopmentHead (DB.entity r), current) of
+      (Just recorded, Right (Just h))
+        | recorded == basis && h == commitIdText candidate -> Right (Admitted p r path candidate)
+      _ -> Left (T.pack "The development branch is not where this run's acceptance left it.")
+
+admitWith ::
+  O.MonadOrville m =>
+  FilePath ->
+  ProjectId ->
+  (DB.Entity Project.Project -> DB.Entity Repository.Repository -> FilePath -> ProjectConfiguration -> m (Either T.Text Admitted)) ->
+  m (Either T.Text Admitted)
+admitWith stateDirectory project headCheck = do
   found <- O.findEntity DB.projectTable project
   engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project))
   repository <-
@@ -60,11 +85,17 @@ admit stateDirectory project = do
       (\e -> O.findFirstEntityBy DB.repositoryTable (O.where_ (O.fieldEquals DB.repositoryEngineerField (DB.entityKey (e :: DB.Entity Engineer.Engineer)))))
       engineer
   case (found, repository) of
-    (Just p, Just r) -> checkRepository stateDirectory p r
+    (Just p, Just r) -> checkRepository stateDirectory p r headCheck
     _ -> pure (Left (T.pack "The project or its repository no longer exists."))
 
-checkRepository :: O.MonadOrville m => FilePath -> DB.Entity Project.Project -> DB.Entity Repository.Repository -> m (Either T.Text Admitted)
-checkRepository stateDirectory p r = do
+checkRepository ::
+  O.MonadOrville m =>
+  FilePath ->
+  DB.Entity Project.Project ->
+  DB.Entity Repository.Repository ->
+  (DB.Entity Project.Project -> DB.Entity Repository.Repository -> FilePath -> ProjectConfiguration -> m (Either T.Text Admitted)) ->
+  m (Either T.Text Admitted)
+checkRepository stateDirectory p r headCheck = do
   let
     repository = DB.entity r
     config = Project.projectConfiguration (DB.entity p)
@@ -95,7 +126,7 @@ checkRepository stateDirectory p r = do
           same <- liftIO (either (const (pure False)) (\o -> sameRepository path o (Repository.repositoryInspection repository)) observed)
           if not same
             then refuse "The folder no longer holds the repository this project was set up with."
-            else developmentHead p r path config
+            else headCheck p r path config
 
 developmentHead :: O.MonadOrville m => DB.Entity Project.Project -> DB.Entity Repository.Repository -> FilePath -> ProjectConfiguration -> m (Either T.Text Admitted)
 developmentHead p r path config = do

@@ -33,10 +33,25 @@ module Lockstep.Kernel.Engineering
   , afterChecks
   , afterReview
   , afterUnreadable
+  , ObligationId (..)
+  , obligationIdText
+  , Polarity (..)
+  , polarityText
+  , Requirement (..)
+  , AcceptanceCase (..)
   , ContractCheck (..)
   , ContractTest (..)
-  , supersessionRefusal
+  , Obligations (..)
+  , unitObligations
+  , projectCheckNames
+  , projectChecks
+  , trivialCommand
+  , inScope
   , contractRefusal
+  , behaviorChecks
+  , Supersession (..)
+  , Revision (..)
+  , revisionOf
   , Usage (..)
   , noUsage
   , usageTotal
@@ -119,16 +134,18 @@ roleLabel role =
       Implementer -> "Implementer"
       Reviewer -> "Reviewer"
 
-{- | The tools a role's invocation is given. The Planner and the Reviewer can
-look and run read-only commands; only the Implementer writes. Every tool runs
-in the project's development VM, never where the provider runs.
+{- | The tools a role's invocation is given (R2-B4). Only the Implementer
+writes or runs commands; the Planner and the Reviewer only read, list and
+search, as an account that may not write the workspace, so a command cannot
+change the code they plan or review. Every tool runs in the project's
+development VM, never where the provider runs.
 -}
 roleTools :: Role -> [T.Text]
 roleTools role =
   fmap T.pack $
     case role of
       Implementer -> ["read", "list", "search", "write", "edit", "exec"]
-      _ -> ["read", "list", "search", "exec"]
+      _ -> ["read", "list", "search"]
 
 -- | The owner's limits for one run.
 data Policy
@@ -267,58 +284,312 @@ retry policy counters feedback
       , counters
       )
 
--- | A verification command of the Contract.
+-- Obligations ---------------------------------------------------------------------
+
+{- | The name of one obligation: a Work Unit acceptance criterion (@W1@, …,
+numbered by the Supervisor), a requirement or an acceptance case (named by
+the Planner). Checks are named by their name, protected tests by their path.
+-}
+newtype ObligationId
+  = ObligationId T.Text
+  deriving (Eq, Ord, Show)
+
+obligationIdText :: ObligationId -> T.Text
+obligationIdText (ObligationId text) =
+  text
+
+-- | 1–32 letters, digits, dots, dashes or underscores.
+obligationIdValid :: ObligationId -> Bool
+obligationIdValid (ObligationId text) =
+  not (T.null text) && T.length text <= 32 && T.all (\c -> Char.isAsciiUpper c || Char.isAsciiLower c || Char.isDigit c || c `L.elem` ("._-" :: String)) text
+
+-- | Whether an acceptance case shows the behavior happening, or being refused.
+data Polarity
+  = Positive
+  | Negative
+  deriving (Bounded, Enum, Eq, Show)
+
+polarityText :: Polarity -> T.Text
+polarityText polarity =
+  T.pack $
+    case polarity of
+      Positive -> "positive"
+      Negative -> "negative"
+
+-- | One thing the result must do, and the Work Unit criteria it fulfils.
+data Requirement
+  = Requirement
+  { requirementId :: ObligationId
+  , requirementText :: T.Text
+  , requirementBehavior :: Bool
+  -- ^ it changes what the project does (so it needs positive and negative verification, test first)
+  , requirementFulfils :: [ObligationId]
+  }
+  deriving (Eq, Show)
+
+-- | One case that shows a requirement is met.
+data AcceptanceCase
+  = AcceptanceCase
+  { caseId :: ObligationId
+  , caseRequirement :: ObligationId
+  , casePolarity :: Polarity
+  , caseText :: T.Text
+  }
+  deriving (Eq, Show)
+
+-- | A verification command, and the acceptance cases it shows.
 data ContractCheck
   = ContractCheck
   { checkName :: T.Text
   , checkCommand :: T.Text
+  , checkCovers :: [ObligationId]
   }
   deriving (Eq, Show)
 
--- | A test file the Contract fixes before implementation.
+-- | A test file the Contract fixes before implementation, and the acceptance cases it encodes.
 data ContractTest
   = ContractTest
   { testPath :: T.Text
   , testContent :: T.Text
+  , testCovers :: [ObligationId]
   }
   deriving (Eq, Show)
 
-{- | Whether a Contract may bind: at least one check; check names short, plain
-and distinct; commands non-empty; test paths valid protected paths, distinct.
+-- | What a Contract binds: everything the Supervisor checks a revision and a candidate against.
+data Obligations
+  = Obligations
+  { obligationRequirements :: [Requirement]
+  , obligationCases :: [AcceptanceCase]
+  , obligationChecks :: [ContractCheck]
+  , obligationTests :: [ContractTest]
+  , obligationScope :: [T.Text]
+  -- ^ the paths (a file, or a directory ending in @/@) the candidate may change
+  , obligationArtifact :: Maybe T.Text
+  }
+  deriving (Eq, Show)
+
+{- | The criteria of a Work Unit, as obligations @W1@, @W2@, …: each non-empty
+line of its acceptance criteria (a leading list mark removed), or, when it
+has none, the Work Unit as a whole.
 -}
-contractRefusal :: [ContractCheck] -> [ContractTest] -> Maybe T.Text
-contractRefusal checks tests
-  | L.null checks = Just (T.pack "The Contract has no verification command.")
-  | not (L.all (nameValid . checkName) checks) = Just (T.pack "A check name must be 1–64 letters, digits, spaces, dots, dashes or underscores.")
-  | L.nub names /= names = Just (T.pack "Two checks have the same name.")
-  | L.any (T.null . T.strip . checkCommand) checks = Just (T.pack "A check has no command.")
-  | L.any ((> 4000) . T.length . checkCommand) checks = Just (T.pack "A check command is longer than 4000 characters.")
-  | not (L.all (protectedPathValid . testPath) tests) = Just (T.pack "A protected test has a path that is not a plain relative path.")
-  | L.nub paths /= paths = Just (T.pack "Two protected tests have the same path.")
-  | otherwise = Nothing
+unitObligations :: T.Text -> T.Text -> [(ObligationId, T.Text)]
+unitObligations title acceptance =
+  L.zip [ObligationId (T.pack ("W" <> show n)) | n <- [1 :: Int ..]] $
+    case [l | l <- fmap (unmark . T.strip) (T.lines acceptance), not (T.null l)] of
+      [] -> [T.pack "Do what the Work Unit asks: " <> title]
+      criteria -> criteria
  where
+  unmark line =
+    T.strip $ case T.uncons line of
+      Just (c, rest) | c `L.elem` ("-*•" :: String) -> rest
+      _ -> T.dropWhile (\c -> c == '.' || c == ')') (T.dropWhile Char.isDigit line)
+
+-- | Check names the Supervisor gives the project's own build and test commands.
+projectCheckNames :: [T.Text]
+projectCheckNames =
+  fmap T.pack ["project build", "project test"]
+
+{- | The project's configured build and test commands, as checks that bind
+every Contract of the run whatever the Planner wrote (R2-B5).
+-}
+projectChecks :: T.Text -> T.Text -> [ContractCheck]
+projectChecks build test =
+  [ ContractCheck name command []
+  | (name, command) <- L.zip projectCheckNames [T.strip build, T.strip test]
+  , not (T.null command)
+  ]
+
+{- | A command that succeeds whatever the candidate is: a no-op, or one whose
+failure is turned into success at its end. Such a check verifies nothing.
+-}
+trivialCommand :: T.Text -> Bool
+trivialCommand command =
+  normal `L.elem` noOps || L.any (`T.isSuffixOf` normal) masks
+ where
+  normal = T.unwords (T.words (T.dropWhileEnd (== ';') (T.strip command)))
+  noOps = fmap T.pack ["", "true", ":", "exit", "exit 0", "/bin/true", "/usr/bin/true", "echo", "echo ok"]
+  masks = fmap T.pack ["|| true", "||true", "|| :", "|| exit 0", "; true", "; exit 0", "; :", "&& true || true"]
+
+-- | A plain relative path, or a directory of one ending in @/@.
+scopeEntryValid :: T.Text -> Bool
+scopeEntryValid entry =
+  protectedPathValid (if T.pack "/" `T.isSuffixOf` entry then T.dropEnd 1 entry else entry)
+
+-- | Whether the path is within one of the scope's entries.
+inScope :: [T.Text] -> T.Text -> Bool
+inScope scope path =
+  L.any covers scope
+ where
+  covers entry
+    | T.pack "/" `T.isSuffixOf` entry = entry `T.isPrefixOf` path
+    | otherwise = entry == path
+
+{- | Whether a Contract may bind (R2-B5): requirements that between them
+fulfil every criterion of the Work Unit; for each requirement at least one
+acceptance case, and for a behavior change a positive and a negative one and
+a protected test; every case shown by a check; checks named plainly (never
+like the project's own), each with a command that can fail; a scope of plain
+paths. The first reason it may not, or Nothing.
+-}
+contractRefusal :: [ObligationId] -> Obligations -> Maybe T.Text
+contractRefusal criteria obligations =
+  L.find (const True) [reason | (True, reason) <- rules]
+ where
+  requirements = obligationRequirements obligations
+  cases = obligationCases obligations
+  checks = obligationChecks obligations
+  tests = obligationTests obligations
+  ids = fmap requirementId requirements <> fmap caseId cases
+  caseIds = fmap caseId cases
+  casesOf r = [c | c <- cases, caseRequirement c == requirementId r]
+  testedCases = L.concatMap testCovers tests
+  checkedCases = L.concatMap checkCovers checks
   names = fmap checkName checks
   paths = fmap testPath tests
+  named = T.intercalate (T.pack ", ")
+  idList = named . fmap obligationIdText
+  unfulfilled = [w | w <- criteria, not (L.any ((w `L.elem`) . requirementFulfils) requirements)]
+  without what = [r | r <- requirements, not (what r)]
+  rules =
+    [ (L.null requirements, T.pack "The Contract has no requirement.")
+    , (not (L.all obligationIdValid ids), T.pack "A requirement or case id must be 1–32 letters, digits, dots, dashes or underscores.")
+    , (L.nub ids /= ids, T.pack "Two requirements or cases have the same id.")
+    , (L.any (T.null . T.strip . requirementText) requirements, T.pack "A requirement says nothing.")
+    , (L.any (L.any (`L.notElem` criteria) . requirementFulfils) requirements, T.pack "A requirement fulfils a Work Unit criterion that does not exist (they are " <> idList criteria <> T.pack ").")
+    , (not (L.null unfulfilled), T.pack "No requirement fulfils the Work Unit's criteria " <> idList unfulfilled <> T.pack ".")
+    , (L.any ((`L.notElem` fmap requirementId requirements) . caseRequirement) cases, T.pack "An acceptance case names a requirement that does not exist.")
+    , (not (L.null (without (not . L.null . casesOf))), T.pack "Requirements without an acceptance case: " <> idList (fmap requirementId (without (not . L.null . casesOf))) <> T.pack ".")
+    , (not (L.null (without (\r -> not (requirementBehavior r) || bothPolarities r))), T.pack "A behavior change needs a positive and a negative acceptance case: " <> idList (fmap requirementId (without (\r -> not (requirementBehavior r) || bothPolarities r))) <> T.pack ".")
+    , (L.null checks, T.pack "The Contract has no verification command.")
+    , (not (L.all (nameValid . checkName) checks), T.pack "A check name must be 1–64 letters, digits, spaces, dots, dashes or underscores.")
+    , (L.nub names /= names, T.pack "Two checks have the same name.")
+    , (L.any (`L.elem` projectCheckNames) names, T.pack "The check names " <> named projectCheckNames <> T.pack " are the project's own checks; the Supervisor adds them.")
+    , (L.any ((> 4000) . T.length . checkCommand) checks, T.pack "A check command is longer than 4000 characters.")
+    , (L.any (trivialCommand . checkCommand) checks, T.pack "A check succeeds whatever the candidate is (" <> named [checkName c | c <- checks, trivialCommand (checkCommand c)] <> T.pack "): every check must be able to fail.")
+    , (L.any (`L.notElem` caseIds) (checkedCases <> testedCases), T.pack "A check or protected test covers an acceptance case that does not exist.")
+    , (L.any (`L.notElem` checkedCases) caseIds, T.pack "Acceptance cases no check shows: " <> idList [c | c <- caseIds, c `L.notElem` checkedCases] <> T.pack ".")
+    , (not (L.null (without (\r -> not (requirementBehavior r) || L.any ((`L.elem` testedCases) . caseId) (casesOf r)))), T.pack "A behavior change needs a protected test written now: " <> idList (fmap requirementId (without (\r -> not (requirementBehavior r) || L.any ((`L.elem` testedCases) . caseId) (casesOf r)))) <> T.pack ".")
+    , (not (L.all (protectedPathValid . testPath) tests), T.pack "A protected test has a path that is not a plain relative path.")
+    , (L.nub paths /= paths, T.pack "Two protected tests have the same path.")
+    , (L.null (obligationScope obligations), T.pack "The Contract names no scope: the files the Implementer may change.")
+    , (not (L.all scopeEntryValid (obligationScope obligations)), T.pack "A scope entry must be a plain relative path, or a directory ending in /.")
+    , (maybe False (not . protectedPathValid) (obligationArtifact obligations), T.pack "The artifact must be a plain relative path.")
+    ]
+  bothPolarities r =
+    L.any ((== Positive) . casePolarity) (casesOf r) && L.any ((== Negative) . casePolarity) (casesOf r)
   nameValid name =
     not (T.null name) && T.length name <= 64 && T.all (\c -> Char.isAlphaNum c || c `L.elem` (" .-_" :: String)) name
 
-{- | A revised Contract keeps every obligation of the one it replaces: each of
-its checks (by name) and each protected test (by path) is still there. A
-revision may change how an obligation is checked (the reason is recorded) and
-add new ones, never drop one.
+{- | The checks that must fail on the basis with the protected tests in place
+(R2-B5's test-first gate): those that show a case of a behavior change. A
+check that already passes there does not show the behavior is missing.
 -}
-supersessionRefusal :: ([ContractCheck], [ContractTest]) -> ([ContractCheck], [ContractTest]) -> Maybe T.Text
-supersessionRefusal (oldChecks, oldTests) (newChecks, newTests) =
-  case (droppedChecks, droppedTests) of
-    ([], []) -> Nothing
-    _ ->
-      Just
-        ( T.pack "The revised Contract drops obligations of the one it replaces: "
-            <> T.intercalate (T.pack ", ") (droppedChecks <> droppedTests)
-        )
+behaviorChecks :: Obligations -> [ContractCheck]
+behaviorChecks obligations =
+  [c | c <- obligationChecks obligations, L.any (`L.elem` behaviorCases) (checkCovers c)]
  where
-  droppedChecks = [checkName c | c <- oldChecks, checkName c `L.notElem` fmap checkName newChecks]
-  droppedTests = [testPath t | t <- oldTests, testPath t `L.notElem` fmap testPath newTests]
+  behaviorRequirements = [requirementId r | r <- obligationRequirements obligations, requirementBehavior r]
+  behaviorCases = [caseId c | c <- obligationCases obligations, caseRequirement c `L.elem` behaviorRequirements]
+
+-- | A revision's recorded reason for changing one obligation: its id, check name, test path, @scope@ or @artifact@.
+data Supersession
+  = Supersession
+  { supersededName :: T.Text
+  , supersededJustification :: T.Text
+  }
+  deriving (Eq, Show)
+
+-- | What a revision does to the obligations of the Contract in force.
+data Revision
+  = -- | only adds obligations
+    Additive
+  | {- | changes how obligations are met (wording, a check's command, a test's
+    content, narrowing the scope), each justified: it binds, and the Reviewer
+    scrutinizes each change against the original intent
+    -}
+    Refined [T.Text]
+  | {- | removes an obligation or changes what is asked or who may change what
+    (a requirement's intent, a case's polarity, a behavior made non-behavior,
+    a wider scope, a removed artifact): only a person may approve it
+    -}
+    NeedsPerson [T.Text]
+  deriving (Eq, Show)
+
+{- | How a revision changes the Contract in force (R2-B5). Every obligation it
+changes or removes must be named by a supersession with a justification, and
+a supersession may only name what it changes: names that match prove nothing
+about meaning, so a changed command, test or wording is a recorded refinement,
+never silently the same obligation.
+-}
+revisionOf :: Obligations -> Obligations -> [Supersession] -> Either T.Text Revision
+revisionOf old new supersessions
+  | L.any (T.null . T.strip . supersededJustification) supersessions = Left (T.pack "A supersession has no justification.")
+  | not (L.null unjustified) = Left (T.pack "The revision changes obligations without a recorded justification: " <> T.intercalate (T.pack ", ") unjustified <> T.pack ".")
+  | not (L.null unchanged) = Left (T.pack "The revision justifies changes it does not make: " <> T.intercalate (T.pack ", ") unchanged <> T.pack ".")
+  | not (L.null personal) = Right (NeedsPerson (fmap describe changes))
+  | not (L.null changes) = Right (Refined (fmap describe changes))
+  | otherwise = Right Additive
+ where
+  justified = fmap supersededName supersessions
+  unjustified = [name | (name, _, _) <- changes, name `L.notElem` justified]
+  unchanged = [name | name <- justified, name `L.notElem` [n | (n, _, _) <- changes]]
+  personal = [name | (name, _, True) <- changes]
+  describe (name, what, _) = name <> T.pack ": " <> what
+  byId f xs = [(obligationIdText (f x), x) | x <- xs]
+  requirementChanges =
+    [ change
+    | (name, r) <- byId requirementId (obligationRequirements old)
+    , change <- case L.lookup name (byId requirementId (obligationRequirements new)) of
+        Nothing -> [(name, T.pack "the requirement is removed", True)]
+        Just r'
+          | requirementBehavior r && not (requirementBehavior r') -> [(name, T.pack "it is no longer a behavior change", True)]
+          | L.any (`L.notElem` requirementFulfils r') (requirementFulfils r) -> [(name, T.pack "it no longer fulfils every criterion it did", True)]
+          | requirementText r /= requirementText r' -> [(name, T.pack "its wording changes", False)]
+          | otherwise -> []
+    ]
+  caseChanges =
+    [ change
+    | (name, c) <- byId caseId (obligationCases old)
+    , change <- case L.lookup name (byId caseId (obligationCases new)) of
+        Nothing -> [(name, T.pack "the acceptance case is removed", True)]
+        Just c'
+          | casePolarity c /= casePolarity c' || caseRequirement c /= caseRequirement c' -> [(name, T.pack "it shows something else", True)]
+          | caseText c /= caseText c' -> [(name, T.pack "its wording changes", False)]
+          | otherwise -> []
+    ]
+  checkChanges =
+    [ change
+    | c <- obligationChecks old
+    , change <- case L.find ((== checkName c) . checkName) (obligationChecks new) of
+        Nothing -> [(checkName c, T.pack "the check is removed", True)]
+        Just c'
+          | L.any (`L.notElem` checkCovers c') (checkCovers c) -> [(checkName c, T.pack "it no longer shows every case it did", True)]
+          | checkCommand c /= checkCommand c' -> [(checkName c, T.pack "its command changes", False)]
+          | otherwise -> []
+    ]
+  testChanges =
+    [ change
+    | t <- obligationTests old
+    , change <- case L.find ((== testPath t) . testPath) (obligationTests new) of
+        Nothing -> [(testPath t, T.pack "the protected test is removed", True)]
+        Just t'
+          | L.any (`L.notElem` testCovers t') (testCovers t) -> [(testPath t, T.pack "it no longer encodes every case it did", True)]
+          | testContent t /= testContent t' -> [(testPath t, T.pack "its content changes", False)]
+          | otherwise -> []
+    ]
+  widened = [e | e <- obligationScope new, not (inScopeEntry (obligationScope old) e)]
+  narrowed = [e | e <- obligationScope old, e `L.notElem` obligationScope new]
+  scopeChanges =
+    [(T.pack "scope", T.pack "it widens to " <> T.intercalate (T.pack ", ") widened, True) | not (L.null widened)]
+      <> [(T.pack "scope", T.pack "it narrows", False) | L.null widened, not (L.null narrowed)]
+  artifactChanges =
+    case (obligationArtifact old, obligationArtifact new) of
+      (Just _, Nothing) -> [(T.pack "artifact", T.pack "the artifact is removed", True)]
+      (Just a, Just a') | a /= a' -> [(T.pack "artifact", T.pack "another artifact", False)]
+      _ -> []
+  changes = requirementChanges <> caseChanges <> checkChanges <> testChanges <> scopeChanges <> artifactChanges
+  inScopeEntry scope entry =
+    entry `L.elem` scope || inScope scope entry
 
 -- | Provider tokens, by kind.
 data Usage

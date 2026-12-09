@@ -456,8 +456,8 @@ symbolicRefs =
     branchHead repo "lockstep/blob" >>= (@?= Left "branch-unexpected")
     -- Nothing of the person's moved.
     headOf repo >>= (@?= basis)
-    line1 <$> gitIn repo ["symbolic-ref", "HEAD"] >>= (@?= "refs/heads/main")
-    line1 <$> gitIn repo ["rev-parse", "refs/heads/main"] >>= (@?= basis)
+    gitIn repo ["symbolic-ref", "HEAD"] >>= (@?= "refs/heads/main") . line1
+    gitIn repo ["rev-parse", "refs/heads/main"] >>= (@?= basis) . line1
     digest (repo <> "/.git/index") >>= (@?= indexBefore)
     gitIn repo ["status", "--porcelain"] >>= (@?= "")
     BS.readFile (repo <> "/a.txt") >>= (@?= "alpha\n")
@@ -475,9 +475,9 @@ sameTip =
     indexBefore <- digest (repo <> "/.git/index")
     ready (advanceBranch repo "lockstep/development" basis candidate)
     branchHead repo "lockstep/development" >>= (@?= Right (Just candidate))
-    line1 <$> gitIn repo ["rev-parse", "refs/heads/main"] >>= (@?= basis)
-    line1 <$> gitIn repo ["rev-parse", "refs/heads/other"] >>= (@?= basis)
-    line1 <$> gitIn repo ["symbolic-ref", "HEAD"] >>= (@?= "refs/heads/main")
+    gitIn repo ["rev-parse", "refs/heads/main"] >>= (@?= basis) . line1
+    gitIn repo ["rev-parse", "refs/heads/other"] >>= (@?= basis) . line1
+    gitIn repo ["symbolic-ref", "HEAD"] >>= (@?= "refs/heads/main") . line1
     digest (repo <> "/.git/index") >>= (@?= indexBefore)
     gitIn repo ["status", "--porcelain"] >>= (@?= "")
     BS.readFile (repo <> "/a.txt") >>= (@?= "alpha\n")

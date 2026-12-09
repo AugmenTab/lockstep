@@ -31,13 +31,26 @@ import Lockstep.Components.Attributes (classes, elementId, hx, submitType)
 import Lockstep.Components.Common (Option (..), areaField, hiddenField, pill, selectField, summaryRow, textField)
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Repository qualified as Repository
-import Lockstep.Data.Roles (CheckSpec (..), Contract (..), TestSpec (..))
+import Lockstep.Data.Roles (Contract (..))
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Provider (Ending (..))
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Engineering (Stage (..), roleLabel, stageActive, stageLabel, usageTotal)
-import Lockstep.Kernel.GitBasis (commitIdText)
+import Lockstep.Kernel.Engineering
+  ( AcceptanceCase (..)
+  , ContractTest (..)
+  , Requirement (..)
+  , Stage (..)
+  , Supersession (..)
+  , obligationIdText
+  , polarityText
+  , roleLabel
+  , stageActive
+  , stageLabel
+  , usageTotal
+  )
+import Lockstep.Kernel.Engineering qualified as Obligation
+import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (ProjectId, identityText)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Projects (ProjectView (..))
@@ -177,6 +190,14 @@ waitingBody view summary =
     , E.p [classes "setup-error", A.customAttribute "role" "alert"] [E.text (Eng.runMessage run)]
     , summaryRow "Will continue at" (maybe "Planning" stageLabel (Eng.runResumeStage run))
     , summaryRow "Tokens used" (number (Eng.runTokens run))
+    , case Eng.runPendingRevision run of
+        Nothing -> E.noElement
+        Just revision ->
+          postForm
+            (Common.engineeringLink (projectKey view) ApproveAction)
+            [ E.p [classes "small"] [E.text ("Contract revision " <> number revision <> " changes what was agreed (see the evidence). Approve it to let it bind, or answer below to have it revised again.")]
+            , E.button [submitType, classes "primary"] [E.text ("Approve revision " <> number revision <> " and resume")]
+            ]
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
         [ E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]
@@ -275,13 +296,20 @@ evidence view found =
         , summaryRow "Result revision" (maybe "Not accepted" (\c -> commitIdText c <> " on lockstep/development") (Eng.runAccepted run))
         , summaryRow "Tokens" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
         , summaryRow "Model" (Eng.runModel run <> maybe "" (" \183 effort " <>) (Eng.runEffort run))
-        , case Eng.runArtifact run of
-            -- Kept only once every check passed on the candidate.
-            Just name -> E.div [classes "setup-summary-row"] [E.span [] [E.text "Artifact"], E.a [A.href (Common.runArtifactLink (projectKey view) key)] [E.text ("Download " <> name)]]
-            Nothing -> E.noElement
-        , if column == Just InReview && Eng.runStage run == Accepted
-            then decisionForms unit
-            else E.noElement
+        , case (evidenceArtifact found, Eng.runArtifact run) of
+            -- Kept only once every check passed on the candidate, bound to that verification by its digest.
+            (Just artifact, _) ->
+              E.div
+                [classes "setup-summary-row"]
+                [ E.span [] [E.text "Artifact"]
+                , E.a [A.href (Common.runArtifactLink (projectKey view) key)] [E.text ("Download " <> Eng.artifactName artifact)]
+                , E.span [classes "small"] [E.text (" SHA-256 " <> Eng.artifactSha256 artifact <> " \183 attempt " <> number (Eng.artifactAttempt artifact) <> " \183 Contract revision " <> number (Eng.artifactContract artifact))]
+                ]
+            (Nothing, Just name) -> summaryRow "Artifact" (name <> " was built before artifacts were bound to their verification, so it is not offered for download.")
+            (Nothing, Nothing) -> E.noElement
+        , case (column, Eng.runStage run, Eng.runAccepted run) of
+            (Just InReview, Accepted, Just result) -> decisionForms unit key result
+            _ -> E.noElement
         ]
     , E.div [classes "section"] [E.h2 [] [E.text "Contract"], E.span [] [E.text (number (L.length (evidenceContracts found)) <> " revisions")]]
     , E.div [classes "panel subpage"] (fmap contractRevision (evidenceContracts found))
@@ -301,21 +329,32 @@ evidence view found =
     , E.div [classes "panel subpage"] (fmap invocationRow (evidenceInvocations found))
     ]
 
-decisionForms :: Maybe (DB.Entity WorkUnit.WorkUnit) -> Child grandparent
-decisionForms found =
+{- | Accept or correct this run's result: each form names the run and the
+result revision it was shown, so a decision about an older page is refused.
+-}
+decisionForms :: Maybe (DB.Entity WorkUnit.WorkUnit) -> Eng.RunId -> CommitId -> Child grandparent
+decisionForms found run result =
   case found of
     Nothing -> E.noElement
     Just unit ->
-      E.div
-        [classes "decision"]
-        [ E.p [] [E.text "The Supervisor accepted this result technically: every check passed in the clean verifier and the Reviewer approved it. Accept it, or say what must change."]
-        , postForm (Common.workDecisionLink (DB.entityKey unit) AcceptDecision) [E.button [submitType, classes "primary"] [E.text "Accept: move to Done"]]
-        , postForm
-            (Common.workDecisionLink (DB.entityKey unit) CorrectDecision)
-            [ E.div [] [areaField F.correctionField "What must change" "" "Added to the Work Unit, which goes back to Ready to be engineered again on this result." "" [A.required]]
-            , E.button [submitType, classes "outline"] [E.text "Send back with this correction"]
-            ]
-        ]
+      let
+        bound =
+          [ hiddenField F.runField (identityText run)
+          , hiddenField F.resultField (commitIdText result)
+          ]
+      in
+        E.div
+          [classes "decision"]
+          [ E.p [] [E.text "The Supervisor accepted this result technically: every check passed in the clean verifier and the Reviewer approved it. Accept it, or say what must change."]
+          , postForm (Common.workDecisionLink (DB.entityKey unit) AcceptDecision) (bound <> [E.button [submitType, classes "primary"] [E.text "Accept: move to Done"]])
+          , postForm
+              (Common.workDecisionLink (DB.entityKey unit) CorrectDecision)
+              ( bound
+                  <> [ E.div [] [areaField F.correctionField "What must change" "" "Added to the Work Unit, which goes back to Ready to be engineered again on this result. Work that depends on it goes back to Ready too." "" [A.required]]
+                     , E.button [submitType, classes "outline"] [E.text "Send back with this correction"]
+                     ]
+              )
+          ]
 
 contractRevision :: Eng.ContractRevision -> Child grandparent
 contractRevision revision =
@@ -326,11 +365,12 @@ contractRevision revision =
       []
       [ E.summary [] [E.text ("Revision " <> number (Eng.contractRevision revision) <> ": " <> contractSummary contract)]
       , if T.null (Eng.contractReason revision) then E.noElement else E.p [classes "small"] [E.text ("Why it was revised: " <> Eng.contractReason revision)]
-      , listed "Requirements" (contractRequirements contract)
-      , listed "Acceptance, including negative cases" (contractAcceptance contract)
+      , listed "Requirements" [obligationIdText (requirementId r) <> (if requirementBehavior r then " (behavior)" else "") <> ": " <> requirementText r | r <- contractRequirements contract]
+      , listed "Acceptance cases" [obligationIdText (caseId c) <> " (" <> polarityText (casePolarity c) <> "): " <> caseText c | c <- contractCases contract]
       , listed "Scope" (contractScope contract)
-      , listed "Checks" [checkSpecName c <> ": " <> checkSpecCommand c | c <- contractCheckList contract]
-      , listed "Protected tests" (fmap testSpecPath (contractTestFiles contract))
+      , listed "Checks" [Obligation.checkName c <> ": " <> Obligation.checkCommand c | c <- contractChecks contract]
+      , listed "Protected tests" (fmap testPath (contractTests contract))
+      , listed "Supersessions" [supersededName s <> ": " <> supersededJustification s | s <- contractSupersessions contract]
       , maybe E.noElement (\a -> E.p [classes "small"] [E.text ("Artifact: " <> a)]) (contractArtifact contract)
       ]
 

@@ -45,6 +45,8 @@ module Lockstep.Fields
   , unitField
   , answerField
   , correctionField
+  , runField
+  , resultField
   , modelField
   , effortField
   , attemptsField
@@ -166,6 +168,14 @@ answerField = name 'a' "nswer"
 
 correctionField :: B.Name
 correctionField = name 'c' "orrection"
+
+-- | The run whose result a decision is about.
+runField :: B.Name
+runField = name 'r' "un"
+
+-- | The result revision (commit) a decision is about.
+resultField :: B.Name
+resultField = name 'r' "esult"
 
 modelField :: B.Name
 modelField = name 'm' "odel"

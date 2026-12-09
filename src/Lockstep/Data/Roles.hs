@@ -6,10 +6,8 @@ the answer must take ('Lockstep.Data.JsonSchema.jsonSchema').
 module Lockstep.Data.Roles
   ( Contract (..)
   , contractSchema
-  , contractChecks
-  , contractTests
-  , CheckSpec (..)
-  , TestSpec (..)
+  , storedContractSchema
+  , contractObligations
   , ImplementerAnswer (..)
   , implementerSchema
   , ReviewerAnswer (..)
@@ -19,80 +17,175 @@ module Lockstep.Data.Roles
   , severityText
   ) where
 
+import Data.List qualified as L
 import Data.Text qualified as T
 import Fleece.Core ((#+))
 import Fleece.Core qualified as FC
 import Flipstone.Prelude
+import Text.Show (show)
 
 import Lockstep.Kernel.Engineering
-  ( ContractCheck (..)
+  ( AcceptanceCase (..)
+  , ContractCheck (..)
   , ContractTest (..)
   , ImplementerOutcome
+  , ObligationId (..)
+  , Obligations (..)
+  , Polarity (..)
+  , Requirement (..)
   , ReviewVerdict
+  , Supersession (..)
   , implementerOutcomeText
+  , obligationIdText
+  , polarityText
   , reviewVerdictText
   )
 
--- | The Planner's answer, and once accepted by the Supervisor, a binding Contract revision.
+{- | The Planner's answer, and once accepted by the Supervisor, a binding
+Contract revision (stored with the project's own checks, which the Supervisor
+adds).
+-}
 data Contract
   = Contract
   { contractSummary :: T.Text
+  , contractRequirements :: [Requirement]
+  , contractCases :: [AcceptanceCase]
+  , contractTests :: [ContractTest]
+  , contractChecks :: [ContractCheck]
   , contractScope :: [T.Text]
-  , contractRequirements :: [T.Text]
-  , contractAcceptance :: [T.Text]
-  , contractTestFiles :: [TestSpec]
-  , contractCheckList :: [CheckSpec]
   , contractArtifact :: Maybe T.Text
   , contractNotes :: T.Text
+  , contractSupersessions :: [Supersession]
   }
 
-data CheckSpec
-  = CheckSpec
-  { checkSpecName :: T.Text
-  , checkSpecCommand :: T.Text
-  }
-
-data TestSpec
-  = TestSpec
-  { testSpecPath :: T.Text
-  , testSpecContent :: T.Text
-  }
-
-contractChecks :: Contract -> [ContractCheck]
-contractChecks contract =
-  [ContractCheck (checkSpecName c) (checkSpecCommand c) | c <- contractCheckList contract]
-
-contractTests :: Contract -> [ContractTest]
-contractTests contract =
-  [ContractTest (testSpecPath t) (testSpecContent t) | t <- contractTestFiles contract]
+contractObligations :: Contract -> Obligations
+contractObligations contract =
+  Obligations
+    { obligationRequirements = contractRequirements contract
+    , obligationCases = contractCases contract
+    , obligationChecks = contractChecks contract
+    , obligationTests = contractTests contract
+    , obligationScope = contractScope contract
+    , obligationArtifact = contractArtifact contract
+    }
 
 contractSchema :: FC.Fleece t => FC.Schema t Contract
 contractSchema =
-  FC.describeSchema (T.pack "The binding Contract for this Work Unit. Every check runs, as written, in a clean Linux VM against the exact candidate; the work is accepted only if every check exits 0.")
+  FC.describeSchema (T.pack "The binding Contract for this Work Unit. Every check runs, as written, in a clean Linux VM against the exact candidate; the work is accepted only if every check exits 0. The project's own build and test commands, if it has any, are added as binding checks by the Supervisor.")
     . FC.object
     $ FC.constructor Contract
       #+ FC.required "summary" contractSummary (described "What will be built, in two or three sentences." FC.text)
-      #+ FC.required "scope" contractScope (described "The files and areas the Implementer may change." (FC.list FC.text))
-      #+ FC.required "requirements" contractRequirements (described "What the result must do: every requirement of the Work Unit, made precise." (FC.list FC.text))
-      #+ FC.required "acceptance" contractAcceptance (described "The cases that show it works, including negative cases (invalid input, errors)." (FC.list FC.text))
-      #+ FC.required "tests" contractTestFiles (described "Test files written now, before implementation; the Implementer may not change them." (FC.list testSchema))
-      #+ FC.required "checks" contractCheckList (described "Verification commands, run in the repository root with bash; at least one. They must exercise the tests." (FC.list checkSchema))
+      #+ FC.required "requirements" contractRequirements (described "What the result must do: every criterion of the Work Unit (W1, W2, …), made precise. Between them the requirements must fulfil every criterion." (FC.list requirementSchema))
+      #+ FC.required "cases" contractCases (described "The acceptance cases that show each requirement is met. A behavior change needs a positive case (it does what is asked) and a negative case (it refuses what it must refuse)." (FC.list caseSchema))
+      #+ FC.required "tests" contractTests (described "Test files written now, before implementation; the Implementer may not change them. A behavior change needs one, and its checks must fail on the code as it is now." (FC.list testSchema))
+      #+ FC.required "checks" contractChecks (described "Verification commands, run in the repository root with bash; at least one, each able to fail (never `true`, `|| true` and the like). Every acceptance case must be shown by a check." (FC.list checkSchema))
+      #+ FC.required "scope" contractScope (described "The files (a path) and directories (a path ending in /) the Implementer may change, relative to the repository root. Protected tests are in scope implicitly. Anything else changed is refused." (FC.list FC.text))
       #+ FC.optional "artifact" contractArtifact (described "A file one of the checks builds that a person can download and try, as a path relative to the repository root." FC.text)
       #+ FC.required "notes" contractNotes (described "Anything the Implementer must know: conventions, constraints, decisions." FC.text)
+      #+ FC.required "supersessions" contractSupersessions (described "Only when revising a Contract: for every obligation you change or remove (a requirement or case by id, a check by name, a test by path, \"scope\" or \"artifact\"), why. Empty for a first Contract." (FC.list supersessionSchema))
 
-checkSchema :: FC.Fleece t => FC.Schema t CheckSpec
+obligationIdSchema :: FC.Fleece t => FC.Schema t ObligationId
+obligationIdSchema =
+  FC.transform obligationIdText ObligationId FC.text
+
+requirementSchema :: FC.Fleece t => FC.Schema t Requirement
+requirementSchema =
+  FC.object $
+    FC.constructor Requirement
+      #+ FC.required "id" requirementId (described "A short id: R1, R2, …" obligationIdSchema)
+      #+ FC.required "text" requirementText (described "The requirement, precisely." FC.text)
+      #+ FC.required "behavior" requirementBehavior (described "true if it changes what the project does (then it needs positive and negative cases and a protected test); false for documentation, configuration or refactoring that changes no behavior." FC.boolean)
+      #+ FC.required "fulfils" requirementFulfils (described "The Work Unit criteria (W1, W2, …) it fulfils." (FC.list obligationIdSchema))
+
+caseSchema :: FC.Fleece t => FC.Schema t AcceptanceCase
+caseSchema =
+  FC.object $
+    FC.constructor AcceptanceCase
+      #+ FC.required "id" caseId (described "A short id: A1, A2, …" obligationIdSchema)
+      #+ FC.required "requirement" caseRequirement (described "The requirement it shows." obligationIdSchema)
+      #+ FC.required "polarity" casePolarity (described "positive: the behavior happens; negative: what must be refused or must not happen." (FC.boundedEnum polarityText))
+      #+ FC.required "text" caseText (described "The case: input or situation, and what is expected." FC.text)
+
+checkSchema :: FC.Fleece t => FC.Schema t ContractCheck
 checkSchema =
   FC.object $
-    FC.constructor CheckSpec
-      #+ FC.required "name" checkSpecName (described "A short name: letters, digits, spaces, dots, dashes or underscores." FC.text)
-      #+ FC.required "command" checkSpecCommand (described "The bash command." FC.text)
+    FC.constructor ContractCheck
+      #+ FC.required "name" checkName (described "A short name: letters, digits, spaces, dots, dashes or underscores." FC.text)
+      #+ FC.required "command" checkCommand (described "The bash command." FC.text)
+      #+ FC.required "covers" checkCovers (described "The acceptance cases this check shows." (FC.list obligationIdSchema))
 
-testSchema :: FC.Fleece t => FC.Schema t TestSpec
+testSchema :: FC.Fleece t => FC.Schema t ContractTest
 testSchema =
   FC.object $
-    FC.constructor TestSpec
-      #+ FC.required "path" testSpecPath (described "Relative to the repository root; letters, digits and . _ + @ - / only." FC.text)
-      #+ FC.required "content" testSpecContent (described "The whole file." FC.text)
+    FC.constructor ContractTest
+      #+ FC.required "path" testPath (described "Relative to the repository root; letters, digits and . _ + @ - / only." FC.text)
+      #+ FC.required "content" testContent (described "The whole file." FC.text)
+      #+ FC.required "covers" testCovers (described "The acceptance cases this test encodes." (FC.list obligationIdSchema))
+
+supersessionSchema :: FC.Fleece t => FC.Schema t Supersession
+supersessionSchema =
+  FC.object $
+    FC.constructor Supersession
+      #+ FC.required "obligation" supersededName (described "The id, check name, test path, \"scope\" or \"artifact\" changed." FC.text)
+      #+ FC.required "justification" supersededJustification (described "Why, and why the Work Unit's intent is still met." FC.text)
+
+{- | How a Contract revision is stored: the current shape, or a Contract
+written before requirements and cases had ids (R2-B5), read as one with
+numbered requirements and cases that fulfil nothing. Such a Contract binds
+only the run it was written for.
+-}
+storedContractSchema :: FC.Fleece t => FC.Schema t Contract
+storedContractSchema =
+  FC.transformNamed (FC.unqualifiedName "StoredContract") Left (either id fromLegacy) (FC.eitherOf contractSchema legacySchema)
+
+data Legacy
+  = Legacy
+  { legacySummary :: T.Text
+  , legacyScope :: [T.Text]
+  , legacyRequirements :: [T.Text]
+  , legacyAcceptance :: [T.Text]
+  , legacyTests :: [(T.Text, T.Text)]
+  , legacyChecks :: [(T.Text, T.Text)]
+  , legacyArtifact :: Maybe T.Text
+  , legacyNotes :: T.Text
+  }
+
+fromLegacy :: Legacy -> Contract
+fromLegacy legacy =
+  Contract
+    { contractSummary = legacySummary legacy
+    , contractRequirements = [Requirement (numbered 'R' n) text False [] | (n, text) <- L.zip [1 :: Int ..] (legacyRequirements legacy)]
+    , contractCases = [AcceptanceCase (numbered 'A' n) (numbered 'R' 1) Positive text | (n, text) <- L.zip [1 :: Int ..] (legacyAcceptance legacy)]
+    , contractTests = [ContractTest path content [] | (path, content) <- legacyTests legacy]
+    , contractChecks = [ContractCheck name command [] | (name, command) <- legacyChecks legacy]
+    , contractScope = legacyScope legacy
+    , contractArtifact = legacyArtifact legacy
+    , contractNotes = legacyNotes legacy
+    , contractSupersessions = []
+    }
+ where
+  numbered :: Char -> Int -> ObligationId
+  numbered c n = ObligationId (T.pack (c : show n))
+
+legacySchema :: FC.Fleece t => FC.Schema t Legacy
+legacySchema =
+  FC.objectNamed (FC.unqualifiedName "LegacyContract") $
+    FC.constructor Legacy
+      #+ FC.required "summary" legacySummary FC.text
+      #+ FC.required "scope" legacyScope (FC.list FC.text)
+      #+ FC.required "requirements" legacyRequirements (FC.list FC.text)
+      #+ FC.required "acceptance" legacyAcceptance (FC.list FC.text)
+      #+ FC.required "tests" legacyTests (FC.list (pairSchema "LegacyTest" "path" "content"))
+      #+ FC.required "checks" legacyChecks (FC.list (pairSchema "LegacyCheck" "name" "command"))
+      #+ FC.optional "artifact" legacyArtifact FC.text
+      #+ FC.required "notes" legacyNotes FC.text
+
+pairSchema :: FC.Fleece t => String -> String -> String -> FC.Schema t (T.Text, T.Text)
+pairSchema name first second =
+  FC.objectNamed (FC.unqualifiedName name) $
+    FC.constructor (,)
+      #+ FC.required first fst FC.text
+      #+ FC.required second snd FC.text
 
 -- | How an Implementer attempt ended.
 data ImplementerAnswer
@@ -142,7 +235,7 @@ reviewerSchema =
   FC.describeSchema (T.pack "Your independent review of the candidate against the Contract.")
     . FC.object
     $ FC.constructor ReviewerAnswer
-      #+ FC.required "verdict" reviewerVerdict (described "accept only if the candidate is correct, meets every requirement, has meaningful tests, stays in scope and is simple; otherwise changes." (FC.boundedEnum reviewVerdictText))
+      #+ FC.required "verdict" reviewerVerdict (described "accept only if the candidate is correct, meets every requirement, has meaningful tests, stays in scope and is simple, and every refinement of the Contract keeps the Work Unit's intent; otherwise changes." (FC.boundedEnum reviewVerdictText))
       #+ FC.required "summary" reviewerSummary (described "Your assessment in a few sentences." FC.text)
       #+ FC.required "findings" reviewerFindings (described "Actionable findings; any blocking finding means changes." (FC.list findingSchema))
 

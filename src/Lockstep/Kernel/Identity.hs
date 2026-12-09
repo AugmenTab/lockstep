@@ -18,6 +18,7 @@ module Lockstep.Kernel.Identity
   , ContractId (..)
   , InvocationId (..)
   , CheckResultId (..)
+  , ArtifactId (..)
   , ProviderSettingId (..)
   , parseUuid
   , uuidText
@@ -83,6 +84,10 @@ newtype InvocationId
 
 newtype CheckResultId
   = CheckResultId UUID
+  deriving (Eq, Ord, Show)
+
+newtype ArtifactId
+  = ArtifactId UUID
   deriving (Eq, Ord, Show)
 
 newtype ProviderSettingId
