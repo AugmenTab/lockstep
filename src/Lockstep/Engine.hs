@@ -709,7 +709,8 @@ askRole engine r role place revision schema system prompt timeout decoder = do
       E.Invocation
         { E.invocationRunId = key
         , E.invocationRole = role
-        , E.invocationAttempt = E.runAttempts run + (if role == Planner then 0 else 1)
+        , -- The Implementer makes the next attempt; the Reviewer reviews the one just recorded.
+          E.invocationAttempt = E.runAttempts run + (if role == Implementer then 1 else 0)
         , E.invocationContract = revision
         , E.invocationExchange = exchange
         , E.invocationModel = E.runModel run

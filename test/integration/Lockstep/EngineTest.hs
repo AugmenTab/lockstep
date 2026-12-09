@@ -230,6 +230,11 @@ twoUnits =
       ]
     one <- started setup project first
     accepted <- reaches setup one Accepted
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField one)))
+    assertEqual
+      "the Reviewer is recorded with the attempt it reviewed"
+      [(Planner, 0), (Implementer, 1), (Reviewer, 1)]
+      (L.sortOn (fromEnum . fst) (fmap ((\i -> (E.invocationRole i, E.invocationAttempt i)) . DB.entity) invocations))
     tip <- developmentHead path
     assertEqual "the development branch holds the accepted candidate" (fmap commitIdText (E.runAccepted accepted)) (Just tip)
     shown <- git path ["show", "refs/heads/lockstep/development:hello.txt"]
