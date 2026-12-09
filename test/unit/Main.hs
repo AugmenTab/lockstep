@@ -5,6 +5,8 @@ module Main
 import Flipstone.Prelude
 import Test.Tasty (defaultMain, testGroup)
 
+import Lockstep.Kernel.CandidateTest qualified as CandidateTest
+import Lockstep.Kernel.EngineeringTest qualified as EngineeringTest
 import Lockstep.Kernel.GitBasisTest qualified as GitBasisTest
 import Lockstep.Kernel.QueueTest qualified as QueueTest
 import Lockstep.Kernel.RemoteTest qualified as RemoteTest
@@ -23,4 +25,6 @@ main =
       , RemoteTest.tests
       , GitBasisTest.tests
       , RunnerTest.tests
+      , EngineeringTest.tests
+      , CandidateTest.tests
       ]

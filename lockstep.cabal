@@ -41,6 +41,7 @@ library
       Lockstep.Components.Attributes
       Lockstep.Components.Board
       Lockstep.Components.Common
+      Lockstep.Components.Engineering
       Lockstep.Components.Icon
       Lockstep.Components.Page
       Lockstep.Components.Pages
@@ -96,14 +97,17 @@ library
       Lockstep.Kernel.Runner
       Lockstep.Mounts
       Lockstep.Projects
+      Lockstep.ProviderAccount
       Lockstep.Routes
       Lockstep.Routes.Common
+      Lockstep.Routes.Engineering
       Lockstep.Routes.Home
       Lockstep.Routes.Projects
       Lockstep.Routes.Respond
       Lockstep.Routes.Session
       Lockstep.Routes.Settings
       Lockstep.Routes.Work
+      Lockstep.Runs
       Lockstep.Server
       Lockstep.Session
       Lockstep.Settings
@@ -128,6 +132,7 @@ library
     , beeline-routing
     , brigid
     , bytestring
+    , case-insensitive
     , containers
     , cookie
     , crypton
@@ -248,6 +253,8 @@ test-suite lockstep-unit
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
+      Lockstep.Kernel.CandidateTest
+      Lockstep.Kernel.EngineeringTest
       Lockstep.Kernel.GitBasisTest
       Lockstep.Kernel.QueueTest
       Lockstep.Kernel.RemoteTest
@@ -262,6 +269,7 @@ test-suite lockstep-unit
   build-depends:
       QuickCheck
     , base
+    , bytestring
     , containers
     , flipstone-prelude
     , henforcer

@@ -110,7 +110,6 @@ import Lockstep.Effects.GitSupervisor
   , blobId
   , branchHead
   , commitChanges
-  , protectedGit
   , treeEntries
   , writeSnapshot
   )
@@ -157,6 +156,7 @@ import Lockstep.Kernel.Identity (HumanId, ProjectId, RunId, WorkUnitId, Workspac
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Projects (lockFolders)
+import Lockstep.Runs (changeDiff)
 import Lockstep.WorkQueue (engineeringMove, loadQueue, nextEligible)
 
 data Engine
@@ -609,16 +609,6 @@ reviewWhileHeld engine key contract candidate checks outputs = do
               transition engine key $ \current ->
                 current {E.runStage = Accepting, E.runStageSince = now, E.runMessage = reviewerSummary answer}
             _ -> decide engine key Implementing (next, after) (reviewerSummary answer)
-
--- | The change from the basis to the candidate, as Git shows it (at most 200 KB).
-changeDiff :: FilePath -> CommitId -> CommitId -> IO T.Text
-changeDiff path basis candidate = do
-  shown <- protectedGit path ["diff", "--no-color", "--no-ext-diff", "--find-renames", T.unpack (commitIdText basis), T.unpack (commitIdText candidate), "--"]
-  pure $ case shown of
-    Left code -> "(the diff could not be shown: " <> code <> ")"
-    Right bytes
-      | BS.length bytes > 200000 -> TE.decodeUtf8With lenientDecode (BS.take 200000 bytes) <> "\n(the diff is longer; it was cut here)"
-      | otherwise -> TE.decodeUtf8With lenientDecode bytes
 
 -- Accepting ----------------------------------------------------------------------------
 

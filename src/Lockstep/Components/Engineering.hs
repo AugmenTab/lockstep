@@ -1,0 +1,472 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+{- | The pages' engineering parts: the Engineer's run on a project's
+Overview (Start, the stage, how long it has run, what the running role is
+doing, Pause, Stop, and the person's answer to resume), the Review &
+delivery tab (every run's evidence: Contract revisions, invocations, checks,
+the change, generated files and the artifact; accepting the result or
+correcting it), and the provider and model sections of Settings.
+
+Nothing here invents activity: every line is read from the records the
+Supervisor wrote, or from what the provider printed.
+-}
+module Lockstep.Components.Engineering
+  ( runPanel
+  , reviewTab
+  , providerSettings
+  , modelSettings
+  ) where
+
+import Brigid.HTML.Attributes qualified as A
+import Brigid.HTML.Elements qualified as E
+import Brigid.Types qualified as B
+import Data.List qualified as L
+import Data.Maybe (fromMaybe)
+import Data.Text qualified as T
+import Data.Time qualified as Time
+import Flipstone.Prelude
+import Text.Show (show)
+
+import Lockstep.Components.Attributes (classes, elementId, hx, submitType)
+import Lockstep.Components.Common (Option (..), areaField, hiddenField, pill, selectField, summaryRow, textField)
+import Lockstep.Data.Engineering qualified as Eng
+import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Data.Roles (CheckSpec (..), Contract (..), TestSpec (..))
+import Lockstep.Data.WorkUnit qualified as WorkUnit
+import Lockstep.Database qualified as DB
+import Lockstep.Effects.Provider (Ending (..))
+import Lockstep.Fields qualified as F
+import Lockstep.Kernel.Engineering (Stage (..), roleLabel, stageActive, stageLabel, usageTotal)
+import Lockstep.Kernel.GitBasis (commitIdText)
+import Lockstep.Kernel.Identity (ProjectId, identityText)
+import Lockstep.Kernel.Queue (Column (..))
+import Lockstep.Projects (ProjectView (..))
+import Lockstep.ProviderAccount (Account (..), Check (..), SignedIn (..))
+import Lockstep.Routes.Common (EngineeringAction (..), ProviderAction (..), SettingsSection (..), WorkDecision (..))
+import Lockstep.Routes.Common qualified as Common
+import Lockstep.Runs (Activity (..), RunEvidence (..), RunSummary (..))
+import Lockstep.WorkQueue (Queue (..), nextEligible)
+
+type Child grandparent = E.ChildHTML E.Division grandparent
+
+projectKey :: ProjectView -> ProjectId
+projectKey =
+  DB.entityKey . viewProject
+
+ready :: ProjectView -> Bool
+ready view =
+  Repository.repositorySetup (DB.entity (viewRepository view)) == Repository.SetupReady
+
+unitTitle :: Queue -> DB.Entity Eng.Run -> T.Text
+unitTitle queue r =
+  maybe
+    "A removed Work Unit"
+    (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity)
+    (L.find ((== Eng.runUnitId (DB.entity r)) . DB.entityKey) (queueUnits queue))
+
+-- | Seconds as "1h 02m", "4m 05s" or "12s".
+duration :: Time.NominalDiffTime -> T.Text
+duration span' =
+  let
+    total = max 0 (floor span' :: Int)
+    (hours, rest) = total `divMod` 3600
+    (minutes, seconds) = rest `divMod` 60
+    two n = T.justifyRight 2 '0' (T.pack (show n))
+  in
+    case () of
+      _
+        | hours > 0 -> T.pack (show hours) <> "h " <> two minutes <> "m"
+        | minutes > 0 -> T.pack (show minutes) <> "m " <> two seconds <> "s"
+        | otherwise -> T.pack (show seconds) <> "s"
+
+number :: Integral a => a -> T.Text
+number n =
+  T.pack (show (toInteger n))
+
+postForm :: B.RelativeURL B.Post -> [E.ChildHTML E.Form E.Division] -> Child grandparent
+postForm link =
+  E.form [classes "inline-form", A.customAttribute "method" "post", A.action link]
+
+-- The run on the Overview --------------------------------------------------------
+
+{- | The Engineer's run. While it works the panel asks the server again every
+two seconds and replaces itself; while it waits for an answer it does not,
+so nothing the person types is lost.
+-}
+runPanel :: ProjectView -> Child grandparent
+runPanel view =
+  E.div
+    ([classes "panel run", A.id (elementId 'e' "ngineer-run")] <> polling)
+    (E.div [classes "run-top"] [E.span [classes "label"] [E.text "Engineer activity"], stagePill] : body)
+ where
+  current = viewRun view
+  stage = fmap (Eng.runStage . DB.entity . summaryRun) current
+  working = maybe False stageActive stage
+  polling =
+    if working
+      then
+        [ hx "get" (Common.linkText (Common.projectLink (projectKey view)))
+        , hx "trigger" "every 2s"
+        , hx "select" "#engineer-run"
+        , hx "swap" "outerHTML"
+        ]
+      else []
+  stagePill =
+    case stage of
+      Nothing -> pill "paused" "Not started"
+      Just s
+        | stageActive s -> pill "working" (stageLabel s)
+        | s == Attention -> pill "attention" (stageLabel s)
+        | s == Accepted -> pill "done" (stageLabel s)
+        | otherwise -> pill "paused" (stageLabel s)
+  body =
+    case current of
+      Just summary | working -> workingBody view summary
+      Just summary | stage == Just Attention -> waitingBody view summary
+      _ -> idleBody view current
+
+workingBody :: ProjectView -> RunSummary -> [Child grandparent]
+workingBody view summary =
+  let
+    r = summaryRun summary
+    run = DB.entity r
+    now = summaryNow summary
+  in
+    [ E.h2 [] [E.text (unitTitle (viewQueue view) r)]
+    , summaryRow "Stage" (stageLabel (Eng.runStage run) <> " for " <> duration (Time.diffUTCTime now (Eng.runStageSince run)))
+    , summaryRow "Running for" (duration (Time.diffUTCTime now (DB.entityInsertedAt r)))
+    , summaryRow "Tokens used" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
+    , summaryRow "Implementer attempts" (number (Eng.runAttempts run) <> " of " <> number (Eng.runLimitAttempts run))
+    , summaryRow "Model" (Eng.runModel run <> maybe "" (" \183 effort " <>) (Eng.runEffort run))
+    , activityList (summaryActivity summary)
+    , if Eng.runStopRequested run || Eng.runPauseRequested run
+        then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stopping at the next step\8230" else "Pausing at the next step\8230")]
+        else E.noElement
+    , E.div
+        [classes "actions"]
+        [ if Eng.runStage run == Accepting
+            then E.noElement
+            else postForm (Common.engineeringLink (projectKey view) PauseAction) [E.button [submitType, classes "outline"] [E.text "Pause"]]
+        , if Eng.runStage run == Accepting
+            then E.noElement
+            else postForm (Common.engineeringLink (projectKey view) StopAction) [E.button [submitType, classes "outline"] [E.text "Stop"]]
+        , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence so far"]
+        ]
+    ]
+
+activityList :: Maybe Activity -> Child grandparent
+activityList found =
+  case found of
+    Nothing -> E.p [classes "small"] [E.text "No role is working this moment: the Supervisor is collecting, checking or recording."]
+    Just activity ->
+      E.div
+        [classes "activity"]
+        [ E.span [classes "label"] [E.text (roleLabel (activityRole activity) <> maybe "" (\t -> " \183 " <> number t <> " tokens so far") (activityTokens activity))]
+        , if L.null (activitySteps activity)
+            then E.p [classes "small"] [E.text "Starting\8230"]
+            else E.ul [classes "activity-steps"] (fmap (\s -> E.li [] [E.text s]) (activitySteps activity))
+        ]
+
+waitingBody :: ProjectView -> RunSummary -> [Child grandparent]
+waitingBody view summary =
+  let
+    r = summaryRun summary
+    run = DB.entity r
+  in
+    [ E.h2 [] [E.text (unitTitle (viewQueue view) r)]
+    , E.p [classes "setup-error", A.customAttribute "role" "alert"] [E.text (Eng.runMessage run)]
+    , summaryRow "Will continue at" (maybe "Planning" stageLabel (Eng.runResumeStage run))
+    , summaryRow "Tokens used" (number (Eng.runTokens run))
+    , postForm
+        (Common.engineeringLink (projectKey view) ResumeAction)
+        [ E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]
+        , E.button [submitType, classes "primary"] [E.text "Answer and resume"]
+        ]
+    , E.div
+        [classes "actions"]
+        [ postForm (Common.engineeringLink (projectKey view) StopAction) [E.button [submitType, classes "outline"] [E.text "Stop this run"]]
+        , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "See the evidence"]
+        ]
+    ]
+
+idleBody :: ProjectView -> Maybe RunSummary -> [Child grandparent]
+idleBody view latest =
+  let
+    queue = viewQueue view
+    eligible = nextEligible queue >>= \key -> L.find ((== key) . DB.entityKey) (queueUnits queue)
+    last' =
+      case latest of
+        Nothing -> [E.h2 [] [E.text "No engineering has run"]]
+        Just summary ->
+          let
+            r = summaryRun summary
+          in
+            [ E.h2 [] [E.text ("Last run: " <> unitTitle queue r)]
+            , E.p [classes "small"] [E.text (Eng.runMessage (DB.entity r))]
+            , E.a [classes "small", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "See its evidence"]
+            ]
+  in
+    last'
+      <> [ E.div
+             [classes "next-summary"]
+             [ E.span [classes "label"] [E.text "Next eligible work"]
+             , E.strong [] [E.text (maybe "None available" (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) eligible)]
+             ]
+         , case eligible of
+             Just unit
+               | ready view ->
+                   postForm
+                     (Common.engineeringLink (projectKey view) StartAction)
+                     [ hiddenField F.unitField (identityText (DB.entityKey unit))
+                     , E.button [submitType, classes "primary"] [E.text "Start the Engineer"]
+                     ]
+               | otherwise -> E.p [classes "small"] [E.text "The repository must be ready before the Engineer can start."]
+             Nothing -> E.p [classes "small"] [E.text "Move a Work Unit to Ready, with its prerequisites done, to start the Engineer on it."]
+         ]
+
+-- Review & delivery --------------------------------------------------------------
+
+{- | The project's runs, and one run's evidence: the newest unless another
+was chosen.
+-}
+reviewTab :: ProjectView -> [RunSummary] -> Maybe RunEvidence -> [Child grandparent]
+reviewTab view runs chosen =
+  [ E.div
+      [classes "section first-section"]
+      [E.h2 [] [E.text "Runs"], E.span [] [E.text (number (L.length runs) <> " runs")]]
+  , if L.null runs
+      then E.div [classes "panel setup-no-work"] [E.p [] [E.text "Nothing has been engineered yet. Start the Engineer from the Overview."]]
+      else E.div [classes "panel subpage"] (fmap runRow runs)
+  ]
+    <> maybe [] (evidence view) chosen
+ where
+  runRow summary =
+    let
+      r = summaryRun summary
+      run = DB.entity r
+    in
+      E.div
+        [classes "listrow"]
+        [ E.div
+            []
+            [ E.strong [] [E.text (unitTitle (viewQueue view) r)]
+            , E.div [classes "small"] [E.text (stageLabel (Eng.runStage run) <> " \183 " <> number (Eng.runTokens run) <> " tokens \183 started " <> T.pack (Time.formatTime Time.defaultTimeLocale "%Y-%m-%d %H:%M UTC" (DB.entityInsertedAt r)))]
+            ]
+        , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence"]
+        ]
+
+evidence :: ProjectView -> RunEvidence -> [Child grandparent]
+evidence view found =
+  let
+    summary = evidenceSummary found
+    r = summaryRun summary
+    key = DB.entityKey r
+    run = DB.entity r
+    unit = L.find ((== Eng.runUnitId run) . DB.entityKey) (queueUnits (viewQueue view))
+    column = fmap (WorkUnit.workUnitColumn . DB.entity) unit
+  in
+    [ E.div [classes "section", A.id (elementId 'e' "vidence")] [E.h2 [] [E.text ("Evidence: " <> unitTitle (viewQueue view) r)]]
+    , E.div
+        [classes "panel"]
+        [ summaryRow "Stage" (stageLabel (Eng.runStage run))
+        , summaryRow "Message" (Eng.runMessage run)
+        , summaryRow "Basis" (T.take 12 (commitIdText (Eng.runBasis run)))
+        , summaryRow "Candidate" (maybe "None yet" (T.take 12 . commitIdText) (Eng.runCandidate run))
+        , summaryRow "Result revision" (maybe "Not accepted" (\c -> commitIdText c <> " on lockstep/development") (Eng.runAccepted run))
+        , summaryRow "Tokens" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
+        , summaryRow "Model" (Eng.runModel run <> maybe "" (" \183 effort " <>) (Eng.runEffort run))
+        , case Eng.runArtifact run of
+            -- Kept only once every check passed on the candidate.
+            Just name -> E.div [classes "setup-summary-row"] [E.span [] [E.text "Artifact"], E.a [A.href (Common.runArtifactLink (projectKey view) key)] [E.text ("Download " <> name)]]
+            Nothing -> E.noElement
+        , if column == Just InReview && Eng.runStage run == Accepted
+            then decisionForms unit
+            else E.noElement
+        ]
+    , E.div [classes "section"] [E.h2 [] [E.text "Contract"], E.span [] [E.text (number (L.length (evidenceContracts found)) <> " revisions")]]
+    , E.div [classes "panel subpage"] (fmap contractRevision (evidenceContracts found))
+    , E.div [classes "section"] [E.h2 [] [E.text "Checks in the clean verifier"]]
+    , E.div [classes "panel subpage"] (if L.null (evidenceChecks found) then [E.p [classes "small"] [E.text "No checks have run."]] else fmap checkRow (evidenceChecks found))
+    , E.div [classes "section"] [E.h2 [] [E.text "Generated files"]]
+    , E.div
+        [classes "panel"]
+        [ if T.null (T.strip (Eng.runOutputs run))
+            then E.p [classes "small"] [E.text "The checks left no files that Git ignores."]
+            else E.pre [] [E.text (Eng.runOutputs run)]
+        , E.p [classes "small"] [E.text "Generated files are never committed; they are listed so you can see what the checks produced."]
+        ]
+    , E.div [classes "section"] [E.h2 [] [E.text "Change"]]
+    , E.div [classes "panel"] [maybe (E.p [classes "small"] [E.text "No candidate yet."]) (\d -> E.pre [classes "diff"] [E.text d]) (evidenceDiff found)]
+    , E.div [classes "section"] [E.h2 [] [E.text "Provider invocations"]]
+    , E.div [classes "panel subpage"] (fmap invocationRow (evidenceInvocations found))
+    ]
+
+decisionForms :: Maybe (DB.Entity WorkUnit.WorkUnit) -> Child grandparent
+decisionForms found =
+  case found of
+    Nothing -> E.noElement
+    Just unit ->
+      E.div
+        [classes "decision"]
+        [ E.p [] [E.text "The Supervisor accepted this result technically: every check passed in the clean verifier and the Reviewer approved it. Accept it, or say what must change."]
+        , postForm (Common.workDecisionLink (DB.entityKey unit) AcceptDecision) [E.button [submitType, classes "primary"] [E.text "Accept: move to Done"]]
+        , postForm
+            (Common.workDecisionLink (DB.entityKey unit) CorrectDecision)
+            [ E.div [] [areaField F.correctionField "What must change" "" "Added to the Work Unit, which goes back to Ready to be engineered again on this result." "" [A.required]]
+            , E.button [submitType, classes "outline"] [E.text "Send back with this correction"]
+            ]
+        ]
+
+contractRevision :: Eng.ContractRevision -> Child grandparent
+contractRevision revision =
+  let
+    contract = Eng.contractBody revision
+  in
+    E.details
+      []
+      [ E.summary [] [E.text ("Revision " <> number (Eng.contractRevision revision) <> ": " <> contractSummary contract)]
+      , if T.null (Eng.contractReason revision) then E.noElement else E.p [classes "small"] [E.text ("Why it was revised: " <> Eng.contractReason revision)]
+      , listed "Requirements" (contractRequirements contract)
+      , listed "Acceptance, including negative cases" (contractAcceptance contract)
+      , listed "Scope" (contractScope contract)
+      , listed "Checks" [checkSpecName c <> ": " <> checkSpecCommand c | c <- contractCheckList contract]
+      , listed "Protected tests" (fmap testSpecPath (contractTestFiles contract))
+      , maybe E.noElement (\a -> E.p [classes "small"] [E.text ("Artifact: " <> a)]) (contractArtifact contract)
+      ]
+
+listed :: T.Text -> [T.Text] -> E.ChildHTML E.Details grandparent
+listed label items =
+  if L.null items
+    then E.noElement
+    else E.div [] [E.span [classes "label"] [E.text label], E.ul [] (fmap (\i -> E.li [] [E.text i]) items)]
+
+checkRow :: Eng.CheckResult -> Child grandparent
+checkRow check =
+  E.details
+    []
+    [ E.summary
+        []
+        [ pill (if Eng.checkOutcome check == "passed" then "done" else "attention") (Eng.checkOutcome check)
+        , E.text (" " <> Eng.checkName check <> " \183 attempt " <> number (Eng.checkAttempt check) <> " \183 exit " <> maybe "none" number (Eng.checkExit check) <> " \183 " <> number (Eng.checkMillis check) <> " ms")
+        ]
+    , E.pre [] [E.text ("$ " <> Eng.checkCommand check)]
+    , if T.null (Eng.checkStdout check) then E.noElement else E.pre [] [E.text (Eng.checkStdout check)]
+    , if T.null (Eng.checkStderr check) then E.noElement else E.pre [classes "stderr"] [E.text (Eng.checkStderr check)]
+    ]
+
+invocationRow :: Eng.Invocation -> Child grandparent
+invocationRow invocation =
+  E.details
+    []
+    [ E.summary
+        []
+        [ pill (if Eng.invocationOutcome invocation == "answered" then "done" else "attention") (if T.null (Eng.invocationOutcome invocation) then "running" else Eng.invocationOutcome invocation)
+        , E.text
+            ( " "
+                <> roleLabel (Eng.invocationRole invocation)
+                <> " \183 attempt "
+                <> number (Eng.invocationAttempt invocation)
+                <> maybe "" (\c -> " \183 Contract revision " <> number c) (Eng.invocationContract invocation)
+                <> " \183 "
+                <> Eng.invocationModel invocation
+                <> maybe "" ((\u -> " \183 " <> number u <> " tokens") . usageTotal) (Eng.invocationUsage invocation)
+            )
+        ]
+    , if T.null (Eng.invocationDetail invocation) then E.noElement else E.p [classes "small"] [E.text (Eng.invocationDetail invocation)]
+    , maybe E.noElement (\a -> E.pre [] [E.text a]) (Eng.invocationAnswer invocation)
+    ]
+
+-- Settings -----------------------------------------------------------------------
+
+-- | The provider: Claude Code, signed in with the owner's Claude subscription.
+providerSettings :: Account -> [Child grandparent]
+providerSettings account =
+  [ E.div
+      ([classes "panel", A.id (elementId 'p' "rovider-account")] <> polling)
+      ( [ E.h2 [] [E.text "Claude Code"]
+        , E.p [classes "settings-intro"] [E.text "The Engineer's roles run Claude Code, signed in with your Claude subscription. Lockstep never uses an API key and has no other way to reach a model. The sign-in stays in the provider's container; project code never sees it."]
+        , summaryRow "Signed in" (signedInText (accountSignedIn account) (accountStatus account))
+        , postForm (Common.providerActionLink CheckStatusAction) [E.button [submitType, classes "outline"] [E.text "Check again"]]
+        , E.h2 [] [E.text "Sign in"]
+        , E.p [classes "small"] [E.text "Starts Claude Code's own sign-in. Open the address it shows, sign in with your Claude account, and paste the code you are given here."]
+        , postForm (Common.providerActionLink SignInAction) [E.button [submitType, classes "outline"] [E.text "Start signing in"]]
+        ]
+          <> maybe [] signInBody (accountSignIn account)
+      )
+  ]
+ where
+  running = maybe False ((== Nothing) . checkEnding)
+  polling =
+    if running (accountStatus account) || running (accountSignIn account)
+      then
+        [ hx "get" (Common.linkText (Common.settingsSectionLink Providers))
+        , hx "trigger" "every 2s"
+        , hx "select" "#provider-account"
+        , hx "swap" "outerHTML"
+        ]
+      else []
+  signInBody check =
+    [ E.pre [classes "signin-output"] [E.text (if T.null (checkOutput check) then "Starting\8230" else checkOutput check)]
+    , case checkEnding check of
+        Nothing ->
+          postForm
+            (Common.providerActionLink SendCodeAction)
+            [ E.div [] [textField F.codeField "Code" "" "The code the sign-in page showed." "" [A.required]]
+            , E.button [submitType, classes "primary"] [E.text "Send code"]
+            ]
+        Just ending -> E.p [classes "small"] [E.text ("This sign-in has ended: " <> endingText ending <> ". Check again to see the result.")]
+    ]
+
+signedInText :: Maybe SignedIn -> Maybe Check -> T.Text
+signedInText signed status =
+  case (signed, status) of
+    (Just s, _)
+      | signedIn s -> "Yes \183 " <> nonEmpty (signedInMethod s) <> " \183 " <> nonEmpty (signedInSubscription s) <> " subscription"
+      | otherwise -> "No \183 sign in below"
+    (Nothing, Nothing) -> "Not checked yet"
+    (Nothing, Just check) ->
+      case checkEnding check of
+        Nothing -> "Checking\8230"
+        Just ending -> "Could not tell (" <> endingText ending <> "). Is the provider running? ./lockstep diagnose shows it."
+ where
+  nonEmpty t = if T.null t then "unknown" else t
+
+endingText :: Ending -> T.Text
+endingText ending =
+  case ending of
+    EndedExited 0 -> "it finished"
+    EndedExited code -> "it exited with " <> T.pack (show code)
+    EndedCancelled -> "it was cancelled"
+    EndedTimedOut -> "it took too long"
+    EndedLost -> "the provider stopped while it ran"
+    EndedRefused why -> "the provider refused it: " <> why
+    EndedUnknown -> "its ending could not be read"
+
+-- | The model, its effort and the limits every new run is given.
+modelSettings :: Eng.ProviderSetting -> [Child grandparent]
+modelSettings setting =
+  [ E.section
+      [classes "panel"]
+      [ E.h2 [] [E.text "Model and limits"]
+      , E.p [classes "settings-intro"] [E.text "A run keeps the model, effort and limits it started with; changes here apply to the next Start."]
+      , E.form
+          [A.customAttribute "method" "post", A.action (Common.saveSettingsSectionLink Models)]
+          [ E.div
+              [classes "setting-fields"]
+              [ textField F.modelField "Model" (Eng.settingModel setting) "A model name or alias Claude Code accepts: opus, sonnet, claude-opus-5-5\8230" "" [A.required]
+              , selectField
+                  F.effortField
+                  "Effort"
+                  (fromMaybe "" (Eng.settingEffort setting))
+                  (Option "" "Claude Code's default" True : fmap (\e -> Option e e True) Eng.effortValues)
+                  ""
+                  []
+              , textField F.attemptsField "Implementer attempts per run" (number (Eng.settingAttempts setting)) "A first try and its retries." "" [A.required]
+              , textField F.supersessionsField "Contract revisions per run" (number (Eng.settingSupersessions setting)) "Revisions after the first Contract." "" [A.required]
+              , textField F.unreadableField "Unreadable answers per run" (number (Eng.settingUnreadable setting)) "Answers that do not match the role's form before a person is asked." "" [A.required]
+              , textField F.tokensField "Tokens per run" (number (Eng.settingTokens setting)) "Input, output and cache tokens together; reaching it asks a person." "" [A.required]
+              ]
+          , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text "Save"]]
+          ]
+      ]
+  ]

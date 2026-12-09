@@ -54,7 +54,7 @@ import Lockstep.Support.Engine
   , writing
   )
 import Lockstep.Support.Project (createProject, loadView, projectPath, unitNamed, waitForSetup)
-import Lockstep.Support.Service (Service (..), applyFolders, git, openSession, post, withServiceUsing)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, get, git, openSession, post, withServiceUsing)
 
 tests :: TestTree
 tests =
@@ -68,6 +68,7 @@ tests =
     , testCase "only the project's first eligible Ready Work Unit starts, one run at a time" startRules
     , testCase "a provider failure and the token allowance ask a person" attention
     , testCase "after a restart an interrupted run waits for a person and resumes; an interrupted acceptance is finished from the branch" recovery
+    , testCase "through the pages: Start, the live run, Pause and the answer that resumes it, the evidence, the artifact, correcting and accepting" throughThePages
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -393,6 +394,78 @@ attention =
     assertEqual "its usage is counted" 20000 (E.runTokens limited)
     contracts <- orville setup (O.findEntitiesBy DB.contractTable (O.where_ (O.fieldEquals DB.contractRunField again)))
     assertBool "an answer past the allowance is not used" (L.null contracts)
+
+throughThePages :: Assertion
+throughThePages =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Pages"
+    unit <- addUnit setup project "Packaged"
+    let
+      service = setupService setup
+      cookie = Just (setupCookie setup)
+      page = projectPath project
+      unitPage = "/work/" <> T.unpack (identityText unit)
+      shows' reply text = assertBool ("the page shows " <> show text) (text `T.isInfixOf` replyBody reply)
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    idle <- get service cookie page
+    shows' idle "Start the Engineer"
+    begun <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
+    assertEqual "Start is answered with the Overview" 303 (replyStatus begun)
+    runs <- orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runProjectField project)))
+    key <- case runs of
+      [r] -> pure (DB.entityKey r)
+      _ -> assertFailure ("one run was expected, not " <> show (L.length runs))
+    until' "the Planner to be invoked" (readIORef planning)
+    working <- get service cookie page
+    for_ ["Planning for", "Running for", "Pause", "Stop", "every 2s"] (shows' working)
+    again <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
+    assertEqual "a second Start is refused" 409 (replyStatus again)
+    shows' again "already working"
+    paused <- post service cookie (page <> "/engineering/pause") []
+    assertEqual "Pause is answered with the Overview" 303 (replyStatus paused)
+    _ <- reaches setup key Attention
+    waiting <- get service cookie page
+    for_ ["Paused", "Answer and resume", "Needs your attention"] (shows' waiting)
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson [("build", "mkdir -p build && cp hello.txt build/hello.out")] [("tests/hello.sh", "# protected\n")] (Just "build/hello.out")))
+      , (Implementer, candidate [("hello.txt", "packaged"), (".gitignore", "build/\n")])
+      , (Reviewer, accept)
+      ]
+    resumed <- post service cookie (page <> "/engineering/resume") [("answer", "Package hello.txt as hello.out")]
+    assertEqual "Resume is answered with the Overview" 303 (replyStatus resumed)
+    _ <- reaches setup key Accepted
+    told <- promptsTo (setupFixture setup) Planner
+    assertBool "the Planner is told the person's answer" (L.any ("Package hello.txt as hello.out" `T.isInfixOf`) told)
+    review <- get service cookie (page <> "/review")
+    for_ ["Revision 1", "tests/hello.sh", "passed", "build/", "Download hello.out", "+packaged", "Accept: move to Done", "Planner", "Reviewer"] (shows' review)
+    artifact <- get service cookie (page <> "/runs/" <> T.unpack (identityText key) <> "/artifact")
+    assertEqual "the artifact is downloaded" 200 (replyStatus artifact)
+    assertEqual "the artifact is what the check built" "packaged" (replyBody artifact)
+    other <- get service cookie (page <> "/runs/" <> T.unpack (identityText unit) <> "/artifact")
+    assertEqual "no other run's artifact" 404 (replyStatus other)
+    corrected <- post service cookie (unitPage <> "/decision/correct") [("correction", "Say hello louder")]
+    assertEqual "the correction is answered with the queue" 303 (replyStatus corrected)
+    assertEqual "corrected work is Ready again" Ready =<< columnOf setup unit
+    refused <- post service cookie (unitPage <> "/decision/accept") []
+    assertEqual "work that is not In review cannot be accepted" 409 (replyStatus refused)
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson [("loud", "grep -q HELLO hello.txt")] [] Nothing))
+      , (Implementer, candidate [("hello.txt", "HELLO")])
+      , (Reviewer, accept)
+      ]
+    _ <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
+    second <- orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runProjectField project)))
+    case L.filter ((/= key) . DB.entityKey) second of
+      [r] -> void (reaches setup (DB.entityKey r) Accepted)
+      _ -> assertFailure "the corrected unit did not start again"
+    corrections <- promptsTo (setupFixture setup) Planner
+    assertBool "the Planner is told the correction" (L.any ("Say hello louder" `T.isInfixOf`) corrections)
+    done <- post service cookie (unitPage <> "/decision/accept") []
+    assertEqual "accepting is answered with the queue" 303 (replyStatus done)
+    assertEqual "accepted work is Done" Done =<< columnOf setup unit
 
 recovery :: Assertion
 recovery =

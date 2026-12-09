@@ -55,6 +55,7 @@ library:
     - beeline-routing
     - brigid
     - bytestring
+    - case-insensitive
     - containers
     - cookie
     - crypton
@@ -107,6 +108,7 @@ tests:
     source-dirs: test/unit
     dependencies:
       - lockstep
+      - bytestring
       - containers
       - QuickCheck
       - tasty

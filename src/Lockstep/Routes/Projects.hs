@@ -40,15 +40,18 @@ import Orb qualified
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Components.Setup (SetupTarget (..), setupPage)
+import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
 import Lockstep.Handler (OwnerSession)
+import Lockstep.Kernel.Engineering (Stage (..), stageActive)
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, hostHome, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
+import Lockstep.Runs (RunSummary (..))
 import Lockstep.Session (Owner (..))
 import Lockstep.Settings (saveGeneral)
 import Lockstep.Setup
@@ -309,6 +312,13 @@ instance Orb.HasHandler ConfigurationPost where
           (Left problem, _) -> configurationResponse Orb.return422 owner view draft (Just problem)
           (Right _, Left problem) -> configurationResponse Orb.return422 owner view draft (Just (0, T.pack problem))
           (Right valid, Right name)
+            | repositoryChanged && engineering view ->
+                configurationResponse
+                  Orb.return409
+                  owner
+                  view
+                  draft
+                  (Just (1, T.pack "The Engineer is working in this repository, or waiting for your answer about it. Stop that run before choosing another folder or repository."))
             | repositoryChanged -> do
                 changed <- changeRepository directory project (DB.entityKey (viewRepository view)) valid
                 case changed of
@@ -319,6 +329,13 @@ instance Orb.HasHandler ConfigurationPost where
             | otherwise -> do
                 save name
                 redirect (Common.projectSettingsLink project)
+
+-- | The project has a run working or waiting for a person: its repository stays as it is.
+engineering :: ProjectView -> Bool
+engineering view =
+  case fmap (Eng.runStage . DB.entity . summaryRun) (viewRun view) of
+    Just stage -> stageActive stage || stage == Attention
+    Nothing -> False
 
 savedDraft :: ProjectView -> SetupDraft
 savedDraft view =

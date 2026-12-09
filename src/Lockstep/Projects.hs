@@ -95,6 +95,7 @@ import Lockstep.Kernel.Repository
   , renderRefusal
   )
 import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), publishDesired, readDecisions, readDesired, renderFolders)
+import Lockstep.Runs (RunSummary, latestRun)
 import Lockstep.Setup (ValidSetup (..))
 import Lockstep.WorkQueue (Queue, loadQueue, queueFrom)
 
@@ -105,6 +106,8 @@ data ProjectView
   , viewEngineer :: DB.Entity Engineer.Engineer
   , viewRepository :: DB.Entity Repository.Repository
   , viewQueue :: Queue
+  , viewRun :: Maybe RunSummary
+  -- ^ the run waiting for a person or working, else the most recent one
   }
 
 -- | The project, if it belongs to the workspace, with its parts.
@@ -119,7 +122,8 @@ loadProject workspace project = do
         Just engineer -> do
           mbRepository <- O.findFirstEntityBy DB.repositoryTable (O.where_ (O.fieldEquals DB.repositoryEngineerField (DB.entityKey engineer)))
           queue <- loadQueue project
-          pure (fmap (\repository -> ProjectView p engineer repository queue) mbRepository)
+          run <- latestRun project
+          pure (fmap (\repository -> ProjectView p engineer repository queue run) mbRepository)
     _ -> pure Nothing
 
 -- | What navigation needs of a project: the project and its repository's setup.
