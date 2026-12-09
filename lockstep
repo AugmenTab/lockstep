@@ -339,6 +339,9 @@ run_app() { # LIST_FILE
   done < "$list"
   vm_prepare_access
   prepare_exchange
+  # The service runs as you; OpenSSH (its way into the VMs) refuses to run as
+  # a user the container does not know, so it is given an account entry.
+  printf 'root:x:0:0:root:/root:/usr/sbin/nologin\nlockstep:x:%s:%s:Lockstep:/tmp:/usr/sbin/nologin\n' "$(id -u)" "$(id -g)" > "$data_dir/passwd"
   docker rm -f "$app" >/dev/null 2>&1 || true
   docker run -d \
     --name "$app" \
@@ -349,6 +352,7 @@ run_app() { # LIST_FILE
     --add-host host.docker.internal:host-gateway \
     --env HOME=/tmp \
     --env LOCKSTEP_CONFIG=/config/config.json \
+    --volume "$data_dir/passwd:/etc/passwd:ro" \
     --volume "$config:/config/config.json:ro" \
     --volume "$state_dir:/state" \
     --volume "$bin_dir:/opt/lockstep:ro" \
