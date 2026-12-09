@@ -45,6 +45,7 @@ type Routes =
     , Projects.ConfigurationGet
     , Projects.ConfigurationPost
     , Projects.RepositoryRetry
+    , Projects.RepositoryWrite
     , Work.NewWork
     , Work.CreateWork
     , Work.WorkUnitGet
@@ -83,6 +84,7 @@ routes =
       /: Orb.get Projects.configurationGet
       /: Orb.post Projects.configurationPost
       /: Orb.post Projects.repositoryRetry
+      /: Orb.post Projects.repositoryWrite
       /: Orb.get Work.newWork
       /: Orb.post Work.createWork
       /: Orb.get Work.workUnitGet

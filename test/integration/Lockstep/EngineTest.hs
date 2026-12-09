@@ -18,7 +18,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
-import System.Directory (doesFileExist)
+import System.Directory (createDirectory, doesFileExist)
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
@@ -69,6 +69,7 @@ tests =
     , testCase "a provider failure and the token allowance ask a person" attention
     , testCase "after a restart an interrupted run waits for a person and resumes; an interrupted acceptance is finished from the branch" recovery
     , testCase "through the pages: Start, the live run, Pause and the answer that resumes it, the evidence, the artifact, correcting and accepting" throughThePages
+    , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -123,6 +124,24 @@ start setup project unit = do
 started :: Setup -> ProjectId -> WorkUnitId -> IO RunId
 started setup project unit =
   start setup project unit >>= either (assertFailure . ("the run did not start: " <>) . T.unpack) pure
+
+-- | Starts the run once admission allows it (the launcher's answer about a changed folder may still be coming), waiting up to 10 s.
+startedWhenAdmitted :: Setup -> ProjectId -> WorkUnitId -> IO RunId
+startedWhenAdmitted setup project unit =
+  go (100 :: Int)
+ where
+  go remaining = do
+    result <- start setup project unit
+    case result of
+      Right key -> pure key
+      Left reason
+        | remaining <= 0 -> assertFailure ("the run did not start: " <> T.unpack reason)
+        | otherwise -> threadDelay 100000 >> go (remaining - 1)
+
+-- | Whether the run was refused because Lockstep may only read the repository.
+refusedReadOnly :: Either T.Text RunId -> Bool
+refusedReadOnly =
+  either ("may only read" `T.isInfixOf`) (const False)
 
 resume :: Setup -> RunId -> T.Text -> Assertion
 resume setup key answer = do
@@ -524,3 +543,57 @@ recovery =
   loadViewIn project = do
     engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project))
     maybe (pure Nothing) (O.findFirstEntityBy DB.repositoryTable . O.where_ . O.fieldEquals DB.repositoryEngineerField . DB.entityKey) engineer
+
+adoptedWrites :: Assertion
+adoptedWrites =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = setupCookie setup
+      path = serviceHome service <> "/Adopted"
+    -- The owner's repository: a commit, an uncommitted change and an untracked file.
+    createDirectory path
+    _ <- git path ["init", "-q", "-b", "main"]
+    BS.writeFile (path <> "/README") "the owner's file\n"
+    _ <- git path ["add", "README"]
+    _ <- git path ["-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "the owner's commit"]
+    BS.writeFile (path <> "/README") "the owner's uncommitted change\n"
+    BS.writeFile (path <> "/scratch.txt") "the owner's untracked file\n"
+    project <- createProject service cookie [("name", "Adopted"), ("kind", "existing"), ("repository", "local"), ("location", path)]
+    state <- waitForSetup service project
+    case state of
+      Repository.SetupReady -> pure ()
+      Repository.SetupFailed reason -> assertFailure ("the adopted repository is not ready: " <> T.unpack reason)
+      Repository.AwaitingAccess -> assertFailure "the adopted repository is still waiting"
+    first <- addUnit setup project "Greeting"
+    assertBool "a read-only repository is refused" . refusedReadOnly =<< start setup project first
+    settings <- get service (Just cookie) (projectPath project <> "/settings")
+    assertBool "the settings offer the write permission" ("Allow Lockstep to write its own branch" `T.isInfixOf` replyBody settings)
+    before <- checkout path
+    allowed <- post service (Just cookie) (projectPath project <> "/repository/write") [("allow_write", "on")]
+    assertEqual "allowing writes answers with the settings" 303 (replyStatus allowed)
+    granted <- loadView service project
+    assertBool "the permission is recorded with who gave it" (Repository.writable (DB.entity (viewRepository granted)))
+    -- The launcher applies the change of access, as its watcher does.
+    _ <- applyFolders service
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "greeting" "test \"$(cat hello.txt)\" = hello" "tests/greeting.sh")
+      , (Implementer, candidate [("hello.txt", "hello")])
+      , (Reviewer, accept)
+      ]
+    key <- startedWhenAdmitted setup project first
+    _ <- reaches setup key Accepted
+    shown <- git path ["show", "refs/heads/lockstep/development:hello.txt"]
+    assertEqual "the accepted work is on Lockstep's branch" "hello" shown
+    after <- checkout path
+    assertEqual "the owner's HEAD, branch, status and refs are untouched" before after
+    readme <- BS.readFile (path <> "/README")
+    assertEqual "the owner's uncommitted change is kept" "the owner's uncommitted change\n" readme
+    present <- doesFileExist (path <> "/hello.txt")
+    assertBool "nothing is written into the owner's checkout" (not present)
+    revoked <- post service (Just cookie) (projectPath project <> "/repository/write") []
+    assertEqual "revoking answers with the settings" 303 (replyStatus revoked)
+    _ <- applyFolders service
+    second <- addUnit setup project "Farewell"
+    assertBool "after revoking, the Engineer is refused again" . refusedReadOnly =<< start setup project second

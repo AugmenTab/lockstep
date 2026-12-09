@@ -33,6 +33,7 @@ import Lockstep.Components.Common
   ( Option (..)
   , ProjectState (..)
   , feedback
+  , hiddenField
   , projectState
   , projectStateText
   , selectField
@@ -303,32 +304,67 @@ projectSettings view message =
   in
     [ E.div
         [classes "subpage"]
-        [ E.div
-            [classes "run-top"]
-            [ E.h2 [] [E.text (T.pack "Project configuration")]
-            , E.a [classes "outline", A.href (Common.projectConfigurationLink (projectKey view))] [E.text (T.pack "Edit configuration "), icon Arrow]
-            ]
-        , feedback "feedback" message
+        ( [ E.div
+              [classes "run-top"]
+              [ E.h2 [] [E.text (T.pack "Project configuration")]
+              , E.a [classes "outline", A.href (Common.projectConfigurationLink (projectKey view))] [E.text (T.pack "Edit configuration "), icon Arrow]
+              ]
+          , feedback "feedback" message
+          , E.div
+              [classes "panel"]
+              [ summaryRow (T.pack "Name") (projectName view)
+              , summaryRow (T.pack "Project type") (T.pack (if configKind config == NewProject then "New project" else "Existing project"))
+              , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
+              , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
+              , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
+              , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
+              , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
+              , summaryRow (T.pack "Delivery") (deliveryLabel (configDelivery config))
+              ]
+          ]
+            <> repositoryAccess view
+            <> [ E.div [classes "section"] [E.h2 [] [E.text (T.pack "Engineer")]]
+               , E.div
+                   [classes "panel"]
+                   [ summaryRow (T.pack "Engineer") (projectName view <> T.pack " Engineer")
+                   , summaryRow (T.pack "Responsible for") (T.pack "This project's repository only")
+                   , summaryRow (T.pack "State") (projectStateText (projectState view))
+                   ]
+               ]
+        )
+    ]
+
+{- | For an adopted repository: whether Lockstep may write its own branch
+there, and the control to allow it or stop allowing it. Lockstep only reads an
+adopted repository until its owner allows this.
+-}
+repositoryAccess :: ProjectView -> [E.ChildHTML E.Division grandparent]
+repositoryAccess view =
+  let
+    repository = DB.entity (viewRepository view)
+    allowed = Repository.writable repository
+    form allow label =
+      E.form
+        [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.repositoryWriteLink (projectKey view))]
+        ([hiddenField F.allowWriteField (T.pack "on") | allow] <> [E.button [submitType, classes (if allow then "primary" else "outline")] [E.text (T.pack label)]])
+  in
+    case Repository.repositoryOrigin repository of
+      Repository.CreatedByLockstep -> []
+      Repository.AdoptedExisting ->
+        [ E.div [classes "section"] [E.h2 [] [E.text (T.pack "Repository access")]]
         , E.div
-            [classes "panel"]
-            [ summaryRow (T.pack "Name") (projectName view)
-            , summaryRow (T.pack "Project type") (T.pack (if configKind config == NewProject then "New project" else "Existing project"))
-            , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
-            , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
-            , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
-            , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
-            , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
-            , summaryRow (T.pack "Delivery") (deliveryLabel (configDelivery config))
-            ]
-        , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Engineer")]]
-        , E.div
-            [classes "panel"]
-            [ summaryRow (T.pack "Engineer") (projectName view <> T.pack " Engineer")
-            , summaryRow (T.pack "Responsible for") (T.pack "This project's repository only")
-            , summaryRow (T.pack "State") (projectStateText (projectState view))
+            [classes "panel", A.id (elementId 'r' "epository-access")]
+            [ summaryRow (T.pack "Lockstep may") (T.pack (if allowed then "Read the repository and write its own branch, lockstep/development" else "Only read the repository"))
+            , E.p
+                [classes "small"]
+                [ E.text
+                    ( T.pack
+                        "Allowing writes lets the Supervisor add commits to Lockstep's own branch (lockstep/development) and the objects they need. It never changes your checkout, index, uncommitted changes or other branches, and never pushes. The permission is bound to this folder and its Git directory; if either is replaced, Lockstep stops until you set the project up again."
+                    )
+                ]
+            , E.div [classes "actions"] [if allowed then form False "Stop allowing writes" else form True "Allow Lockstep to write its own branch"]
             ]
         ]
-    ]
 
 settingsPage :: Owner -> Account -> Eng.ProviderSetting -> SettingsSection -> Maybe (Bool, T.Text) -> Content
 settingsPage owner account setting section message =

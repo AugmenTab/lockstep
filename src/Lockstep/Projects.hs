@@ -51,6 +51,7 @@ module Lockstep.Projects
   , reconcile
   , sameRepository
   , activeRunExists
+  , setRepositoryWrite
   , lockFolders
   ) where
 
@@ -403,6 +404,59 @@ publishFolders stateDirectory =
       awaited = L.foldl' max (Repository.MountGeneration 0) (fmap (Repository.repositoryAwaits . DB.entity) repositories)
     when (not active || sameFolders) $
       publishDesired stateDirectory awaited newRequest requests
+
+{- | The owner allows Lockstep to write in an adopted repository, or no longer
+does. What Lockstep writes there is only ever its own branch
+(@refs/heads/lockstep/*@) and the objects it needs: never the owner's
+checkout, index, uncommitted changes or other refs, and nothing is pushed.
+The grant is recorded with who gave it; the folder is asked for again with the
+new access, and the repository waits for the launcher's answer about it
+(engineering is admitted only with that answer, for the same directory and Git
+directory). Refused while the project's Engineer is working or waiting for a
+person: applying a change of access restarts the service.
+-}
+setRepositoryWrite :: O.MonadOrville m => FilePath -> HumanId -> RepositoryId -> Bool -> m (Either T.Text ())
+setRepositoryWrite stateDirectory human repository allowed = do
+  changed <-
+    O.withTransaction $ do
+      lockFolders
+      found <- lockRepository repository
+      case found of
+        Nothing -> pure (Left (T.pack "This repository is not part of your workspace."))
+        Just r -> do
+          let
+            current = DB.entity r
+          project <- projectOfRepository current
+          engaged <- maybe (pure False) (engineeringEngaged . DB.entityKey) project
+          case () of
+            _
+              | Repository.repositoryOrigin current /= Repository.AdoptedExisting ->
+                  pure (Left (T.pack "Lockstep created this repository, so it always writes its own branch here."))
+              | engaged ->
+                  pure (Left (T.pack "The Engineer is working in this repository, or waiting for your answer about it. Stop that run first."))
+              | otherwise -> do
+                  request <- newRequest
+                  O.updateEntity DB.repositoryTable (DB.entityKey r) $
+                    current
+                      { Repository.repositoryWriteGrant = if allowed then Just human else Nothing
+                      , Repository.repositoryAwaits = request
+                      }
+                  pure (Right ())
+  when (isRight changed) (publishFolders stateDirectory)
+  pure changed
+
+-- | Whether the project has a run working or waiting for a person.
+engineeringEngaged :: O.MonadOrville m => ProjectId -> m Bool
+engineeringEngaged project =
+  isJust
+    <$> O.findFirstEntityBy
+      DB.runTable
+      ( O.where_
+          ( O.andExpr
+              (O.fieldEquals DB.runProjectField project)
+              (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention]))
+          )
+      )
 
 -- | Whether any engineering run is in an active stage (it holds its project's repository).
 activeRunExists :: O.MonadOrville m => m Bool

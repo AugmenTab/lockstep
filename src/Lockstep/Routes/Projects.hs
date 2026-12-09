@@ -29,6 +29,8 @@ module Lockstep.Routes.Projects
   , configurationPost
   , RepositoryRetry (..)
   , repositoryRetry
+  , RepositoryWrite (..)
+  , repositoryWrite
   ) where
 
 import Beeline.Routing qualified as R
@@ -45,10 +47,11 @@ import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
+import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Engineering (Stage (..), stageActive)
 import Lockstep.Kernel.Identity (ProjectId)
-import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration)
+import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration, setRepositoryWrite)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, hostHome, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Runs (RunSummary (..))
@@ -67,6 +70,7 @@ import Lockstep.Setup
   , stepProblem
   )
 import Lockstep.Types (Lockstep)
+import Lockstep.Validation qualified as V
 
 -- New project ------------------------------------------------------------------
 
@@ -382,3 +386,36 @@ instance Orb.HasHandler RepositoryRetry where
         directory <- stateDirectory
         retrySetup directory (DB.entityKey (viewRepository view))
         redirect (Common.projectLink (DB.entityKey (viewProject view)))
+
+-- | The owner allows Lockstep to write its own branch in an adopted repository, or stops allowing it.
+newtype RepositoryWrite
+  = RepositoryWrite {writeProject :: ProjectId}
+
+repositoryWrite :: R.Router r => R.Builder r RepositoryWrite RepositoryWrite
+repositoryWrite =
+  Common.repositoryWritePath RepositoryWrite writeProject
+
+instance Orb.HasHandler RepositoryWrite where
+  type HandlerRequestBody RepositoryWrite = Bool
+  type HandlerResponses RepositoryWrite = PageResponses
+  type HandlerPermissionAction RepositoryWrite = OwnerSession
+  type HandlerMonad RepositoryWrite = Lockstep
+
+  routeHandler =
+    formHandler "Projects.Repository.Write" (V.checkbox F.allowWriteField) $ \req owner ->
+      withProject owner (writeProject (Orb.reqRoute req)) $ \view -> do
+        directory <- stateDirectory
+        let
+          project = DB.entityKey (viewProject view)
+        changed <- setRepositoryWrite directory (DB.entityKey (ownerHuman owner)) (DB.entityKey (viewRepository view)) (Orb.reqBody req)
+        case changed of
+          Right () -> redirect (Common.projectSettingsLink project)
+          Left reason ->
+            Orb.return409
+              =<< ownerPage
+                owner
+                (ActiveProject project)
+                (viewName view)
+                [T.pack "Projects", viewName view]
+                Nothing
+                (projectPage view SettingsTab (Just (True, reason)))

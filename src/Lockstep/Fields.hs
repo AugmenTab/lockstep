@@ -52,6 +52,7 @@ module Lockstep.Fields
   , unreadableField
   , tokensField
   , codeField
+  , allowWriteField
   ) where
 
 import Brigid.Types qualified as B
@@ -186,3 +187,6 @@ tokensField = name 't' "okens"
 
 codeField :: B.Name
 codeField = name 'c' "ode"
+
+allowWriteField :: B.Name
+allowWriteField = name 'a' "llow_write"

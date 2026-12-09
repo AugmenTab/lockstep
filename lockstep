@@ -18,7 +18,9 @@
 #
 # Settings: LOCKSTEP_PORT (default 4380) is the browser port on 127.0.0.1;
 # LOCKSTEP_DATA (default .local/reset in this checkout) holds the state,
-# configuration and logs.
+# configuration and logs. LOCKSTEP_INSTANCE runs another installation beside
+# the usual one (with its own LOCKSTEP_DATA in this checkout, LOCKSTEP_PORT and
+# LOCKSTEP_DB_HOST_PORT). LOCKSTEP_BROWSER=none prints the one-time link.
 set -euo pipefail
 umask 077
 
@@ -36,10 +38,35 @@ launcher=$root/lockstep
 cd "$root"
 
 image=lockstep-dev:p1
-network=lockstep-reset
-app=lockstep-reset-app
-database=lockstep-reset-postgres
+# Another installation beside the usual one (for trying a build without
+# touching the one in use): its containers, network and volumes are named
+# after it, and its data, database password and service binary live in its
+# own LOCKSTEP_DATA, which must then be inside this checkout.
+instance=${LOCKSTEP_INSTANCE:-reset}
+case $instance in
+  "" | *[!a-z0-9-]* | -*)
+    printf 'lockstep: LOCKSTEP_INSTANCE may hold only lower-case letters, digits and dashes.\n' >&2
+    exit 64
+    ;;
+esac
+network=lockstep-$instance
+app=lockstep-$instance-app
+database=lockstep-$instance-postgres
 data_dir=${LOCKSTEP_DATA:-$root/.local/reset}
+if [ "$instance" = reset ]; then
+  password_dir=$root/.local/reset
+else
+  case $data_dir in
+    "$root"/*) ;;
+    *)
+      printf 'lockstep: with LOCKSTEP_INSTANCE, LOCKSTEP_DATA must be a folder inside %s.\n' "$root" >&2
+      exit 64
+      ;;
+  esac
+  password_dir=$data_dir
+  export LOCKSTEP_DB_CONTAINER=$database LOCKSTEP_DB_VOLUME=lockstep-$instance-pgdata LOCKSTEP_DB_NETWORK=$network
+  export LOCKSTEP_RESET_DIR=${data_dir#"$root"/}
+fi
 state_dir=$data_dir/state
 bin_dir=$data_dir/bin
 log_dir=$data_dir/logs
@@ -53,11 +80,11 @@ tab=$(printf '\t')
 # The provider (runtime/provider): the Claude Code CLI with the owner's sign-in
 # volume, which only this container mounts, and the exchange it shares with the
 # service (owned by the group exchange_gid, which both join).
-provider=lockstep-reset-provider
+provider=lockstep-$instance-provider
 provider_image=lockstep-provider:r2
 provider_auth=lockstep-provider-auth-main
 provider_user=2000000000:2000000000
-exchange=lockstep-reset-exchange
+exchange=lockstep-$instance-exchange
 exchange_gid=4380
 
 # shellcheck source=runtime/vm/vms.sh
@@ -72,7 +99,7 @@ fail() {
 }
 
 usage() {
-  sed -n '3,21p' "$launcher" | sed 's/^# \{0,1\}//'
+  sed -n '3,23p' "$launcher" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------- prerequisites
@@ -90,17 +117,20 @@ ensure_image() {
 }
 
 build() {
+  local built=/work/.local/reset/bin
   mkdir -p "$bin_dir"
   ensure_image
+  # Another installation builds into its own folder, never into the usual one's.
+  [ "$instance" = reset ] || built=/work/${bin_dir#"$root"/}
   say "Building the Lockstep service (this can take a few minutes the first time)..."
   docker run --rm \
     -v "$root:/work" \
     -v lockstep-stack-root:/stack-root \
     -w /work \
     "$image" \
-    stack build lockstep:exe:lockstep --copy-bins --local-bin-path /work/.local/reset/bin \
+    stack build lockstep:exe:lockstep --copy-bins --local-bin-path "$built" \
     > "$log_dir/build.log" 2>&1 || fail "The build failed; see $log_dir/build.log"
-  if [ "$bin_dir" != "$root/.local/reset/bin" ]; then
+  if [ "$instance" = reset ] && [ "$bin_dir" != "$root/.local/reset/bin" ]; then
     cp "$root/.local/reset/bin/lockstep" "$bin_dir/lockstep"
   fi
 }
@@ -108,7 +138,7 @@ build() {
 write_config() {
   [ -f "$config" ] && return 0
   printf '{"database":{"host":"%s","port":5432,"name":"lockstep","username":"lockstep","password":"%s"},"server":{"listen_port":8080,"public_port":%s,"state_directory":"/state","host_home":"%s"}}\n' \
-    "$database" "$(cat "$root/.local/reset/pg-password")" "$port" "$HOME" > "$config"
+    "$database" "$(cat "$password_dir/pg-password")" "$port" "$HOME" > "$config"
   chmod 600 "$config"
 }
 
@@ -610,6 +640,12 @@ open_browser() {
   token=$(docker exec "$app" /opt/lockstep/lockstep grant 2>> "$log_dir/grant.log") \
     || fail "Lockstep could not start a session; see $log_dir/grant.log"
   url="$address/session/new#$token"
+  # LOCKSTEP_BROWSER=none prints the link instead (for a terminal on another screen, or a script).
+  if [ "${LOCKSTEP_BROWSER:-}" = none ]; then
+    say "Open this address in your browser (it works once, for two minutes):"
+    say "$url"
+    return 0
+  fi
   if command -v open >/dev/null 2>&1 && open "$url" >/dev/null 2>&1; then
     return 0
   fi
