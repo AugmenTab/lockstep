@@ -35,7 +35,7 @@ import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..), configurat
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (observeRepository)
-import Lockstep.Effects.GitSupervisor (branchHead, createBranch)
+import Lockstep.Effects.GitSupervisor (branchCommit, branchHead, createBranch)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText, commitIdText, developmentBranch)
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Mounts (Decisions (..), MountStatus (..), readDecisions)
@@ -116,7 +116,7 @@ developmentHead p r path config = do
           case configBaseBranch config of
             Just b -> Just (branchNameToText b)
             Nothing -> Repository.inspectionBranch =<< Repository.repositoryInspection repository
-      start <- liftIO (maybe (pure (Right Nothing)) (branchHead path) base)
+      start <- liftIO (maybe (pure (Right Nothing)) (branchCommit path) base)
       case (start >>= maybe (Left (T.pack "no-commit")) Right, existing) of
         (Left _, _) -> pure (Left (T.pack "The repository has no commit on its base branch to start from."))
         (Right s, Just e)

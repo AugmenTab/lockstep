@@ -27,6 +27,8 @@ module Lockstep.Effects.GitSupervisor
   , isAncestor
   , createBranch
   , branchHead
+  , branchCommit
+  , commitDiff
   , treeEntries
   , writeSnapshot
   , snapshotChanges
@@ -115,7 +117,9 @@ import Lockstep.Kernel.Runner (Limits (..), RunOutcome (..), RunSpec (..), outco
 
 {- | Options that make a repository's own configuration inert for these
 commands: no file-system monitor, hooks, untracked cache, signing, line-ending
-conversion, remote protocol, SSH command or credential helper.
+conversion, remote protocol, SSH command, credential helper, external diff
+program or pager (Git also runs with @--no-pager@). A diff's text conversion
+is switched off where a diff is made ('commitDiff').
 -}
 safety :: [String]
 safety =
@@ -131,6 +135,8 @@ safety =
     , "core.sshCommand=false"
     , "credential.helper="
     , "status.submoduleSummary=false"
+    , "diff.external="
+    , "core.pager=cat"
     ]
 
 {- | Git with the repository's own programs switched off, as every command
@@ -149,6 +155,19 @@ and the given extras. Stdout as bytes, or a refusal code.
 -}
 git :: [(T.Text, T.Text)] -> FilePath -> [String] -> IO (Either T.Text BS.ByteString)
 git extra repo args = do
+  ran <- gitExit extra repo args
+  pure $ do
+    (code, out, err) <- ran
+    if code == 0 then Right out else Left (T.pack "git-failed: " <> T.take 200 (firstLine err))
+ where
+  firstLine =
+    T.strip . TE.decodeUtf8With lenientDecode . BS8.takeWhile (/= '\n')
+
+{- | 'git', for a command whose exit status is itself the answer: the status,
+stdout and stderr when Git exited, a refusal code when it did not.
+-}
+gitExit :: [(T.Text, T.Text)] -> FilePath -> [String] -> IO (Either T.Text (Int, BS.ByteString, BS.ByteString))
+gitExit extra repo args = do
   home <- fromMaybe "/tmp" <$> lookupEnv "HOME"
   cancel <- newCancel
   let
@@ -164,7 +183,7 @@ git extra repo args = do
     runDirect
       cancel
       RunSpec
-        { runArgv = fmap T.pack ("git" : "-C" : repo : safety <> args)
+        { runArgv = fmap T.pack ("git" : "--no-pager" : "-C" : repo : safety <> args)
         , runDirectory = T.pack "/"
         , runEnvironment = env
         , runLimits = Limits {limitWallMillis = 60000, limitStdoutBytes = 33554432, limitStderrBytes = 65536}
@@ -173,14 +192,10 @@ git extra repo args = do
     Left code -> Left (T.pack "git-unavailable " <> code)
     Right r ->
       case resultOutcome r of
-        Exited 0 -> Right (resultStdout r)
-        Exited _ -> Left (T.pack "git-failed: " <> T.take 200 (firstLine (resultStderr r)))
+        Exited n -> Right (n, resultStdout r, resultStderr r)
         TimedOut -> Left (T.pack "git-timed-out")
         OutputLimit _ -> Left (T.pack "git-output-limit")
         other -> Left (T.pack "git-" <> outcomeName other)
- where
-  firstLine =
-    T.strip . TE.decodeUtf8With lenientDecode . BS8.takeWhile (/= '\n')
 
 gitText :: FilePath -> [String] -> IO (Either T.Text T.Text)
 gitText repo args =
@@ -286,15 +301,59 @@ commitTime repo commit
         Right _ -> Left (T.pack "commit-invalid")
         Left code -> Left code
 
+{- | R2-B1: the change from one commit to another as Git shows it, with no
+program the repository names run on the way: no external diff driver, no text
+conversion, no pager, no colour.
+-}
+commitDiff :: FilePath -> T.Text -> T.Text -> IO (Either T.Text BS.ByteString)
+commitDiff repo from to
+  | not (isCommitId from && isCommitId to) = pure (Left (T.pack "commit-invalid"))
+  | otherwise =
+      git [] repo ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", T.unpack from, T.unpack to, "--"]
+
 -- Branches ----------------------------------------------------------------------
 
 zeroId :: String
 zeroId =
   L.replicate 40 '0'
 
--- | The commit a local branch points at, if it exists.
+{- | The commit a Supervisor branch points at, if it exists (R2-B2): only a
+direct ref to a commit is taken. A symbolic ref (which would carry a move on to
+the branch it names) is @branch-symbolic@, a ref to anything but a commit
+@branch-unexpected@.
+-}
 branchHead :: FilePath -> T.Text -> IO (Either T.Text (Maybe T.Text))
 branchHead repo branch = do
+  let
+    ref = "refs/heads/" <> T.unpack branch
+  valid <- git [] repo ["check-ref-format", ref]
+  case valid of
+    Left _ -> pure (Left (T.pack "branch-invalid"))
+    Right _ -> do
+      symbolic <- gitExit [] repo ["symbolic-ref", "--quiet", ref]
+      case symbolic of
+        Left code -> pure (Left code)
+        Right (0, _, _) -> pure (Left (T.pack "branch-symbolic"))
+        Right (1, _, _) -> do
+          direct <- gitExit [] repo ["rev-parse", "--verify", "--quiet", ref]
+          case direct of
+            Left code -> pure (Left code)
+            Right (0, out, _) -> do
+              let
+                object = T.strip (TE.decodeUtf8With lenientDecode out)
+              kind <- gitText repo ["cat-file", "-t", T.unpack object]
+              pure $ case kind of
+                Right k | k == T.pack "commit" && isCommitId object -> Right (Just object)
+                _ -> Left (T.pack "branch-unexpected")
+            Right (1, _, _) -> pure (Right Nothing)
+            Right _ -> pure (Left (T.pack "branch-unreadable"))
+        Right _ -> pure (Left (T.pack "branch-unreadable"))
+
+{- | The commit a person's branch (a base branch) resolves to, if it exists:
+read only, so a symbolic ref is followed.
+-}
+branchCommit :: FilePath -> T.Text -> IO (Either T.Text (Maybe T.Text))
+branchCommit repo branch = do
   valid <- git [] repo ["check-ref-format", "refs/heads/" <> T.unpack branch]
   case valid of
     Left _ -> pure (Left (T.pack "branch-invalid"))
@@ -323,32 +382,37 @@ createBranch repo branch commit
           | c == commit -> pure (Right ())
           | otherwise -> pure (Left (T.pack "branch-exists"))
         Right Nothing -> do
-          made <- git [] repo ["update-ref", "-m", "lockstep: development basis", "refs/heads/" <> T.unpack branch, T.unpack commit, zeroId]
+          made <- git [] repo ["update-ref", "--no-deref", "-m", "lockstep: development basis", "refs/heads/" <> T.unpack branch, T.unpack commit, zeroId]
           case made of
             Right _ -> pure (Right ())
             Left _ -> pure (Left (T.pack "branch-exists"))
 
-{- | G6: moves the branch from @old@ to @new@ only if it is still at @old@
-(@branch-moved@ otherwise; already at @new@ is accepted), and never a branch
-that a worktree has checked out (@branch-checked-out@).
+{- | G6: moves the branch from @old@ to @new@ only if it is still a direct ref
+at @old@ (@branch-moved@ otherwise; already at @new@ is accepted; a symbolic
+or unexpected ref is refused by 'branchHead'), and never a branch that a
+worktree has checked out (@branch-checked-out@). The move itself is Git's
+compare-and-swap on the ref itself (@--no-deref@), so a ref made symbolic in
+the meantime is not followed: the swap fails instead.
 -}
 advanceBranch :: FilePath -> T.Text -> T.Text -> T.Text -> IO (Either T.Text ())
 advanceBranch repo branch old new
   | not (isCommitId old && isCommitId new) = pure (Left (T.pack "commit-invalid"))
   | otherwise = do
       busy <- checkedOut repo branch
-      if busy
-        then pure (Left (T.pack "branch-checked-out"))
-        else do
-          moved <- git [] repo ["update-ref", "-m", "lockstep: accepted", "refs/heads/" <> T.unpack branch, T.unpack new, T.unpack old]
-          case moved of
-            Right _ -> pure (Right ())
-            Left _ -> do
-              current <- branchHead repo branch
-              pure $ case current of
-                Right (Just c) | c == new -> Right ()
-                Right _ -> Left (T.pack "branch-moved")
-                Left code -> Left code
+      current <- branchHead repo branch
+      case current of
+        _ | busy -> pure (Left (T.pack "branch-checked-out"))
+        Left code -> pure (Left code)
+        Right (Just c)
+          | c == new -> pure (Right ())
+          | c == old -> do
+              moved <- git [] repo ["update-ref", "--no-deref", "-m", "lockstep: accepted", "refs/heads/" <> T.unpack branch, T.unpack new, T.unpack old]
+              after <- branchHead repo branch
+              pure $ case (moved, after) of
+                (Right _, Right (Just c')) | c' == new -> Right ()
+                (_, Left code) -> Left code
+                _ -> Left (T.pack "branch-moved")
+        Right _ -> pure (Left (T.pack "branch-moved"))
 
 -- Snapshots ---------------------------------------------------------------------
 

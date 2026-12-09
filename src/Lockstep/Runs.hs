@@ -34,7 +34,7 @@ import Lockstep.Data.HostPath (hostPathToFilePath)
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
-import Lockstep.Effects.GitSupervisor (protectedGit)
+import Lockstep.Effects.GitSupervisor (commitDiff)
 import Lockstep.Effects.Provider (Stream (..), readStream)
 import Lockstep.Kernel.Engineering (Role, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
@@ -170,7 +170,7 @@ runEvidence project key = do
 -- | The change from the basis to the candidate, as Git shows it (at most 200 KB).
 changeDiff :: FilePath -> CommitId -> CommitId -> IO T.Text
 changeDiff path basis candidate = do
-  shown <- protectedGit path ["diff", "--no-color", "--no-ext-diff", "--find-renames", T.unpack (commitIdText basis), T.unpack (commitIdText candidate), "--"]
+  shown <- commitDiff path (commitIdText basis) (commitIdText candidate)
   pure $ case shown of
     Left code -> "(the diff could not be shown: " <> code <> ")"
     Right bytes
