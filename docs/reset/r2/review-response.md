@@ -125,7 +125,9 @@ justification. Matching names prove nothing. Changes fall into three kinds:
   gate is deterministic (`scrutinyOf`):
   - a refinement not ruled on, or ruled on without a reason, makes the review unusable, so it is
     asked again and then a person is asked;
-  - a refinement it does not uphold goes to a person, even when the Reviewer accepts.
+  - a refinement it does not uphold goes to a person, even when the Reviewer accepts;
+  - the changes of a revision a person approved are that person's decision, and are not put to
+    the Reviewer again.
 - **NeedsPerson:** waits for a person to approve it on the page. Examples: removing an
   obligation, changing a polarity, a narrower `covers`, a wider scope, a removed artifact. The
   approval is recorded with who gave it.

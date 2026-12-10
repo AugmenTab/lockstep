@@ -976,7 +976,8 @@ reviewWhileHeld engine key revision candidate checks outputs = do
         Just binding -> do
           brief <- unitBrief engine run binding
           let
-            refinements = [line | c <- bound, line <- T.lines (E.contractScrutiny c), not (T.null line)]
+            -- What a person approved is theirs to decide; the Reviewer rules on the rest.
+            refinements = [line | c <- bound, isNothing (E.contractApprovedBy c), line <- T.lines (E.contractScrutiny c), not (T.null line)]
           heard <-
             askRole
               engine
