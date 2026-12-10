@@ -56,11 +56,11 @@ import System.Posix.Files (setFileMode)
 import Text.Show (show)
 
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
-import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), invocationEnding, prepareRun, readStream)
+import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), endingConfirmed, invocationEnding, prepareRun, readStream)
 import Lockstep.Effects.Vm (foundPrograms)
 import Lockstep.Engine.Machinery (Checkpoint (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), confirmProviderEnded, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
-import Lockstep.Kernel.Engineering (Role (..), Usage (..))
+import Lockstep.Kernel.Engineering (Reported (..), Role (..), Usage (..), noUsage)
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
 import Lockstep.Kernel.Runner (Limits (..), RunOutcome (..), RunSpec (..), runnerEnvironment)
 
@@ -163,6 +163,8 @@ fixtureMachinery fixture =
         pure (() <$ result)
     , collectFrom = \place -> guest (Just "engineer") ["--collect", "--workspace", workspace fixture place] Nothing
     , generatedIn = \place -> either (const []) (T.lines . TE.decodeUtf8With lenientDecode) <$> asRoot ["--generated", "--workspace", workspace fixture place] Nothing
+    , cleanIn = \place keep ->
+        fmap (T.lines . TE.decodeUtf8With lenientDecode) <$> asRoot (["--clean", "--workspace", workspace fixture place] <> L.concatMap (\k -> ["--keep", T.unpack k]) keep) Nothing
     , intactIn = \place -> do
         result <- run ["python3", fixtureGuest fixture, "--intact", "--workspace", workspace fixture place] Nothing
         pure $ case result of
@@ -184,8 +186,8 @@ fixtureMachinery fixture =
         atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [name], ()))
         live <- readIORef (fixtureExchange fixture)
         if live
-          then (`Ended` Nothing) <$> confirmProviderEnded exchangeDeadlines name
-          else (`Ended` Nothing) <$> readIORef (fixtureConfirms fixture)
+          then (`Ended` ReportedNone) <$> confirmProviderEnded exchangeDeadlines name
+          else (`Ended` ReportedNone) <$> readIORef (fixtureConfirms fixture)
     , reached = \checkpoint -> do
         hold <- atomicModifyIORef' (fixtureHoldAt fixture) $ \armed ->
           if armed == Just checkpoint then (Nothing, True) else (armed, False)
@@ -195,21 +197,22 @@ fixtureMachinery fixture =
           forever (threadDelay 1000000)
     }
  where
-  -- Through the exchange, watched until the invoker says how it ended.
+  -- Through the exchange, watched until the invoker says how it ended (a receipt that is no proof leaves it unsettled).
   exchanged request = do
     prepared <- prepareRun request
     case prepared of
-      Left reason -> pure (RoleResult (RoleFailed reason) Nothing [])
+      Left reason -> pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [])
       Right () -> do
         let
           name = requestExchange request
           watch = do
             ending <- invocationEnding name
+            stream <- readStream name
             case ending of
               Nothing -> threadDelay 200000 >> watch
-              Just how -> do
-                stream <- readStream name
-                pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream))
+              Just how
+                | endingConfirmed how -> pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream))
+                | otherwise -> pure (RoleResult (RoleUnsettled "the provider's receipt is no proof that it ended") (streamUsage stream) (streamActivity stream))
         watch
   scripted place request shouldCancel = do
     let
@@ -226,7 +229,7 @@ fixtureMachinery fixture =
           _ -> (steps, Nothing)
     case next of
       Just s -> s (workspace fixture place) shouldCancel
-      Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) Nothing [])
+      Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) (ReportedFinal noUsage) [])
   asRoot =
     guest Nothing
   guest account args input = do
@@ -257,17 +260,17 @@ usage =
 -- | Answers at once with this value.
 answering :: Aeson.Value -> Step
 answering value _ _ =
-  pure (RoleResult (RoleAnswered value) (Just usage) ["answered"])
+  pure (RoleResult (RoleAnswered value) (ReportedFinal usage) ["answered"])
 
 -- | Answers at once, reporting this many output tokens.
 answeringCostly :: Int -> Aeson.Value -> Step
 answeringCostly tokens value _ _ =
-  pure (RoleResult (RoleAnswered value) (Just (Usage 0 tokens 0 0)) ["answered"])
+  pure (RoleResult (RoleAnswered value) (ReportedFinal (Usage 0 tokens 0 0)) ["answered"])
 
 -- | Answers at once, the provider reporting no usage.
 answeringUnmetered :: Aeson.Value -> Step
 answeringUnmetered value _ _ =
-  pure (RoleResult (RoleAnswered value) Nothing ["answered"])
+  pure (RoleResult (RoleAnswered value) ReportedNone ["answered"])
 
 -- | Writes the files into the workspace (as the Implementer's tools would), then answers.
 writing :: [(FilePath, T.Text)] -> Aeson.Value -> Step
@@ -291,18 +294,19 @@ waitingForCancel started _ shouldCancel = do
   let
     loop = do
       stop <- shouldCancel (Just usage)
-      if stop then pure (RoleResult RoleCancelled (Just usage) []) else threadDelay 100000 >> loop
+      -- Cancelled before its result: only part of its usage was reported.
+      if stop then pure (RoleResult RoleCancelled (ReportedPartial usage) []) else threadDelay 100000 >> loop
   loop
 
--- | The provider could not run the role.
+-- | The provider could not run the role (its result says so, and that nothing was used).
 providerFailure :: T.Text -> Step
 providerFailure reason _ _ =
-  pure (RoleResult (RoleFailed reason) Nothing [])
+  pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [])
 
 -- | The invocation's end could not be confirmed (the provider, or a process it started, did not stop).
 unsettledEnd :: Step
 unsettledEnd _ _ =
-  pure (RoleResult (RoleUnsettled "a process of the role did not end") (Just usage) [])
+  pure (RoleResult (RoleUnsettled "a process of the role did not end") (ReportedPartial usage) [])
 
 {- | A Contract as a test writes it. With protected tests, its one
 requirement (fulfilling the Work Unit's first criterion) is a behavior change
@@ -323,6 +327,8 @@ data ContractSpec
   states. Nothing: its command is given as written, followed by printing
   @not done: NAME@ when it fails, and that is the failure it states
   -}
+  , specOutputs :: [(T.Text, [T.Text])]
+  -- ^ what a check (by name) builds for later checks
   }
 
 contract :: [(T.Text, T.Text)] -> [(T.Text, T.Text)] -> [T.Text] -> ContractSpec
@@ -335,6 +341,7 @@ contract checks tests scope =
     , specSupersessions = []
     , specFulfils = ["W1"]
     , specFailsWith = Nothing
+    , specOutputs = []
     }
 
 contractJson :: ContractSpec -> Aeson.Value
@@ -347,7 +354,7 @@ contractJson spec =
            , Aeson.object ["id" .= ("A2" :: T.Text), "requirement" .= ("R1" :: T.Text), "polarity" .= ("negative" :: T.Text), "text" .= ("bad input is refused" :: T.Text)]
            ]
     , "tests" .= [Aeson.object ["path" .= p, "content" .= c, "covers" .= cases] | (p, c) <- specTests spec]
-    , "checks" .= [checkJson (i == (0 :: Int)) n c | (i, (n, c)) <- L.zip [0 ..] (specChecks spec)]
+    , "checks" .= [Aeson.object (checkPairs (i == (0 :: Int)) n c <> outputsOf n) | (i, (n, c)) <- L.zip [0 ..] (specChecks spec)]
     , "scope" .= specScope spec
     , "notes" .= ("" :: T.Text)
     , "supersessions" .= [Aeson.object ["obligation" .= o, "justification" .= j] | (o, j) <- specSupersessions spec]
@@ -356,19 +363,20 @@ contractJson spec =
  where
   behavior = not (L.null (specTests spec))
   cases = ["A1", "A2"] :: [T.Text]
-  checkJson first name command
+  outputsOf name =
+    maybe [] (\outputs -> ["outputs" .= outputs]) (L.lookup name (specOutputs spec))
+  checkPairs first name command
     | first && behavior =
         case specFailsWith spec of
-          Just stated -> Aeson.object ["name" .= name, "command" .= command, "covers" .= cases, "fails_with" .= stated]
+          Just stated -> ["name" .= name, "command" .= command, "covers" .= cases, "fails_with" .= stated]
           Nothing ->
-            Aeson.object
-              [ "name" .= name
-              , "command" .= ("( " <> command <> " ) || { echo 'not done: " <> name <> "'; exit 1; }")
-              , "covers" .= cases
-              , "fails_with" .= ("not done: " <> name)
-              ]
-    | first = Aeson.object ["name" .= name, "command" .= command, "covers" .= cases]
-    | otherwise = Aeson.object ["name" .= name, "command" .= command, "covers" .= ([] :: [T.Text])]
+            [ "name" .= name
+            , "command" .= ("( " <> command <> " ) || { echo 'not done: " <> name <> "'; exit 1; }")
+            , "covers" .= cases
+            , "fails_with" .= ("not done: " <> name)
+            ]
+    | first = ["name" .= name, "command" .= command, "covers" .= cases]
+    | otherwise = ["name" .= name, "command" .= command, "covers" .= ([] :: [T.Text])]
 
 implementerJson :: T.Text -> T.Text -> Aeson.Value
 implementerJson outcome detail =

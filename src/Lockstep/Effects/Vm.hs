@@ -38,6 +38,7 @@ module Lockstep.Effects.Vm
   , restoreWorkspace
   , collectWorkspace
   , generatedOutputs
+  , cleanWorkspace
   , programsIn
   , foundPrograms
   , workspaceIntact
@@ -255,12 +256,15 @@ workspacePath :: Workspace -> T.Text
 workspacePath _ =
   T.pack "/srv/lockstep/work"
 
--- | The guest executor, as root (the Supervisor's own steps) or as an account.
+{- | The guest executor, as root (the Supervisor's own steps) or as an
+account; root's, with Python isolated (@-I@: no environment, user site or
+current directory is consulted), so nothing a role can write is loaded.
+-}
 guestExec :: Maybe Account -> [T.Text] -> [T.Text]
 guestExec account args =
   case account of
-    Nothing -> fmap T.pack ["sudo", "-n", "python3", "/opt/lockstep/guest-exec"] <> args
-    Just a -> fmap T.pack ["sudo", "-n", "-u"] <> [accountName a] <> fmap T.pack ["-H", "python3", "/opt/lockstep/guest-exec"] <> args
+    Nothing -> fmap T.pack ["sudo", "-n", "python3", "-I", "/opt/lockstep/guest-exec"] <> args
+    Just a -> fmap T.pack ["sudo", "-n", "-u"] <> [accountName a] <> fmap T.pack ["-H", "python3", "-I", "/opt/lockstep/guest-exec"] <> args
 
 {- | Replaces the workspace with exactly these frames
 ('Lockstep.Kernel.Candidate'), and records them as the workspace's own Git
@@ -292,6 +296,15 @@ generatedOutputs name workspace = do
   pure $ case result of
     Right r | resultOutcome r == Exited 0 -> L.take 200 (T.lines (TE.decodeUtf8With lenientDecode (resultStdout r)))
     _ -> []
+
+{- | Removes what is in the workspace but not in its baseline, but the kept
+outputs (a path, or a directory ending in @/@): what one check left, before
+the next runs. What it removed, or why it could not.
+-}
+cleanWorkspace :: VmName -> Workspace -> [T.Text] -> IO (Either T.Text [T.Text])
+cleanWorkspace name workspace keep = do
+  result <- ssh name (guestExec Nothing ([T.pack "--clean", T.pack "--workspace", workspacePath workspace] <> L.concatMap (\k -> [T.pack "--keep", k]) keep)) Nothing 300000 1048576
+  pure (T.lines . TE.decodeUtf8With lenientDecode . resultStdout <$ ranOk (T.pack "clean") result <*> result)
 
 {- | Which of the programs the VM's image provides, on the search path the
 role accounts' commands get; or why it could not be told.

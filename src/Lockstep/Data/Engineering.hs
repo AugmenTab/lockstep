@@ -112,6 +112,11 @@ data Run
   , runBinding :: Maybe RunBinding
   , runPendingRevision :: Maybe Int32
   -- ^ a Contract revision that changes what was agreed, waiting for a person's approval
+  , runUsageUnknown :: Bool
+  {- ^ an invocation of the run ended without the provider reporting its whole
+  usage, so what remains of the allowance is not known: nothing is dispatched
+  until a person authorizes usage again (R2-B6)
+  -}
   }
 
 type instance Entity.EntityKey Run = RunId

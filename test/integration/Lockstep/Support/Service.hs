@@ -79,6 +79,7 @@ import UnliftIO qualified
 
 import Lockstep.Config (SystemConfig (..), connectionOptions, decodeSystemConfig, renderConfigError)
 import Lockstep.Engine.Machinery (Ended (..), Machinery (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Kernel.Engineering (Reported (..), noUsage)
 import Lockstep.Server (serveWith)
 import Lockstep.Session (findOwner, mintLaunchGrant, sessionCookieName)
 
@@ -177,12 +178,13 @@ inertMachinery =
     , restoreIn = \_ _ -> pure (Left none)
     , collectFrom = const (pure (Left none))
     , generatedIn = const (pure [])
+    , cleanIn = \_ _ -> pure (Left none)
     , intactIn = const (pure (Left none))
     , programsAt = \_ _ -> pure (Left none)
     , checkIn = \_ _ -> pure (Left none)
     , fetchFrom = const (pure (Left none))
-    , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) Nothing [])
-    , confirmEnded = \_ _ -> pure (Ended True Nothing)
+    , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
+    , confirmEnded = \_ _ -> pure (Ended True (ReportedFinal noUsage))
     , reached = const (pure ())
     }
  where

@@ -86,6 +86,7 @@ runTable =
       <*> O.marshallField Engineering.runFinishedAt runFinishedField
       <*> O.marshallField Engineering.runBinding Engineering.bindingField
       <*> O.marshallField Engineering.runPendingRevision (O.nullableField (O.integerField "pending_revision"))
+      <*> O.marshallField Engineering.runUsageUnknown (O.setDefaultValue (O.booleanDefault False) (O.booleanField "usage_unknown"))
 
 runIdField :: O.FieldDefinition O.NotNull RunId
 runIdField =

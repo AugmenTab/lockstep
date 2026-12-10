@@ -58,6 +58,7 @@ module Lockstep.Engine
   , requestPause
   , resumeRun
   , approveRevision
+  , UsageConsent (..)
   , Decided (..)
   , acceptWork
   , correctWork
@@ -71,6 +72,7 @@ import Control.Exception (SomeAsyncException, SomeException, finally, fromExcept
 import Control.Monad (unless)
 import Crypto.Random (getRandomBytes)
 import Data.Aeson qualified as Aeson
+import Data.Bifunctor (first)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
@@ -140,7 +142,7 @@ import Lockstep.Engine.Prompts
   , reviewerPrompt
   , reviewerSystem
   )
-import Lockstep.Kernel.Candidate (Frame (..), ProtectedFile (..), encodeFrames, frameLimits, parseFrames, protectedIntact)
+import Lockstep.Kernel.Candidate (Frame (..), ProtectedFile (..), encodeFrames, frameLimits, parseFrames, protectedIntact, treeConflicts)
 import Lockstep.Kernel.Candidate qualified as Candidate
 import Lockstep.Kernel.Engineering
   ( ContractCheck (..)
@@ -162,11 +164,14 @@ import Lockstep.Kernel.Engineering
   , behaviorChecks
   , commandPrograms
   , contractRefusal
+  , declaredOutputs
   , defaultModel
   , defaultPolicy
   , failsAsStated
   , inScope
   , projectChecks
+  , reportedComplete
+  , reportedUsage
   , revisionOf
   , roleLabel
   , roleTools
@@ -181,7 +186,7 @@ import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode
 import Lockstep.Kernel.Identity (HumanId, ProjectId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Runner (RunOutcome (..))
-import Lockstep.Projects (activeRunExists, activeRunExistsBesides, folderAnswered, lockFolders, recheckProjectFolder)
+import Lockstep.Projects (activeRunExists, activeRunExistsBesides, askAboutFolderAgain, lockFolders)
 import Lockstep.Runs (artifactPath, changeDiff, plainName, sha256Hex)
 import Lockstep.WorkQueue (Queue (..), engineeringMove, loadQueue, nextEligible)
 
@@ -292,13 +297,25 @@ settleOpen engine i = do
       now <- Time.getCurrentTime
       let
         recorded = E.invocationUsage invocation
-        reported = endedUsage ended
-        usage = laterUsage recorded reported
+        complete = reportedComplete (endedUsage ended)
+        usage = laterUsage recorded (reportedUsage (endedUsage ended))
         added = maybe 0 usageTotal usage - maybe 0 usageTotal recorded
         usageNote =
           case usage of
+            _ | complete -> ""
             Nothing -> " Its usage is unknown: the provider reported none."
-            Just _ -> ""
+            Just _ -> " Its whole usage is unknown: the provider reported only part of it."
+        {- What is not known stays unknown (R2-B6): the run sends nothing more
+        until a person authorizes it. An invocation not yet confirmed ended
+        (still running, or already unsettled) may still be spending, so every
+        incomplete account of it keeps the run's usage unknown, even after a
+        person authorized a new allowance past it: each Resume past it asks
+        again. -}
+        counted current =
+          current
+            { E.runTokens = E.runTokens current + fromIntegral (max 0 added)
+            , E.runUsageUnknown = E.runUsageUnknown current || (not complete && E.invocationState invocation /= E.InvocationSettled)
+            }
       if endedConfirmed ended
         then do
           db engine . O.withTransaction $ do
@@ -309,7 +326,7 @@ settleOpen engine i = do
                 , E.invocationDetail = E.invocationDetail invocation <> "\nLockstep cancelled it and confirmed it ended." <> usageNote
                 , E.invocationFinishedAt = Just now
                 }
-            withRun (DB.entityKey r) $ \current -> current {E.runTokens = E.runTokens current + fromIntegral (max 0 added)}
+            withRun (DB.entityKey r) counted
           pure True
         else do
           db engine . O.withTransaction $ do
@@ -319,7 +336,7 @@ settleOpen engine i = do
                 , E.invocationOutcome = E.OutcomeUnsettled
                 , E.invocationDetail = "Lockstep could not confirm that this invocation, and every process it started, ended. Nothing new runs until it can."
                 }
-            withRun (DB.entityKey r) $ \current -> current {E.runTokens = E.runTokens current + fromIntegral (max 0 added)}
+            withRun (DB.entityKey r) counted
           pure False
 
 -- | The usage known now: the later report, never less than what was recorded.
@@ -558,21 +575,27 @@ The results are recorded as the run's checks of attempt 0 on the basis, and
 summarized for the Reviewer.
 -}
 testFirst :: Engine -> DB.Entity E.Run -> Contract -> IO (Either TestFirstProblem T.Text)
-testFirst engine r contract =
-  case behaviorChecks (contractObligations contract) of
-    [] -> pure (Right "")
-    checks -> do
-      let
-        run = DB.entity r
-        machinery = engineMachinery engine
-      repository <- repositoryPathOf engine (E.runProjectId run)
+testFirst engine r contract = do
+  let
+    run = DB.entity r
+    machinery = engineMachinery engine
+  repository <- repositoryPathOf engine (E.runProjectId run)
+  -- Every Contract's protected tests must fit the project's files, whether or not any check runs now.
+  frames <- maybe (pure (Left (FramesUnreadable "the project's repository is missing"))) (\path -> commitFrames path (E.runBasis run) (protectedFiles contract)) repository
+  case (frames, behaviorChecks (contractObligations contract)) of
+    (Left (FramesConflict paths), _) ->
+      pure (Left (TestFirstRefused ("the protected tests cannot be put in place: " <> conflictText paths <> ". Give each protected test a path of its own, beneath directories of the project, never beneath a file or link.")))
+    (Left (FramesUnreadable reason), _) -> pure (Left (TestFirstUnavailable reason))
+    (Right _, []) -> pure (Right "")
+    (Right basis, checks) -> do
       held <-
         withVerifier engine (DB.entityKey r) $ do
-          frames <- maybe (pure (Left "the project's repository is missing")) (\path -> commitFrames path (E.runBasis run) (protectedFiles contract)) repository
-          restored <- either (pure . Left) (restoreIn machinery Verifier . encodeFrames) frames
+          restored <- restoreIn machinery Verifier (encodeFrames basis)
           case restored of
             Left reason -> pure (Left (TestFirstUnavailable reason))
-            Right () -> Right <$> traverse (\c -> (,) c <$> recordCheck engine (DB.entityKey r) 0 (E.runBasis run) BeforeWork c) checks
+            Right () -> do
+              ran <- isolatedChecks engine (declaredOutputs (contractObligations contract)) (recordCheck engine (DB.entityKey r) 0 (E.runBasis run) BeforeWork) checks
+              pure (first TestFirstUnavailable (fmap (L.zip checks) ran))
       pure $ case held of
         Left reason -> Left (TestFirstUnavailable reason)
         Right (Left problem) -> Left problem
@@ -809,12 +832,12 @@ verifyHeld engine r revision candidate = do
     contract = E.contractBody revision
     attempt = E.runAttempts run
   repository <- repositoryPathOf engine (E.runProjectId run)
-  frames <- maybe (pure (Left "the project's repository is missing")) (\path -> commitFrames path candidate []) repository
+  frames <- maybe (pure (Left "the project's repository is missing")) (\path -> first framesProblemText <$> commitFrames path candidate []) repository
   restored <- either (pure . Left) (restoreIn machinery Verifier . encodeFrames) frames
   case restored of
     Left reason -> toAttention engine key Verifying ("The verifier could not be prepared: " <> reason)
     Right () -> do
-      (results, tampered) <- runChecks engine key attempt candidate (contractChecks contract)
+      (results, tampered) <- runChecks engine key attempt candidate (declaredOutputs (contractObligations contract)) (contractChecks contract)
       let
         failed = [line | Recorded outcome _ line <- results, outcome /= E.CheckPassed] <> maybe [] pure tampered
       artifact <-
@@ -849,25 +872,59 @@ cannot be confirmed) ends verification, so no later check and no review sees
 anything but the exact candidate. Outputs the checks leave beside it (files
 the candidate does not have) are allowed and listed.
 -}
-runChecks :: Engine -> RunId -> Int32 -> CommitId -> [ContractCheck] -> IO ([Recorded], Maybe T.Text)
-runChecks engine key attempt candidate =
+runChecks :: Engine -> RunId -> Int32 -> CommitId -> [T.Text] -> [ContractCheck] -> IO ([Recorded], Maybe T.Text)
+runChecks engine key attempt candidate keep =
   go []
  where
   go done checks =
     case checks of
       [] -> pure (L.reverse done, Nothing)
       check : rest -> do
-        recorded <- recordCheck engine key attempt candidate OnCandidate check
-        intact <- intactIn (engineMachinery engine) Verifier
-        case intact of
-          Right [] -> go (recorded : done) rest
-          Right changed ->
-            pure
-              ( L.reverse (recorded : done)
-              , Just ("The check " <> checkName check <> " changed the candidate's own files (" <> T.intercalate ", " (L.take 20 changed) <> "), so the candidate was not verified as it is. Checks may only add files beside it.")
-              )
-          Left reason ->
-            pure (L.reverse (recorded : done), Just ("Whether the check " <> checkName check <> " changed the candidate could not be confirmed: " <> reason))
+        cleaned <- leftBefore engine keep (L.null done) check
+        case cleaned of
+          Left reason -> pure (L.reverse done, Just reason)
+          Right () -> do
+            recorded <- recordCheck engine key attempt candidate OnCandidate check
+            intact <- intactIn (engineMachinery engine) Verifier
+            case intact of
+              Right [] -> go (recorded : done) rest
+              Right changed ->
+                pure
+                  ( L.reverse (recorded : done)
+                  , Just ("The check " <> checkName check <> " changed the candidate's own files (" <> T.intercalate ", " (L.take 20 changed) <> "), so the candidate was not verified as it is. Checks may only add files beside it.")
+                  )
+              Left reason ->
+                pure (L.reverse (recorded : done), Just ("Whether the check " <> checkName check <> " changed the candidate could not be confirmed: " <> reason))
+
+{- | The checks in order, as 'runChecks' runs them, each starting from the
+workspace as restored and the declared outputs: what it gives for each check,
+or why one could not run so.
+-}
+isolatedChecks :: Engine -> [T.Text] -> (ContractCheck -> IO a) -> [ContractCheck] -> IO (Either T.Text [a])
+isolatedChecks engine keep each =
+  go []
+ where
+  go done checks =
+    case checks of
+      [] -> pure (Right (L.reverse done))
+      check : rest -> do
+        cleaned <- leftBefore engine keep (L.null done) check
+        case cleaned of
+          Left reason -> pure (Left reason)
+          Right () -> each check >>= \result -> go (result : done) rest
+
+{- | Before every check but the first, what the earlier checks left beside
+the workspace's files is removed, but the declared outputs (R2-B4), so no
+check's leftovers become another's inputs.
+-}
+leftBefore :: Engine -> [T.Text] -> Bool -> ContractCheck -> IO (Either T.Text ())
+leftBefore engine keep isFirst check
+  | isFirst = pure (Right ())
+  | otherwise = do
+      cleaned <- cleanIn (engineMachinery engine) Verifier keep
+      pure $ case cleaned of
+        Right _ -> Right ()
+        Left reason -> Left ("What the checks before " <> checkName check <> " left could not be removed, so it was not run: " <> reason)
 
 -- | A check as recorded: its outcome, exit status and a summary line for the next role.
 data Recorded
@@ -889,16 +946,16 @@ recordCheck :: Engine -> RunId -> Int32 -> CommitId -> CheckPhase -> ContractChe
 recordCheck engine key attempt commit phase check = do
   result <- checkIn (engineMachinery engine) (checkCommand check) 1200
   let
-    first = phase == BeforeWork
+    beforeWork = phase == BeforeWork
     (outcome, exitStatus, out, err, millis) =
       case result of
         Left reason -> (E.CheckError, Nothing, "", reason, 0)
         Right res ->
           case resultOutcome res of
-            Exited 0 -> (if first then E.CheckPassedFirst else E.CheckPassed, Just 0, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+            Exited 0 -> (if beforeWork then E.CheckPassedFirst else E.CheckPassed, Just 0, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
             Exited n | n == 124 || n == 137 -> (E.CheckTimedOut, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
             Exited n
-              | not first -> (E.CheckFailed, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+              | not beforeWork -> (E.CheckFailed, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
               -- Before the work, a failure counts only as the one the check states (R2-B5).
               | failsAsStated check (decoded (resultStdout res) <> "\n" <> decoded (resultStderr res)) -> (E.CheckFailedFirst, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
               | otherwise -> (E.CheckFailedOtherwise, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
@@ -920,7 +977,7 @@ recordCheck engine key attempt commit phase check = do
   pure . Recorded outcome exitStatus $
     T.unlines
       [ "Check " <> checkName check <> " (" <> checkCommand check <> "): " <> E.checkOutcomeText outcome <> maybe "" (\n -> ", exit status " <> T.pack (show n)) exitStatus
-      , if shown && not first then "" else "Output (last part):\n" <> T.takeEnd 3000 out <> "\n" <> T.takeEnd 3000 err
+      , if shown && not beforeWork then "" else "Output (last part):\n" <> T.takeEnd 3000 out <> "\n" <> T.takeEnd 3000 err
       ]
  where
   decoded = TE.decodeUtf8With lenientDecode
@@ -1097,14 +1154,8 @@ where admission refuses without that answer, or with one that names another
 Git directory.
 -}
 askedAgain :: Engine -> ProjectId -> IO ()
-askedAgain engine project = do
-  db engine (recheckProjectFolder (engineState engine) project)
-  let
-    wait :: Int -> IO ()
-    wait tries = do
-      answered <- db engine (folderAnswered (engineState engine) project)
-      unless (answered || tries <= 0) (threadDelay 500000 >> wait (tries - 1))
-  wait 120
+askedAgain engine project =
+  db engine (askAboutFolderAgain (engineState engine) project)
 
 {- | The branch holds the candidate: the run is technically accepted, the
 repository's development head is the candidate, and the Work Unit waits in
@@ -1152,6 +1203,8 @@ askRole engine r role place revision schema system prompt timeout decoder = do
   case fresh of
     Nothing -> pure Nothing
     Just current
+      | E.runUsageUnknown (DB.entity current) ->
+          Nothing <$ toAttention engine key (E.runStage (DB.entity current)) ("An invocation of this run ended without the provider reporting its whole usage, so what remains of the allowance is not known. " <> renewUsage)
       | E.runTokens (DB.entity current) >= E.runLimitTokens (DB.entity current) ->
           Nothing <$ toAttention engine key (E.runStage (DB.entity current)) (allowanceUsed (DB.entity current))
       | otherwise -> dispatchRole engine current role place revision schema system prompt timeout decoder
@@ -1159,6 +1212,10 @@ askRole engine r role place revision schema system prompt timeout decoder = do
 allowanceUsed :: E.Run -> T.Text
 allowanceUsed run =
   "The run used its token allowance (" <> T.pack (show (E.runLimitTokens run)) <> " tokens). Resume to give it a new allowance from Settings."
+
+renewUsage :: T.Text
+renewUsage =
+  "Nothing is sent to the model until you authorize usage again: resume with \"Authorize a new allowance although some usage is unknown\" ticked."
 
 dispatchRole ::
   Engine ->
@@ -1217,7 +1274,9 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
         Just f -> E.runStopRequested (DB.entity f) || E.runPauseRequested (DB.entity f) || spent usage > fromIntegral (E.runLimitTokens run)
   result <- invoke (engineMachinery engine) place request shouldCancel
   let
-    usage = roleUsage result
+    usage = reportedUsage (roleUsage result)
+    -- Only a final result reports the whole usage; otherwise what remains of the allowance is unknown.
+    complete = reportedComplete (roleUsage result)
     overLimit = spent usage > fromIntegral (E.runLimitTokens run)
     decoded =
       case roleEnding result of
@@ -1227,7 +1286,7 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
       case (roleEnding result, decoded) of
         (RoleUnsettled d, _) -> (E.OutcomeUnsettled, d)
         (_, _) | overLimit -> (E.OutcomeOverLimit, "The run's token allowance was reached.")
-        (RoleAnswered _, _) | isNothing usage -> (E.OutcomeUsageUnknown, "The provider did not report the invocation's usage, so what remains of the run's allowance is unknown; the answer was not used.")
+        (RoleAnswered _, _) | not complete -> (E.OutcomeUsageUnknown, "The provider did not report the invocation's whole usage, so what remains of the run's allowance is unknown; the answer was not used.")
         (RoleAnswered _, Just (Right _)) -> (E.OutcomeAnswered, "")
         (RoleAnswered _, Just (Left problem)) -> (E.OutcomeMalformed, "The answer does not have the required shape: " <> T.pack problem)
         (RoleAnswered _, Nothing) -> (E.OutcomeMalformed, "The answer does not have the required shape.")
@@ -1251,14 +1310,17 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
         , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
         }
     withRun key $ \current ->
-      current {E.runTokens = E.runTokens current + maybe 0 (fromIntegral . usageTotal) usage}
+      current
+        { E.runTokens = E.runTokens current + maybe 0 (fromIntegral . usageTotal) usage
+        , E.runUsageUnknown = E.runUsageUnknown current || not complete
+        }
   let
     label = roleLabel role
   case (outcome, decoded) of
     (E.OutcomeUnsettled, _) ->
       Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> "'s invocation could not be confirmed ended: " <> detail <> " Nothing new runs until it is; Resume to try again.")
     (E.OutcomeOverLimit, _) -> Nothing <$ toAttention engine key (E.runStage run) (allowanceUsed run)
-    (E.OutcomeUsageUnknown, _) -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " Resume to continue.")
+    (E.OutcomeUsageUnknown, _) -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " " <> renewUsage)
     (E.OutcomeAnswered, Just (Right answer)) -> pure (Just answer)
     (E.OutcomeMalformed, _) -> Nothing <$ unreadable engine key role detail
     (E.OutcomeCancelled, _) -> pure Nothing -- a person's Stop or Pause: the driver honours it next
@@ -1387,14 +1449,34 @@ prepareDevelopment engine run restore = do
     (Right (), Nothing) -> pure (Right ())
     (Right (), Just extra) -> do
       repository <- repositoryPathOf engine project
-      frames <- maybe (pure (Left "the project's repository is missing")) (\path -> commitFrames path (E.runBasis run) extra) repository
+      frames <- maybe (pure (Left "the project's repository is missing")) (\path -> first framesProblemText <$> commitFrames path (E.runBasis run) extra) repository
       restored <- either (pure . Left) (restoreIn machinery (DevelopmentOf project) . encodeFrames) frames
       pure (either (\reason -> Left ("The development workspace could not be prepared: " <> reason)) Right restored)
 
+-- | Why a workspace's frames could not be made.
+data FramesProblem
+  = -- | the commit could not be read
+    FramesUnreadable T.Text
+  | -- | the files given do not fit the commit's tree: these paths ('treeConflicts')
+    FramesConflict [T.Text]
+
+framesProblemText :: FramesProblem -> T.Text
+framesProblemText problem =
+  case problem of
+    FramesUnreadable reason -> reason
+    FramesConflict paths -> conflictText paths
+
+conflictText :: [T.Text] -> T.Text
+conflictText paths =
+  "these paths do not fit the project's files (a file or link of the project is where a directory is needed, or a path is not plain): "
+    <> T.intercalate ", " (L.take 20 paths)
+
 {- | The commit's files as frames (written out by 'writeSnapshot', which never
-follows a link), with the given files put in place of or beside them.
+follows a link), with the given files put in place of or beside them; refused
+unless they make one tree ('treeConflicts'), so no file is written through a
+link of the project or in place of another.
 -}
-commitFrames :: FilePath -> CommitId -> [(T.Text, BS.ByteString)] -> IO (Either T.Text [Frame])
+commitFrames :: FilePath -> CommitId -> [(T.Text, BS.ByteString)] -> IO (Either FramesProblem [Frame])
 commitFrames repository commit extra = do
   tmp <- getTemporaryDirectory
   suffix <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 12 :: IO BS.ByteString)
@@ -1407,13 +1489,16 @@ commitFrames repository commit extra = do
       createDirectory destination
       written <- writeSnapshot repository (commitIdText commit) destination
       case written of
-        Left code -> pure (Left ("the commit could not be read (" <> code <> ")"))
+        Left code -> pure (Left (FramesUnreadable ("the commit could not be read (" <> code <> ")")))
         Right entries -> do
           frames <- traverse (entryFrame destination) entries
           let
             replaced = Set.fromList (fmap fst extra)
             kept = [f | f <- frames, not (Set.member (framePath f) replaced)]
-          pure (Right (kept <> [Frame path ModeFile bytes | (path, bytes) <- extra]))
+            combined = kept <> [Frame path ModeFile bytes | (path, bytes) <- extra]
+          pure $ case treeConflicts combined of
+            [] -> Right combined
+            paths -> Left (FramesConflict paths)
   collect `finally` removeDirectoryRecursive scratch
  where
   entryFrame destination entry = do
@@ -1529,7 +1614,9 @@ for a person, only while nothing executes anywhere in the installation
 configuration and binding (what it works on, 'currentBinding') are fixed now.
 -}
 startRun :: O.MonadOrville m => FilePath -> HumanId -> WorkspaceId -> ProjectId -> WorkUnitId -> m (Either T.Text RunId)
-startRun stateDirectory human workspace project unit =
+startRun stateDirectory human workspace project unit = do
+  -- The first write (the development branch) is bound to the folder as the launcher measures it now.
+  askAboutFolderAgain stateDirectory project
   O.withTransaction $ do
     lockFolders
     lockProjectRow project
@@ -1543,8 +1630,9 @@ startRun stateDirectory human workspace project unit =
         | eligible /= unit -> pure (Left "Only the first Ready Work Unit whose prerequisites are met can be started. Move this one to the top of Ready, or finish what it depends on.")
       (_, Nothing) -> pure (Left "This Work Unit cannot be started: it is not Ready, or what it depends on is not finished.")
       _ -> do
-        admitted <- admit stateDirectory project
+        -- Everything that may refuse comes before admission, which makes the branch on a first run.
         binding <- currentBinding project unit
+        admitted <- either (pure . Left) (const (admit stateDirectory project)) binding
         case (admitted, binding) of
           (Left reason, _) -> pure (Left reason)
           (_, Left reason) -> pure (Left reason)
@@ -1582,6 +1670,7 @@ startRun stateDirectory human workspace project unit =
                   , E.runFinishedAt = Nothing
                   , E.runBinding = Just bound
                   , E.runPendingRevision = Nothing
+                  , E.runUsageUnknown = False
                   }
             engineeringMove unit InProgress
             pure (Right (DB.entityKey run))
@@ -1627,9 +1716,9 @@ the installation, its binding holds and its basis is still the development
 branch's commit. A Contract revision waiting for approval is set aside: the
 Planner revises again, told the person's answer.
 -}
-resumeRun :: O.MonadOrville m => FilePath -> WorkspaceId -> RunId -> T.Text -> m (Either T.Text ())
-resumeRun stateDirectory workspace key answer =
-  resumeWith stateDirectory workspace key $ \run ->
+resumeRun :: O.MonadOrville m => FilePath -> WorkspaceId -> RunId -> T.Text -> UsageConsent -> m (Either T.Text ())
+resumeRun stateDirectory workspace key answer consent =
+  resumeWithEffect stateDirectory workspace key consent (const (pure ())) $ \run ->
     let
       said = T.strip answer
     in
@@ -1647,24 +1736,28 @@ resumeRun stateDirectory workspace key answer =
           }
 
 {- | The person approves the Contract revision the run waits on (one that
-changes what was agreed, R2-B5): it binds, recorded with who approved it, and
-the Implementer starts on it. Otherwise as 'resumeRun'.
+changes what was agreed, R2-B5), exactly as their page showed it: that run's
+revision of that number, still the one waiting (a stale page is refused). It
+binds, recorded with who approved it, and the Implementer starts on it.
+Otherwise as 'resumeRun'.
 -}
-approveRevision :: O.MonadOrville m => FilePath -> WorkspaceId -> HumanId -> RunId -> m (Either T.Text ())
-approveRevision stateDirectory workspace human key =
-  resumeWithEffect stateDirectory workspace key approve record
+approveRevision :: O.MonadOrville m => FilePath -> WorkspaceId -> HumanId -> RunId -> Int32 -> UsageConsent -> m (Either T.Text ())
+approveRevision stateDirectory workspace human key shown consent =
+  resumeWithEffect stateDirectory workspace key consent record approve
  where
   approve run =
     case E.runPendingRevision run of
       Nothing -> Left "This run has no Contract revision waiting for your approval."
-      Just numbered ->
-        Right
-          run
-            { E.runStage = Implementing
-            , E.runPendingRevision = Nothing
-            , E.runFeedback = ""
-            , E.runMessage = "Contract revision " <> T.pack (show numbered) <> " approved by you."
-            }
+      Just numbered
+        | numbered /= shown -> Left ("The revision you approved (" <> T.pack (show shown) <> ") is no longer the one waiting; revision " <> T.pack (show numbered) <> " is. Look at it, then decide.")
+        | otherwise ->
+            Right
+              run
+                { E.runStage = Implementing
+                , E.runPendingRevision = Nothing
+                , E.runFeedback = ""
+                , E.runMessage = "Contract revision " <> T.pack (show numbered) <> " approved by you."
+                }
   record run =
     for_ (E.runPendingRevision run) $ \numbered -> do
       found <-
@@ -1673,16 +1766,24 @@ approveRevision stateDirectory workspace human key =
       for_ found $ \c ->
         O.updateEntity DB.contractTable (DB.entityKey c) (DB.entity c) {E.contractPending = False, E.contractApprovedBy = Just human}
 
-resumeWith :: O.MonadOrville m => FilePath -> WorkspaceId -> RunId -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
-resumeWith stateDirectory workspace key resume =
-  resumeWithEffect stateDirectory workspace key resume (const (pure ()))
+{- | Whether the person, resuming a run some of whose usage is unknown,
+authorizes a new allowance anyway (R2-B6): without it nothing more is sent to
+the model, since what remains of the allowance cannot be established.
+-}
+data UsageConsent
+  = KeepUsageGate
+  | AuthorizeDespiteUnknown
+  deriving (Eq)
 
 {- | The checks every resumption passes, then the run as the resumption
 makes it (and anything recorded with it, given the run as it was), in one
-transaction.
+transaction. A run some of whose usage is unknown resumes only with the
+person's explicit authorization.
 -}
-resumeWithEffect :: O.MonadOrville m => FilePath -> WorkspaceId -> RunId -> (E.Run -> Either T.Text E.Run) -> (E.Run -> m ()) -> m (Either T.Text ())
-resumeWithEffect stateDirectory workspace key resume effect =
+resumeWithEffect :: O.MonadOrville m => FilePath -> WorkspaceId -> RunId -> UsageConsent -> (E.Run -> m ()) -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
+resumeWithEffect stateDirectory workspace key consent effect resume = do
+  before <- O.findEntity DB.runTable key
+  for_ before (askAboutFolderAgain stateDirectory . E.runProjectId . DB.entity)
   O.withTransaction $ do
     lockFolders
     found <- lockRun key
@@ -1697,6 +1798,9 @@ resumeWithEffect stateDirectory workspace key resume effect =
             admitted <- admit stateDirectory (E.runProjectId run)
             case (problem, admitted, resume run) of
               _ | elsewhere -> pure (Left elsewhereBusy)
+              _
+                | E.runUsageUnknown run && consent /= AuthorizeDespiteUnknown ->
+                    pure (Left "Some of this run's usage is unknown: an invocation ended without the provider reporting all it used, so what remains of the allowance cannot be established. To continue anyway, tick \"Authorize a new allowance although some usage is unknown\".")
               (Just reason, _, _) -> pure (Left reason)
               (_, Left reason, _) -> pure (Left reason)
               (_, _, Left reason) -> pure (Left reason)
@@ -1714,6 +1818,8 @@ resumeWithEffect stateDirectory workspace key resume effect =
                         , E.runAttempts = 0
                         , E.runUnreadable = 0
                         , E.runLimitTokens = E.runTokens run + E.settingTokens setting
+                        , -- Authorized by the person: the gate opens; the invocations' unknown usage stays recorded as unknown.
+                          E.runUsageUnknown = False
                         }
                     engineeringMove (E.runUnitId run) InProgress
                     pure (Right ())

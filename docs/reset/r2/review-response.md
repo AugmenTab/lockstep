@@ -5,10 +5,14 @@ carry-forward list. It keeps the architecture the review asked to keep: two QEMU
 and verifier), the credential-bearing Claude container with bridged tools, Orville/Fleece,
 canonical Work Units, the cumulative development head and the current UI. The live demonstration
 was not repeated. The only model call was one authorized live confirmation of the provider path
-(a Haiku call of 2,476 tokens; `carry-forward.md` section 4). The R2 ledger is therefore 834,350
-tokens, within the 3M cumulative bound and the 1M-without-progress checkpoint.
+(a Haiku call of 2,476 tokens; `carry-forward.md` section 4).
 
-R2 is not accepted. Do not merge and do not start R3.
+After the re-review of `938c2de`, one small unit was run end to end through the production service
+(see "Live confirmation after the re-review"). It used 44,555 tokens. The R2 ledger
+(`live-usage.md`) is therefore 878,905 tokens, within the 3M cumulative bound and the
+1M-without-progress checkpoint.
+
+Do not merge and do not start R3. Accepting R2 is the owner's decision.
 
 ## Findings and what changed
 
@@ -245,6 +249,135 @@ person:
   - `EngineTest` `decisions`: another result, another run, and correcting a prerequisite;
   - `throughThePages`: a stale page.
 
+## Re-review of 938c2de
+
+The re-review kept three findings open. This is what changed for each.
+
+### R2-B4: a trusted restore never traverses links
+
+- **The combined tree is validated before anything is touched.** The basis frames and the
+  protected tests together must form one tree. A combination is refused if it has any of these:
+  - a path given twice;
+  - a path that is not plain (empty, `.`, `..`, or `.git` in any letter case);
+  - a path beneath another frame, such as a protected test under a file or a link of the basis.
+
+  The service checks this first (`Lockstep.Kernel.Candidate.treeConflicts`, used by
+  `commitFrames`). Test first refuses such a Contract back to the Planner, and the Implementer's
+  workspace is never restored from it.
+- **The guest executor checks again as root, before it settles or clears anything**
+  (`conflicts`, exit 7).
+- **It writes without following links.**
+  - It opens the workspace with `O_NOFOLLOW`, then makes or opens each directory on the way
+    through directory descriptors with `O_NOFOLLOW`.
+  - It creates each file anew with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+  - It clears old entries by `lstat`, so a link is removed, never followed.
+- **The executor and its inputs stay outside the roles' authority.**
+  - Every guest step runs as `sudo -n python3 -I`, so the roles' environment and the current
+    directory are never on Python's path.
+  - The program is root's, at `/opt/lockstep/guest-exec`.
+  - The frames come from the service on standard input.
+- **Leftovers between checks.** Checks run in order, and before every check except the first,
+  the root step `--clean` settles the role accounts. It then removes everything an earlier
+  check left beside the candidate. It keeps only these:
+  - the candidate;
+  - what the Contract declares that check builds for later ones (a check's new `outputs`, plain
+    paths or directories ending in `/`);
+  - the artifact.
+
+  A link is removed, never followed. The same applies to test first. A change to a check's
+  outputs is a refinement: it must be justified and is put to the Reviewer.
+- **Regressions:**
+  - `GuestExecTest` `restoreNeverThroughLinks`:
+    - a basis link `tests` to a disposable sentinel outside the workspace, plus a protected
+      `tests/a.sh`, is refused;
+    - so is a relative link out of the workspace, a file beneath a file, one path twice, and
+      `.Git/hooks/…`;
+    - in each case the workspace and the sentinel are unchanged.
+  - `GuestExecTest` `cleanBetweenChecks`: declared outputs are kept, and leftovers and links
+    are removed without following them.
+  - `EngineTest` `treeAndLeftovers`, through the engine:
+    - the linked protected test is refused before anything is restored, and the sentinel is
+      unchanged;
+    - a later check does not see an earlier check's undeclared file, but does see its declared
+      output.
+  - Unit tests: `treeConflicts`, the outputs rules and their revision.
+
+### R2-B7/B8: the first managed-ref write and exact approval
+
+- **Every Start, and every Resume, first asks the launcher about the folder again**
+  (`askAboutFolderAgain`). It then waits for a fresh answer, up to one minute. Admission
+  requires a measurement at least that new, which names the recognized repository. So the first
+  write of `lockstep/development` is bound to a fresh confirmation, exactly as later writes are.
+  - The folder list may not change while a run is engaged, since applying a change restarts the
+    service. If another project's folder change is pending, the launcher is asked again about
+    the folders it already has (`reaskCurrent`). The project being started or resumed is then
+    measured afresh. The changing project is answered only about its old place, so it stays
+    unshared until the run ends.
+  - The full suite found that without this a Resume waited forever. `quarantine` covers it: a
+    Bystander folder change is pending while the run is resumed twice.
+- **Lockstep never adopts an existing branch of its name.**
+  - If it has not recorded making the branch, it refuses. This holds wherever the branch points,
+    including at the very commit Lockstep would start from.
+  - `createBranch` refuses an existing branch even at the same commit (`branch-exists`).
+- **An approval names the exact run and Contract revision the page showed.** If it does not, it
+  is refused as stale and nothing is approved.
+- **Regressions:**
+  - `EngineTest` `firstWrite`:
+    - `.git` is replaced by a clone sharing the history before the first Start. The Start is
+      refused, neither repository gets a branch, and nothing reaches the model.
+    - A foreign `lockstep/development` at the same tip is refused twice and left where it was,
+      and no branch is recorded.
+  - `EngineTest` `revisionApproval`: four stale forms are refused: none, run only, an older
+      revision, and another run. The exact approval binds.
+  - `GitSupervisorTest`: the same-commit branch is refused.
+
+### R2-B6: fail-closed settlement and accounting
+
+- **A receipt confirms an end only if it says it settled.** That means it is readable and has
+  `"settled": true` (`endingConfirmed`). `EndedUnknown` and any malformed or unsettled receipt
+  confirm nothing. This applies in the following places:
+  - `confirmProviderEnded`;
+  - `waitEnding`;
+  - the live invocation loop, where such a receipt leaves the invocation unsettled and
+    quarantined.
+- **The invoker publishes a receipt only once every process is gone.**
+  - It is the reaper of everything it starts: PID 1 in the container, or a child subreaper.
+  - After the CLI ends, it kills whatever is left of the CLI's process group. It also kills any
+    descendant that left for a group of its own.
+  - It writes `exit.json` with `"settled": true` only when a later look finds none.
+  - A process that does not end means no receipt, so the invocation stays quarantined.
+  - When the invoker starts, any claimed invocation without a settled receipt is recorded as lost.
+    This includes one whose receipt was unsettled or unreadable. A new container is the
+    independent confirmation that its processes are gone.
+- **Usage is `ReportedFinal`, `ReportedPartial` or `ReportedNone`.** The only complete report is
+  the final result's.
+  - Anything less marks the run's usage as unknown. This is durable (`usage_unknown`, default
+    false) and survives a restart.
+  - A partial report still counts what was reported.
+  - A run with unknown usage dispatches nothing until a person explicitly authorizes a new
+    allowance: the checkbox on Resume or Approve. A plain Resume is refused.
+  - An authorization covers only what was unknown when it was given. An invocation not yet
+    confirmed ended may still be spending, so every incomplete account of it marks the usage
+    unknown again. That includes its confirmed end without a usage report. The next dispatch
+    needs a new authorization.
+  - There is no R3 accounting.
+- **Regressions:**
+  - `InvokerTest` `escaped`: a process left in a session of its own is gone before the receipt
+    says the invocation settled.
+  - `InvokerTest` `unsettledReceipts`: an unsettled or unreadable receipt from a stopped
+    container is replaced as lost and never started again.
+  - `EngineTest` `receiptsAreProof`, with a hand-played provider:
+    - an unsettled receipt, then an unreadable one, keeps the invocation quarantined and its usage
+      unknown, and dispatches nothing;
+    - only a settled receipt settles it. Having reported no usage, it asks for authorization
+      again, and only then is the next role dispatched.
+  - `EngineTest`, for usage:
+    - `attention`: unknown usage stays unknown, a plain Resume is refused, and an authorized one
+      dispatches once;
+    - `quarantine` and `recovery`: the same after an unsettled end and after a restart;
+    - `throughThePages`: the authorization checkbox, and a refused Resume without it.
+  - Unit tests: `endingConfirmed` and `Reported`.
+
 ## Carry-forward
 
 The evidence for each item, tests and live, is in `carry-forward.md`. In brief:
@@ -354,9 +487,61 @@ Every check passed.
 - The verifier's PID file naming the development VM's live QEMU process: the development VM kept
   running and answering over SSH.
 
+**The re-review's guest steps (2026-12-09, a fresh verifier, no model calls).** A fresh verifier
+was started with the current `vms.sh`, and its `/opt/lockstep/guest-exec` was the repository's
+byte for byte. The steps were sent over SSH with the service's `sudo -n python3 -I` form, and all
+19 checks passed:
+
+- **Refused with exit 7:**
+  - a basis link `tests` to a sentinel directory outside the workspace, plus a protected
+    `tests/a.sh`;
+  - a relative link out of the workspace;
+  - one path twice;
+  - `.Git/hooks/…`.
+
+  Each time, the workspace kept what it had, and the sentinel was unchanged with nothing added
+  beside it.
+- **`--clean --keep build/`:** after a check added outputs, leftovers and two links pointing
+  outside, the step did the following:
+  - it removed exactly the leftovers and the links;
+  - it kept `build/deep/hello.out`;
+  - `--generated` then listed only `build/`, and `--intact` passed;
+  - the sentinel was unchanged;
+  - a kept path `../outside` was refused (exit 64).
+
+### Live confirmation after the re-review (2026-12-10)
+
+One small unit ran end to end on the disposable R2 installation (`LOCKSTEP_INSTANCE=r2`, port
+4381). It used the production service, the updated QEMU development VM and verifier, and the real
+restricted Claude provider on the owner's subscription. A real headless browser
+(`test/browser/cdp.py`) drove the service's own pages; no test fixture was involved.
+
+- **A new disposable project:** "R2 re-review greeting", created by Lockstep in
+  `~/lockstep-demo/r2-20261210-rereview` (basis `eff4a617`).
+- **The unit:** "Greeting script". `greet.sh` prints `Hello, NAME!`, or `Hello, world!` when given
+  no name.
+- **Start:** the page's Start button started the run. It required a fresh folder measurement first
+  (R2-B7).
+- **Planner:** two invocations. The Contract (revision 1) protects `tests/test_greet.sh` and binds
+  its acceptance cases A1–A3.
+- **Test first:** in a clean verifier, the check failed before the work (exit 1).
+- **Implementer:** attempt 1 produced `greet.sh` only, within scope.
+- **Verifier:** the independent check passed on the candidate (exit 0), and no generated files
+  were left.
+- **Reviewer:** approved, and said the protected test is the Contract's text.
+- **Cumulative ref acceptance:** the run was technically accepted. Result revision
+  `04b446f0dece29792ed0de7529c0d5e03eb96735` is on `lockstep/development`. The project's `main` and
+  its working tree were left as Lockstep created them: the repository panel shows `eff4a617`, with
+  no uncommitted changes.
+- **Human result review:** "Accept: move to Done" on the Review & delivery page posted exactly
+  this run and result. The unit is Done.
+- **Usage:** 44,555 tokens (Planner 12,732 + 13,150; Implementer 11,623; Reviewer 7,050), every
+  invocation reporting its final usage.
+- **Screenshots:** `screenshots/21-rereview-planning.png`, `22-rereview-evidence.png` and
+  `23-rereview-done.png`.
+
 **What was not exercised in VMs:**
 
-- a whole run through the service;
 - the reused-process-number case of `--cancel`, which is covered by `GuestExecTest` in the
   container;
 - the first-boot timing of a completely new development VM (the upgraded one answered within
@@ -364,10 +549,10 @@ Every check passed.
 
 ## Remaining limitations and unverified assumptions
 
-1. **No full live run after these changes.** The VM side was exercised in real VMs, as described
-   under Verification. The provider path was confirmed with one small live call. No whole run went
-   through the service and the provider. Avoiding that was deliberate, to keep model calls to that
-   one confirmation.
+1. **One small live unit after these changes.** The happy path ran through the service, the VMs
+   and the provider (see "Live confirmation after the re-review"). The failure paths were not run
+   live: quarantine, unknown usage, refused trees and a stale approval. Integration tests and the
+   real-VM guest checks cover them.
 2. **Shadowing by new files.** A candidate can add a new file that changes how a check behaves
    (for example `conftest.py` or `sitecustomize.py`). The check cannot change protected files, and
    the Reviewer sees the new file in the diff. It is not otherwise refused.
@@ -380,7 +565,9 @@ Every check passed.
    person, who must restore the branch.
 6. **Unsettled invocations.** An unsettled invocation blocks the whole installation until its end
    is confirmed. Resume retries at once; otherwise the sweep retries once a minute.
-7. **Unknown usage.** An answer without usage waits for a person rather than ending the run.
+7. **Unknown usage.** An answer without its final usage waits for a person rather than ending the
+   run. Only that person's explicit authorization lets the run spend again, and what was not
+   reported is not estimated.
 8. **No automated `vm_stop` or `vm-image` test.** Both were verified by hand against real VMs, as
    described under Verification and in `carry-forward.md`. They are not in the test suites, because
    the suites cannot run QEMU.

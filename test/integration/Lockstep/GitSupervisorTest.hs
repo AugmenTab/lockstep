@@ -172,7 +172,9 @@ workBranch =
   withRepo $ \_ repo -> do
     first <- headOf repo
     ready (createBranch repo "lockstep/wo-1" first)
-    ready (createBranch repo "lockstep/wo-1" first)
+    -- Never taken over, even at the same commit: nothing shows who made it.
+    again <- refusal (createBranch repo "lockstep/wo-1" first)
+    again @?= "branch-exists"
     branchHead repo "lockstep/wo-1" >>= (@?= Right (Just first))
     writeFile (repo <> "/b.txt") "beta\n"
     void (gitIn repo ["add", "b.txt"])

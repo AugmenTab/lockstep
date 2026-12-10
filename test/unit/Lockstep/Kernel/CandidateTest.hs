@@ -19,6 +19,7 @@ import Lockstep.Kernel.Candidate
   , frameLimits
   , parseFrames
   , protectedIntact
+  , treeConflicts
   )
 import Lockstep.Kernel.GitBasis (Change (..), TreeEntry (..), TreeMode (..))
 
@@ -31,6 +32,7 @@ tests =
     , testCase "changes against the basis: added, changed, made executable, removed; unchanged files are not changes" changes
     , testCase "a new or changed link, or a link made a file, is refused; limits on changes" specialFiles
     , testCase "a protected test must keep its exact bytes, as a file" protectedTests
+    , testCase "frames that are not one tree (twice, through .git, beneath a file or link) are named" conflicts
     ]
 
 frames :: [Frame]
@@ -101,3 +103,12 @@ protectedTests = do
   protectedIntact protected [Frame "tests/a.sh" ModeFile "exit 0 # changed\n", Frame "tests/b.sh" ModeFile "exit 1\n"] @?= ["tests/a.sh"]
   protectedIntact protected [Frame "tests/a.sh" ModeFile "exit 0\n"] @?= ["tests/b.sh"]
   protectedIntact protected [Frame "tests/a.sh" ModeSymlink "exit 0\n", Frame "tests/b.sh" ModeFile "exit 1\n"] @?= ["tests/a.sh"]
+
+conflicts :: IO ()
+conflicts = do
+  treeConflicts frames @?= []
+  -- A basis link where a protected test needs a directory: the test would be written through the link.
+  treeConflicts [Frame "tests" ModeSymlink "/outside", Frame "tests/a.sh" ModeFile "exit 0\n"] @?= ["tests/a.sh"]
+  treeConflicts [Frame "lib" ModeFile "x", Frame "lib/deep/b.py" ModeFile "y"] @?= ["lib/deep/b.py"]
+  treeConflicts [Frame "a" ModeFile "1", Frame "a" ModeFile "2"] @?= ["a"]
+  treeConflicts [Frame ".git/hooks/pre-commit" ModeFile "x", Frame "../up" ModeFile "y"] @?= ["../up", ".git/hooks/pre-commit"]

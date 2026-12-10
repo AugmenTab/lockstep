@@ -38,6 +38,8 @@ tests =
       [ testCase "a cancelled invocation ends with every process of its group" cancelled
       , testCase "an invocation past its deadline ends with every process of its group" overdue
       , testCase "an invocation cancelled before it was taken never starts" neverLate
+      , testCase "a process that left the CLI's group is ended before the receipt says the invocation settled" escaped
+      , testCase "a receipt a stopped container left unsettled or unreadable is replaced: lost, settled, never started" unsettledReceipts
       ]
 
 root :: FilePath
@@ -48,19 +50,38 @@ cli :: FilePath
 cli =
   "/usr/local/bin/claude"
 
+-- | Where the stand-in CLI of the invocation @escaping@ writes the process number of what it left.
+escapedRecord :: FilePath
+escapedRecord =
+  "/tmp/lockstep-invoker-escaped.pid"
+
 {- | The stand-in CLI (a shell that starts a child in its group and waits on
-another), a lost invocation left from a stopped container, and the invoker.
+another; for the invocation @escaping@, one that leaves a process in a session
+of its own and exits at once), invocations left from a stopped container (one
+running, one whose receipt is not settled, one whose receipt is unreadable),
+and the invoker.
 -}
 startInvoker :: IO Cancel
 startInvoker = do
   present <- doesFileExist cli
   when present $ assertFailure "this container has a real CLI at the invoker's path; the test will not replace it"
-  BS.writeFile cli "#!/bin/sh\nsleep 300 &\nsleep 301\n"
+  BS.writeFile cli $
+    "#!/bin/sh\n\
+    \case \"$PWD\" in\n\
+    \  */escaping) setsid sleep 302 > /dev/null 2>&1 < /dev/null & echo $! > "
+      <> TE.encodeUtf8 (T.pack escapedRecord)
+      <> "; exit 0 ;;\n\
+         \esac\n\
+         \sleep 300 &\n\
+         \sleep 301\n"
   setFileMode cli 0o755
   removePathForcibly root
-  createDirectoryIfMissing True (root <> "/lost")
-  BS.writeFile (root <> "/lost/request.json") (request 60)
-  BS.writeFile (root <> "/lost/claimed") ""
+  removePathForcibly escapedRecord
+  for_ [("lost", Nothing), ("unsettled", Just "{\"outcome\": \"exited\", \"code\": 0}"), ("garbled", Just "{\"outcome\": ")] $ \(name, receipt) -> do
+    createDirectoryIfMissing True (root <> "/" <> name)
+    BS.writeFile (root <> "/" <> name <> "/request.json") (request 60)
+    BS.writeFile (root <> "/" <> name <> "/claimed") ""
+    for_ receipt (BS.writeFile (root <> "/" <> name <> "/exit.json"))
   invoker <- makeAbsolute "runtime/provider/invoker"
   cancel <- newCancel
   let
@@ -165,3 +186,32 @@ neverLate = do
   assertBool ("it is recorded cancelled: " <> T.unpack outcome) ("\"cancelled\"" `T.isInfixOf` outcome)
   started <- doesFileExist (directory <> "/started.json")
   assertBool "it never started" (not started)
+
+-- | Whether the process runs (a zombie has ended).
+running :: Int -> IO Bool
+running pid = do
+  here <- doesFileExist ("/proc/" <> show pid <> "/stat")
+  stat <- if here then Just . TE.decodeUtf8 <$> BS.readFile ("/proc/" <> show pid <> "/stat") else pure Nothing
+  pure $ case fmap (T.words . snd . T.breakOnEnd ")") stat of
+    Just (state : _) -> state `L.notElem` ["Z", "X"]
+    _ -> False
+
+escaped :: Assertion
+escaped = do
+  directory <- submit "escaping" 60 []
+  outcome <- exitOf directory
+  assertBool ("it is recorded exited and settled: " <> T.unpack outcome) ("\"exited\"" `T.isInfixOf` outcome && "\"settled\": true" `T.isInfixOf` outcome)
+  recorded <- TE.decodeUtf8 <$> BS.readFile escapedRecord
+  pid <- maybe (assertFailure ("no process number: " <> T.unpack recorded)) pure (readMaybe (T.unpack (T.strip recorded)))
+  assertBool "the process it left was ended before the receipt" . not =<< running pid
+
+unsettledReceipts :: Assertion
+unsettledReceipts =
+  for_ ["unsettled", "garbled"] $ \name -> do
+    let
+      directory = root <> "/" <> name
+    waitFor "the receipt to be replaced" (("\"lost\"" `T.isInfixOf`) . TE.decodeUtf8 <$> BS.readFile (directory <> "/exit.json"))
+    outcome <- TE.decodeUtf8 <$> BS.readFile (directory <> "/exit.json")
+    assertBool ("a receipt that was no proof is replaced: " <> T.unpack outcome) ("\"settled\": true" `T.isInfixOf` outcome)
+    restarted <- doesFileExist (directory <> "/started.json")
+    assertBool "and it never started again" (not restarted)

@@ -42,6 +42,7 @@ import Lockstep.Kernel.Engineering
   , behaviorChecks
   , commandPrograms
   , contractRefusal
+  , declaredOutputs
   , defaultPolicy
   , effortText
   , failsAsStated
@@ -137,12 +138,12 @@ oid =
 
 check :: T.Text -> T.Text -> ContractCheck
 check name command =
-  ContractCheck name command [] Nothing
+  ContractCheck name command [] Nothing []
 
 -- | The behavior check of 'valid', showing the cases, with the failure it states before the work.
 unitCheck :: T.Text -> [ObligationId] -> ContractCheck
 unitCheck command covers =
-  ContractCheck "unit" command covers (Just "FAIL: test_list_prints_in_order")
+  ContractCheck "unit" command covers (Just "FAIL: test_list_prints_in_order") []
 
 -- | A Contract that binds for a unit with criteria W1 and W2: one behavior change, its two cases, a test and a check showing both.
 valid :: Obligations
@@ -195,7 +196,7 @@ contracts = do
     valid
       { obligationRequirements = [Requirement (oid "R1") "the README explains list" False [oid "W1", oid "W2"]]
       , obligationCases = [AcceptanceCase (oid "A1") (oid "R1") Positive "the README has a list section"]
-      , obligationChecks = [ContractCheck "docs" "grep -q '## list' README.md" [oid "A1"] Nothing]
+      , obligationChecks = [ContractCheck "docs" "grep -q '## list' README.md" [oid "A1"] Nothing []]
       , obligationTests = []
       }
     @?= Nothing
@@ -214,6 +215,14 @@ contracts = do
   assertBool "no scope" (refusedWith "no scope" valid {obligationScope = []})
   assertBool "a scope outside the repository" (refusedWith "scope entry" valid {obligationScope = ["../etc/"]})
   assertBool "an artifact outside the repository" (refusedWith "artifact" valid {obligationArtifact = Just "/etc/passwd"})
+  -- What a check builds for later checks: plain relative paths, kept between checks with the artifact.
+  for_ ["../out", "/tmp/x", ".git/", ""] $ \output ->
+    assertBool ("a check output " <> show output) (refusedWith "check's output" valid {obligationChecks = [(unitCheck "python3 -m unittest" [oid "A1", oid "A2"]) {checkOutputs = [output]}]})
+  let
+    building = valid {obligationChecks = [(check "build" "make") {checkOutputs = ["build/", "app.bin"]}, unitCheck "python3 -m unittest" [oid "A1", oid "A2"]], obligationArtifact = Just "app.bin"}
+  contractRefusal criteria building @?= Nothing
+  declaredOutputs building @?= ["build/", "app.bin"]
+  declaredOutputs valid @?= []
 
 obligationsAndScope :: IO ()
 obligationsAndScope = do
@@ -266,6 +275,11 @@ supersession = do
   needsPerson valid {obligationChecks = [check "other" "make test"]} ["unit"]
   needsPerson valid {obligationTests = []} ["tests/test_cli.py"]
   needsPerson valid {obligationScope = ["todo.py", "docs/", "billing/"]} ["scope"]
+  -- What a check leaves for later checks changes what they run on: a refinement, justified and named for the Reviewer.
+  let
+    building = valid {obligationChecks = [(unitCheck "python3 -m unittest" [oid "A1", oid "A2"]) {checkOutputs = ["build/"]}]}
+  assertBool "an unjustified change of outputs is refused" (either ("without a recorded justification: unit" `T.isInfixOf`) (const False) (revisionOf valid building []))
+  revisionOf valid building [Supersession "unit" "later checks use the build"] @?= Right (Refined ["unit: what it builds for later checks changes"])
  where
   isNeedsPerson result =
     case result of

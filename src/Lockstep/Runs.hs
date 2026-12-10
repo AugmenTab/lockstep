@@ -42,7 +42,7 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.GitSupervisor (commitDiff)
 import Lockstep.Effects.Provider (Stream (..), readStream)
-import Lockstep.Kernel.Engineering (Role, usageTotal)
+import Lockstep.Kernel.Engineering (Role, reportedUsage, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId, identityText)
 
@@ -116,7 +116,7 @@ activityOf i = do
     Activity
       { activityRole = E.invocationRole invocation
       , activitySteps = L.reverse (L.take 8 (L.reverse (streamActivity stream)))
-      , activityTokens = fmap usageTotal (streamUsage stream)
+      , activityTokens = fmap usageTotal (reportedUsage (streamUsage stream))
       }
 
 unitTitleOf :: O.MonadOrville m => WorkUnitId -> m T.Text

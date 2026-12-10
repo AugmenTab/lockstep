@@ -52,6 +52,7 @@ import Lockstep.Effects.Provider
   , ToolCall (..)
   , answerToolCall
   , cancelInvocation
+  , endingConfirmed
   , invocationEnding
   , pendingToolCalls
   , prepareRun
@@ -64,6 +65,7 @@ import Lockstep.Effects.Vm
   , VmsAnswer (..)
   , Workspace (..)
   , cancelToolCall
+  , cleanWorkspace
   , collectWorkspace
   , developmentSpec
   , developmentVm
@@ -84,7 +86,7 @@ import Lockstep.Effects.Vm
   , waitReachable
   , workspaceIntact
   )
-import Lockstep.Kernel.Engineering (Usage)
+import Lockstep.Kernel.Engineering (Reported (..), Usage, noUsage, reportedUsage)
 import Lockstep.Kernel.Identity (ProjectId)
 
 -- | Where a role works: the project's development VM, or the clean verifier.
@@ -113,7 +115,7 @@ data RoleEnding
 data RoleResult
   = RoleResult
   { roleEnding :: RoleEnding
-  , roleUsage :: Maybe Usage
+  , roleUsage :: Reported
   , roleActivity :: [T.Text]
   }
 
@@ -121,9 +123,11 @@ data RoleResult
 data Ended
   = Ended
   { endedConfirmed :: Bool
-  -- ^ the provider said it ended, and no process of its role is left
-  , endedUsage :: Maybe Usage
-  -- ^ what its stream reported, if anything
+  {- ^ the provider said it ended with every process it started gone, and no
+  process of its role is left in the VM
+  -}
+  , endedUsage :: Reported
+  -- ^ what its stream reported
   }
 
 data Machinery
@@ -141,6 +145,8 @@ data Machinery
   -- ^ every role process of the place ended, then exactly these files, as the baseline
   , collectFrom :: Place -> IO (Either T.Text BS.ByteString)
   , generatedIn :: Place -> IO [T.Text]
+  , cleanIn :: Place -> [T.Text] -> IO (Either T.Text [T.Text])
+  -- ^ what is not of the baseline removed, but these outputs: what it removed
   , intactIn :: Place -> IO (Either T.Text [T.Text])
   -- ^ the baseline's files changed or removed since it was restored
   , programsAt :: Place -> [T.Text] -> IO (Either T.Text [(T.Text, Bool)])
@@ -302,6 +308,7 @@ liveMachinery allocation stateDirectory = do
       , restoreIn = \place -> restoreWorkspace (vmOf place) (workspaceOf place)
       , collectFrom = \place -> collectWorkspace (vmOf place) (workspaceOf place)
       , generatedIn = \place -> generatedOutputs (vmOf place) (workspaceOf place)
+      , cleanIn = \place -> cleanWorkspace (vmOf place) (workspaceOf place)
       , intactIn = \place -> workspaceIntact (vmOf place) (workspaceOf place)
       , programsAt = programsIn . vmOf
       , checkIn = runCheck verifierVm
@@ -343,14 +350,18 @@ roleAccount tools =
   if L.any (`L.elem` fmap T.pack ["write", "edit", "exec"]) tools then Engineer else Checker
 
 {- | Tells the provider to cancel the invocation and waits for it to say the
-invocation ended: whether it did, in time.
+invocation ended, every process it started gone ('endingConfirmed'): whether
+it did, in time. A receipt that does not say so (unreadable, or not settled)
+is no proof, so it is waited past, and the invocation stays unconfirmed until
+the provider confirms it or its container is started anew (the invoker then
+records what was running as lost: nothing of it survives a new container).
 -}
 confirmProviderEnded :: Deadlines -> T.Text -> IO Bool
 confirmProviderEnded deadlines name = do
   already <- invocationEnding name
-  case already of
-    Just _ -> pure True
-    Nothing -> do
+  if maybe False endingConfirmed already
+    then pure True
+    else do
       cancelInvocation name
       waitEnding deadlines name (deadlineConfirm deadlines)
 
@@ -363,8 +374,8 @@ waitEnding deadlines name seconds = do
       ending <- invocationEnding name
       now <- getMonotonicTimeNSec
       case ending of
-        Just _ -> pure True
-        Nothing
+        Just how | endingConfirmed how -> pure True
+        _
           | now > limit -> pure False
           | otherwise -> threadDelay (deadlinePoll deadlines) >> loop
   loop
@@ -384,7 +395,8 @@ invokeLive :: Deadlines -> Place -> RoleRequest -> (Maybe Usage -> IO Bool) -> I
 invokeLive deadlines place request shouldCancel = do
   prepared <- prepareRun request
   case prepared of
-    Left reason -> pure (RoleResult (RoleFailed reason) Nothing [])
+    -- Never handed to the provider: nothing was used.
+    Left reason -> pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [])
     Right () -> do
       inFlight <- newIORef Map.empty
       cancelled <- newIORef False
@@ -401,7 +413,7 @@ invokeLive deadlines place request shouldCancel = do
       let
         ending =
           case (outcome, settled) of
-            (Nothing, _) -> RoleUnsettled (T.pack "The provider did not confirm that the invocation ended, even after it was cancelled.")
+            (Nothing, _) -> RoleUnsettled (T.pack "The provider did not confirm that the invocation and every process it started ended, even after it was cancelled.")
             (Just _, Left reason) -> RoleUnsettled (T.pack "A process the role started could not be confirmed ended (" <> reason <> T.pack ").")
             (Just how, Right ()) -> endingOf how stream
       pure (RoleResult ending (streamUsage stream) (streamActivity stream))
@@ -410,24 +422,25 @@ invokeLive deadlines place request shouldCancel = do
   vm = vmOf place
   workspace = workspaceOf place
   account = roleAccount (requestTools request)
-  -- Just how the invoker says it ended; Nothing if it never said so, even once cancelled.
+  {- Just how the invoker says it ended, every process gone; Nothing if it
+  never said so, even once cancelled (a receipt that is no proof is cancelled
+  and waited past at once, as the deadline would). -}
   loop :: Word64 -> IORef (Map.Map Int (Async.Async ())) -> IORef Bool -> IO (Maybe Ending)
   loop deadline inFlight cancelled = do
     ending <- invocationEnding name
+    now <- getMonotonicTimeNSec
     case ending of
-      Just how -> pure (Just how)
-      Nothing -> do
-        now <- getMonotonicTimeNSec
-        if now > deadline
-          then do
+      Just how | endingConfirmed how -> pure (Just how)
+      _
+        | isJust ending || now > deadline -> do
             confirmed <- confirmProviderEnded deadlines name
             if confirmed then invocationEnding name else pure Nothing
-          else do
+        | otherwise -> do
             stopping <- readIORef cancelled
             dispatch inFlight stopping
             unless stopping $ do
               stream <- readStream name
-              stop <- shouldCancel (streamUsage stream)
+              stop <- shouldCancel (reportedUsage (streamUsage stream))
               when stop $ do
                 cancelInvocation name
                 atomicModifyIORef' cancelled (const (True, ()))

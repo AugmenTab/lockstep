@@ -17,6 +17,7 @@ module Lockstep.Effects.Provider
   , sendLoginCode
   , cancelInvocation
   , Ending (..)
+  , endingConfirmed
   , invocationEnding
   , Stream (..)
   , readStream
@@ -28,7 +29,6 @@ module Lockstep.Effects.Provider
   , removeInvocation
   ) where
 
-import Control.Applicative ((<|>))
 import Control.Exception (IOException, try)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
@@ -52,7 +52,7 @@ import System.Posix.Files (setFileMode)
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Kernel.Engineering (Effort, Model, Usage (..), effortText, modelText)
+import Lockstep.Kernel.Engineering (Effort, Model, Reported (..), Usage (..), effortText, modelText)
 
 exchangeRoot :: FilePath
 exchangeRoot =
@@ -164,9 +164,19 @@ data Ending
   | -- | the provider container stopped while it ran: the process is gone, its effect unknown
     EndedLost
   | EndedRefused T.Text
-  | -- | an @exit.json@ that cannot be read
+  | {- | an @exit.json@ that cannot be read, or does not say the invocation's
+    processes are gone (@"settled": true@): not proof that it ended
+    -}
     EndedUnknown
   deriving (Eq)
+
+{- | Whether the ending proves the invocation ended: the invoker read it and
+said every process it started is gone (R2-B6). An unreadable receipt proves
+nothing.
+-}
+endingConfirmed :: Ending -> Bool
+endingConfirmed ending =
+  ending /= EndedUnknown
 
 -- | Nothing while it runs (or has not been claimed yet).
 invocationEnding :: T.Text -> IO (Maybe Ending)
@@ -179,22 +189,25 @@ invocationEnding name = do
     else do
       bytes <- BS.readFile path
       pure . Just $ case Aeson.decodeStrict bytes of
-        Just (Aeson.Object o) ->
-          case textAt "outcome" o of
-            Just t
-              | t == T.pack "exited" -> maybe EndedUnknown EndedExited (intAt "code" o)
-              | t == T.pack "cancelled" -> EndedCancelled
-              | t == T.pack "timed-out" -> EndedTimedOut
-              | t == T.pack "lost" -> EndedLost
-              | t == T.pack "refused" -> EndedRefused (fromMaybe T.empty (textAt "detail" o))
-            _ -> EndedUnknown
+        Just (Aeson.Object o)
+          | KeyMap.lookup (Key.fromString "settled") o == Just (Aeson.Bool True) ->
+              case textAt "outcome" o of
+                Just t
+                  | t == T.pack "exited" -> maybe EndedUnknown EndedExited (intAt "code" o)
+                  | t == T.pack "cancelled" -> EndedCancelled
+                  | t == T.pack "timed-out" -> EndedTimedOut
+                  | t == T.pack "lost" -> EndedLost
+                  | t == T.pack "refused" -> EndedRefused (fromMaybe T.empty (textAt "detail" o))
+                _ -> EndedUnknown
         _ -> EndedUnknown
 
 -- | What the CLI's stream says so far.
 data Stream
   = Stream
-  { streamUsage :: Maybe Usage
-  -- ^ the result's total if it has one, else the sum over messages; Nothing when none was reported
+  { streamUsage :: Reported
+  {- ^ the result's total if it has one (final), else the sum over the
+  messages reported so far (partial: at least that much), else none
+  -}
   , streamAnswer :: Maybe Aeson.Value
   -- ^ the structured answer of a successful result
   , streamResult :: Maybe T.Text
@@ -225,7 +238,7 @@ readStream name = do
     add (Usage a b c d) (Usage a' b' c' d') = Usage (a + a') (b + b') (c + c') (d + d')
   pure
     Stream
-      { streamUsage = (final >>= usageOf) <|> summed
+      { streamUsage = maybe (maybe ReportedNone ReportedPartial summed) ReportedFinal (final >>= usageOf)
       , streamAnswer = final >>= \r -> if textAt "subtype" r == Just (T.pack "success") then KeyMap.lookup (Key.fromString "structured_output") r else Nothing
       , streamResult = final >>= textAt "subtype"
       , streamResultText = fromMaybe T.empty (final >>= textAt "result")

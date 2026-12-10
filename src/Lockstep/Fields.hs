@@ -47,6 +47,8 @@ module Lockstep.Fields
   , correctionField
   , runField
   , resultField
+  , contractRevisionField
+  , renewUsageField
   , modelField
   , effortField
   , attemptsField
@@ -176,6 +178,14 @@ runField = name 'r' "un"
 -- | The result revision (commit) a decision is about.
 resultField :: B.Name
 resultField = name 'r' "esult"
+
+-- | The Contract revision an approval is about.
+contractRevisionField :: B.Name
+contractRevisionField = name 'c' "ontract_revision"
+
+-- | A person authorizes a new allowance although some of the run's usage is unknown.
+renewUsageField :: B.Name
+renewUsageField = name 'r' "enew_usage"
 
 modelField :: B.Name
 modelField = name 'm' "odel"

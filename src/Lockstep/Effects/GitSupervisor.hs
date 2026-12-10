@@ -368,8 +368,10 @@ checkedOut repo branch = do
     Right text -> T.pack ("branch refs/heads/" <> T.unpack branch) `L.elem` T.lines text
     Left _ -> True
 
-{- | G3: creates the branch at the commit only if it does not exist
-(@branch-exists@ if it points elsewhere; the same commit again is accepted).
+{- | G3: creates the branch at the commit only if it does not exist: a branch
+of that name is never taken over, even at the same commit (@branch-exists@),
+since nothing in it shows who made it. The creation is Git's
+compare-and-swap against no ref at all.
 -}
 createBranch :: FilePath -> T.Text -> T.Text -> IO (Either T.Text ())
 createBranch repo branch commit
@@ -378,9 +380,7 @@ createBranch repo branch commit
       current <- branchHead repo branch
       case current of
         Left code -> pure (Left code)
-        Right (Just c)
-          | c == commit -> pure (Right ())
-          | otherwise -> pure (Left (T.pack "branch-exists"))
+        Right (Just _) -> pure (Left (T.pack "branch-exists"))
         Right Nothing -> do
           made <- git [] repo ["update-ref", "--no-deref", "-m", "lockstep: development basis", "refs/heads/" <> T.unpack branch, T.unpack commit, zeroId]
           case made of

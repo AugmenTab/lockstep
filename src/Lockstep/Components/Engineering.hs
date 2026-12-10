@@ -27,7 +27,7 @@ import Flipstone.Prelude
 import Text.Show (show)
 
 import Lockstep.Components.Attributes (classes, elementId, hx, submitType)
-import Lockstep.Components.Common (Option (..), areaField, hiddenField, pill, selectField, summaryRow, textField)
+import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, selectField, summaryRow, textField)
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Roles (Contract (..))
@@ -186,6 +186,23 @@ waitingBody view summary =
   let
     r = summaryRun summary
     run = DB.entity r
+    -- Unknown usage stays unknown: only the person's explicit authorization lets the run spend again (R2-B6).
+    renewal =
+      [ E.div
+          []
+          [ checkList
+              F.renewUsageField
+              [ Choice
+                  { choiceValue = "on"
+                  , choiceTitle = "Authorize a new allowance although some usage is unknown"
+                  , choiceHint = "An invocation ended without the provider reporting all it used, so what remains of the allowance cannot be established. Without this, nothing more is sent to the model."
+                  , choiceSelected = False
+                  , choiceAvailable = True
+                  }
+              ]
+          ]
+      | Eng.runUsageUnknown run
+      ]
   in
     [ E.h2 [] [E.text (unitTitle (viewQueue view) r)]
     , E.p [classes "setup-error", A.customAttribute "role" "alert"] [E.text (Eng.runMessage run)]
@@ -196,14 +213,20 @@ waitingBody view summary =
         Just revision ->
           postForm
             (Common.engineeringLink (projectKey view) ApproveAction)
-            [ E.p [classes "small"] [E.text ("Contract revision " <> number revision <> " changes what was agreed (see the evidence). Approve it to let it bind, or answer below to have it revised again.")]
-            , E.button [submitType, classes "primary"] [E.text ("Approve revision " <> number revision <> " and resume")]
-            ]
+            -- The exact run and revision shown: a stale page approves nothing (R2-B8).
+            ( [ hiddenField F.runField (identityText (DB.entityKey r))
+              , hiddenField F.contractRevisionField (number revision)
+              , E.p [classes "small"] [E.text ("Contract revision " <> number revision <> " changes what was agreed (see the evidence). Approve it to let it bind, or answer below to have it revised again.")]
+              ]
+                <> renewal
+                <> [E.button [submitType, classes "primary"] [E.text ("Approve revision " <> number revision <> " and resume")]]
+            )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        [ E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]
-        , E.button [submitType, classes "primary"] [E.text "Answer and resume"]
-        ]
+        ( [E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
+            <> renewal
+            <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
+        )
     , E.div
         [classes "actions"]
         [ postForm (Common.engineeringLink (projectKey view) StopAction) [E.button [submitType, classes "outline"] [E.text "Stop this run"]]

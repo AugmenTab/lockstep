@@ -62,6 +62,7 @@ module Lockstep.Kernel.Engineering
   , behaviorChecks
   , specificFailure
   , failsAsStated
+  , declaredOutputs
   , Supersession (..)
   , Revision (..)
   , revisionOf
@@ -69,6 +70,9 @@ module Lockstep.Kernel.Engineering
   , noUsage
   , usageTotal
   , addUsage
+  , Reported (..)
+  , reportedUsage
+  , reportedComplete
   ) where
 
 import Data.Char qualified as Char
@@ -398,6 +402,11 @@ data ContractCheck
   it fails because the behavior is missing (the failing test's name or
   assertion), so test first can tell that failure from any other
   -}
+  , checkOutputs :: [T.Text]
+  {- ^ what the check builds that a later check may use (a path, or a
+  directory ending in @/@): everything else a check leaves beside the
+  candidate is removed before the next check runs
+  -}
   }
   deriving (Eq, Show)
 
@@ -449,7 +458,7 @@ every Contract of the run whatever the Planner wrote (R2-B5).
 -}
 projectChecks :: T.Text -> T.Text -> [ContractCheck]
 projectChecks build test =
-  [ ContractCheck name command [] Nothing
+  [ ContractCheck name command [] Nothing []
   | (name, command) <- L.zip projectCheckNames [T.strip build, T.strip test]
   , not (T.null command)
   ]
@@ -601,6 +610,7 @@ contractRefusal criteria obligations =
     , (L.null (obligationScope obligations), T.pack "The Contract names no scope: the files the Implementer may change.")
     , (not (L.all scopeEntryValid (obligationScope obligations)), T.pack "A scope entry must be a plain relative path, or a directory ending in /.")
     , (maybe False (not . protectedPathValid) (obligationArtifact obligations), T.pack "The artifact must be a plain relative path.")
+    , (not (L.all (L.all scopeEntryValid . checkOutputs) checks), T.pack "A check's output must be a plain relative path, or a directory ending in /.")
     ]
   bothPolarities r =
     L.any ((== Positive) . casePolarity) (casesOf r) && L.any ((== Negative) . casePolarity) (casesOf r)
@@ -643,6 +653,14 @@ behavior change) has no such failure.
 failsAsStated :: ContractCheck -> T.Text -> Bool
 failsAsStated check output =
   maybe False (\text -> T.strip text `T.isInfixOf` output) (checkFailsWith check)
+
+{- | What the checks may leave for one another: the outputs they declare and
+the Contract's artifact. Anything else a check leaves is removed before the
+next check runs, so no check's leftovers become another's inputs.
+-}
+declaredOutputs :: Obligations -> [T.Text]
+declaredOutputs obligations =
+  L.nub (L.concatMap checkOutputs (obligationChecks obligations) <> maybe [] pure (obligationArtifact obligations))
 
 {- | The checks that must fail on the basis with the protected tests in place
 (R2-B5's test-first gate): those that show a case of a behavior change. A
@@ -730,6 +748,7 @@ revisionOf old new supersessions
           | L.any (`L.notElem` checkCovers c') (checkCovers c) -> [(checkName c, T.pack "it no longer shows every case it did", True)]
           | checkCommand c /= checkCommand c' -> [(checkName c, T.pack "its command changes", False)]
           | checkFailsWith c /= checkFailsWith c' -> [(checkName c, T.pack "the failure it states changes", False)]
+          | checkOutputs c /= checkOutputs c' -> [(checkName c, T.pack "what it builds for later checks changes", False)]
           | otherwise -> []
     ]
   testChanges =
@@ -782,3 +801,28 @@ addUsage a b =
     (usageOutput a + usageOutput b)
     (usageCacheWrite a + usageCacheWrite b)
     (usageCacheRead a + usageCacheRead b)
+
+{- | What the provider reported of an invocation's usage (R2-B6): the total of
+its final result, only what it reported before it ended some other way (at
+least that much was used), or nothing.
+-}
+data Reported
+  = ReportedFinal Usage
+  | ReportedPartial Usage
+  | ReportedNone
+  deriving (Eq, Show)
+
+-- | The usage known to have been used: the total, or at least the part reported.
+reportedUsage :: Reported -> Maybe Usage
+reportedUsage reported =
+  case reported of
+    ReportedFinal usage -> Just usage
+    ReportedPartial usage -> Just usage
+    ReportedNone -> Nothing
+
+-- | Whether the whole usage is known: only a final result says so.
+reportedComplete :: Reported -> Bool
+reportedComplete reported =
+  case reported of
+    ReportedFinal _ -> True
+    _ -> False

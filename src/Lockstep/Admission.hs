@@ -13,7 +13,12 @@ recorded once:
   the commit seen then: 'sameRepository');
 * the project's development branch is where Lockstep last put it. On the
   first run it is made, at the base branch's commit (or @HEAD@'s), and
-  recorded; a branch of that name found anywhere else is never taken over.
+  recorded; a branch of that name Lockstep has no record of making is never
+  taken over, wherever it points.
+
+Every caller first has the launcher measure the folder afresh
+('Lockstep.Projects.askAboutFolderAgain'), so even the first write (making
+the branch) is bound to the folder as it is then.
 -}
 module Lockstep.Admission
   ( Admitted (..)
@@ -149,10 +154,10 @@ developmentHead p r path config = do
             Nothing -> Repository.inspectionBranch =<< Repository.repositoryInspection repository
       start <- liftIO (maybe (pure (Right Nothing)) (branchCommit path) base)
       case (start >>= maybe (Left (T.pack "no-commit")) Right, existing) of
+        -- Lockstep has recorded no branch of its own, so one of that name is not its own, wherever it points.
+        (_, Just _) -> pure (Left (T.pack ("A branch " <> branchName <> " already exists that Lockstep has no record of making. Rename or delete it so Lockstep can make its own.")))
         (Left _, _) -> pure (Left (T.pack "The repository has no commit on its base branch to start from."))
-        (Right s, Just e)
-          | e /= s -> pure (Left (T.pack ("A branch " <> branchName <> " already exists that Lockstep did not make. Rename it so Lockstep can make its own.")))
-        (Right s, _) ->
+        (Right s, Nothing) ->
           case commitIdFromText s of
             Nothing -> pure (Left (T.pack "The base branch's commit could not be read."))
             Just commit -> do

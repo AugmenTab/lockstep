@@ -44,7 +44,7 @@ import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
 import Lockstep.Database qualified as DB
-import Lockstep.Engine (Decided (..), acceptWork, activeRunOf, approveRevision, correctWork, requestPause, requestStop, resumeRun, startRun)
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, activeRunOf, approveRevision, correctWork, requestPause, requestStop, resumeRun, startRun)
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText)
@@ -71,11 +71,18 @@ engineeringPost :: R.Router r => R.Builder r EngineeringPost EngineeringPost
 engineeringPost =
   Common.engineeringPath EngineeringPost engineeringProject engineeringAction
 
--- | The Work Unit to start (Start only) and the person's answer (Resume only).
+{- | The Work Unit to start (Start only), the person's answer (Resume only),
+the run and Contract revision an approval is about, as the page showed them
+(Approve only), and whether the person authorizes a new allowance although
+some of the run's usage is unknown (Resume and Approve).
+-}
 data EngineeringForm
   = EngineeringForm
   { formUnit :: Maybe WorkUnitId
   , formAnswer :: T.Text
+  , formShownRun :: Maybe RunId
+  , formShownRevision :: Maybe Int32
+  , formRenewUsage :: Bool
   }
 
 instance Orb.HasHandler EngineeringPost where
@@ -90,12 +97,16 @@ instance Orb.HasHandler EngineeringPost where
       ( EngineeringForm
           <$> V.optional F.unitField identityValidator
           <*> V.optionalText F.answerField
+          <*> V.optional F.runField identityValidator
+          <*> V.optional F.contractRevisionField V.integral
+          <*> V.checkbox F.renewUsageField
       )
       $ \req owner -> do
         let
           route = Orb.reqRoute req
           body = Orb.reqBody req
           project = engineeringProject route
+          consent = if formRenewUsage body then AuthorizeDespiteUnknown else KeepUsageGate
         withProject owner project $ \view -> do
           directory <- stateDirectory
           current <- activeRunOf project
@@ -107,8 +118,13 @@ instance Orb.HasHandler EngineeringPost where
                   Just unit -> void <$> startRun directory (DB.entityKey (ownerHuman owner)) (DB.entityKey (ownerWorkspace owner)) project unit
               (StopAction, Just r) -> Right () <$ requestStop (DB.entityKey r)
               (PauseAction, Just r) -> Right () <$ requestPause (DB.entityKey r)
-              (ResumeAction, Just r) -> resumeRun directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey r) (formAnswer body)
-              (ApproveAction, Just r) -> approveRevision directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey (ownerHuman owner)) (DB.entityKey r)
+              (ResumeAction, Just r) -> resumeRun directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey r) (formAnswer body) consent
+              (ApproveAction, Just r) ->
+                -- Only the run and revision the page showed (R2-B8): a stale page approves nothing.
+                case (formShownRun body, formShownRevision body) of
+                  (Just shownRun, Just shown)
+                    | shownRun == DB.entityKey r -> approveRevision directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey (ownerHuman owner)) shownRun shown consent
+                  _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
               (_, Nothing) -> pure (Left (T.pack "The Engineer is not working on this project now."))
           case outcome of
             Right () -> redirect (Common.projectLink project)

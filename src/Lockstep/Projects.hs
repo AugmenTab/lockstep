@@ -46,6 +46,7 @@ module Lockstep.Projects
   , authorizeRetry
   , recheckFolders
   , recheckProjectFolder
+  , askAboutFolderAgain
   , folderAnswered
   , publishFolders
   , Answer (..)
@@ -59,7 +60,9 @@ module Lockstep.Projects
   ) where
 
 import Control.Applicative ((<|>))
+import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
+import Control.Monad (unless)
 import Data.Char qualified as C
 import Data.Foldable (for_)
 import Data.List qualified as L
@@ -100,7 +103,7 @@ import Lockstep.Kernel.Repository
   , decideRegistration
   , renderRefusal
   )
-import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), publishDesired, readDecisions, readDesired, renderFolders)
+import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), publishDesired, readDecisions, readDesired, reaskCurrent, renderFolders)
 import Lockstep.Runs (RunSummary, latestRun)
 import Lockstep.Setup (ValidSetup (..))
 import Lockstep.WorkQueue (Queue, loadQueue, queueFrom)
@@ -414,6 +417,19 @@ recheckProjectFolder stateDirectory project = do
         (Just (O.fieldEquals DB.repositoryEngineerField (DB.entityKey e)))
   publishFolders stateDirectory
 
+{- | 'recheckProjectFolder', then waits (up to 60 s) for the launcher's
+answer. Admission refuses until it is in, so a caller that goes on without it
+is refused, never admitted on an earlier answer.
+-}
+askAboutFolderAgain :: O.MonadOrville m => FilePath -> ProjectId -> m ()
+askAboutFolderAgain stateDirectory project = do
+  recheckProjectFolder stateDirectory project
+  let
+    wait tries = do
+      answered <- folderAnswered stateDirectory project
+      unless (answered || tries <= (0 :: Int)) (liftIO (threadDelay 500000) >> wait (tries - 1))
+  wait 120
+
 -- | Whether the launcher has answered the request the project's repository waits for.
 folderAnswered :: O.MonadOrville m => FilePath -> ProjectId -> m Bool
 folderAnswered stateDirectory project = do
@@ -445,8 +461,11 @@ current one is not published: the launcher applies a change of folders by
 restarting the service, which would interrupt the run. It is published by the
 first round after the run ends. A request for the same folders (asking about
 them again, as after a restart) is published as usual: the launcher answers it
-without restarting anything. A run starts with folders locked too, so it never
-starts between the check and the publication.
+without restarting anything; so is asking again about the current folders
+alone, when some repository awaits a newer answer ('reaskCurrent'), so a
+project's folder can be measured afresh (as every Start and Resume does)
+while another project's folder change waits. A run starts with folders locked
+too, so it never starts between the check and the publication.
 -}
 publishFolders :: O.MonadOrville m => FilePath -> m ()
 publishFolders stateDirectory =
@@ -459,8 +478,9 @@ publishFolders stateDirectory =
       requests = fmap folderRequest repositories
       sameFolders = fmap snd current == Just (renderFolders requests)
       awaited = L.foldl' max (Repository.MountGeneration 0) (fmap (Repository.repositoryAwaits . DB.entity) repositories)
-    when (not active || sameFolders) $
-      publishDesired stateDirectory awaited newRequest requests
+    if not active || sameFolders
+      then publishDesired stateDirectory awaited newRequest requests
+      else reaskCurrent stateDirectory awaited
 
 {- | The owner allows Lockstep to write in an adopted repository, or no longer
 does. What Lockstep writes there is only ever its own branch

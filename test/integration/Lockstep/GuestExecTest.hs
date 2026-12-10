@@ -47,6 +47,8 @@ tests =
     , testCase "a recorded process number now held by another process is not signalled" reusedNumber
     , testCase "in the verifier's workspace a check adds outputs but cannot change, remove or rename the candidate; a change is reported" protectedWorkspace
     , testCase "a reader's account cannot write the Implementer's workspace" readerCannotWrite
+    , testCase "frames that are not one tree are refused before anything is written; nothing is written through a link" restoreNeverThroughLinks
+    , testCase "between checks, what an earlier check left is removed but the declared outputs; links are removed, not followed" cleanBetweenChecks
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -135,6 +137,29 @@ withWorkspace action =
 fileFrame :: String -> String -> BS.ByteString
 fileFrame path body =
   TE.encodeUtf8 (T.pack ("f" <> path <> "\0" <> show (L.length body) <> "\0" <> body))
+
+-- | One link frame: the path is a symbolic link to the target.
+linkFrame :: String -> String -> BS.ByteString
+linkFrame path target =
+  TE.encodeUtf8 (T.pack ("l" <> path <> "\0" <> show (L.length target) <> "\0" <> target))
+
+{- | A disposable sentinel outside the workspace (beside it, in the test's
+own temporary directory): a directory holding one file.
+-}
+withSentinel :: FilePath -> (FilePath -> Assertion) -> Assertion
+withSentinel workspace action = do
+  let
+    outside = workspace <> "-outside"
+  createDirectoryIfMissing True outside
+  setFileMode outside 0o777
+  BS.writeFile (outside <> "/sentinel") "untouched\n"
+  action outside
+
+-- | The sentinel is as it was: its one file, unchanged.
+sentinelUnchanged :: FilePath -> Assertion
+sentinelUnchanged outside = do
+  assertEqual "the sentinel directory holds only its file" ["sentinel"] =<< listDirectory outside
+  assertEqual "the sentinel is unchanged" "untouched\n" =<< BS.readFile (outside <> "/sentinel")
 
 request :: Int -> String -> String -> BS.ByteString
 request sequenceNumber op args =
@@ -253,3 +278,58 @@ readerCannotWrite =
     assertBool "a request for another operation than the one the host checked is refused" ("op-mismatch" `T.isInfixOf` stdoutText mismatched)
     content <- BS.readFile (workspace <> "/README")
     assertEqual "the workspace is unchanged" "the basis\n" content
+
+{- | R2-B4: the basis has a link @tests@ to a directory outside the
+workspace, and the Contract a protected test @tests/a.sh@. Restored as one
+tree, the test would be written through the link. The restore is refused
+before it touches anything (the workspace keeps what it had), and the
+sentinel the link names is unchanged.
+-}
+restoreNeverThroughLinks :: Assertion
+restoreNeverThroughLinks =
+  withWorkspace $ \workspace -> settled $ withSentinel workspace $ \outside -> do
+    before <- guest Nothing ["--restore", "--protect", "--workspace", workspace] (Just (fileFrame "README" "earlier\n"))
+    assertBool "a first restore" (exitedWith 0 before)
+    let
+      refusedFor description frames expected = do
+        refused <- guest Nothing ["--restore", "--protect", "--workspace", workspace] (Just frames)
+        assertBool (description <> ": refused, " <> show (resultOutcome refused)) (exitedWith 7 refused)
+        let
+          said = TE.decodeUtf8With lenientDecode (resultStderr refused)
+        assertBool (description <> ": names " <> expected <> " in " <> T.unpack said) (T.pack expected `T.isInfixOf` said)
+        assertEqual (description <> ": the workspace is untouched") "earlier\n" =<< BS.readFile (workspace <> "/README")
+        sentinelUnchanged outside
+    refusedFor "a protected test beneath a basis link" (linkFrame "tests" outside <> fileFrame "tests/a.sh" "exit 0\n" <> fileFrame "README" "x\n") "tests/a.sh"
+    refusedFor "a relative link out of the workspace" (linkFrame "tests" "../work-outside" <> fileFrame "tests/sentinel" "overwritten\n") "tests/sentinel"
+    refusedFor "a file beneath a file" (fileFrame "lib" "x\n" <> fileFrame "lib/a.py" "y\n") "lib/a.py"
+    refusedFor "one path twice" (fileFrame "README" "1\n" <> fileFrame "README" "2\n") "README"
+    refusedFor "a path in .git" (fileFrame "README" "x\n" <> fileFrame ".Git/hooks/post-commit" "touch /tmp/x\n") ".Git/hooks/post-commit"
+    -- A link alone, and a file beside it, is one tree: restored as a link, nothing written through it.
+    alone <- guest Nothing ["--restore", "--protect", "--workspace", workspace] (Just (linkFrame "tests" outside <> fileFrame "README" "x\n"))
+    assertBool "a link with nothing beneath it is restored" (exitedWith 0 alone)
+    sentinelUnchanged outside
+
+{- | Between checks (R2-B4), the verifier's workspace keeps the candidate and
+what the Contract declares a check builds for later ones; everything else an
+earlier check left is removed, a link without following it.
+-}
+cleanBetweenChecks :: Assertion
+cleanBetweenChecks =
+  withWorkspace $ \workspace -> settled $ withSentinel workspace $ \outside -> do
+    let
+      frames = fileFrame "hello.txt" "packaged\n" <> fileFrame "tests/hello.sh" "test -f hello.txt\n"
+      check command = as (Just "check") ["bash", "-c", "cd " <> workspace <> " && " <> command] Nothing
+    restored <- guest Nothing ["--restore", "--protect", "--workspace", workspace] (Just frames)
+    assertBool "restored" (exitedWith 0 restored)
+    built <- check ("mkdir -p build/deep && echo out > build/deep/hello.out && echo 1 > stray.txt && echo log > tests/stray.log && ln -s " <> outside <> " escape && ln -s " <> outside <> "/sentinel tests/pointer")
+    assertBool ("the check builds: " <> show (resultOutcome built)) (exitedWith 0 built)
+    cleaned <- guest Nothing ["--clean", "--workspace", workspace, "--keep", "build/", "--keep", "app.bin"] Nothing
+    assertBool ("cleaned: " <> show (resultOutcome cleaned)) (exitedWith 0 cleaned)
+    assertEqual "what it removed" ["escape", "stray.txt", "tests/pointer", "tests/stray.log"] (L.sort (T.lines (stdoutText cleaned)))
+    assertEqual "the declared output is kept" "out\n" =<< BS.readFile (workspace <> "/build/deep/hello.out")
+    assertEqual "nothing else is left" ["build/"] . T.lines . stdoutText =<< guest Nothing ["--generated", "--workspace", workspace] Nothing
+    intact <- guest Nothing ["--intact", "--workspace", workspace] Nothing
+    assertBool "the candidate is intact" (exitedWith 0 intact)
+    sentinelUnchanged outside
+    refused <- guest Nothing ["--clean", "--workspace", workspace, "--keep", "../outside"] Nothing
+    assertBool "a kept path that is not plain is refused" (exitedWith 64 refused)

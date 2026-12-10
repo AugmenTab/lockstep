@@ -17,11 +17,15 @@
 #   claimed        the invocation was taken (exclusive create; never run twice)
 #   events.jsonl   the CLI's standard output (stream-json for "run")
 #   stderr.txt     the CLI's standard error, at most 1 MiB kept
-#   exit.json      how it ended: {"outcome":"exited","code":N} | {"outcome":"cancelled"} |
+#   exit.json      how it ended, written only once every process it started is confirmed gone
+#                  ("settled": true): {"outcome":"exited","code":N} | {"outcome":"cancelled"} |
 #                  {"outcome":"timed-out"} | {"outcome":"lost"} | {"outcome":"refused","detail":...}
+#                  An invocation whose processes do not end has no exit.json: the service keeps
+#                  it quarantined.
 #
-# An invocation that was claimed but has no exit.json when this program starts was running when
-# the container stopped: its process is gone, so it is recorded as lost, never started again.
+# An invocation that was claimed but has no settled exit.json when this program starts was running
+# when the container stopped: this program is the container's first process, so nothing of the
+# earlier container survives; it is recorded as lost, never started again.
 #
 # The container has no network. When the launcher names the egress boundary's socket
 # (LOCKSTEP_EGRESS_SOCKET), this program keeps "egress relay" running, which offers that socket on
@@ -124,19 +128,20 @@ class Running:
 
 def start(directory):
     # Cancelled before it was claimed (the service gave up on it): it never starts late.
+    # Nothing was started for an invocation refused here: it is settled as it is answered.
     if os.path.exists(os.path.join(directory, "cancel")):
-        write_json(directory, "exit.json", {"outcome": "cancelled"})
+        write_json(directory, "exit.json", {"outcome": "cancelled", "settled": True})
         return None
     try:
         with open(os.path.join(directory, "request.json"), encoding="utf-8") as f:
             request = json.load(f)
     except (OSError, ValueError):
-        write_json(directory, "exit.json", {"outcome": "refused", "detail": "unreadable request"})
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": "unreadable request", "settled": True})
         return None
     kind = request.get("kind")
     timeout = request.get("timeout_seconds")
     if not isinstance(timeout, int) or not 1 <= timeout <= 86400:
-        write_json(directory, "exit.json", {"outcome": "refused", "detail": "timeout"})
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": "timeout", "settled": True})
         return None
     stdin = subprocess.DEVNULL
     if kind == "run":
@@ -150,7 +155,7 @@ def start(directory):
     else:
         argv, problem = None, "kind"
     if argv is None:
-        write_json(directory, "exit.json", {"outcome": "refused", "detail": problem})
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": problem, "settled": True})
         return None
     out = open(os.path.join(directory, "events.jsonl"), "wb")
     err = open(os.path.join(directory, "stderr.txt"), "wb")
@@ -178,8 +183,86 @@ def stop_group(process):
             time.sleep(0.1)
 
 
-def tend(running):
-    """One look at a running invocation; True when it has ended."""
+def processes():
+    """Every live process of the container: (pid, parent, process group); a zombie has ended."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % entry) as f:
+                raw = f.read()
+        except OSError:
+            continue
+        # The command name is in parentheses and may hold spaces: the fields follow its last ")".
+        fields = raw[raw.rindex(")") + 2:].split()
+        if fields[0] in ("Z", "X"):
+            continue
+        found.append((int(entry), int(fields[1]), int(fields[2])))
+    return found
+
+
+def reap(tracked):
+    """Collects the exit of every child that ended and is not one this program waits for itself:
+    this program is the container's first process, so whatever a CLI left behind becomes its
+    child when its parent ends."""
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) in tracked:
+            continue
+        try:
+            with open("/proc/%s/stat" % entry) as f:
+                raw = f.read()
+        except OSError:
+            continue
+        fields = raw[raw.rindex(")") + 2:].split()
+        if fields[0] == "Z" and int(fields[1]) == os.getpid():
+            try:
+                os.waitpid(int(entry), os.WNOHANG)
+            except ChildProcessError:
+                pass
+
+
+def become_reaper():
+    """Makes this program the reaper of every process it started, so one that leaves its parent
+    stays this program's descendant (as the container's first process it is already)."""
+    if os.getpid() == 1:
+        return
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError, ImportError):
+        pass
+
+
+def settled(group, own_groups):
+    """Whether nothing of the invocation's process group is left, and no descendant of this
+    program has escaped every known group (one that left its group with a new session or group
+    is ended here, since nothing can tell whose it was). Sends SIGKILL to whatever is left."""
+    table = processes()
+    mine = {os.getpid()}
+    grew = True
+    while grew:
+        grew = False
+        for pid, parent, _ in table:
+            if parent in mine and pid not in mine:
+                mine.add(pid)
+                grew = True
+    left = False
+    for pid, _, pgrp in table:
+        if pid == os.getpid():
+            continue
+        if pgrp == group or (pid in mine and pgrp not in own_groups):
+            left = True
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    return not left
+
+
+def tend(running, own_groups):
+    """One look at a running invocation; True when it has ended and every process it started is
+    confirmed gone: only then is exit.json written, saying so ("settled": true)."""
     directory = running.directory
     if running.stdin is not None and os.path.exists(os.path.join(directory, "code")):
         with open(os.path.join(directory, "code"), encoding="utf-8") as f:
@@ -204,14 +287,26 @@ def tend(running):
         os.killpg(running.process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    if running.process.poll() is None or not settled(running.process.pid, own_groups):
+        # Not yet confirmed: no receipt, so the service keeps it quarantined; looked at again.
+        return False
     path = os.path.join(directory, "stderr.txt")
     if os.path.getsize(path) > STDERR_LIMIT:
         os.truncate(path, STDERR_LIMIT)
     if running.outcome is None:
-        write_json(directory, "exit.json", {"outcome": "exited", "code": running.process.returncode})
+        write_json(directory, "exit.json", {"outcome": "exited", "code": running.process.returncode, "settled": True})
     else:
-        write_json(directory, "exit.json", {"outcome": running.outcome})
+        write_json(directory, "exit.json", {"outcome": running.outcome, "settled": True})
     return True
+
+
+def receipt_settled(directory):
+    """Whether the invocation's exit.json is a readable receipt that says it settled."""
+    try:
+        with open(os.path.join(directory, "exit.json"), encoding="utf-8") as f:
+            return json.load(f).get("settled") is True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def relay(previous):
@@ -225,12 +320,14 @@ def relay(previous):
 def main():
     os.umask(0o007)
     os.makedirs(ROOT, exist_ok=True)
+    become_reaper()
     relaying = relay(None)
-    # Whatever was running when this container stopped is gone.
+    # This program is the container's first process: a new container has no process of an earlier
+    # one, so whatever was running (or never confirmed settled) when it stopped is gone for certain.
     for name in os.listdir(ROOT):
         directory = os.path.join(ROOT, name)
-        if os.path.exists(os.path.join(directory, "claimed")) and not os.path.exists(os.path.join(directory, "exit.json")):
-            write_json(directory, "exit.json", {"outcome": "lost"})
+        if os.path.exists(os.path.join(directory, "claimed")) and not receipt_settled(directory):
+            write_json(directory, "exit.json", {"outcome": "lost", "settled": True})
     running = {}
     while True:
         for name in sorted(os.listdir(ROOT)):
@@ -241,9 +338,11 @@ def main():
                 started = start(directory)
                 if started is not None:
                     running[name] = started
+        own_groups = {os.getpgid(0)} | {r.process.pid for r in running.values()}
         for name in list(running):
-            if tend(running[name]):
+            if tend(running[name], own_groups):
                 del running[name]
+        reap({r.process.pid for r in running.values()} | ({relaying.pid} if relaying is not None else set()))
         relaying = relay(relaying)
         time.sleep(0.2)
 

@@ -19,6 +19,7 @@ module Lockstep.Kernel.Candidate
   , frameLimits
   , parseFrames
   , classify
+  , treeConflicts
   , ProtectedFile (..)
   , protectedIntact
   ) where
@@ -150,6 +151,27 @@ classify maxChanges maxBytes basis frames = do
         | entryMode e == ModeSymlink -> Left (T.pack "special-file")
         | entryMode e == frameMode frame && entryBlob e == blob -> Right Nothing
       (mode, _) -> Right (Just (Change (framePath frame) (Just (mode, frameBytes frame))))
+
+{- | The paths that keep the frames from being one tree (R2-B4): a path given
+twice, one that is not a valid tree path (such as one through @.git@), or one
+beneath another frame: a file or link where it needs a directory. A
+workspace restored from such frames would be written through a link, or have
+one file put in place of another; it is refused instead.
+-}
+treeConflicts :: [Frame] -> [T.Text]
+treeConflicts frames =
+  L.nub (L.sort (duplicated <> invalid <> beneath))
+ where
+  paths = fmap framePath frames
+  present = Set.fromList paths
+  duplicated = Map.keys (Map.filter (> (1 :: Int)) (Map.fromListWith (+) [(p, 1) | p <- paths]))
+  invalid = [p | p <- paths, not (treePathValid p)]
+  beneath = [p | p <- paths, L.any (`Set.member` present) (ancestors p)]
+  ancestors p =
+    let
+      segments = T.splitOn (T.pack "/") p
+    in
+      [T.intercalate (T.pack "/") (L.take n segments) | n <- [1 .. L.length segments - 1]]
 
 -- | A file the Contract fixes: the candidate must hold exactly these bytes at this path.
 data ProtectedFile
