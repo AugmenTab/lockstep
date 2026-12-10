@@ -87,6 +87,7 @@ import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorktreeState)
 import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, publishStaged, stageRepository, startedBy, startingDirectory, startingName)
+import Lockstep.Effects.Sync (SyncPoint (..), syncPoint)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Engineering (Stage (..))
 import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, RunId, WorkspaceId, identityText)
@@ -183,6 +184,7 @@ project's.
 createProject :: O.MonadOrville m => FilePath -> HumanId -> WorkspaceId -> ValidSetup -> m (Either CreateRefusal ProjectId)
 createProject stateDirectory human workspace setup = do
   created <- authorizeProject human workspace setup
+  syncPoint AuthorizationCommitted
   publishFolders stateDirectory
   pure created
 
@@ -224,6 +226,7 @@ authorizeProject human workspace setup =
             , Repository.repositoryWriteGrant = Nothing
             , Repository.repositoryDevelopmentHead = Nothing
             }
+        syncPoint AuthorizationOpen
         pure (Right (DB.entityKey project))
 
 -- | Another project's folder that overlaps this one, as a refusal of the Repository section.

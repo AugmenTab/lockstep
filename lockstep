@@ -323,6 +323,38 @@ line_for() { # FILE KEY
   awk -F '\t' -v key="$2" '$1 == key { print; exit }' "$1"
 }
 
+# Docker's refusal to share a folder, saying what to do about it. Docker
+# Desktop's File Sharing denial (the folder is outside what it shares) is
+# fixed in its settings; any other refusal (the folder was removed or moved
+# after it was checked, say) is fixed where Docker's reason points.
+sharing_refusal() { # REASON
+  case $(lower "$1") in
+    *"mounts denied"* | *"not shared from the host"*)
+      printf 'Docker could not share this folder: %s In Docker Desktop, share it under Settings > Resources > File sharing, then choose Try again.' "$1"
+      ;;
+    *)
+      printf 'Docker refused to share this folder: %s This is not a Docker Desktop sharing setting: fix what Docker names (a folder that was moved or removed, say), then choose Try again.' "$1"
+      ;;
+  esac
+}
+
+# Whether Docker's reason names this folder's source.
+names_source() { # REASON SOURCE
+  case $1 in
+    *"$2" | *"$2"[[:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A test may hold the launcher at a named place (LOCKSTEP_SYNC names a folder
+# holding NAME.hold): it writes NAME.reached and waits until the hold is
+# removed. Nothing sets LOCKSTEP_SYNC in an installation.
+sync_point() { # NAME
+  [ -n "${LOCKSTEP_SYNC:-}" ] && [ -e "$LOCKSTEP_SYNC/$1.hold" ] || return 0
+  : > "$LOCKSTEP_SYNC/$1.reached"
+  while [ -e "$LOCKSTEP_SYNC/$1.hold" ]; do sleep 0.2; done
+}
+
 # ---------------------------------------------------------------- applying folders
 
 # Starts the service with exactly the folders in the list (GRANT TAB IDENTITY
@@ -531,12 +563,25 @@ apply_folders() {
   mv "$bindings" "$grants"
 
   # 5. The service sees exactly the accepted folders; Docker may still refuse one.
+  sync_point before-share
   if ! running || ! cmp -s "$accepted" "$shared"; then
     if run_app "$accepted"; then
       cp "$accepted" "$shared"
     else
-      # Keep the folders that were already shared, as they were; refuse the new ones with Docker's reason.
-      reason=$(tr '\n' ' ' < "$log_dir/docker-run.log")
+      # Keep the folders that were already shared, as they were. Refuse the new
+      # ones Docker's reason names, with that reason; if it names none of them,
+      # refuse every new one. The other new ones are shared.
+      reason=$(grep -v "^Run 'docker" "$log_dir/docker-run.log" | tr '\n' ' ' || true)
+      named=false
+      i=0
+      while [ "$i" -lt "$n" ]; do
+        if [ -z "${verdicts[i]}" ] && [ -z "$(line_for "$shared" "${grnts[i]}")" ] && names_source "$reason" "${srcs[i]}"; then
+          named=true
+        fi
+        i=$((i + 1))
+      done
+      tried=$(mktemp "$state_dir/mounts.tried.XXXXXX")
+      mv "$accepted" "$tried"
       : > "$accepted"
       i=0
       while [ "$i" -lt "$n" ]; do
@@ -544,12 +589,15 @@ apply_folders() {
           bound=$(line_for "$shared" "${grnts[i]}")
           if [ -n "$bound" ]; then
             printf '%s\n' "$bound" >> "$accepted"
+          elif $named && ! names_source "$reason" "${srcs[i]}"; then
+            line_for "$tried" "${grnts[i]}" >> "$accepted"
           else
-            verdicts[i]="Docker could not share this folder: $reason In Docker Desktop, share it under Settings > Resources > File sharing, then choose Try again."
+            verdicts[i]=$(sharing_refusal "$reason")
           fi
         fi
         i=$((i + 1))
       done
+      rm -f "$tried"
       run_app "$accepted" || fail "The Lockstep service could not be started; see $log_dir/docker-run.log"
       cp "$accepted" "$shared"
     fi

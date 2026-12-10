@@ -21,6 +21,8 @@ module Lockstep.Support.Service
   , Service (..)
   , withService
   , withServiceUsing
+  , withServiceProcess
+  , syncDirectory
   , inertMachinery
   , Reply (..)
   , header
@@ -62,13 +64,14 @@ import Network.HTTP.Types qualified as HTTP
 import Network.Socket qualified as Socket
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
-import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, findExecutable, makeAbsolute, removeFile)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..))
-import System.IO (FilePath)
+import System.IO (FilePath, IOMode (AppendMode), openFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
-import System.Process (CreateProcess (env), proc, readCreateProcessWithExitCode, readProcessWithExitCode)
+import System.Posix.Signals (sigKILL, signalProcess)
+import System.Process (CreateProcess (env, std_err, std_out), ProcessHandle, StdStream (UseHandle), createProcess, getPid, getProcessExitCode, proc, readCreateProcessWithExitCode, readProcessWithExitCode, waitForProcess)
 import Test.Tasty.HUnit (assertFailure)
 import Text.Read (readMaybe)
 import Text.Show (show)
@@ -188,7 +191,30 @@ inertMachinery =
 the state directory).
 -}
 withServiceUsing :: (FilePath -> IO Machinery) -> (Service -> IO a) -> IO a
-withServiceUsing makeMachinery action = do
+withServiceUsing makeMachinery =
+  withServiceAs (InProcess makeMachinery)
+
+{- | 'withService' with the real service executable (@lockstep serve@, its
+live machinery) as a child process: 'serviceRestart' kills it with SIGKILL,
+as a crash or a power cut would, and starts it again. A test holds it at a
+'Lockstep.Effects.Sync.SyncPoint' through 'syncDirectory'.
+-}
+withServiceProcess :: (Service -> IO a) -> IO a
+withServiceProcess =
+  withServiceAs AsProcess
+
+-- | Where a test holds the service started by 'withServiceProcess' (its @LOCKSTEP_SYNC@).
+syncDirectory :: Service -> FilePath
+syncDirectory service =
+  serviceRoot service <> "/sync"
+
+-- | How the service runs.
+data Running
+  = InProcess (FilePath -> IO Machinery)
+  | AsProcess
+
+withServiceAs :: Running -> (Service -> IO a) -> IO a
+withServiceAs running action = do
   admin <- requireAdmin
   withFreshDatabase admin $ \database ->
     withSystemTempDirectory "lockstep-it" $ \root -> do
@@ -199,6 +225,7 @@ withServiceUsing makeMachinery action = do
       createDirectoryIfMissing True state
       createDirectoryIfMissing True home
       createDirectoryIfMissing True stub
+      createDirectoryIfMissing True (root <> "/sync")
       BS.writeFile (stub <> "/docker") (TE.encodeUtf8 (T.pack dockerStub))
       setFileMode (stub <> "/docker") 0o755
       -- The service runs (in this process), as if the launcher had started its container.
@@ -228,17 +255,57 @@ withServiceUsing makeMachinery action = do
       config <- either (assertFailure . renderConfigError) pure (decodeSystemConfig (LBS.fromStrict (TE.encodeUtf8 (T.pack json))))
       manager <- HC.newManager HC.defaultManagerSettings
       pool <- O.createConnectionPool (connectionOptions (databaseConfig config))
-      current <- UnliftIO.newIORef Nothing
-      let
-        stopCurrent =
-          UnliftIO.readIORef current >>= traverse_ UnliftIO.cancel
-        startServer = do
-          server <- UnliftIO.async (serveWith makeMachinery config)
-          UnliftIO.writeIORef current (Just server)
-          started <- waitHealthy server service (100 :: Int)
-          unless started (assertFailure "the service did not answer /health within 10 s")
-        service = Service port pool state home root manager (stopCurrent >> startServer)
-      (startServer >> action service) `UnliftIO.finally` stopCurrent
+      case running of
+        InProcess makeMachinery -> do
+          current <- UnliftIO.newIORef Nothing
+          let
+            stopCurrent =
+              UnliftIO.readIORef current >>= traverse_ UnliftIO.cancel
+            startServer = do
+              server <- UnliftIO.async (serveWith makeMachinery config)
+              UnliftIO.writeIORef current (Just server)
+              started <- waitHealthy server service (100 :: Int)
+              unless started (assertFailure "the service did not answer /health within 10 s")
+            service = Service port pool state home root manager (stopCurrent >> startServer)
+          (startServer >> action service) `UnliftIO.finally` stopCurrent
+        AsProcess -> do
+          executable <- findExecutable "lockstep" >>= maybe (assertFailure "the service executable (lockstep) is not on the test's search path") pure
+          BS.writeFile (root <> "/config.json") (TE.encodeUtf8 (T.pack json))
+          setFileMode (root <> "/config.json") 0o600
+          inherited <- getEnvironment
+          current <- UnliftIO.newIORef Nothing
+          let
+            killCurrent =
+              UnliftIO.readIORef current >>= traverse_ (\h -> getPid h >>= traverse_ (signalProcess sigKILL) >> void (waitForProcess h))
+            startProcess = do
+              output <- openFile (root <> "/service.log") AppendMode
+              (_, _, _, h) <-
+                createProcess
+                  (proc executable ["serve"])
+                    { env = Just ([("LOCKSTEP_CONFIG", root <> "/config.json"), ("LOCKSTEP_SYNC", root <> "/sync")] <> inherited)
+                    , std_out = UseHandle output
+                    , std_err = UseHandle output
+                    }
+              UnliftIO.writeIORef current (Just h)
+              started <- waitProcessHealthy h service (100 :: Int)
+              unless started (assertFailure "the service process did not answer /health within 10 s")
+            service = Service port pool state home root manager (killCurrent >> startProcess)
+          (startProcess >> action service) `UnliftIO.finally` killCurrent
+
+-- | Waits for /health from the service process; one that exited fails at once, with its log.
+waitProcessHealthy :: ProcessHandle -> Service -> Int -> IO Bool
+waitProcessHealthy process service remaining = do
+  exited <- getProcessExitCode process
+  case exited of
+    Just code -> do
+      logged <- BS.readFile (serviceRoot service <> "/service.log")
+      assertFailure ("the service process exited (" <> show code <> "): " <> T.unpack (TE.decodeUtf8With lenientDecode logged))
+    Nothing -> do
+      reply <- UnliftIO.tryAny (get service Nothing "/health")
+      case reply of
+        Right r | replyStatus r == 200 -> pure True
+        _ | remaining <= 0 -> pure False
+        _ -> threadDelay 100000 >> waitProcessHealthy process service (remaining - 1)
 
 -- | Waits for /health; a service that stopped fails at once with its reason.
 waitHealthy :: UnliftIO.Async (Either T.Text ()) -> Service -> Int -> IO Bool
@@ -355,6 +422,7 @@ launcherProcess service arguments = do
       , ("LOCKSTEP_DATA", dataDirectory service)
       , ("LOCKSTEP_PORT", show (servicePort service))
       , ("LOCKSTEP_STUB", stub)
+      , ("LOCKSTEP_SYNC", syncDirectory service)
       ]
   pure ((proc "bash" (launcher : arguments)) {env = Just environment})
 
@@ -429,15 +497,24 @@ dockerStub =
     , "printf 'begin %s\\n' \"$*\" >> \"$stub/calls\""
     , "if [ -s \"$stub/delay\" ]; then sleep \"$(cat \"$stub/delay\")\"; fi"
     , "code=0"
+    , "missing="
     , "case \"$1\" in"
     , "  run)"
     , "    refused=$(cat \"$stub/refuse\" 2>/dev/null || true)"
     , "    for argument in \"$@\"; do"
     , "      case $argument in"
-    , "        *source=*) if [ -n \"$refused\" ]; then case $argument in *\"$refused\"*) code=125 ;; esac; fi ;;"
+    , "        *source=*)"
+    , "          source=${argument#*source=}"
+    , "          source=${source%%,*}"
+    , "          if [ ! -e \"$source\" ]; then missing=$source; code=125; fi"
+    , "          if [ -n \"$refused\" ]; then case $argument in *\"$refused\"*) code=125 ;; esac; fi"
+    , "          ;;"
     , "      esac"
     , "    done"
-    , "    if [ \"$code\" = 0 ]; then touch \"$stub/running\"; else echo 'docker: Error response from daemon: mounts denied: the path is not shared from the host.' >&2; fi"
+    , "    if [ -n \"$missing\" ]; then"
+    , "      # The daemon's own words (Docker 29.8.2, captured from a real refusal), for a bind source that is not there."
+    , "      printf 'docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: %s\\n\\nRun '\\''docker run --help'\\'' for more information\\n' \"$missing\" >&2"
+    , "    elif [ \"$code\" = 0 ]; then touch \"$stub/running\"; else echo 'docker: Error response from daemon: mounts denied: the path is not shared from the host.' >&2; fi"
     , "    ;;"
     , "  rm) rm -f \"$stub/running\" ;;"
     , "  container) if [ -f \"$stub/running\" ]; then echo true; else echo false; fi ;;"

@@ -24,8 +24,11 @@ import System.Directory
   ( createDirectoryIfMissing
   , createDirectoryLink
   , doesDirectoryExist
+  , doesFileExist
   , listDirectory
+  , removeDirectory
   , removeDirectoryLink
+  , removeFile
   , renameDirectory
   )
 import System.IO (FilePath)
@@ -54,7 +57,9 @@ import Lockstep.Support.Service
   , openSession
   , post
   , refuseSharing
+  , syncDirectory
   , withService
+  , withServiceProcess
   )
 
 tests :: TestTree
@@ -77,6 +82,9 @@ tests =
     , testCase "a Git directory replaced before a restart, even by a clone sharing its commits, is refused until authorized; an intact one stays ready" replacementRepository
     , testCase "an authorization that is not committed is never published" uncommittedChange
     , testCase "a committed retry is published even when its request was interrupted" committedRetry
+    , testCase "a folder removed after it was checked is refused by Docker itself, not as a File Sharing setting; the other new folder is shared" vanishedBeforeSharing
+    , testCase "the service process killed before an authorization commits: nothing of it exists or is published" killedBeforeCommit
+    , testCase "the service process killed after an authorization commits, before publishing: it is published and set up" killedAfterCommit
     , testCase "a directory Docker refused stays bound: a link retargeted before trying again is refused" refusedThenRetargeted
     , testCase "a link that now leads to another folder is refused until it is authorized again" retargetedLink
     , testCase "a created folder that is gone is not created again" vanishedFolder
@@ -619,6 +627,97 @@ committedRetry =
     refuseSharing service ""
     _ <- applyFolders service
     ready service project
+
+{- | Creates a project with the real service process held at the sync point;
+once it is held there, kills the process (SIGKILL) and starts it again. The
+request that was being handled gets no answer.
+-}
+killedWhileCreating :: Service -> BS.ByteString -> FilePath -> String -> String -> IO ()
+killedWhileCreating service cookie point name location = do
+  let
+    hold = syncDirectory service <> "/" <> point <> ".hold"
+  BS.writeFile hold BS.empty
+  creating <- UnliftIO.async (UnliftIO.tryAny (post service (Just cookie) "/projects/setup" (setupForm [("name", name), ("kind", "new"), ("repository", "create"), ("location", location)])))
+  eventually "the service to be held" (doesFileExist (syncDirectory service <> "/" <> point <> ".reached"))
+  serviceRestart service
+  removeFile hold
+  answered <- UnliftIO.wait creating
+  assertBool "the killed process did not answer the request" (either (const True) ((/= 303) . replyStatus) answered)
+
+projectsNamed :: Service -> String -> IO Int
+projectsNamed service name = do
+  projects <- O.runOrville (servicePool service) (O.findEntitiesBy DB.projectTable mempty)
+  pure (L.length [p | p <- projects, Project.projectNameToText (Project.projectName (DB.entity p)) == T.pack name])
+
+{- | The real service process is killed while a new project's authorization
+is written but not committed: when it starts again nothing of it exists, the
+launcher is asked for nothing new, and its folder is never created.
+-}
+killedBeforeCommit :: Assertion
+killedBeforeCommit =
+  withServiceProcess $ \service -> do
+    cookie <- openSession service
+    let
+      folder = serviceRoot service <> "/never-committed"
+    before <- desiredFolders service
+    killedWhileCreating service cookie "authorization-open" "Never" folder
+    -- The restarted reconciler's rounds publish only what was committed.
+    threadDelay 4000000
+    _ <- applyFolders service
+    desiredFolders service >>= (@?= before)
+    doesDirectoryExist folder >>= (@?= False)
+    projectsNamed service "Never" >>= (@?= 0)
+
+{- | The real service process is killed after a new project's authorization is
+committed, before it is published: the restarted service publishes it from
+the committed records, the launcher answers, and the project is set up.
+-}
+killedAfterCommit :: Assertion
+killedAfterCommit =
+  withServiceProcess $ \service -> do
+    cookie <- openSession service
+    let
+      folder = serviceRoot service <> "/committed-unpublished"
+    killedWhileCreating service cookie "authorization-committed" "Committed" folder
+    projectsNamed service "Committed" >>= (@?= 1)
+    eventually "the committed authorization to be published" $
+      L.any (\(_, _, path) -> path == T.pack folder) <$> desiredFolders service
+    _ <- applyFolders service
+    projects <- O.runOrville (servicePool service) (O.findEntitiesBy DB.projectTable mempty)
+    case [DB.entityKey p | p <- projects, Project.projectNameToText (Project.projectName (DB.entity p)) == T.pack "Committed"] of
+      [project] -> ready service project
+      _ -> assertFailure "the committed project is not there once"
+    doesDirectoryExist (folder <> "/.git") >>= (@?= True)
+
+{- | A new folder is removed after the launcher checked it, before Docker
+shares it (the launcher held there): Docker itself refuses the mount, in the
+daemon's own words. The project's setup fails with Docker's reason, not as a
+Docker Desktop File Sharing setting, and the other new folder of the same
+request is still shared.
+-}
+vanishedBeforeSharing :: Assertion
+vanishedBeforeSharing =
+  withService $ \service -> do
+    cookie <- openSession service
+    let
+      gone = serviceRoot service <> "/vanishing"
+      kept = serviceRoot service <> "/staying"
+      hold = syncDirectory service <> "/before-share.hold"
+    vanishing <- newIn service cookie "Vanishing" gone
+    staying <- newIn service cookie "Staying" kept
+    BS.writeFile hold BS.empty
+    applying <- UnliftIO.async (applyFolders service)
+    eventually "the launcher to be held before sharing" (doesFileExist (syncDirectory service <> "/before-share.reached"))
+    removeDirectory gone
+    removeFile hold
+    _ <- UnliftIO.wait applying
+    failedWith service vanishing (T.pack "bind source path does not exist")
+    failedWith service vanishing (T.pack "not a Docker Desktop sharing setting")
+    answer <- launcherAnswer service gone
+    assertBool ("not answered as a File Sharing setting: " <> T.unpack answer) (not (T.pack "File sharing" `T.isInfixOf` answer))
+    ready service staying
+    shared <- lastShared service
+    assertBool "the other new folder is shared" (L.any (\(source, _, _) -> source == T.pack kept) shared)
 
 -- | The generation of the request in @mounts.desired@.
 desiredGeneration :: Service -> IO (Maybe Repository.MountGeneration)

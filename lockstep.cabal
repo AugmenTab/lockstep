@@ -80,6 +80,7 @@ library
       Lockstep.Effects.GitSupervisor
       Lockstep.Effects.Process
       Lockstep.Effects.Provider
+      Lockstep.Effects.Sync
       Lockstep.Effects.Vm
       Lockstep.Engine
       Lockstep.Engine.Binding

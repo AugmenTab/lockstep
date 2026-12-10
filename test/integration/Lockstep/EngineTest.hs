@@ -9,25 +9,30 @@ module Lockstep.EngineTest
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (forever)
+import Control.Monad (forever, unless)
+import Data.Aeson ((.:))
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List qualified as L
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Traversable (for)
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
-import System.Directory (createDirectory, doesFileExist, removeFile, renameDirectory)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
+import System.Posix.Signals (nullSignal, signalProcessGroup)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
 import Text.Show (show)
 import UnliftIO.Async (concurrently, withAsync)
-import UnliftIO.Exception (tryAny)
+import UnliftIO.Exception (finally, tryAny)
 
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.Project qualified as Project
@@ -36,12 +41,15 @@ import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Roles qualified as Roles
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
+import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
+import Lockstep.Effects.Provider (exchangeRoot)
 import Lockstep.Engine (Decided (..), acceptWork, correctWork, effectiveSetting, requestStop, resumeRun, saveSetting, startRun)
 import Lockstep.Engine.Machinery (Checkpoint (..))
 import Lockstep.Kernel.Engineering (ContractCheck (..), Role (..), Stage (..), stageText)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId, identityText)
 import Lockstep.Kernel.Queue (Column (..))
+import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Runs (artifactPath, sha256Hex)
 import Lockstep.Session (Owner (..), findOwner)
@@ -62,6 +70,7 @@ import Lockstep.Support.Engine
   , providerFailure
   , reviewJson
   , script
+  , throughExchange
   , unreadableAnswer
   , unsettledEnd
   , waitingForCancel
@@ -90,6 +99,7 @@ tests =
     , testCase "while a run works, its project's settings, its Work Unit and its prerequisites cannot change; the name can" guardedChanges
     , testCase "simultaneous Starts in two projects and a Start racing a folder change: one wins, never both; Resume waits while another runs" startRaces
     , testCase "after a restart an interrupted run waits for a person and resumes; an interrupted acceptance is finished from the branch" recovery
+    , testCase "the service stops while an invocation really runs: once it starts again, the invocation is cancelled through the provider, its processes end, and the run waits for a person" liveInterruption
     , testCase "through the pages: Start, the live run, Pause and the answer that resumes it, the evidence, the artifact, correcting and accepting" throughThePages
     , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it" decisions
     , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
@@ -1254,3 +1264,78 @@ adoptedWrites =
     _ <- applyFolders service
     second <- addUnit setup project "Farewell"
     assertBool "after revoking, the Engineer is refused again" . refusedReadOnly =<< start setup project second
+
+{- | The service stops while a role's invocation really runs: the real
+invoker (@runtime/provider/invoker@) runs a stand-in CLI that starts a child
+in its process group and waits on another, as a long model call does (in this
+test's own container; nothing reaches a model provider). Nothing cancels the
+invocation as the service stops, as when its process is killed. When the
+service starts again, the invocation is cancelled through the provider, every
+process of its group ends, and the run waits for a person.
+-}
+liveInterruption :: Assertion
+liveInterruption =
+  withEngine $ \setup -> withInvoker $ do
+    (project, _) <- readyProject setup "Live"
+    unit <- addUnit setup project "Feature"
+    throughExchange (setupFixture setup)
+    key <- started setup project unit
+    (name, group) <- startedInvocation
+    assertBool "the CLI's process group runs" =<< groupAlive group
+    serviceRestart (setupService setup)
+    _ <- applyFolders (setupService setup)
+    run <- reaches setup key Attention
+    assertEqual "it resumes where it was" (Just Planning) (E.runResumeStage run)
+    until' "every process of the CLI's group to end" (not <$> groupAlive group)
+    ending <- BS.readFile (exchangeRoot <> "/" <> name <> "/exit.json")
+    assertBool ("the provider says it was cancelled: " <> show ending) ("\"cancelled\"" `BS.isInfixOf` ending)
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertEqual "the interrupted invocation is recorded" ["interrupted"] (fmap (E.invocationOutcome . DB.entity) invocations)
+    assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
+    assertEqual "it is the one that ran" [T.pack name] (fmap (E.invocationExchange . DB.entity) invocations)
+
+-- | The invocation the invoker started, and its process group.
+startedInvocation :: IO (FilePath, Int)
+startedInvocation = do
+  found <- newIORef Nothing
+  until' "the invoker to start the CLI" $ do
+    names <- listDirectory exchangeRoot
+    pids <- for names $ \n -> do
+      body <- tryAny (BS.readFile (exchangeRoot <> "/" <> n <> "/started.json"))
+      pure [(n, pid) | Right b <- [body], Just record <- [Aeson.decodeStrict b], Just pid <- [parseMaybe (.: "pid") record]]
+    atomicModifyIORef' found (const (listToMaybe (L.concat pids), ()))
+    isJust <$> readIORef found
+  readIORef found >>= maybe (assertFailure "no invocation started") pure
+
+-- | Whether any process of the group is left.
+groupAlive :: Int -> IO Bool
+groupAlive group =
+  isRight <$> tryAny (signalProcessGroup nullSignal (fromIntegral group))
+
+{- | The real invoker serving the exchange for the action, with a stand-in at
+the CLI's path (this test's own container has no real CLI; the test refuses
+to replace one).
+-}
+withInvoker :: IO a -> IO a
+withInvoker action = do
+  let
+    cli = "/usr/local/bin/claude"
+  present <- doesFileExist cli
+  standIn <- if present then BS.isPrefixOf "#!/bin/sh\n" <$> BS.readFile cli else pure True
+  unless standIn (assertFailure "this container has a real CLI at the invoker's path; the test will not replace it")
+  BS.writeFile cli "#!/bin/sh\nsleep 300 &\nsleep 301\n"
+  setFileMode cli 0o755
+  removePathForcibly exchangeRoot
+  createDirectoryIfMissing True exchangeRoot
+  invoker <- makeAbsolute "runtime/provider/invoker"
+  cancel <- newCancel
+  let
+    spec =
+      RunSpec
+        { runArgv = ["python3", T.pack invoker]
+        , runDirectory = "/"
+        , runEnvironment = runnerEnvironment "/root"
+        , runLimits = Limits {limitWallMillis = 600000, limitStdoutBytes = 1048576, limitStderrBytes = 1048576}
+        }
+  withAsync (runDirect cancel spec) $ \_ ->
+    action `finally` (cancelRun cancel >> removeFile cli >> removePathForcibly exchangeRoot)

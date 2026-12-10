@@ -16,6 +16,7 @@ module Lockstep.Support.Engine
   , newFixture
   , fixtureMachinery
   , holdAt
+  , throughExchange
   , Step
   , script
   , answering
@@ -54,8 +55,8 @@ import System.Posix.Files (setFileMode)
 import Text.Show (show)
 
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
-import Lockstep.Effects.Provider (RoleRequest (..))
-import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), invocationEnding, prepareRun, readStream)
+import Lockstep.Engine.Machinery (Checkpoint (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), confirmProviderEnded, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Role (..), Usage (..))
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -82,6 +83,10 @@ data Fixture
   , fixtureHeld :: IORef Bool
   -- ^ whether it reached that checkpoint
   , fixtureGuest :: FilePath
+  , fixtureExchange :: IORef Bool
+  {- ^ whether roles go through the real exchange to the real invoker
+  ('throughExchange') instead of the script
+  -}
   }
 
 {- | The fixture's VMs live under the directory, which is made traversable
@@ -92,7 +97,22 @@ newFixture root = do
   createDirectoryIfMissing True root
   setFileMode root 0o755
   guest <- makeAbsolute "runtime/vm/guest-exec"
-  Fixture root <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef 0 <*> newIORef [] <*> newIORef True <*> newIORef Nothing <*> newIORef False <*> pure guest
+  Fixture root <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef 0 <*> newIORef [] <*> newIORef True <*> newIORef Nothing <*> newIORef False <*> pure guest <*> newIORef False
+
+{- | From now on every role goes through the real exchange
+('Lockstep.Effects.Provider.exchangeRoot') to whatever invoker serves it, and
+an invocation's end is confirmed by the real cancellation
+('confirmProviderEnded'). An invocation is only watched until it ends: when
+the service is stopped, nothing cancels it, as when its process is killed.
+-}
+throughExchange :: Fixture -> IO ()
+throughExchange fixture =
+  atomicModifyIORef' (fixtureExchange fixture) (const (True, ()))
+
+-- | Short deadlines for the real exchange in tests.
+exchangeDeadlines :: Deadlines
+exchangeDeadlines =
+  Deadlines {deadlineGrace = 5, deadlineConfirm = 20, deadlinePoll = 200000}
 
 -- | Adds steps for roles, taken in order (each role's own steps in the order given).
 script :: Fixture -> [(Role, Step)] -> IO ()
@@ -154,25 +174,14 @@ fixtureMachinery fixture =
         pure (either (\reason -> Left ("the check's processes could not be ended: " <> reason)) (const result) settled)
     , fetchFrom = \path -> guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture Verifier] Nothing
     , invoke = \place request shouldCancel -> do
-        let
-          role
-            | requestSystem request == plannerSystem = Planner
-            | requestSystem request == implementerSystem = Implementer
-            | otherwise = Reviewer
-        atomicModifyIORef' (fixturePrompts fixture) (\p -> (p <> [(role, requestPrompt request)], ()))
-        atomicModifyIORef' (fixtureTools fixture) (\p -> (p <> [(role, requestTools request)], ()))
-        next <-
-          atomicModifyIORef' (fixtureSteps fixture) $ \steps ->
-            case L.break ((== role) . fst) steps of
-              (before, (_, s) : after) -> (before <> after, Just s)
-              _ -> (steps, Nothing)
-        case next of
-          Just s -> s (workspace fixture place) shouldCancel
-          Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) Nothing [])
+        live <- readIORef (fixtureExchange fixture)
+        if live then exchanged request else scripted place request shouldCancel
     , confirmEnded = \_ name -> do
         atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [name], ()))
-        confirms <- readIORef (fixtureConfirms fixture)
-        pure (Ended confirms Nothing)
+        live <- readIORef (fixtureExchange fixture)
+        if live
+          then (`Ended` Nothing) <$> confirmProviderEnded exchangeDeadlines name
+          else (`Ended` Nothing) <$> readIORef (fixtureConfirms fixture)
     , reached = \checkpoint -> do
         hold <- atomicModifyIORef' (fixtureHoldAt fixture) $ \armed ->
           if armed == Just checkpoint then (Nothing, True) else (armed, False)
@@ -182,6 +191,38 @@ fixtureMachinery fixture =
           forever (threadDelay 1000000)
     }
  where
+  -- Through the exchange, watched until the invoker says how it ended.
+  exchanged request = do
+    prepared <- prepareRun request
+    case prepared of
+      Left reason -> pure (RoleResult (RoleFailed reason) Nothing [])
+      Right () -> do
+        let
+          name = requestExchange request
+          watch = do
+            ending <- invocationEnding name
+            case ending of
+              Nothing -> threadDelay 200000 >> watch
+              Just how -> do
+                stream <- readStream name
+                pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream))
+        watch
+  scripted place request shouldCancel = do
+    let
+      role
+        | requestSystem request == plannerSystem = Planner
+        | requestSystem request == implementerSystem = Implementer
+        | otherwise = Reviewer
+    atomicModifyIORef' (fixturePrompts fixture) (\p -> (p <> [(role, requestPrompt request)], ()))
+    atomicModifyIORef' (fixtureTools fixture) (\p -> (p <> [(role, requestTools request)], ()))
+    next <-
+      atomicModifyIORef' (fixtureSteps fixture) $ \steps ->
+        case L.break ((== role) . fst) steps of
+          (before, (_, s) : after) -> (before <> after, Just s)
+          _ -> (steps, Nothing)
+    case next of
+      Just s -> s (workspace fixture place) shouldCancel
+      Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) Nothing [])
   asRoot =
     guest Nothing
   guest account args input = do
