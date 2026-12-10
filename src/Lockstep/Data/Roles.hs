@@ -34,6 +34,7 @@ import Lockstep.Kernel.Engineering
   , Polarity (..)
   , Requirement (..)
   , ReviewVerdict
+  , Ruling (..)
   , Supersession (..)
   , implementerOutcomeText
   , obligationIdText
@@ -235,6 +236,7 @@ data ReviewerAnswer
   { reviewerVerdict :: ReviewVerdict
   , reviewerSummary :: T.Text
   , reviewerFindings :: [Finding]
+  , reviewerRulings :: Maybe [Ruling]
   }
 
 reviewerSchema :: FC.Fleece t => FC.Schema t ReviewerAnswer
@@ -245,6 +247,15 @@ reviewerSchema =
       #+ FC.required "verdict" reviewerVerdict (described "accept only if the candidate is correct, meets every requirement, has meaningful tests, stays in scope and is simple, and every refinement of the Contract keeps the Work Unit's intent; otherwise changes." (FC.boundedEnum reviewVerdictText))
       #+ FC.required "summary" reviewerSummary (described "Your assessment in a few sentences." FC.text)
       #+ FC.required "findings" reviewerFindings (described "Actionable findings; any blocking finding means changes." (FC.list findingSchema))
+      #+ FC.optional "refinements" reviewerRulings (described "One ruling for each numbered refinement of the Contract you were given (none if there are none)." (FC.list rulingSchema))
+
+rulingSchema :: FC.Fleece t => FC.Schema t Ruling
+rulingSchema =
+  FC.object $
+    FC.constructor Ruling
+      #+ FC.required "refinement" rulingNumber (described "The refinement's number." FC.integer)
+      #+ FC.required "upheld" rulingUpheld (described "true if the refined Contract still holds the Work Unit to its intent; false if it lets the work do less or something else (a person then decides)." FC.boolean)
+      #+ FC.required "reason" rulingReason (described "Why, in a sentence or two." FC.text)
 
 findingSchema :: FC.Fleece t => FC.Schema t Finding
 findingSchema =

@@ -49,7 +49,7 @@ import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
 import Lockstep.Database.Schema.Project (projectIdField)
-import Lockstep.Kernel.Engineering (Stage, stageText)
+import Lockstep.Kernel.Engineering (Effort, Model, Stage, stageText)
 import Lockstep.Kernel.GitBasis (CommitId)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId (..), WorkspaceId)
 
@@ -160,13 +160,13 @@ runFinishedField :: O.FieldDefinition O.Nullable (Maybe Time.UTCTime)
 runFinishedField =
   O.nullableField (O.utcTimestampField "finished_at")
 
-modelField :: O.FieldDefinition O.NotNull T.Text
+modelField :: O.FieldDefinition O.NotNull Model
 modelField =
-  O.boundedTextField "model" 64
+  Engineering.modelField "model"
 
-effortField :: O.FieldDefinition O.Nullable (Maybe T.Text)
+effortField :: O.FieldDefinition O.Nullable (Maybe Effort)
 effortField =
-  O.nullableField (O.boundedTextField "effort" 16)
+  Engineering.effortField "effort"
 
 -- | A run's revisions are numbered 1, 2, … once each.
 contractTable :: Entity.Table Engineering.ContractRevision
@@ -209,7 +209,7 @@ invocationTable =
       <*> O.marshallField Engineering.invocationExchange (O.addUniqueConstraint (O.boundedTextField "exchange" 64))
       <*> O.marshallField Engineering.invocationModel modelField
       <*> O.marshallField Engineering.invocationState Engineering.invocationStateField
-      <*> O.marshallField Engineering.invocationOutcome outcomeField
+      <*> O.marshallField Engineering.invocationOutcome Engineering.invocationOutcomeField
       <*> O.marshallField Engineering.invocationDetail detailField
       <*> O.marshallField Engineering.invocationInputTokens (tokens "input_tokens")
       <*> O.marshallField Engineering.invocationOutputTokens (tokens "output_tokens")
@@ -224,10 +224,6 @@ invocationRunField :: O.FieldDefinition O.NotNull RunId
 invocationRunField =
   runIdField
 
-outcomeField :: O.FieldDefinition O.NotNull T.Text
-outcomeField =
-  O.boundedTextField "outcome" 64
-
 detailField :: O.FieldDefinition O.NotNull T.Text
 detailField =
   O.unboundedTextField "detail"
@@ -239,12 +235,12 @@ finishedField =
 -- | The fields an invocation settles: state, outcome, detail, finish.
 invocationStateFields ::
   ( O.FieldDefinition O.NotNull Engineering.InvocationState
-  , O.FieldDefinition O.NotNull T.Text
+  , O.FieldDefinition O.NotNull Engineering.InvocationOutcome
   , O.FieldDefinition O.NotNull T.Text
   , O.FieldDefinition O.Nullable (Maybe Time.UTCTime)
   )
 invocationStateFields =
-  (Engineering.invocationStateField, outcomeField, detailField, finishedField)
+  (Engineering.invocationStateField, Engineering.invocationOutcomeField, detailField, finishedField)
 
 checkResultTable :: Entity.Table Engineering.CheckResult
 checkResultTable =
@@ -256,7 +252,7 @@ checkResultTable =
       <*> O.marshallField Engineering.checkCandidate (commitIdField "candidate")
       <*> O.marshallField Engineering.checkName (O.boundedTextField "name" 64)
       <*> O.marshallField Engineering.checkCommand (O.unboundedTextField "command")
-      <*> O.marshallField Engineering.checkOutcome outcomeField
+      <*> O.marshallField Engineering.checkOutcome Engineering.checkOutcomeField
       <*> O.marshallField Engineering.checkExit (O.nullableField (O.integerField "exit_status"))
       <*> O.marshallField Engineering.checkStdout (O.unboundedTextField "stdout")
       <*> O.marshallField Engineering.checkStderr (O.unboundedTextField "stderr")
@@ -304,11 +300,11 @@ providerWorkspaceField :: O.FieldDefinition O.NotNull WorkspaceId
 providerWorkspaceField =
   O.addUniqueConstraint workspaceIdField
 
-providerModelField :: O.FieldDefinition O.NotNull T.Text
+providerModelField :: O.FieldDefinition O.NotNull Model
 providerModelField =
   modelField
 
-providerEffortField :: O.FieldDefinition O.Nullable (Maybe T.Text)
+providerEffortField :: O.FieldDefinition O.Nullable (Maybe Effort)
 providerEffortField =
   effortField
 

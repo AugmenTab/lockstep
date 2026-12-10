@@ -9,6 +9,10 @@
 #   ./lockstep build      rebuild the Lockstep service from this checkout
 #   ./lockstep folders    apply the project folders Lockstep asked for now
 #                         (start keeps doing this in the background)
+#   ./lockstep vm-image PACKAGE...
+#                         give the VMs (which have no network) these Ubuntu
+#                         packages, for a project whose commands need them;
+#                         --pinned goes back to the pinned image. Stop first.
 #
 # Lockstep runs in Docker. It sees only the project folders you authorize when
 # you create or adopt a project, each at its own path; never your whole home
@@ -107,7 +111,7 @@ fail() {
 }
 
 usage() {
-  sed -n '3,23p' "$launcher" | sed 's/^# \{0,1\}//'
+  sed -n '3,27p' "$launcher" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------- prerequisites
@@ -797,6 +801,35 @@ cmd_stop() {
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
 }
 
+# Makes the VMs' image: the pinned image with the Ubuntu packages named (and
+# only those) installed. It is the way to give a project's build, test or
+# checks a program the pinned image lacks, which a run asks for before it
+# starts. With --pinned, the VMs go back to the pinned image. Lockstep must be
+# stopped: no VM may run while its image changes.
+cmd_vm_image() {
+  local p d why
+  own_installation
+  [ $# -gt 0 ] || fail "Name the Ubuntu packages the VMs need (for example: ./lockstep vm-image nodejs npm), or --pinned for the pinned image alone."
+  running && fail "Stop Lockstep first (./lockstep stop): no VM may run while its image changes."
+  for d in "$vm_dir"/*/; do
+    [ -d "$d" ] || continue
+    [ -z "$(vm_pid "$(basename "$d")")" ] || fail "The VM $(basename "$d") is still running; stop Lockstep first (./lockstep stop)."
+  done
+  if [ "$*" = --pinned ]; then
+    rm -f "$vm_dir/provisioned.img" "$vm_dir/provisioned.sha256" "$vm_dir/provisioned.packages"
+    say "The VMs start from the pinned image again; each project's development VM is made again when it next starts."
+    return
+  fi
+  for p in "$@"; do
+    [[ $p =~ ^[a-z0-9][a-z0-9.+-]{0,62}$ ]] || fail "Not an Ubuntu package name: $p"
+  done
+  mkdir -p "$vm_dir"
+  say "Making the VMs' image with: $*. It boots the pinned image once, with a network, to install them; this can take several minutes."
+  why=$(vm_provision "$@")
+  [ "$why" = ok ] || fail "The VMs' image could not be made: $why"
+  say "The VMs now start from an image with: $*. Each project's development VM is made again from it when it next starts."
+}
+
 cmd_diagnose() {
   local ok=true verdict path reason
   mkdir -p "$state_dir" "$log_dir"
@@ -847,6 +880,7 @@ case "${1:-}" in
   tick) cmd_tick ;;
   vms) own_installation; apply_vms; cat "$state_dir/vms.status" ;;
   build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
+  vm-image) shift; cmd_vm_image "$@" ;;
   "" | help | -h | --help) usage ;;
   *) complain "unknown command: $1"; usage >&2; exit 64 ;;
 esac

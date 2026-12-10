@@ -153,14 +153,84 @@ write_files:
 EOF
   instance=$(vm_sha "$s/user-data" | cut -c 1-16)
   printf 'instance-id: lockstep-%s-%s\nlocal-hostname: lockstep-%s\n' "$1" "$instance" "$1" > "$s/meta-data"
+  vm_make_iso "$s" "$d/seed.iso"
+}
+
+# A cloud-init seed (cidata) image of the folder's user-data and meta-data.
+vm_make_iso() { # FOLDER ISO
   if command -v hdiutil > /dev/null 2>&1; then
-    hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o "$d/seed.iso" "$s" > /dev/null 2>&1
+    hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o "$2" "$1" > /dev/null 2>&1
   elif command -v genisoimage > /dev/null 2>&1; then
-    genisoimage -quiet -output "$d/seed.iso" -volid cidata -joliet -rock "$s/user-data" "$s/meta-data" > /dev/null 2>&1
+    genisoimage -quiet -output "$2" -volid cidata -joliet -rock "$1/user-data" "$1/meta-data" > /dev/null 2>&1
   else
     return 1
   fi
-  [ -f "$d/seed.iso" ]
+  [ -f "$2" ]
+}
+
+# The image VMs start from: the one ./lockstep vm-image provisioned from the
+# pinned image, if there is one, else the pinned image. Prints its path, or a
+# reason (a provisioned image that is not the one recorded is refused).
+vm_backing() {
+  local p=$vm_dir/provisioned
+  if [ ! -f "$p.img" ]; then
+    echo "$vm_dir/base.img"
+  elif [ -f "$p.sha256" ] && [ ! -L "$p.img" ] && [ "$(vm_sha "$p.img")" = "$(cat "$p.sha256")" ]; then
+    echo "$p.img"
+  else
+    echo "the provisioned VM image is not the one ./lockstep vm-image made; run it again"
+  fi
+}
+
+# Makes the provisioned image: the pinned image with these Ubuntu packages
+# installed, by booting it once with a network (the only time a VM has one)
+# and nothing of Lockstep's; it is checked to hold every package, cleaned for
+# a first boot, and recorded with its digest and packages. Prints ok or a
+# reason. Its log is $vm_dir/image/serial.log.
+vm_provision() { # PACKAGE...
+  local b=$vm_dir/image p=$vm_dir/provisioned accel why i pid
+  accel=$(vm_accel) || { echo "this computer has no supported hypervisor"; return; }
+  command -v qemu-system-aarch64 > /dev/null 2>&1 || { echo "QEMU is not installed (qemu-system-aarch64)"; return; }
+  why=$(vm_image_ready)
+  [ "$why" = ok ] || { echo "$why"; return; }
+  rm -rf "$b"
+  mkdir -p "$b/seed"
+  {
+    printf '#cloud-config\npackage_update: true\npackages:\n'
+    printf '  - %s\n' "$@"
+    printf 'runcmd:\n'
+    printf '  - [sh, -c, "dpkg -s %s > /dev/null && echo LOCKSTEP-PACKAGES-INSTALLED > /dev/ttyAMA0"]\n' "$*"
+    printf '  - [cloud-init, clean, --logs, --machine-id, --seed]\n'
+    printf 'power_state:\n  mode: poweroff\n  condition: true\n'
+  } > "$b/seed/user-data"
+  printf 'instance-id: lockstep-image-%s\nlocal-hostname: lockstep-image\n' "$(vm_sha "$b/seed/user-data" | cut -c 1-16)" > "$b/seed/meta-data"
+  vm_make_iso "$b/seed" "$b/seed.iso" || { echo "the image's first-boot configuration could not be made"; return; }
+  # 8 GiB, the smallest disk a VM may have: its first boot grows the root
+  # partition to the disk, and a VM's disk over this image is never smaller.
+  qemu-img create -q -f qcow2 -b "$vm_dir/base.img" -F qcow2 "$b/disk.qcow2" 8G > /dev/null 2>&1 || { echo "the image's disk could not be made"; return; }
+  qemu-system-aarch64 -name lockstep-image -machine virt -accel "$accel" -cpu host -smp 2 -m 2048 \
+    -bios edk2-aarch64-code.fd -nodefaults -monitor none -display none \
+    -serial "file:$b/serial.log" -drive "if=virtio,file=$b/disk.qcow2" \
+    -drive "if=virtio,format=raw,readonly=on,file=$b/seed.iso" \
+    -netdev user,id=n,ipv6=off -device virtio-net-pci,netdev=n \
+    -daemonize -pidfile "$b/qemu.pid" > "$b/qemu.log" 2>&1 8>&- 9>&- || { echo "QEMU did not start (see $b/qemu.log)"; return; }
+  pid=$(cat "$b/qemu.pid")
+  # It powers itself off when the packages are installed (at most 30 minutes).
+  for i in $(seq 1 1800); do kill -0 "$pid" 2> /dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2> /dev/null; then
+    kill "$pid" 2> /dev/null
+    echo "the image was not ready within 30 minutes (see $b/serial.log)"
+    return
+  fi
+  grep -q LOCKSTEP-PACKAGES-INSTALLED "$b/serial.log" || { echo "not every package was installed (see $b/serial.log)"; return; }
+  qemu-img convert -q -O qcow2 "$b/disk.qcow2" "$p.img.partial" > /dev/null 2>&1 || { rm -f "$p.img.partial"; echo "the image could not be written"; return; }
+  chmod 444 "$p.img.partial"
+  vm_sha "$p.img.partial" > "$p.sha256.partial"
+  printf '%s\n' "$@" > "$p.packages"
+  mv "$p.img.partial" "$p.img"
+  mv "$p.sha256.partial" "$p.sha256"
+  rm -rf "$b"
+  echo ok
 }
 
 # The live QEMU pid of the VM, or nothing: the PID file's process only if it
@@ -179,7 +249,7 @@ vm_pid() { # NAME
 # Starts the VM (its disk made first if it has none). Prints ok or a reason. A
 # verifier is only ever started fresh: one still running is refused, not reused.
 vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
-  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel
+  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel backing key
   [[ $cpus =~ ^[0-9]{1,2}$ ]] && [[ $mem =~ ^[0-9]{3,6}$ ]] && [[ $disk =~ ^[0-9]{1,4}$ ]] || { echo "the VM's resources are invalid"; return; }
   if [ "$kind" = verify ]; then
     [[ $token =~ ^[0-9a-f]{16,64}$ ]] || { echo "the verifier's token is invalid"; return; }
@@ -190,15 +260,23 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   accel=$(vm_accel) || { echo "this computer has no supported hypervisor"; return; }
   why=$(vm_image_ready)
   [ "$why" = ok ] || { echo "$why"; return; }
+  backing=$(vm_backing)
+  [ -f "$backing" ] || { echo "$backing"; return; }
+  key="$backing $vm_image_digest"
+  [ "$backing" = "$vm_dir/base.img" ] || key="$backing $(cat "$vm_dir/provisioned.sha256")"
   vm_prepare "$name"
   vm_write_access
   vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
-  # A verifier always starts from the clean image.
+  # A verifier always starts from the clean image; a development VM's disk is
+  # made again when the image changed (it holds nothing a run needs: each
+  # step restores its workspace).
   [ "$kind" = verify ] && rm -f "$d/disk.qcow2"
+  [ "$(cat "$d/backing" 2>/dev/null || true)" = "$key" ] || rm -f "$d/disk.qcow2"
   if [ ! -f "$d/disk.qcow2" ]; then
-    qemu-img create -q -f qcow2 -b "$vm_dir/base.img" -F qcow2 "$d/disk.qcow2.partial" "${disk}G" > /dev/null 2>&1 ||
+    qemu-img create -q -f qcow2 -b "$backing" -F qcow2 "$d/disk.qcow2.partial" "${disk}G" > /dev/null 2>&1 ||
       { rm -f "$d/disk.qcow2.partial"; echo "the VM's disk could not be made"; return; }
     mv "$d/disk.qcow2.partial" "$d/disk.qcow2"
+    printf '%s\n' "$key" > "$d/backing"
   fi
   qemu-system-aarch64 -name "lockstep-$name" -machine virt -accel "$accel" -cpu host -smp "$cpus" -m "$mem" \
     -bios edk2-aarch64-code.fd -nodefaults -monitor none -display none \

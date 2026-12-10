@@ -33,6 +33,7 @@ module Lockstep.Support.Engine
   , contractJson
   , implementerJson
   , reviewJson
+  , ruledJson
   , workspace
   ) where
 
@@ -56,6 +57,7 @@ import Text.Show (show)
 
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), invocationEnding, prepareRun, readStream)
+import Lockstep.Effects.Vm (foundPrograms)
 import Lockstep.Engine.Machinery (Checkpoint (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), confirmProviderEnded, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Role (..), Usage (..))
@@ -168,6 +170,8 @@ fixtureMachinery fixture =
             | resultOutcome r == Exited 0 -> Right []
             | resultOutcome r == Exited 5 -> Right (T.lines (TE.decodeUtf8With lenientDecode (resultStdout r)))
           other -> Left (either id (T.pack . show . resultOutcome) other)
+    , programsAt = \_ programs ->
+        fmap (foundPrograms . TE.decodeUtf8With lenientDecode) <$> asRoot ("--which" : fmap T.unpack programs) Nothing
     , checkIn = \command seconds -> do
         result <- as (Just "check") ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture Verifier <> " && " <> T.unpack command] Nothing
         settled <- asRoot ["--settle", "check"] Nothing
@@ -376,4 +380,14 @@ reviewJson verdict blocking =
     [ "verdict" .= verdict
     , "summary" .= ("Reviewed." :: T.Text)
     , "findings" .= [Aeson.object ["severity" .= ("blocking" :: T.Text), "detail" .= b] | b <- blocking]
+    ]
+
+-- | An accepting review that rules on the Contract's numbered refinements: (number, upheld, reason).
+ruledJson :: [(Int, Bool, T.Text)] -> Aeson.Value
+ruledJson rulings =
+  Aeson.object
+    [ "verdict" .= ("accept" :: T.Text)
+    , "summary" .= ("Reviewed." :: T.Text)
+    , "findings" .= ([] :: [Aeson.Value])
+    , "refinements" .= [Aeson.object ["refinement" .= n, "upheld" .= upheld, "reason" .= reason] | (n, upheld, reason) <- rulings]
     ]

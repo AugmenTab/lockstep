@@ -151,6 +151,7 @@ import Lockstep.Kernel.Engineering
   , ReviewVerdict (..)
   , Revision (..)
   , Role (..)
+  , Scrutiny (..)
   , Stage (..)
   , Usage (..)
   , afterCandidateRefused
@@ -159,7 +160,9 @@ import Lockstep.Kernel.Engineering
   , afterReview
   , afterUnreadable
   , behaviorChecks
+  , commandPrograms
   , contractRefusal
+  , defaultModel
   , defaultPolicy
   , failsAsStated
   , inScope
@@ -167,8 +170,10 @@ import Lockstep.Kernel.Engineering
   , revisionOf
   , roleLabel
   , roleTools
+  , scrutinyOf
   , stageActive
   , stageLabel
+  , toolchainPrograms
   , unitObligations
   , usageTotal
   )
@@ -300,7 +305,7 @@ settleOpen engine i = do
             O.updateEntity DB.invocationTable (DB.entityKey i) $
               (withUsage usage invocation)
                 { E.invocationState = E.InvocationSettled
-                , E.invocationOutcome = if E.invocationState invocation == E.InvocationRunning then "interrupted" else E.invocationOutcome invocation
+                , E.invocationOutcome = if E.invocationState invocation == E.InvocationRunning then E.OutcomeInterrupted else E.invocationOutcome invocation
                 , E.invocationDetail = E.invocationDetail invocation <> "\nLockstep cancelled it and confirmed it ended." <> usageNote
                 , E.invocationFinishedAt = Just now
                 }
@@ -311,7 +316,7 @@ settleOpen engine i = do
             O.updateEntity DB.invocationTable (DB.entityKey i) $
               (withUsage usage invocation)
                 { E.invocationState = E.InvocationUnsettled
-                , E.invocationOutcome = "unsettled"
+                , E.invocationOutcome = E.OutcomeUnsettled
                 , E.invocationDetail = "Lockstep could not confirm that this invocation, and every process it started, ended. Nothing new runs until it can."
                 }
             withRun (DB.entityKey r) $ \current -> current {E.runTokens = E.runTokens current + fromIntegral (max 0 added)}
@@ -428,9 +433,10 @@ planningStep engine r = do
     Nothing -> pure ()
     Just binding -> do
       prepared <- prepareDevelopment engine run (Just [])
-      case prepared of
+      ready <- either (pure . Left) (const (readiness engine project binding)) prepared
+      case ready of
         Left reason -> toAttention engine key Planning reason
-        Right () -> do
+        Right programs -> do
           brief <- unitBrief engine run binding
           previous <- latestContract engine key
           heard <-
@@ -442,10 +448,33 @@ planningStep engine r = do
               (fmap (E.contractRevision . DB.entity) previous)
               (jsonSchema contractSchema)
               plannerSystem
-              (plannerPrompt brief (fmap (E.contractBody . DB.entity) previous) (E.runFeedback run))
+              (plannerPrompt brief programs (fmap (E.contractBody . DB.entity) previous) (E.runFeedback run))
               1800
               contractSchema
           for_ heard (settleContract engine r binding (fmap DB.entity previous))
+
+{- | Whether the project's VM has every program its build and test commands
+run, checked before any model call: a missing one asks a person, saying how
+to provide it (the VMs have no network; only their image's programs). And
+which of the usual toolchains it has, for the Planner.
+-}
+readiness :: Engine -> ProjectId -> E.RunBinding -> IO (Either T.Text [(T.Text, Bool)])
+readiness engine project binding = do
+  let
+    config = E.bindingConfiguration binding
+    needed = L.nub (commandPrograms (configBuildCommand config) <> commandPrograms (configTestCommand config))
+  found <- programsAt (engineMachinery engine) (DevelopmentOf project) (L.nub (needed <> toolchainPrograms))
+  pure $ case found of
+    Left reason -> Left ("Lockstep could not check that the project's VM has the programs its commands run: " <> reason)
+    Right answer ->
+      case [p | p <- needed, L.lookup p answer /= Just True] of
+        [] -> Right answer
+        missing ->
+          Left
+            ( "The project's VM does not have "
+                <> T.intercalate ", " missing
+                <> ", which its build or test command runs. The VMs have no network and only the programs of their image. Add the Ubuntu packages that provide them to the image (on the computer running Lockstep: ./lockstep vm-image PACKAGE...) and Resume; or Stop this run, change the project's build or test command, and Start again. Nothing was sent to the model."
+            )
 
 {- | Whether the Planner's Contract binds (R2-B5): it must pass the kernel's
 rules against the Work Unit's criteria as the run started on them; the
@@ -549,9 +578,9 @@ testFirst engine r contract =
         Right (Left problem) -> Left problem
         Right (Right results) ->
           let
-            passing = [checkName c | (c, Recorded "passed-first" _ _) <- results]
-            otherwise' = [checkName c <> " (it was to fail with: " <> fromMaybe "" (checkFailsWith c) <> ")" | (c, Recorded "failed-otherwise" _ _) <- results]
-            inconclusive = [checkName c | (c, Recorded outcome _ _) <- results, outcome `L.notElem` ["passed-first", "failed-first", "failed-otherwise"]]
+            passing = [checkName c | (c, Recorded E.CheckPassedFirst _ _) <- results]
+            otherwise' = [checkName c <> " (it was to fail with: " <> fromMaybe "" (checkFailsWith c) <> ")" | (c, Recorded E.CheckFailedOtherwise _ _) <- results]
+            inconclusive = [checkName c | (c, Recorded outcome _ _) <- results, outcome `L.notElem` [E.CheckPassedFirst, E.CheckFailedFirst, E.CheckFailedOtherwise]]
             summary = T.unlines [line | (_, Recorded _ _ line) <- results]
           in
             case () of
@@ -787,7 +816,7 @@ verifyHeld engine r revision candidate = do
     Right () -> do
       (results, tampered) <- runChecks engine key attempt candidate (contractChecks contract)
       let
-        failed = [line | Recorded outcome _ line <- results, outcome /= "passed"] <> maybe [] pure tampered
+        failed = [line | Recorded outcome _ line <- results, outcome /= E.CheckPassed] <> maybe [] pure tampered
       artifact <-
         case (failed, contractArtifact contract) of
           ([], Just path) -> fetchArtifact engine key attempt candidate (E.contractRevision revision) path
@@ -842,7 +871,7 @@ runChecks engine key attempt candidate =
 
 -- | A check as recorded: its outcome, exit status and a summary line for the next role.
 data Recorded
-  = Recorded T.Text (Maybe Int) T.Text
+  = Recorded E.CheckOutcome (Maybe Int) T.Text
 
 -- | Whether a check runs on the basis before the work (test first) or on a candidate.
 data CheckPhase
@@ -863,18 +892,18 @@ recordCheck engine key attempt commit phase check = do
     first = phase == BeforeWork
     (outcome, exitStatus, out, err, millis) =
       case result of
-        Left reason -> ("error", Nothing, "", reason, 0)
+        Left reason -> (E.CheckError, Nothing, "", reason, 0)
         Right res ->
           case resultOutcome res of
-            Exited 0 -> (if first then "passed-first" else "passed", Just 0, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
-            Exited n | n == 124 || n == 137 -> ("timed-out", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+            Exited 0 -> (if first then E.CheckPassedFirst else E.CheckPassed, Just 0, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+            Exited n | n == 124 || n == 137 -> (E.CheckTimedOut, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
             Exited n
-              | not first -> ("failed", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+              | not first -> (E.CheckFailed, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
               -- Before the work, a failure counts only as the one the check states (R2-B5).
-              | failsAsStated check (decoded (resultStdout res) <> "\n" <> decoded (resultStderr res)) -> ("failed-first", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
-              | otherwise -> ("failed-otherwise", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
-            other -> ("error", Nothing, decoded (resultStdout res), T.pack (show other), resultMillis res)
-    shown = outcome == "passed" || outcome == "failed-first"
+              | failsAsStated check (decoded (resultStdout res) <> "\n" <> decoded (resultStderr res)) -> (E.CheckFailedFirst, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+              | otherwise -> (E.CheckFailedOtherwise, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+            other -> (E.CheckError, Nothing, decoded (resultStdout res), T.pack (show other), resultMillis res)
+    shown = outcome == E.CheckPassed || outcome == E.CheckFailedFirst
   db engine . void . O.insertEntity DB.checkResultTable $
     E.CheckResult
       { E.checkRunId = key
@@ -890,7 +919,7 @@ recordCheck engine key attempt commit phase check = do
       }
   pure . Recorded outcome exitStatus $
     T.unlines
-      [ "Check " <> checkName check <> " (" <> checkCommand check <> "): " <> outcome <> maybe "" (\n -> ", exit status " <> T.pack (show n)) exitStatus
+      [ "Check " <> checkName check <> " (" <> checkCommand check <> "): " <> E.checkOutcomeText outcome <> maybe "" (\n -> ", exit status " <> T.pack (show n)) exitStatus
       , if shown && not first then "" else "Output (last part):\n" <> T.takeEnd 3000 out <> "\n" <> T.takeEnd 3000 err
       ]
  where
@@ -960,9 +989,22 @@ reviewWhileHeld engine key revision candidate checks outputs = do
               (reviewerPrompt brief contract refinements (E.contractTestFirst revision) diff checks outputs)
               1800
               reviewerSchema
-          case heard of
+          case fmap (\answer -> (answer, scrutinyOf (L.genericLength refinements) (fromMaybe [] (reviewerRulings answer)))) heard of
             Nothing -> reviewWhileHeld engine key revision candidate checks outputs
-            Just answer -> do
+            -- The refinements bind only when the Reviewer upheld each one (R2-B5).
+            Just (_, ScrutinyUnanswered missing) -> do
+              unreadable engine key Reviewer ("the review did not rule on every refinement of the Contract (not ruled on: " <> T.intercalate ", " (fmap (T.pack . show) missing) <> "). Rule on each by its number, upheld or not, with a reason.")
+              reviewWhileHeld engine key revision candidate checks outputs
+            Just (_, ScrutinyRejected rejected) ->
+              toAttention
+                engine
+                key
+                Reviewing
+                ( "The Reviewer found that the Contract's refinements do not keep the Work Unit's intent: "
+                    <> T.intercalate "; " [T.pack (show n) <> ". " <> fromMaybe "" (L.lookup n (L.zip [1 ..] refinements)) <> " (" <> reason <> ")" | (n, reason) <- rejected]
+                    <> ". A person decides: Stop the run, or Resume to verify and review again."
+                )
+            Just (answer, ScrutinyMet) -> do
               let
                 blocking = [f | f <- reviewerFindings answer, findingSeverity f == Blocking]
                 verdict = if L.null blocking then reviewerVerdict answer else ReviewChanges
@@ -1145,7 +1187,7 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
         , E.invocationExchange = exchange
         , E.invocationModel = E.runModel run
         , E.invocationState = E.InvocationRunning
-        , E.invocationOutcome = "running"
+        , E.invocationOutcome = E.OutcomeRunning
         , E.invocationDetail = ""
         , E.invocationInputTokens = Nothing
         , E.invocationOutputTokens = Nothing
@@ -1182,17 +1224,17 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
         _ -> Nothing
     (outcome, detail) =
       case (roleEnding result, decoded) of
-        (RoleUnsettled d, _) -> ("unsettled", d)
-        (_, _) | overLimit -> ("over-limit", "The run's token allowance was reached.")
-        (RoleAnswered _, _) | isNothing usage -> ("usage-unknown", "The provider did not report the invocation's usage, so what remains of the run's allowance is unknown; the answer was not used.")
-        (RoleAnswered _, Just (Right _)) -> ("answered", "")
-        (RoleAnswered _, Just (Left problem)) -> ("malformed", "The answer does not have the required shape: " <> T.pack problem)
-        (RoleAnswered _, Nothing) -> ("malformed", "The answer does not have the required shape.")
-        (RoleMalformed d, _) -> ("malformed", d)
-        (RoleCancelled, _) -> ("cancelled", "")
-        (RoleTimedOut, _) -> ("timed-out", "The role did not finish within " <> T.pack (show (timeout `div` 60)) <> " minutes.")
-        (RoleUncertain d, _) -> ("uncertain", d)
-        (RoleFailed d, _) -> ("failed", d)
+        (RoleUnsettled d, _) -> (E.OutcomeUnsettled, d)
+        (_, _) | overLimit -> (E.OutcomeOverLimit, "The run's token allowance was reached.")
+        (RoleAnswered _, _) | isNothing usage -> (E.OutcomeUsageUnknown, "The provider did not report the invocation's usage, so what remains of the run's allowance is unknown; the answer was not used.")
+        (RoleAnswered _, Just (Right _)) -> (E.OutcomeAnswered, "")
+        (RoleAnswered _, Just (Left problem)) -> (E.OutcomeMalformed, "The answer does not have the required shape: " <> T.pack problem)
+        (RoleAnswered _, Nothing) -> (E.OutcomeMalformed, "The answer does not have the required shape.")
+        (RoleMalformed d, _) -> (E.OutcomeMalformed, d)
+        (RoleCancelled, _) -> (E.OutcomeCancelled, "")
+        (RoleTimedOut, _) -> (E.OutcomeTimedOut, "The role did not finish within " <> T.pack (show (timeout `div` 60)) <> " minutes.")
+        (RoleUncertain d, _) -> (E.OutcomeUncertain, d)
+        (RoleFailed d, _) -> (E.OutcomeFailed, d)
     answerText =
       case roleEnding result of
         RoleAnswered value -> Just (TE.decodeUtf8With lenientDecode (LBS.toStrict (Aeson.encode value)))
@@ -1201,29 +1243,27 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
   db engine . O.withTransaction $ do
     O.updateEntity DB.invocationTable (DB.entityKey invocation) $
       (withUsage usage (DB.entity invocation))
-        { E.invocationState = if outcome == "unsettled" then E.InvocationUnsettled else E.InvocationSettled
+        { E.invocationState = if outcome == E.OutcomeUnsettled then E.InvocationUnsettled else E.InvocationSettled
         , E.invocationOutcome = outcome
         , E.invocationDetail = T.unlines (detail : "" : "Activity:" : roleActivity result)
         , E.invocationAnswer = answerText
-        , E.invocationFinishedAt = if outcome == "unsettled" then Nothing else Just now
+        , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
         }
     withRun key $ \current ->
       current {E.runTokens = E.runTokens current + maybe 0 (fromIntegral . usageTotal) usage}
   let
     label = roleLabel role
   case (outcome, decoded) of
-    _
-      | outcome == "unsettled" ->
-          Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> "'s invocation could not be confirmed ended: " <> detail <> " Nothing new runs until it is; Resume to try again.")
-      | overLimit -> Nothing <$ toAttention engine key (E.runStage run) (allowanceUsed run)
-      | outcome == "usage-unknown" -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " Resume to continue.")
-    (_, Just (Right answer)) | outcome == "answered" -> pure (Just answer)
-    _
-      | outcome == "malformed" -> Nothing <$ unreadable engine key role detail
-      | outcome == "cancelled" -> pure Nothing -- a person's Stop or Pause: the driver honours it next
-      | outcome == "timed-out" -> Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> " " <> detail)
-      | outcome == "uncertain" -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " Resume to ask the " <> label <> " again.")
-      | otherwise -> Nothing <$ toAttention engine key (E.runStage run) ("The provider could not run the " <> label <> ". " <> detail)
+    (E.OutcomeUnsettled, _) ->
+      Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> "'s invocation could not be confirmed ended: " <> detail <> " Nothing new runs until it is; Resume to try again.")
+    (E.OutcomeOverLimit, _) -> Nothing <$ toAttention engine key (E.runStage run) (allowanceUsed run)
+    (E.OutcomeUsageUnknown, _) -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " Resume to continue.")
+    (E.OutcomeAnswered, Just (Right answer)) -> pure (Just answer)
+    (E.OutcomeMalformed, _) -> Nothing <$ unreadable engine key role detail
+    (E.OutcomeCancelled, _) -> pure Nothing -- a person's Stop or Pause: the driver honours it next
+    (E.OutcomeTimedOut, _) -> Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> " " <> detail)
+    (E.OutcomeUncertain, _) -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " Resume to ask the " <> label <> " again.")
+    _ -> Nothing <$ toAttention engine key (E.runStage run) ("The provider could not run the " <> label <> ". " <> detail)
 
 {- | An answer that cannot be used: the same role is asked again (told why)
 while the policy allows, then a person is asked.
@@ -1440,10 +1480,6 @@ unitBrief engine run binding = do
       }
 
 -- Settings -----------------------------------------------------------------------------
-
-defaultModel :: T.Text
-defaultModel =
-  "opus"
 
 -- | The workspace's provider setting, or the defaults until the owner saves one.
 effectiveSetting :: O.MonadOrville m => WorkspaceId -> m E.ProviderSetting

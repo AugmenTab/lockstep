@@ -75,10 +75,22 @@ plannerSystem =
 (the Implementer's evidence of a defect, or a person's answer) and the rules
 of a revision.
 -}
-plannerPrompt :: UnitBrief -> Maybe Contract -> T.Text -> T.Text
-plannerPrompt brief previous feedback =
+
+{- | The Planner's prompt: the Work Unit, which of the usual toolchains the
+VMs have (measured in the project's VM; the checks may only use what is
+there), and the Contract in force with why it must be revised, if any.
+-}
+plannerPrompt :: UnitBrief -> [(T.Text, Bool)] -> Maybe Contract -> T.Text -> T.Text
+plannerPrompt brief programs previous feedback =
   T.unlines $
-    [unitSection brief]
+    [ unitSection brief
+    , "## The VMs"
+    , "They have no network: nothing can be installed or downloaded while the work is done. Of the usual toolchains they have: "
+        <> listed [p | (p, True) <- programs]
+        <> ". They do not have: "
+        <> listed [p | (p, False) <- programs]
+        <> ". Every check, and the protected tests, must run with what they have."
+    ]
       <> case previous of
         Nothing -> ["## Feedback" | not (T.null feedback)] <> [feedback | not (T.null feedback)]
         Just contract ->
@@ -90,6 +102,11 @@ plannerPrompt brief previous feedback =
           , "Write the whole revised Contract. Adding obligations is free. For every obligation you change or remove (a requirement or case by id, a check by name, a protected test by path, the scope, the artifact) add a supersession saying why the Work Unit's intent is still met."
           , "Changing how an obligation is met (wording, a command, a test's content, a narrower scope) binds, and the Reviewer scrutinizes each change. Removing an obligation, changing what a case shows, making a behavior change a non-behavior one or widening the scope needs a person's approval: the run waits for it."
           ]
+
+-- | Names joined for a sentence, or "none".
+listed :: [T.Text] -> T.Text
+listed names =
+  if L.null names then "none" else T.intercalate ", " names
 
 implementerSystem :: T.Text
 implementerSystem =
@@ -136,7 +153,12 @@ reviewerPrompt brief contract refinements redRun diff checks outputs =
     , "## The Contract"
     , renderContract contract
     , "## Refinements of the Contract to scrutinize"
-    , if L.null refinements then "none" else T.unlines (fmap ("- " <>) refinements)
+    , if L.null refinements
+        then "none"
+        else
+          T.unlines $
+            "Rule on each by its number in refinements: upheld only if the refined Contract still holds the Work Unit to its intent. They bind only if you uphold every one; one you do not uphold goes to a person."
+              : [T.pack (show n) <> ". " <> r | (n, r) <- L.zip [1 :: Int ..] refinements]
     , "## Test first: the behavior checks on the project before the work (each had to fail)"
     , if T.null redRun then "no behavior checks" else redRun
     , "## The change (git diff from the accepted project)"

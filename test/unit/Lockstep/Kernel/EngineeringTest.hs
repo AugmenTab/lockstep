@@ -17,6 +17,7 @@ import Lockstep.Kernel.Engineering
   , ContractCheck (..)
   , ContractTest (..)
   , Counters (..)
+  , Effort
   , ImplementerOutcome (..)
   , Next (..)
   , ObligationId (..)
@@ -27,6 +28,8 @@ import Lockstep.Kernel.Engineering
   , ReviewVerdict (..)
   , Revision (..)
   , Role (..)
+  , Ruling (..)
+  , Scrutiny (..)
   , Stage (..)
   , Supersession (..)
   , Usage (..)
@@ -37,15 +40,20 @@ import Lockstep.Kernel.Engineering
   , afterReview
   , afterUnreadable
   , behaviorChecks
+  , commandPrograms
   , contractRefusal
   , defaultPolicy
+  , effortText
   , failsAsStated
   , inScope
   , initialCounters
+  , modelText
   , noUsage
+  , parseModel
   , policyValid
   , projectChecks
   , revisionOf
+  , scrutinyOf
   , stageActive
   , trivialCommand
   , unitObligations
@@ -63,6 +71,7 @@ tests =
     , testCase "a Contract fulfils every criterion with requirements, positive and negative cases, tests and checks that can fail, within a plain scope" contracts
     , testCase "criteria, the project's own checks, the scope, trivial commands and the behavior checks" obligationsAndScope
     , testCase "a revision is additive, a justified refinement, or a change of what was agreed that only a person may approve" supersession
+    , testCase "refinements bind only when the Reviewer upheld each one with a reason" scrutiny
     , testCase "the policy's bounds, the stages that hold the repository, and token totals" policyAndUsage
     ]
 
@@ -216,6 +225,19 @@ obligationsAndScope = do
   inScope ["todo.py", "docs/"] "docs/a/b.md" @?= True
   inScope ["todo.py", "docs/"] "todo.pyc" @?= False
   inScope ["todo.py", "docs/"] "docsx/a.md" @?= False
+  fmap modelText (parseModel "claude-opus-5-5") @?= Just "claude-opus-5-5"
+  fmap modelText (parseModel "opus") @?= Just "opus"
+  parseModel "" @?= Nothing
+  parseModel "Opus" @?= Nothing
+  parseModel "opus; rm -rf /" @?= Nothing
+  parseModel "-opus" @?= Nothing
+  fmap effortText [minBound .. maxBound :: Effort] @?= ["low", "medium", "high", "xhigh", "max"]
+  commandPrograms "python3 -m unittest" @?= ["python3"]
+  commandPrograms "make build && npm test" @?= ["make", "npm"]
+  commandPrograms "FOO=1 cargo test; ./run.sh | grep ok" @?= ["cargo", "grep"]
+  commandPrograms "cd app && node --test || true" @?= ["node"]
+  commandPrograms "test -f feature.txt && (flutter test)" @?= ["flutter"]
+  commandPrograms "" @?= []
   trivialCommand "python3 -m unittest" @?= False
   trivialCommand "true;" @?= True
   fmap checkName (behaviorChecks valid {obligationChecks = obligationChecks valid <> [check "lint" "ruff check ."]}) @?= ["unit"]
@@ -249,6 +271,19 @@ supersession = do
     case result of
       Right (NeedsPerson _) -> True
       _ -> False
+
+scrutiny :: IO ()
+scrutiny = do
+  scrutinyOf 0 [] @?= ScrutinyMet
+  scrutinyOf 2 [Ruling 1 True "same intent", Ruling 2 True "narrower wording only"] @?= ScrutinyMet
+  -- Not ruled on, or ruled on without a reason, or by a number that was not given.
+  scrutinyOf 2 [Ruling 1 True "same intent"] @?= ScrutinyUnanswered [2]
+  scrutinyOf 2 [Ruling 1 True "same intent", Ruling 2 True "  "] @?= ScrutinyUnanswered [2]
+  scrutinyOf 1 [Ruling 3 True "same intent"] @?= ScrutinyUnanswered [1]
+  -- A rejection asks a person, whatever else was ruled.
+  scrutinyOf 2 [Ruling 1 True "same intent", Ruling 2 False "it no longer checks the error case"]
+    @?= ScrutinyRejected [(2, "it no longer checks the error case")]
+  scrutinyOf 2 [Ruling 2 False "weaker"] @?= ScrutinyRejected [(2, "weaker")]
 
 policyAndUsage :: IO ()
 policyAndUsage = do

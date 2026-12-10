@@ -19,8 +19,6 @@ module Lockstep.Routes.Settings
 
 import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
-import Control.Monad (unless)
-import Data.List qualified as L
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Orb qualified
@@ -35,6 +33,8 @@ import Lockstep.Database qualified as DB
 import Lockstep.Engine (effectiveSetting, saveSetting)
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
+import Lockstep.Kernel.Engineering (effortText, parseModel)
+import Lockstep.Kernel.Enum (parseEnumText)
 import Lockstep.ProviderAccount (checkStatus, readAccount, sendSignInCode, startSignIn)
 import Lockstep.Routes.Common (ProviderAction (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
@@ -167,10 +167,12 @@ settingsResponse status owner section message = do
 modelSetting :: Owner -> SettingsForm -> Either T.Text Eng.ProviderSetting
 modelSetting owner form = do
   let
-    model = T.strip (formModel form)
-    effort = T.strip (formEffort form)
-  unless (Eng.modelValid model) (Left (T.pack "Give a model name or alias Claude Code accepts, such as opus or claude-opus-5-5."))
-  unless (T.null effort || effort `L.elem` Eng.effortValues) (Left (T.pack "Choose one of the effort levels."))
+    typedEffort = T.strip (formEffort form)
+  model <- maybe (Left (T.pack "Give a model name or alias Claude Code accepts, such as opus or claude-opus-5-5.")) Right (parseModel (T.strip (formModel form)))
+  effort <-
+    if T.null typedEffort
+      then Right Nothing
+      else maybe (Left (T.pack "Choose one of the effort levels.")) (Right . Just) (parseEnumText effortText typedEffort)
   attempts <- limit "Implementer attempts" 1 10 (formAttempts form)
   supersessions <- limit "Contract revisions" 0 5 (formSupersessions form)
   unreadable <- limit "Unreadable answers" 0 5 (formUnreadable form)
@@ -179,7 +181,7 @@ modelSetting owner form = do
     Eng.ProviderSetting
       { Eng.settingWorkspaceId = DB.entityKey (ownerWorkspace owner)
       , Eng.settingModel = model
-      , Eng.settingEffort = if T.null effort then Nothing else Just effort
+      , Eng.settingEffort = effort
       , Eng.settingAttempts = attempts
       , Eng.settingSupersessions = supersessions
       , Eng.settingUnreadable = unreadable

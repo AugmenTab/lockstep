@@ -178,6 +178,7 @@ inertMachinery =
     , collectFrom = const (pure (Left none))
     , generatedIn = const (pure [])
     , intactIn = const (pure (Left none))
+    , programsAt = \_ _ -> pure (Left none)
     , checkIn = \_ _ -> pure (Left none)
     , fetchFrom = const (pure (Left none))
     , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) Nothing [])

@@ -27,6 +27,9 @@ module Lockstep.Kernel.Engineering
   , implementerOutcomeText
   , ReviewVerdict (..)
   , reviewVerdictText
+  , Ruling (..)
+  , Scrutiny (..)
+  , scrutinyOf
   , Next (..)
   , afterImplementer
   , afterCandidateRefused
@@ -46,6 +49,14 @@ module Lockstep.Kernel.Engineering
   , projectCheckNames
   , projectChecks
   , trivialCommand
+  , commandPrograms
+  , toolchainPrograms
+  , Model
+  , modelText
+  , defaultModel
+  , parseModel
+  , Effort (..)
+  , effortText
   , inScope
   , contractRefusal
   , behaviorChecks
@@ -224,6 +235,43 @@ reviewVerdictText verdict =
     case verdict of
       ReviewAccept -> "accept"
       ReviewChanges -> "changes"
+
+{- | The Reviewer's ruling on one refinement of the Contract (R2-B5): its
+number in the list the Reviewer was given, whether it keeps the Work Unit's
+intent, and why.
+-}
+data Ruling
+  = Ruling
+  { rulingNumber :: Integer
+  , rulingUpheld :: Bool
+  , rulingReason :: T.Text
+  }
+  deriving (Eq, Show)
+
+-- | Whether the Reviewer ruled on every refinement, and how.
+data Scrutiny
+  = -- | every refinement was ruled on, with a reason, and upheld
+    ScrutinyMet
+  | -- | these refinements were not ruled on (or without a reason): the answer cannot be used
+    ScrutinyUnanswered [Integer]
+  | -- | the Reviewer found these refinements change the intent: a person decides
+    ScrutinyRejected [(Integer, T.Text)]
+  deriving (Eq, Show)
+
+{- | The refinements (numbered from 1) bind only when the Reviewer upheld
+each one, giving a reason. A rejection asks a person even if the Reviewer
+otherwise accepted; a refinement it did not rule on makes the review
+unusable. Rulings on numbers it was not given are ignored.
+-}
+scrutinyOf :: Integer -> [Ruling] -> Scrutiny
+scrutinyOf count rulings
+  | not (L.null rejected) = ScrutinyRejected rejected
+  | not (L.null unanswered) = ScrutinyUnanswered unanswered
+  | otherwise = ScrutinyMet
+ where
+  given = [r | r <- rulings, rulingNumber r >= 1, rulingNumber r <= count, not (T.null (T.strip (rulingReason r)))]
+  rejected = [(rulingNumber r, rulingReason r) | r <- given, not (rulingUpheld r)]
+  unanswered = [n | n <- [1 .. count], n `L.notElem` fmap rulingNumber given]
 
 -- | What the Supervisor does next, with the counters it does it with.
 data Next
@@ -416,6 +464,72 @@ trivialCommand command =
   normal = T.unwords (T.words (T.dropWhileEnd (== ';') (T.strip command)))
   noOps = fmap T.pack ["", "true", ":", "exit", "exit 0", "/bin/true", "/usr/bin/true", "echo", "echo ok"]
   masks = fmap T.pack ["|| true", "||true", "|| :", "|| exit 0", "; true", "; exit 0", "; :", "&& true || true"]
+
+{- | The programs a shell command starts, as far as they can be told without
+running it: the first word of each part between @&&@, @||@, @;@ and @|@,
+past any @NAME=value@ assignments, leaving out the shell's own commands and
+paths (@./run.sh@, @bin/test@: files of the project). What the readiness
+check asks the VM for; the command itself still runs as written.
+-}
+commandPrograms :: T.Text -> [T.Text]
+commandPrograms command =
+  L.nub [p | part <- parts, Just p <- [program (T.words part)], p `L.notElem` builtins, not (T.pack "/" `T.isInfixOf` p)]
+ where
+  parts = L.concatMap (T.splitOn (T.pack ";")) (L.concatMap (T.splitOn (T.pack "|")) (T.splitOn (T.pack "&&") command))
+  program ws =
+    case L.dropWhile (\w -> T.pack "=" `T.isInfixOf` w && not (T.pack "/" `T.isPrefixOf` w)) ws of
+      w : _ -> Just (T.dropWhile (`L.elem` ("({" :: String)) w)
+      [] -> Nothing
+  builtins =
+    fmap T.pack ["cd", "test", "[", "[[", "echo", "printf", "export", "true", "false", "exit", "set", ":", "source", ".", "if", "then", "else", "fi", "for", "do", "done", "while", "!", "{", "}", "(", ")", ""]
+
+-- | A model name or alias as the provider's CLI takes it (@sonnet@, @claude-sonnet-5-5@).
+newtype Model
+  = Model T.Text
+  deriving (Eq, Show)
+
+modelText :: Model -> T.Text
+modelText (Model name) =
+  name
+
+-- | The model a workspace uses until its owner chooses one.
+defaultModel :: Model
+defaultModel =
+  Model (T.pack "opus")
+
+-- | Lowercase letters, digits, @-@ and @.@, starting with a letter; at most 64.
+parseModel :: T.Text -> Maybe Model
+parseModel name =
+  if valid then Just (Model name) else Nothing
+ where
+  valid =
+    T.length name <= 64
+      && T.all (\c -> Char.isAsciiLower c || Char.isDigit c || c == '-' || c == '.') name
+      && maybe False (Char.isAsciiLower . fst) (T.uncons name)
+
+-- | The provider CLI's effort levels.
+data Effort
+  = EffortLow
+  | EffortMedium
+  | EffortHigh
+  | EffortXHigh
+  | EffortMax
+  deriving (Bounded, Enum, Eq, Show)
+
+effortText :: Effort -> T.Text
+effortText effort =
+  T.pack $
+    case effort of
+      EffortLow -> "low"
+      EffortMedium -> "medium"
+      EffortHigh -> "high"
+      EffortXHigh -> "xhigh"
+      EffortMax -> "max"
+
+-- | The usual toolchains: the Planner is told which of them the VMs have.
+toolchainPrograms :: [T.Text]
+toolchainPrograms =
+  fmap T.pack ["bash", "python3", "git", "make", "gcc", "node", "npm", "cargo", "go", "java", "dart", "flutter"]
 
 -- | A plain relative path, or a directory of one ending in @/@.
 scopeEntryValid :: T.Text -> Bool

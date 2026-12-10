@@ -19,6 +19,12 @@ module Lockstep.Data.Engineering
   , InvocationState (..)
   , invocationStateText
   , invocationStateField
+  , InvocationOutcome (..)
+  , invocationOutcomeText
+  , invocationOutcomeField
+  , CheckOutcome (..)
+  , checkOutcomeText
+  , checkOutcomeField
   , roleField
   , invocationUsage
   , CheckResult (..)
@@ -31,26 +37,26 @@ module Lockstep.Data.Engineering
   , ProviderSetting (..)
   , ProviderSettingId (..)
   , settingPolicy
-  , modelValid
-  , effortValues
+  , modelField
+  , effortField
   ) where
 
-import Data.Char qualified as Char
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Fleece.Core ((#+))
 import Fleece.Core qualified as FC
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
+import Text.Show (Show)
 
 import Lockstep.Data.Commit (commitIdSchema)
 import Lockstep.Data.Fleece (fleeceField)
 import Lockstep.Data.Identity (identitySchema)
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration, configurationSchema)
 import Lockstep.Data.Roles (Contract)
-import Lockstep.Data.Text (enumField)
+import Lockstep.Data.Text (enumField, enumFieldWithin)
 import Lockstep.Database.Entity qualified as Entity
-import Lockstep.Kernel.Engineering (Counters (..), Policy (..), Role, Stage, Usage (..), roleText, stageText)
+import Lockstep.Kernel.Engineering (Counters (..), Effort, Model, Policy (..), Role, Stage, Usage (..), effortText, modelText, parseModel, roleText, stageText)
 import Lockstep.Kernel.GitBasis (CommitId)
 import Lockstep.Kernel.Identity
   ( ArtifactId (..)
@@ -88,8 +94,8 @@ data Run
   , runLimitUnreadable :: Int32
   , runLimitTokens :: Int32
   , runTokens :: Int32
-  , runModel :: T.Text
-  , runEffort :: Maybe T.Text
+  , runModel :: Model
+  , runEffort :: Maybe Effort
   , runMessage :: T.Text
   -- ^ what a person should know: the question, the failure or the result
   , runStopRequested :: Bool
@@ -175,6 +181,74 @@ invocationStateField :: O.FieldDefinition O.NotNull InvocationState
 invocationStateField =
   enumField invocationStateText "state"
 
+{- | How an invocation ended, as the Supervisor judged it: answered is the
+only ending whose answer is used.
+-}
+data InvocationOutcome
+  = OutcomeRunning
+  | OutcomeAnswered
+  | OutcomeMalformed
+  | OutcomeCancelled
+  | OutcomeTimedOut
+  | OutcomeUncertain
+  | OutcomeFailed
+  | OutcomeUnsettled
+  | OutcomeInterrupted
+  | OutcomeOverLimit
+  | OutcomeUsageUnknown
+  deriving (Bounded, Enum, Eq, Show)
+
+invocationOutcomeText :: InvocationOutcome -> T.Text
+invocationOutcomeText outcome =
+  T.pack $
+    case outcome of
+      OutcomeRunning -> "running"
+      OutcomeAnswered -> "answered"
+      OutcomeMalformed -> "malformed"
+      OutcomeCancelled -> "cancelled"
+      OutcomeTimedOut -> "timed-out"
+      OutcomeUncertain -> "uncertain"
+      OutcomeFailed -> "failed"
+      OutcomeUnsettled -> "unsettled"
+      OutcomeInterrupted -> "interrupted"
+      OutcomeOverLimit -> "over-limit"
+      OutcomeUsageUnknown -> "usage-unknown"
+
+invocationOutcomeField :: O.FieldDefinition O.NotNull InvocationOutcome
+invocationOutcomeField =
+  enumFieldWithin 64 invocationOutcomeText "outcome"
+
+{- | One check's outcome. After the work: passed or failed. Before it (the
+test-first run): passed-first (the behavior is already there), failed-first
+(failing as the check states), failed-otherwise (failing some other way).
+Either way it can time out, or not run (error).
+-}
+data CheckOutcome
+  = CheckPassed
+  | CheckFailed
+  | CheckPassedFirst
+  | CheckFailedFirst
+  | CheckFailedOtherwise
+  | CheckTimedOut
+  | CheckError
+  deriving (Bounded, Enum, Eq, Show)
+
+checkOutcomeText :: CheckOutcome -> T.Text
+checkOutcomeText outcome =
+  T.pack $
+    case outcome of
+      CheckPassed -> "passed"
+      CheckFailed -> "failed"
+      CheckPassedFirst -> "passed-first"
+      CheckFailedFirst -> "failed-first"
+      CheckFailedOtherwise -> "failed-otherwise"
+      CheckTimedOut -> "timed-out"
+      CheckError -> "error"
+
+checkOutcomeField :: O.FieldDefinition O.NotNull CheckOutcome
+checkOutcomeField =
+  enumFieldWithin 64 checkOutcomeText "outcome"
+
 roleField :: O.FieldDefinition O.NotNull Role
 roleField =
   enumField roleText "role"
@@ -190,9 +264,9 @@ data Invocation
   , invocationContract :: Maybe Int32
   , invocationExchange :: T.Text
   -- ^ its directory in the exchange shared with the provider
-  , invocationModel :: T.Text
+  , invocationModel :: Model
   , invocationState :: InvocationState
-  , invocationOutcome :: T.Text
+  , invocationOutcome :: InvocationOutcome
   , invocationDetail :: T.Text
   , invocationInputTokens :: Maybe Int32
   , invocationOutputTokens :: Maybe Int32
@@ -221,7 +295,7 @@ data CheckResult
   , checkCandidate :: CommitId
   , checkName :: T.Text
   , checkCommand :: T.Text
-  , checkOutcome :: T.Text
+  , checkOutcome :: CheckOutcome
   , checkExit :: Maybe Int32
   , checkStdout :: T.Text
   , checkStderr :: T.Text
@@ -314,8 +388,8 @@ bindingField =
 data ProviderSetting
   = ProviderSetting
   { settingWorkspaceId :: WorkspaceId
-  , settingModel :: T.Text
-  , settingEffort :: Maybe T.Text
+  , settingModel :: Model
+  , settingEffort :: Maybe Effort
   , settingAttempts :: Int32
   , settingSupersessions :: Int32
   , settingUnreadable :: Int32
@@ -333,15 +407,14 @@ settingPolicy setting =
     , policyTokens = fromIntegral (settingTokens setting)
     }
 
--- | A model name or alias as the CLI takes it (@sonnet@, @claude-sonnet-5-5@).
-modelValid :: T.Text -> Bool
-modelValid model =
-  not (T.null model)
-    && T.length model <= 64
-    && T.all (\c -> Char.isAsciiLower c || Char.isDigit c || c == '-' || c == '.') model
-    && maybe False (Char.isAsciiLower . fst) (T.uncons model)
+-- | A model, stored as its name.
+modelField :: String -> O.FieldDefinition O.NotNull Model
+modelField name =
+  O.convertField
+    (O.tryConvertSqlType modelText (\t -> maybe (Left ("not a model name: " <> T.unpack t)) Right (parseModel t)))
+    (O.boundedTextField name 64)
 
--- | The CLI's effort levels.
-effortValues :: [T.Text]
-effortValues =
-  fmap T.pack ["low", "medium", "high", "xhigh", "max"]
+-- | An effort level, stored as its name; none is the CLI's default.
+effortField :: String -> O.FieldDefinition O.Nullable (Maybe Effort)
+effortField name =
+  O.nullableField (enumFieldWithin 16 effortText name)

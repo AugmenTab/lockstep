@@ -21,7 +21,6 @@ import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Brigid.Types qualified as B
 import Data.List qualified as L
-import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
@@ -42,6 +41,8 @@ import Lockstep.Kernel.Engineering
   , Requirement (..)
   , Stage (..)
   , Supersession (..)
+  , effortText
+  , modelText
   , obligationIdText
   , polarityText
   , roleLabel
@@ -150,7 +151,7 @@ workingBody view summary =
     , summaryRow "Running for" (duration (Time.diffUTCTime now (DB.entityInsertedAt r)))
     , summaryRow "Tokens used" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
     , summaryRow "Implementer attempts" (number (Eng.runAttempts run) <> " of " <> number (Eng.runLimitAttempts run))
-    , summaryRow "Model" (Eng.runModel run <> maybe "" (" \183 effort " <>) (Eng.runEffort run))
+    , summaryRow "Model" (modelText (Eng.runModel run) <> maybe "" ((" \183 effort " <>) . effortText) (Eng.runEffort run))
     , activityList (summaryActivity summary)
     , if Eng.runStopRequested run || Eng.runPauseRequested run
         then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stopping at the next step\8230" else "Pausing at the next step\8230")]
@@ -295,7 +296,7 @@ evidence view found =
         , summaryRow "Candidate" (maybe "None yet" (T.take 12 . commitIdText) (Eng.runCandidate run))
         , summaryRow "Result revision" (maybe "Not accepted" (\c -> commitIdText c <> " on lockstep/development") (Eng.runAccepted run))
         , summaryRow "Tokens" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
-        , summaryRow "Model" (Eng.runModel run <> maybe "" (" \183 effort " <>) (Eng.runEffort run))
+        , summaryRow "Model" (modelText (Eng.runModel run) <> maybe "" ((" \183 effort " <>) . effortText) (Eng.runEffort run))
         , case (evidenceArtifact found, Eng.runArtifact run) of
             -- Kept only once every check passed on the candidate, bound to that verification by its digest.
             (Just artifact, _) ->
@@ -386,7 +387,7 @@ checkRow check =
     []
     [ E.summary
         []
-        [ pill (if Eng.checkOutcome check == "passed" then "done" else "attention") (Eng.checkOutcome check)
+        [ pill (if Eng.checkOutcome check == Eng.CheckPassed then "done" else "attention") (Eng.checkOutcomeText (Eng.checkOutcome check))
         , E.text (" " <> Eng.checkName check <> " \183 attempt " <> number (Eng.checkAttempt check) <> " \183 exit " <> maybe "none" number (Eng.checkExit check) <> " \183 " <> number (Eng.checkMillis check) <> " ms")
         ]
     , E.pre [] [E.text ("$ " <> Eng.checkCommand check)]
@@ -400,7 +401,7 @@ invocationRow invocation =
     []
     [ E.summary
         []
-        [ pill (if Eng.invocationOutcome invocation == "answered" then "done" else "attention") (if T.null (Eng.invocationOutcome invocation) then "running" else Eng.invocationOutcome invocation)
+        [ pill (if Eng.invocationOutcome invocation == Eng.OutcomeAnswered then "done" else "attention") (Eng.invocationOutcomeText (Eng.invocationOutcome invocation))
         , E.text
             ( " "
                 <> roleLabel (Eng.invocationRole invocation)
@@ -408,7 +409,7 @@ invocationRow invocation =
                 <> number (Eng.invocationAttempt invocation)
                 <> maybe "" (\c -> " \183 Contract revision " <> number c) (Eng.invocationContract invocation)
                 <> " \183 "
-                <> Eng.invocationModel invocation
+                <> modelText (Eng.invocationModel invocation)
                 <> maybe "" ((\u -> " \183 " <> number u <> " tokens") . usageTotal) (Eng.invocationUsage invocation)
             )
         ]
@@ -493,12 +494,12 @@ modelSettings setting =
           [A.customAttribute "method" "post", A.action (Common.saveSettingsSectionLink Models)]
           [ E.div
               [classes "setting-fields"]
-              [ textField F.modelField "Model" (Eng.settingModel setting) "A model name or alias Claude Code accepts: opus, sonnet, claude-opus-5-5\8230" "" [A.required]
+              [ textField F.modelField "Model" (modelText (Eng.settingModel setting)) "A model name or alias Claude Code accepts: opus, sonnet, claude-opus-5-5\8230" "" [A.required]
               , selectField
                   F.effortField
                   "Effort"
-                  (fromMaybe "" (Eng.settingEffort setting))
-                  (Option "" "Claude Code's default" True : fmap (\e -> Option e e True) Eng.effortValues)
+                  (maybe "" effortText (Eng.settingEffort setting))
+                  (Option "" "Claude Code's default" True : fmap (\e -> Option (effortText e) (effortText e) True) [minBound .. maxBound])
                   ""
                   []
               , textField F.attemptsField "Implementer attempts per run" (number (Eng.settingAttempts setting)) "A first try and its retries." "" [A.required]

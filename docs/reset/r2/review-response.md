@@ -1,11 +1,12 @@
 # R2 independent review: response
 
-Review of `0a30c43` (PR #2, 2026-12-09). This change addresses R2-B1 through R2-B8 and part of the
+Review of `0a30c43` (PR #2, 2026-12-09). This change addresses R2-B1 through R2-B8 and the
 carry-forward list. It keeps the architecture the review asked to keep: two QEMU VMs (development
 and verifier), the credential-bearing Claude container with bridged tools, Orville/Fleece,
 canonical Work Units, the cumulative development head and the current UI. The live demonstration
-was not repeated, and this pass made **no model calls** (0 tokens). The R2 ledger therefore stays
-at 831,874 tokens, within the 3M cumulative bound and the 1M-without-progress checkpoint.
+was not repeated. The only model call was one authorized live confirmation of the provider path
+(a Haiku call of 2,476 tokens; `carry-forward.md` section 4). The R2 ledger is therefore 834,350
+tokens, within the 3M cumulative bound and the 1M-without-progress checkpoint.
 
 R2 is not accepted. Do not merge and do not start R3.
 
@@ -107,15 +108,24 @@ defects:
 binding checks "project build" and "project test". The Planner cannot omit them.
 
 **Test first.** In a fresh verifier, on the basis with the protected tests added, every check that
-shows a behavior change must fail by its own verdict. Its results are recorded as attempt 0, with
-the outcome `failed-first`.
+shows a behavior change must fail. It must also fail the way it states. Each such check says, in
+`fails_with`, the specific text it prints while the behavior is missing (a general word such as
+`error`, `failed` or `Traceback` is refused). Only a failure that prints that text is recorded as
+`failed-first`. A failure for another reason, such as a missing file, a syntax error or a missing
+program, is recorded as `failed-otherwise` and refused with what the checks printed. A check that
+passes is recorded as `passed-first` and refused. Results are recorded as attempt 0.
 
 **Revisions (`revisionOf`).** Every changed obligation must be named in a supersession with a
 justification. Matching names prove nothing. Changes fall into three kinds:
 
 - **Additive:** binds at once.
-- **Refined:** binds, and each change is given to the Reviewer to scrutinize. Examples: wording, a
-  command, a test's content, a narrower scope.
+- **Refined:** binds only if the independent Reviewer upholds it. Examples: wording, a command, a
+  test's content, the failure a check states, a narrower scope. The Reviewer is given the
+  refinements by number and must rule on each one (`refinements`: number, upheld, reason). This
+  gate is deterministic (`scrutinyOf`):
+  - a refinement not ruled on, or ruled on without a reason, makes the review unusable, so it is
+    asked again and then a person is asked;
+  - a refinement it does not uphold goes to a person, even when the Reviewer accepts.
 - **NeedsPerson:** waits for a person to approve it on the page. Examples: removing an
   obligation, changing a polarity, a narrower `covers`, a wider scope, a removed artifact. The
   approval is recorded with who gave it.
@@ -125,11 +135,15 @@ refused.
 
 **Regressions.**
 
-- `EngineeringTest` covers every rule and every revision kind.
+- `EngineeringTest` covers every rule and every revision kind, a behavior check without a specific
+  `fails_with`, `failsAsStated`, and `scrutinyOf`.
 - `EngineTest` covers:
-  - `contractRules`: a check that cannot fail, a check that passes before the work, and the
-    configured project test binding;
-  - `contractDefect`: an unjustified change refused, and a justified refinement binding;
+  - `contractRules`: a check that cannot fail, a check that passes before the work, a check that
+    fails for another reason than the missing behavior, a behavior check that does not say how it
+    fails, and the configured project test binding;
+  - `contractDefect`: an unjustified change refused. A review that does not rule on the
+    refinement is unusable, and one that does not uphold it asks a person. After Resume, an
+    upheld refinement binds;
   - `revisionApproval`: a removed obligation waits for approval, and the page approves it;
   - `retries`: a path outside the scope.
 
@@ -195,6 +209,10 @@ person:
 **Other changes.**
 
 - `authorizeChange` refuses while the project is engaged, inside its folder-locked transaction.
+- While a run is engaged, its project's settings, its Work Unit and the Work Unit's prerequisites
+  cannot be changed: each save is refused under the project's lock. The project's name can still
+  change. The repository's identity (folder, Git directory) is checked again at the write
+  boundary.
 - Only one execution is active in the whole installation. This applies to Start and Resume, and
   an unsettled invocation counts as active.
 - VM allocations can be configured as `server.vm {cpus, memory_mib, disk_gib}`, bounded to 1–8
@@ -205,6 +223,10 @@ person:
 - `EngineTest`:
   - `bindingChanges`: the Work Unit changes during implementation, so nothing is written and the
     run fails;
+  - `guardedChanges`: while a run works, saving its settings, Work Unit or prerequisites is
+    refused, and renaming is not;
+  - `replacedRepository`: a clone sharing the repository's commits put in its place, before the
+    write or before acceptance, is never written to;
   - `startRules`: two projects;
   - `quarantine`: Resume while blocked;
   - `recovery`: a changed unit before and after the branch move.
@@ -223,35 +245,48 @@ person:
 
 ## Carry-forward
 
-**Real interruption with synchronization points.** `Machinery.reached` is a production no-op that
-tests can hold at `BeforeBranchMove` or `AfterBranchMove` inside the acceptance transaction. The
-service is then really restarted, and the transaction really rolls back. `EngineTest` `recovery`
-covers four cases:
+The evidence for each item, tests and live, is in `carry-forward.md`. In brief:
 
-- the branch moved but the move was not recorded: finished from the branch;
-- the branch was not moved: moved after the restart;
-- both of those with the Work Unit changed: the run fails, or a person decides, and nothing is
-  recorded.
+- **Real-process interruption.** This uses small synchronization points, not a fault-injection
+  framework:
+  - the real `lockstep serve` process is killed before and after R1's authorization commits
+    (FolderTest `killedBeforeCommit`, `killedAfterCommit`);
+  - the service stops while an invocation really runs in the real invoker. Its process group is
+    proven gone and the invocation is recorded as interrupted (EngineTest);
+  - the Git CAS and recovery are interrupted before and after the branch move (EngineTest
+    `recovery`).
+- **Docker refusal.** The review accepted the File Sharing limitation. A real daemon refusal was
+  staged in a disposable folder with the real launcher, and it is told apart from a File Sharing
+  denial. FolderTest `vanishedBeforeSharing` covers the same path.
+- **Provider-only egress.** The provider container has no network. Its only way out is a CONNECT
+  boundary to the model provider's three hosts. This was tested (EgressTest) and shown live.
+- **Settings, hooks and auth volume.** These were audited by name only and nothing unexpected was
+  found. The CLI now runs `--restricted`, so no settings file, hook or plugin applies.
+  Subscription-only operation was confirmed by `auth status` and by one live Haiku call through
+  the boundary.
+- **Offline tooling.** A readiness check runs before any model call, and a run with a missing
+  program waits for a person, saying what is missing. The Planner is told the VMs' toolchains.
+  `./lockstep vm-image PACKAGE...` provisions Ubuntu packages into the VMs' image, and this was
+  verified in real QEMU VMs.
+- **Meaningful types.** These continue Artificer's approach, stored with the same spellings, so no
+  migration is needed:
+  - check outcomes (`CheckOutcome`);
+  - invocation outcomes (`InvocationOutcome`);
+  - the provider model (`Model`, validated) and effort (`Effort`);
+  - the Reviewer's rulings (`Ruling`, `Scrutiny`).
 
-The planning interruption runs against a live invocation stand-in.
-
-**Not done in this pass:**
-
-- **Provider-only egress.** The provider container still has unrestricted egress (a disclosed
-  deviation).
-- **Audit of the provider's settings, hooks and auth volume.** Not done. Subscription-only
-  operation was not re-verified in this pass.
-- **Tooling readiness.** No readiness checks or refusal were added for the offline
-  ARM64/Python-stdlib environment.
-- **Docker refusal.** A real initial Docker refusal remains stub-only. The Docker Desktop File
-  Sharing limitation is documented in `carry-forward.md`.
-- **Authorization interruption.** Interruption at R1's authorization commit/publication is still
-  covered by transaction-function tests only.
+  Attempt, result and obligation identity and authorization were already typed (`RunId`,
+  `CommitId`, `ObligationId`, `RunBinding`). Prose stays `Text`, and Orville/ReaderT code is
+  unchanged.
+- **Stress.** The retained stress suite was run; see the PR comment.
 
 ## Verification
 
-See the PR comment for the exact SHA and the results of `scripts/check --integration` and the
-stress suite.
+See the PR comment for the exact SHA and the results of every `scripts/check` step and the stress
+suite. `scripts/check --integration` cannot create its own Docker network on this machine, because
+Docker's address pools are used up by other projects' networks, which were not touched. Its
+integration step (`scripts/lib/check-step integration`) was therefore run on an existing disposable
+network and PostgreSQL.
 
 ### In real QEMU VMs (2026-12-09, no model calls)
 
@@ -328,8 +363,9 @@ Every check passed.
 ## Remaining limitations and unverified assumptions
 
 1. **No full live run after these changes.** The VM side was exercised in real VMs, as described
-   under Verification. No whole run went through the service and the provider. Avoiding that was
-   deliberate, to make no model calls.
+   under Verification. The provider path was confirmed with one small live call. No whole run went
+   through the service and the provider. Avoiding that was deliberate, to keep model calls to that
+   one confirmation.
 2. **Shadowing by new files.** A candidate can add a new file that changes how a check behaves
    (for example `conftest.py` or `sitecustomize.py`). The check cannot change protected files, and
    the Reviewer sees the new file in the diff. It is not otherwise refused.
@@ -340,13 +376,25 @@ Every check passed.
    from before this change are listed but not offered for download.
 5. **A binding change after the branch move but before it is recorded.** The run waits for a
    person, who must restore the branch.
-6. **Configuration changes during a run.** Saving a project's configuration is not refused while a
-   run is engaged. The run ends at its next step, or at the write boundary.
-7. **Unsettled invocations.** An unsettled invocation blocks the whole installation until its end
+6. **Unsettled invocations.** An unsettled invocation blocks the whole installation until its end
    is confirmed. Resume retries at once; otherwise the sweep retries once a minute.
-8. **Unknown usage.** An answer without usage waits for a person rather than ending the run.
-9. **No automated `vm_stop` test.** Its process-identity check was verified once by hand against
-   real VMs, as described under Verification. It is not in the test suites, because they cannot
-   run QEMU.
-10. **The Reviewer's scrutiny of refinements** is a prompt obligation. It is not a deterministic
-    gate.
+7. **Unknown usage.** An answer without usage waits for a person rather than ending the run.
+8. **No automated `vm_stop` or `vm-image` test.** Both were verified by hand against real VMs, as
+   described under Verification and in `carry-forward.md`. They are not in the test suites, because
+   the suites cannot run QEMU.
+9. **What a refinement's ruling is worth.** The gate guarantees that the independent Reviewer
+   ruled on every refinement, with a reason, and that a rejection reaches a person. Whether a
+   ruling to uphold is right is the Reviewer's judgement.
+10. **`fails_with` is text.** A check passes the test-first rule when it fails printing the text it
+    states. A check written to print that text while failing for another reason would pass the
+    rule. The Reviewer sees the test-first output.
+11. **Readiness looks at command names.** `commandPrograms` reads the first word of each part of
+    the build and test commands. A program started indirectly, such as by a script or `make`, is
+    not seen until the command runs. The Planner is told what the VMs have.
+12. **Egress by host name.** The boundary allows the model provider's three hosts by name and port.
+    It does not inspect TLS, so it trusts DNS resolution on the Docker host. A new host the CLI
+    needs, such as for telemetry or updates, is refused. This is the intent, but it can make a
+    future CLI version fail until the list is changed.
+13. **`--restricted` depends on the CLI.** That the CLI reads no settings file under `--restricted`
+    is its documented behavior, observed through the audit and the live call. It is not
+    independently enforced: the sign-in volume is still writable by the provider container.

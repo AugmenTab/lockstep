@@ -30,7 +30,15 @@ browser assets are files in `static/`, served by the executable
 ./lockstep stop       # stop Lockstep; data is kept
 ./lockstep build      # rebuild the service from this checkout
 ./lockstep folders    # apply the project folders Lockstep asked for, once
+./lockstep vm-image nodejs npm   # give the VMs Ubuntu packages a project needs (stop first)
 ```
+
+The VMs that do a project's work have no network: they have only the programs
+of their image (the pinned Ubuntu 24.04 cloud image: Python 3, Git, Bash).
+Before it asks the model anything, a run checks that the project's VM has every
+program its build and test commands start, and otherwise waits, naming what is
+missing. `vm-image` boots the pinned image once with a network to install
+exactly the packages named; `vm-image --pinned` goes back to the pinned image.
 
 `start` prepares everything it needs on first use (the build image, the
 service, its PostgreSQL via `scripts/db`), starts the service container, opens

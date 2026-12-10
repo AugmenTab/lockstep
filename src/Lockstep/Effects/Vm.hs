@@ -38,6 +38,8 @@ module Lockstep.Effects.Vm
   , restoreWorkspace
   , collectWorkspace
   , generatedOutputs
+  , programsIn
+  , foundPrograms
   , workspaceIntact
   , settleAccounts
   , toolCall
@@ -290,6 +292,27 @@ generatedOutputs name workspace = do
   pure $ case result of
     Right r | resultOutcome r == Exited 0 -> L.take 200 (T.lines (TE.decodeUtf8With lenientDecode (resultStdout r)))
     _ -> []
+
+{- | Which of the programs the VM's image provides, on the search path the
+role accounts' commands get; or why it could not be told.
+-}
+programsIn :: VmName -> [T.Text] -> IO (Either T.Text [(T.Text, Bool)])
+programsIn name programs = do
+  result <- ssh name (guestExec Nothing (T.pack "--which" : programs)) Nothing 60000 65536
+  pure $ case result of
+    Right r | resultOutcome r == Exited 0 -> Right (foundPrograms (TE.decodeUtf8With lenientDecode (resultStdout r)))
+    other -> Left (either id (T.pack . show . resultOutcome) other)
+
+-- | The guest executor's @--which@ answer: each name, and whether a path was given for it.
+foundPrograms :: T.Text -> [(T.Text, Bool)]
+foundPrograms output =
+  L.filter (not . T.null . fst) (fmap found (T.lines output))
+ where
+  found line =
+    let
+      (program, rest) = T.breakOn (T.pack "\t") line
+    in
+      (program, not (T.null (T.strip (T.drop 1 rest))))
 
 {- | Whether every file of the workspace's baseline is still exactly there:
 the paths changed or removed, or why it could not be told.

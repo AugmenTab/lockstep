@@ -52,7 +52,7 @@ import System.Posix.Files (setFileMode)
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Kernel.Engineering (Usage (..))
+import Lockstep.Kernel.Engineering (Effort, Model, Usage (..), effortText, modelText)
 
 exchangeRoot :: FilePath
 exchangeRoot =
@@ -66,8 +66,8 @@ directory name =
 data RoleRequest
   = RoleRequest
   { requestExchange :: T.Text
-  , requestModel :: T.Text
-  , requestEffort :: Maybe T.Text
+  , requestModel :: Model
+  , requestEffort :: Maybe Effort
   , requestTools :: [T.Text]
   , requestSchema :: Aeson.Value
   , requestSystem :: T.Text
@@ -117,13 +117,13 @@ prepareRun request = do
           ( LBS.toStrict . Aeson.encode . Aeson.object $
               [ (Key.fromString "v", Aeson.Number 1)
               , (Key.fromString "kind", Aeson.String (T.pack "run"))
-              , (Key.fromString "model", Aeson.String (requestModel request))
+              , (Key.fromString "model", Aeson.String (modelText (requestModel request)))
               , (Key.fromString "tools", Aeson.toJSON (requestTools request))
               , (Key.fromString "schema", requestSchema request)
               , (Key.fromString "system", Aeson.String (requestSystem request))
               , (Key.fromString "timeout_seconds", Aeson.toJSON (requestTimeoutSeconds request))
               ]
-                <> [(Key.fromString "effort", Aeson.String e) | Just e <- [requestEffort request]]
+                <> [(Key.fromString "effort", Aeson.String (effortText e)) | Just e <- [requestEffort request]]
           )
       pure $ case made of
         Left (e :: IOException) -> Left (T.pack "the exchange could not be written: " <> T.take 200 (T.pack (show e)))

@@ -17,6 +17,8 @@
 #                                says whether it is gone
 #   guest-exec --settle USER...  (root) kills every process of these accounts and says whether none
 #                                is left: a role's processes cannot outlive its turn
+#   guest-exec --which NAME...   where each program is on the role accounts' search path, or
+#                                nothing ("NAME TAB PATH" lines): what the VM's image provides
 #
 # and the workspace's transfer, in the frame format of Lockstep.Kernel.Candidate (a kind byte f, x
 # or l, the path, NUL, the length in decimal, NUL, the bytes):
@@ -38,6 +40,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -466,8 +469,22 @@ def transfer(argv):
     return fetch(ws, target)
 
 
+def which(names):
+    """Each program name, and where the checks would find it (the search path sudo gives
+    the role accounts), or nothing: "NAME TAB PATH" lines."""
+    path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+    if not all(re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", n) for n in names):
+        sys.stderr.write("not a program name\n")
+        return 64
+    for name in names:
+        sys.stdout.write("%s\t%s\n" % (name, shutil.which(name, path=path) or ""))
+    return 0
+
+
 def main():
     argv = sys.argv[1:]
+    if len(argv) >= 2 and argv[0] == "--which":
+        return which(argv[1:])
     if len(argv) == 3 and argv[0] == "--cancel" and INVOCATION.fullmatch(argv[1]) \
             and re.fullmatch(r"[0-9]{1,9}", argv[2]):
         return cancel(argv[1], int(argv[2]))

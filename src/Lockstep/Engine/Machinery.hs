@@ -69,6 +69,7 @@ import Lockstep.Effects.Vm
   , developmentVm
   , fetchFile
   , generatedOutputs
+  , programsIn
   , requestVms
   , restoreWorkspace
   , runCheck
@@ -142,6 +143,8 @@ data Machinery
   , generatedIn :: Place -> IO [T.Text]
   , intactIn :: Place -> IO (Either T.Text [T.Text])
   -- ^ the baseline's files changed or removed since it was restored
+  , programsAt :: Place -> [T.Text] -> IO (Either T.Text [(T.Text, Bool)])
+  -- ^ which of the programs the place's image provides (the readiness check)
   , checkIn :: T.Text -> Int -> IO (Either T.Text RunResult)
   -- ^ a check's command in the verifier, within the seconds given, its processes ended after
   , fetchFrom :: T.Text -> IO (Either T.Text BS.ByteString)
@@ -300,6 +303,7 @@ liveMachinery allocation stateDirectory = do
       , collectFrom = \place -> collectWorkspace (vmOf place) (workspaceOf place)
       , generatedIn = \place -> generatedOutputs (vmOf place) (workspaceOf place)
       , intactIn = \place -> workspaceIntact (vmOf place) (workspaceOf place)
+      , programsAt = programsIn . vmOf
       , checkIn = runCheck verifierVm
       , fetchFrom = fetchFile verifierVm
       , invoke = invokeLive liveDeadlines

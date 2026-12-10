@@ -69,6 +69,7 @@ import Lockstep.Support.Engine
   , promptsTo
   , providerFailure
   , reviewJson
+  , ruledJson
   , script
   , throughExchange
   , unreadableAnswer
@@ -100,6 +101,7 @@ tests =
     , testCase "simultaneous Starts in two projects and a Start racing a folder change: one wins, never both; Resume waits while another runs" startRaces
     , testCase "after a restart an interrupted run waits for a person and resumes; an interrupted acceptance is finished from the branch" recovery
     , testCase "the service stops while an invocation really runs: once it starts again, the invocation is cancelled through the provider, its processes end, and the run waits for a person" liveInterruption
+    , testCase "a project whose commands run a program its VM lacks asks a person before any model call; the Planner is told what the VMs have" readinessCheck
     , testCase "through the pages: Start, the live run, Pause and the answer that resumes it, the evidence, the artifact, correcting and accepting" throughThePages
     , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it" decisions
     , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
@@ -346,7 +348,7 @@ twoUnits =
     firstChecks <- checksOf setup one
     assertEqual
       "the behavior check failed before the work, then passed on the candidate"
-      [("failed-first", 0), ("passed", 1)]
+      [(E.CheckFailedFirst, 0), (E.CheckPassed, 1)]
       (L.sortOn snd [(E.checkOutcome c, E.checkAttempt c) | c <- firstChecks])
     -- The second unit builds on the first: its Planner sees the first's accepted file, its check needs it.
     seen <- newIORef []
@@ -411,7 +413,7 @@ retries =
         assertBool "attempt 3 is told it changed a protected test" ("protected tests" `T.isInfixOf` afterProtected)
       other -> assertFailure ("expected three Implementer attempts, got " <> show (L.length other))
     checks <- checksOf setup key
-    assertBool "the failed check is recorded with its real exit status" (L.any (\c -> E.checkExit c == Just 1 && E.checkOutcome c == "failed") checks)
+    assertBool "the failed check is recorded with its real exit status" (L.any (\c -> E.checkExit c == Just 1 && E.checkOutcome c == E.CheckFailed) checks)
     resume setup key "Add a short note, then it is fine."
     accepted <- reaches setup key Accepted
     resumed <- promptsTo (setupFixture setup) Implementer
@@ -445,9 +447,19 @@ contractDefect =
         (Planner, seeing seen ["scratch.txt", "tests/a.sh"] (answering (contractJson first {specChecks = [("b", "test -d tests")]})))
       , (Planner, answering (contractJson first {specChecks = [("a", "test -f feature.txt"), ("b", "test -d tests")], specSupersessions = [("a", "false can never pass; the check now looks for the feature")]}))
       , (Implementer, candidate [("feature.txt", "on")])
-      , (Reviewer, accept)
+      , -- an accepting review that does not rule on the refinement cannot be used; the Reviewer is asked again
+        (Reviewer, accept)
+      , -- one that finds the refinement changes the intent asks a person, though it accepts
+        (Reviewer, answering (ruledJson [(1, False, "the check no longer shows the defect's case")]))
       ]
     key <- started setup project unit
+    rejected <- reaches setup key Attention
+    assertBool
+      ("a refinement the Reviewer did not uphold goes to a person: " <> T.unpack (E.runMessage rejected))
+      ("do not keep the Work Unit's intent: 1. " `T.isInfixOf` E.runMessage rejected && "no longer shows the defect's case" `T.isInfixOf` E.runMessage rejected)
+    assertEqual "the refused revision and the review without rulings counted as unreadable answers" 2 (E.runUnreadable rejected)
+    script (setupFixture setup) [(Reviewer, answering (ruledJson [(1, True, "the check now looks for the feature, as the unit intends")]))]
+    resume setup key "Review it again."
     run <- reaches setup key Accepted
     assertEqual "one supersession" 1 (E.runSupersessions run)
     assertEqual "the revising Planner saw no leftover of the attempt and no protected test of the old Contract" [("scratch.txt", False), ("tests/a.sh", False)] =<< readIORef seen
@@ -535,12 +547,12 @@ contractRules =
     assertBool "a behavior check that fails for another reason is refused" (L.any ("not with the failure they state" `T.isInfixOf`) planner)
     assertBool "and the Planner is shown what it printed" (L.any ("no-such-tool" `T.isInfixOf`) planner)
     checks <- checksOf setup key
-    assertBool "the passing-first check is recorded" (L.any ((== "passed-first") . E.checkOutcome) checks)
-    assertBool "the check that failed otherwise is recorded so" (L.any ((== "failed-otherwise") . E.checkOutcome) checks)
-    assertBool "the bound Contract's check failed first as it states" (L.any ((== "failed-first") . E.checkOutcome) checks)
+    assertBool "the passing-first check is recorded" (L.any ((== E.CheckPassedFirst) . E.checkOutcome) checks)
+    assertBool "the check that failed otherwise is recorded so" (L.any ((== E.CheckFailedOtherwise) . E.checkOutcome) checks)
+    assertBool "the bound Contract's check failed first as it states" (L.any ((== E.CheckFailedFirst) . E.checkOutcome) checks)
     assertBool
       "the project's configured test binds, though the Planner did not name it"
-      (L.any (\c -> E.checkName c == "project test" && E.checkOutcome c == "passed") checks)
+      (L.any (\c -> E.checkName c == "project test" && E.checkOutcome c == E.CheckPassed) checks)
     contracts <- contractsOf setup key
     assertBool "the bound Contract holds the project's check" (L.all (L.elem "project test" . fmap checkName . Roles.contractChecks . E.contractBody) contracts)
     assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
@@ -598,7 +610,7 @@ stopRun =
     assertEqual "the development branch did not move" basis =<< developmentHead path
     assertEqual "the Work Unit is Ready again" Ready =<< columnOf setup unit
     invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
-    assertEqual "the invocation was cancelled" ["cancelled"] (fmap (E.invocationOutcome . DB.entity) invocations)
+    assertEqual "the invocation was cancelled" [E.OutcomeCancelled] (fmap (E.invocationOutcome . DB.entity) invocations)
 
 startRules :: Assertion
 startRules =
@@ -1097,7 +1109,7 @@ recovery =
     assertEqual "the interrupted run waits for a person" Attention (E.runStage run)
     assertEqual "it resumes where it was" (Just Planning) (E.runResumeStage run)
     invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
-    assertEqual "the interrupted invocation is recorded" ["interrupted"] (fmap (E.invocationOutcome . DB.entity) invocations)
+    assertEqual "the interrupted invocation is recorded" [E.OutcomeInterrupted] (fmap (E.invocationOutcome . DB.entity) invocations)
     assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
     ended <- readIORef (fixtureEnded (setupFixture setup))
     assertEqual "its end was confirmed" (fmap (E.invocationExchange . DB.entity) invocations) ended
@@ -1290,9 +1302,46 @@ liveInterruption =
     ending <- BS.readFile (exchangeRoot <> "/" <> name <> "/exit.json")
     assertBool ("the provider says it was cancelled: " <> show ending) ("\"cancelled\"" `BS.isInfixOf` ending)
     invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
-    assertEqual "the interrupted invocation is recorded" ["interrupted"] (fmap (E.invocationOutcome . DB.entity) invocations)
+    assertEqual "the interrupted invocation is recorded" [E.OutcomeInterrupted] (fmap (E.invocationOutcome . DB.entity) invocations)
     assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
     assertEqual "it is the one that ran" [T.pack name] (fmap (E.invocationExchange . DB.entity) invocations)
+
+{- | A project whose test command runs a program its VM does not have (here
+flutter): the run asks a person before any model call, saying what is
+missing and how to provide it. A project whose commands run what the VM has
+is planned, and its Planner is told which toolchains the VMs have.
+-}
+readinessCheck :: Assertion
+readinessCheck =
+  withEngine $ \setup -> do
+    (missing, _) <- readyProjectWith setup "Missing tools" [("test", "flutter test")]
+    first <- addUnit setup missing "Feature"
+    key <- started setup missing first
+    waiting <- reaches setup key Attention
+    assertBool ("the missing program is named: " <> T.unpack (E.runMessage waiting)) ("does not have flutter" `T.isInfixOf` E.runMessage waiting)
+    assertBool "and how to provide it" ("./lockstep vm-image" `T.isInfixOf` E.runMessage waiting)
+    assertEqual "nothing was sent to the model" [] =<< promptsTo (setupFixture setup) Planner
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertEqual "no invocation was made" 0 (L.length invocations)
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    (present, path) <- readyProjectWith setup "Present tools" [("test", "python3 -c pass")]
+    second <- addUnit setup present "Feature"
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "feature" "test -f feature.txt" "tests/feature.sh" ["feature.txt"])
+      , (Implementer, candidate [("feature.txt", "on")])
+      , (Reviewer, accept)
+      ]
+    accepted <- started setup present second
+    _ <- reaches setup accepted Accepted
+    planner <- promptsTo (setupFixture setup) Planner
+    let
+      told = [l | p <- planner, l <- T.lines p, "have no network" `T.isInfixOf` l]
+    assertBool
+      ("the Planner is told the VMs have python3 and no network: " <> show told)
+      (L.any (\l -> "python3" `T.isInfixOf` fst (T.breakOn "They do not have" l) && "flutter" `T.isInfixOf` snd (T.breakOn "They do not have" l)) told)
+    assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
 
 -- | The invocation the invoker started, and its process group.
 startedInvocation :: IO (FilePath, Int)
