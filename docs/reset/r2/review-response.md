@@ -253,12 +253,83 @@ The planning interruption runs against a live invocation stand-in.
 See the PR comment for the exact SHA and the results of `scripts/check --integration` and the
 stress suite.
 
+### In real QEMU VMs (2026-12-09, no model calls)
+
+Two real VMs (Ubuntu 24.04 arm64 under QEMU/HVF) were started with the current `vms.sh`. Every
+guest step went over SSH as the service's `lockstep` account and used the same `sudo` forms as
+`Lockstep.Effects.Vm`. The VMs were:
+
+- the R2 development VM made on 2026-12-08, whose first-boot config had no `engineer` account;
+- a fresh verifier.
+
+Every check passed.
+
+**Upgrading an existing development VM:**
+
+- The VM came up with a new cloud-init instance id.
+- It gained the `engineer` account.
+- Its `/opt/lockstep/guest-exec` matched the repository's byte for byte (SHA-256 `5279f05f…`).
+
+**Accounts, in both VMs:**
+
+- Neither `engineer` nor `check` may use sudo.
+- Neither can become root, and `check` cannot become `engineer`.
+
+**The development workspace:**
+
+- `--restore --owner engineer` gives the files to `engineer`.
+- `engineer` can change and add files.
+- `check` cannot change, add or remove a file.
+- `--collect` returns the changes.
+
+**Cancel and settle over SSH:**
+
+- A call, `sleep 300 & sleep 301` run as `engineer`, was cancelled over SSH. The call answered
+  `outcome: cancelled`, and both of its processes were gone.
+- A process of `engineer` that was not part of the call was not signalled.
+- A second cancel answered `not-running`.
+- `--settle engineer check` exited 0 and left no process of either account. Before it ran, each
+  account had a stray `setsid` process running.
+
+**The protected verifier:**
+
+- After `--restore --protect`, every candidate file is root's (644), and the workspace and its
+  directories are 1777. `.git` is root's (755).
+- As `check`, all of these were refused:
+  - changing a top-level or nested candidate file;
+  - removing or renaming a candidate file;
+  - renaming a candidate directory;
+  - writing into `.git`.
+- `check` could add outputs, and a check run the service's way (`timeout … bash -c 'cd … && …'`)
+  could run a candidate script.
+- `--generated` listed exactly the outputs.
+- `--intact` exited 0 after the checks. After a change made as root, it exited 5 and named the
+  file.
+- `--fetch` served an output and refused a path outside the workspace.
+- Settling `check` left nothing running.
+- The verifier saw the token it was started with.
+
+**`vm_stop`:**
+
+- Stopping the development VM shut it down cleanly and kept its disk.
+- Stopping the verifier ended QEMU and removed its disk.
+- A PID file naming an unrelated host process: the process was not signalled.
+- The verifier's PID file naming the development VM's live QEMU process: the development VM kept
+  running and answering over SSH.
+
+**What was not exercised in VMs:**
+
+- a whole run through the service;
+- the reused-process-number case of `--cancel`, which is covered by `GuestExecTest` in the
+  container;
+- the first-boot timing of a completely new development VM (the upgraded one answered within
+  about 15 s).
+
 ## Remaining limitations and unverified assumptions
 
-1. **No live run after these changes.** The QEMU guest's new account split (`engineer`/`check`
-   with no sudo), the protected verifier, settle/cancel over SSH, and `vm_stop`'s identity check
-   were not exercised against real VMs. The guest executor and the invoker were exercised in the
-   test container with real processes and accounts. VM provisioning and the SSH paths were not.
+1. **No full live run after these changes.** The VM side was exercised in real VMs, as described
+   under Verification. No whole run went through the service and the provider. Avoiding that was
+   deliberate, to make no model calls.
 2. **Shadowing by new files.** A candidate can add a new file that changes how a check behaves
    (for example `conftest.py` or `sitecustomize.py`). The check cannot change protected files, and
    the Reviewer sees the new file in the diff. It is not otherwise refused.
@@ -274,9 +345,8 @@ stress suite.
 7. **Unsettled invocations.** An unsettled invocation blocks the whole installation until its end
    is confirmed. Resume retries at once; otherwise the sweep retries once a minute.
 8. **Unknown usage.** An answer without usage waits for a person rather than ending the run.
-9. **No `vm_stop` test.** Its process-identity check has no automated test.
+9. **No automated `vm_stop` test.** Its process-identity check was verified once by hand against
+   real VMs, as described under Verification. It is not in the test suites, because they cannot
+   run QEMU.
 10. **The Reviewer's scrutiny of refinements** is a prompt obligation. It is not a deterministic
     gate.
-11. **Existing development VMs and the new accounts.** A VM created before this change gets the
-    `engineer` and `check` accounts only if cloud-init runs its users module again. It should,
-    because the changed user-data gives the VM a new instance id. This is unverified live.
