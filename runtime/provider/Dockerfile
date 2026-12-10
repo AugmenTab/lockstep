@@ -1,5 +1,6 @@
 # The provider image: the pinned Claude Code CLI, the invoker that runs it for
-# the Lockstep service and the tool bridge it starts as its only tool source.
+# the Lockstep service, the tool bridge it starts as its only tool source, and
+# the egress boundary (run as its own container) that is its only way out.
 # Built by scripts/provider-image; the launcher runs one container of it, with
 # the provider's sign-in volume (/auth) and the exchange volume shared with the
 # service (/exchange). Nothing here holds a credential.
@@ -36,7 +37,7 @@ RUN apt-get update \
       && apt-get clean \
       && rm -rf /var/lib/apt/lists/*
 COPY --from=download /usr/local/bin/claude /usr/local/bin/claude
-COPY --chmod=0755 invoker tool-bridge /opt/lockstep/
+COPY --chmod=0755 invoker tool-bridge egress /opt/lockstep/
 ENV LANG=C.UTF-8 \
     TZ=UTC
 CMD ["/opt/lockstep/invoker"]

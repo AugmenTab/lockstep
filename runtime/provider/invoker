@@ -22,6 +22,11 @@
 #
 # An invocation that was claimed but has no exit.json when this program starts was running when
 # the container stopped: its process is gone, so it is recorded as lost, never started again.
+#
+# The container has no network. When the launcher names the egress boundary's socket
+# (LOCKSTEP_EGRESS_SOCKET), this program keeps "egress relay" running, which offers that socket on
+# 127.0.0.1:3128, and the CLI uses it as its HTTPS proxy: the boundary connects only to the model
+# provider's hosts (runtime/provider/egress). The CLI reads no settings file (--restricted).
 import json
 import os
 import re
@@ -33,6 +38,8 @@ import time
 ROOT = "/exchange/invocations"
 CLI = "/usr/local/bin/claude"
 BRIDGE = "/opt/lockstep/tool-bridge"
+EGRESS = "/opt/lockstep/egress"
+RELAY = "127.0.0.1:3128"
 TOOLS = ("read", "list", "search", "write", "edit", "exec")
 MODEL = re.compile(r"[a-z0-9][a-z0-9.\-]{0,63}")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -57,7 +64,9 @@ def claim(directory):
 def environment():
     home = "/tmp/agent-home"
     os.makedirs(home, mode=0o700, exist_ok=True)
-    return {
+    # The container has no network; its only way out is the egress boundary, through the relay.
+    proxy = {"HTTPS_PROXY": "http://" + RELAY} if os.environ.get("LOCKSTEP_EGRESS_SOCKET") else {}
+    return proxy | {
         "HOME": home,
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "LANG": "C.UTF-8",
@@ -94,7 +103,10 @@ def run_argv(directory, request):
             "--model", model, "--tools", "", "--strict-mcp-config",
             "--mcp-config", os.path.join(directory, "mcp.json"),
             "--allowedTools", ",".join("mcp__lockstep__" + t for t in tools),
-            "--permission-mode", "dontAsk", "--setting-sources", "user", "--disable-slash-commands",
+            # --restricted: no settings file is read (not the sign-in volume's own settings.json
+            # either), so no hook, env, apiKeyHelper or plugin a person put there applies; the
+            # sign-in itself is not a setting and still works.
+            "--permission-mode", "dontAsk", "--restricted", "--disable-slash-commands",
             "--json-schema", json.dumps(schema), "--append-system-prompt", system]
     if effort is not None:
         argv += ["--effort", effort]
@@ -202,9 +214,18 @@ def tend(running):
     return True
 
 
+def relay(previous):
+    """The relay to the egress boundary (LOCKSTEP_EGRESS_SOCKET), started again if it stopped."""
+    socket_path = os.environ.get("LOCKSTEP_EGRESS_SOCKET")
+    if not socket_path or (previous is not None and previous.poll() is None):
+        return previous
+    return subprocess.Popen([EGRESS, "relay", "--listen", RELAY, "--to", socket_path])
+
+
 def main():
     os.umask(0o007)
     os.makedirs(ROOT, exist_ok=True)
+    relaying = relay(None)
     # Whatever was running when this container stopped is gone.
     for name in os.listdir(ROOT):
         directory = os.path.join(ROOT, name)
@@ -223,6 +244,7 @@ def main():
         for name in list(running):
             if tend(running[name]):
                 del running[name]
+        relaying = relay(relaying)
         time.sleep(0.2)
 
 

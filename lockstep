@@ -84,6 +84,14 @@ provider=lockstep-$instance-provider
 provider_image=lockstep-provider:r2
 provider_auth=lockstep-provider-auth-main
 provider_user=2000000000:2000000000
+# The provider has no network at all; its only way out is the egress container
+# (on Docker's default network), through a socket in a volume the two share,
+# which connects to exactly these hosts and nothing else
+# (runtime/provider/egress): the model API, and the sign-in service that
+# renews the owner's subscription sign-in.
+egress=lockstep-$instance-egress
+egress_volume=lockstep-$instance-egress
+provider_hosts=api.anthropic.com:443,platform.claude.com:443,claude.ai:443
 exchange=lockstep-$instance-exchange
 exchange_gid=4380
 
@@ -405,27 +413,55 @@ provider_running() {
   [ "$(docker container inspect -f '{{.State.Running}}' "$provider" 2>/dev/null || echo false)" = true ]
 }
 
-# The provider container, started if it is not running (it is independent of
-# the service's folders, so a folder change never interrupts an invocation).
-# It reaches the internet (the model provider) and nothing of Lockstep's but
-# the exchange; it runs without capabilities, as the sign-in volume's owner.
+egress_running() {
+  [ "$(docker container inspect -f '{{.State.Running}}' "$egress" 2>/dev/null || echo false)" = true ]
+}
+
+# The provider container and its egress boundary, each started if it is not
+# running (they are independent of the service's folders, so a folder change
+# never interrupts an invocation). The provider has no network: it reaches
+# nothing of Lockstep's but the exchange, and nothing outside but the allowed
+# hosts, through the egress container's socket. Both run without
+# capabilities, read-only, the provider as the sign-in volume's owner and the
+# egress boundary as nobody, which alone may write the socket's folder.
 run_provider() {
-  provider_running && return 0
-  docker image inspect "$provider_image" >/dev/null 2>&1 ||
-    { "$root/scripts/provider-image" > "$log_dir/provider-image.log" 2>&1 || fail "The provider image could not be built; see $log_dir/provider-image.log"; }
-  prepare_exchange
-  docker rm -f "$provider" >/dev/null 2>&1 || true
-  docker run -d \
-    --name "$provider" \
-    --user "$provider_user" \
-    --group-add "$exchange_gid" \
-    --cap-drop ALL \
-    --security-opt no-new-privileges \
-    --read-only \
-    --tmpfs /tmp:rw,mode=1777 \
-    --volume "$provider_auth:/auth" \
-    --volume "$exchange:/exchange" \
-    "$provider_image" > "$log_dir/provider-run.log" 2>&1 || fail "The provider did not start; see $log_dir/provider-run.log"
+  provider_running && egress_running && return 0
+  # Cached when nothing changed: an image from before a change is rebuilt.
+  "$root/scripts/provider-image" > "$log_dir/provider-image.log" 2>&1 || fail "The provider image could not be built; see $log_dir/provider-image.log"
+  if ! egress_running; then
+    docker run --rm --network none --volume "$egress_volume:/egress" "$provider_image" \
+      sh -c "chown 65534:65534 /egress && chmod 0711 /egress" > "$log_dir/egress-run.log" 2>&1 ||
+      fail "The provider's egress could not be prepared; see $log_dir/egress-run.log"
+    docker rm -f "$egress" >/dev/null 2>&1 || true
+    docker run -d \
+      --name "$egress" \
+      --network bridge \
+      --user 65534:65534 \
+      --cap-drop ALL \
+      --security-opt no-new-privileges \
+      --read-only \
+      --volume "$egress_volume:/egress" \
+      "$provider_image" /opt/lockstep/egress serve --listen unix:/egress/egress.sock --allow "$provider_hosts" \
+      >> "$log_dir/egress-run.log" 2>&1 || fail "The provider's egress did not start; see $log_dir/egress-run.log"
+  fi
+  if ! provider_running; then
+    prepare_exchange
+    docker rm -f "$provider" >/dev/null 2>&1 || true
+    docker run -d \
+      --name "$provider" \
+      --network none \
+      --env LOCKSTEP_EGRESS_SOCKET=/egress/egress.sock \
+      --volume "$egress_volume:/egress:ro" \
+      --user "$provider_user" \
+      --group-add "$exchange_gid" \
+      --cap-drop ALL \
+      --security-opt no-new-privileges \
+      --read-only \
+      --tmpfs /tmp:rw,mode=1777 \
+      --volume "$provider_auth:/auth" \
+      --volume "$exchange:/exchange" \
+      "$provider_image" > "$log_dir/provider-run.log" 2>&1 || fail "The provider did not start; see $log_dir/provider-run.log"
+  fi
 }
 
 running() {
@@ -755,6 +791,7 @@ cmd_stop() {
   own_installation
   docker rm -f "$app" >/dev/null 2>&1 || true
   docker rm -f "$provider" >/dev/null 2>&1 || true
+  docker rm -f "$egress" >/dev/null 2>&1 || true
   stop_vms
   scripts/db down >/dev/null 2>&1 || true
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
@@ -784,6 +821,7 @@ cmd_diagnose() {
   check "the service answers at $address/health" sh -c "curl -fsS '$address/health' | grep -qx ok"
   check "the folder watcher is running" watcher_running
   check "the provider container is running" provider_running
+  check "the provider's egress boundary is running" egress_running
   check "QEMU is installed (qemu-system-aarch64)" command -v qemu-system-aarch64
   if [ -f "$state_dir/mounts.status" ]; then
     say "Project folders:"
