@@ -29,6 +29,8 @@ module Lockstep.Routes.Projects
   , configurationPost
   , RepositoryRetry (..)
   , repositoryRetry
+  , RepositoryWrite (..)
+  , repositoryWrite
   ) where
 
 import Beeline.Routing qualified as R
@@ -40,15 +42,19 @@ import Orb qualified
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Components.Setup (SetupTarget (..), setupPage)
+import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
+import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
+import Lockstep.Kernel.Engineering (Stage (..), stageActive)
 import Lockstep.Kernel.Identity (ProjectId)
-import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration)
+import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration, setRepositoryWrite)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, hostHome, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
+import Lockstep.Runs (RunSummary (..))
 import Lockstep.Session (Owner (..))
 import Lockstep.Settings (saveGeneral)
 import Lockstep.Setup
@@ -64,6 +70,7 @@ import Lockstep.Setup
   , stepProblem
   )
 import Lockstep.Types (Lockstep)
+import Lockstep.Validation qualified as V
 
 -- New project ------------------------------------------------------------------
 
@@ -309,16 +316,34 @@ instance Orb.HasHandler ConfigurationPost where
           (Left problem, _) -> configurationResponse Orb.return422 owner view draft (Just problem)
           (Right _, Left problem) -> configurationResponse Orb.return422 owner view draft (Just (0, T.pack problem))
           (Right valid, Right name)
+            | repositoryChanged && engineering view ->
+                configurationResponse
+                  Orb.return409
+                  owner
+                  view
+                  draft
+                  (Just (1, T.pack "The Engineer is working in this repository, or waiting for your answer about it. Stop that run before choosing another folder or repository."))
             | repositoryChanged -> do
                 changed <- changeRepository directory project (DB.entityKey (viewRepository view)) valid
                 case changed of
                   Left (CreateRefusal section problem) -> configurationResponse Orb.return409 owner view draft (Just (section, problem))
                   Right () -> do
-                    save name
-                    redirect (Common.projectLink project)
+                    saved' <- save name
+                    case saved' of
+                      Left problem -> configurationResponse Orb.return409 owner view draft (Just (3, problem))
+                      Right () -> redirect (Common.projectLink project)
             | otherwise -> do
-                save name
-                redirect (Common.projectSettingsLink project)
+                saved' <- save name
+                case saved' of
+                  Left problem -> configurationResponse Orb.return409 owner view draft (Just (3, problem))
+                  Right () -> redirect (Common.projectSettingsLink project)
+
+-- | The project has a run working or waiting for a person: its repository stays as it is.
+engineering :: ProjectView -> Bool
+engineering view =
+  case fmap (Eng.runStage . DB.entity . summaryRun) (viewRun view) of
+    Just stage -> stageActive stage || stage == Attention
+    Nothing -> False
 
 savedDraft :: ProjectView -> SetupDraft
 savedDraft view =
@@ -365,3 +390,36 @@ instance Orb.HasHandler RepositoryRetry where
         directory <- stateDirectory
         retrySetup directory (DB.entityKey (viewRepository view))
         redirect (Common.projectLink (DB.entityKey (viewProject view)))
+
+-- | The owner allows Lockstep to write its own branch in an adopted repository, or stops allowing it.
+newtype RepositoryWrite
+  = RepositoryWrite {writeProject :: ProjectId}
+
+repositoryWrite :: R.Router r => R.Builder r RepositoryWrite RepositoryWrite
+repositoryWrite =
+  Common.repositoryWritePath RepositoryWrite writeProject
+
+instance Orb.HasHandler RepositoryWrite where
+  type HandlerRequestBody RepositoryWrite = Bool
+  type HandlerResponses RepositoryWrite = PageResponses
+  type HandlerPermissionAction RepositoryWrite = OwnerSession
+  type HandlerMonad RepositoryWrite = Lockstep
+
+  routeHandler =
+    formHandler "Projects.Repository.Write" (V.checkbox F.allowWriteField) $ \req owner ->
+      withProject owner (writeProject (Orb.reqRoute req)) $ \view -> do
+        directory <- stateDirectory
+        let
+          project = DB.entityKey (viewProject view)
+        changed <- setRepositoryWrite directory (DB.entityKey (ownerHuman owner)) (DB.entityKey (viewRepository view)) (Orb.reqBody req)
+        case changed of
+          Right () -> redirect (Common.projectSettingsLink project)
+          Left reason ->
+            Orb.return409
+              =<< ownerPage
+                owner
+                (ActiveProject project)
+                (viewName view)
+                [T.pack "Projects", viewName view]
+                Nothing
+                (projectPage view SettingsTab (Just (True, reason)))

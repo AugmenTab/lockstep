@@ -31,12 +31,15 @@ import Flipstone.Prelude
 
 import Lockstep.Components.Attributes (classes, placeholderText, valueText)
 import Lockstep.Components.Page (Active, NavProject (..), Shell (..))
+import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.Human qualified as Human
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
+import Lockstep.Kernel.Engineering (Stage (..), stageActive)
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
+import Lockstep.Runs (RunSummary (..))
 import Lockstep.Session (Owner (..))
 
 shellFor :: Owner -> [ProjectSummary] -> Active -> T.Text -> [T.Text] -> Shell
@@ -64,18 +67,26 @@ navProject summary =
       , navProjectStateText = projectStateText state
       }
 
-{- | What a project is doing. No Engineer runs in this release, so a project
-is being set up, needs attention because setup failed, or has not started.
+{- | What a project is doing: being set up, its setup failed, or, once its
+repository is ready, what its Engineer is doing.
 -}
 data ProjectState
   = SettingUp
   | SetupNeedsAttention
   | NotStarted
+  | EngineerWorking
+  | EngineerWaiting
+  | EngineerIdle
   deriving (Eq)
 
 projectState :: ProjectView -> ProjectState
-projectState =
-  setupState . Repository.repositorySetup . DB.entity . viewRepository
+projectState view =
+  case (setupState (Repository.repositorySetup (DB.entity (viewRepository view))), fmap (E.runStage . DB.entity . summaryRun) (viewRun view)) of
+    (NotStarted, Just stage)
+      | stageActive stage -> EngineerWorking
+      | stage == Attention -> EngineerWaiting
+      | otherwise -> EngineerIdle
+    (state, _) -> state
 
 setupState :: Repository.SetupState -> ProjectState
 setupState setup =
@@ -91,6 +102,9 @@ projectStateClass state =
       SettingUp -> "working"
       SetupNeedsAttention -> "attention"
       NotStarted -> "paused"
+      EngineerWorking -> "working"
+      EngineerWaiting -> "attention"
+      EngineerIdle -> "paused"
 
 projectStateText :: ProjectState -> T.Text
 projectStateText state =
@@ -99,6 +113,9 @@ projectStateText state =
       SettingUp -> "Setting up"
       SetupNeedsAttention -> "Setup needs attention"
       NotStarted -> "Not started"
+      EngineerWorking -> "Engineer working"
+      EngineerWaiting -> "Needs your attention"
+      EngineerIdle -> "Idle"
 
 statusBadge :: ProjectState -> E.ChildHTML parent grandparent
 statusBadge state =

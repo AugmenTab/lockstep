@@ -9,6 +9,10 @@
 #   ./lockstep build      rebuild the Lockstep service from this checkout
 #   ./lockstep folders    apply the project folders Lockstep asked for now
 #                         (start keeps doing this in the background)
+#   ./lockstep vm-image PACKAGE...
+#                         give the VMs (which have no network) these Ubuntu
+#                         packages, for a project whose commands need them;
+#                         --pinned goes back to the pinned image. Stop first.
 #
 # Lockstep runs in Docker. It sees only the project folders you authorize when
 # you create or adopt a project, each at its own path; never your whole home
@@ -18,7 +22,9 @@
 #
 # Settings: LOCKSTEP_PORT (default 4380) is the browser port on 127.0.0.1;
 # LOCKSTEP_DATA (default .local/reset in this checkout) holds the state,
-# configuration and logs.
+# configuration and logs. LOCKSTEP_INSTANCE runs another installation beside
+# the usual one (with its own LOCKSTEP_DATA in this checkout, LOCKSTEP_PORT and
+# LOCKSTEP_DB_HOST_PORT). LOCKSTEP_BROWSER=none prints the one-time link.
 set -euo pipefail
 umask 077
 
@@ -36,10 +42,35 @@ launcher=$root/lockstep
 cd "$root"
 
 image=lockstep-dev:p1
-network=lockstep-reset
-app=lockstep-reset-app
-database=lockstep-reset-postgres
+# Another installation beside the usual one (for trying a build without
+# touching the one in use): its containers, network and volumes are named
+# after it, and its data, database password and service binary live in its
+# own LOCKSTEP_DATA, which must then be inside this checkout.
+instance=${LOCKSTEP_INSTANCE:-reset}
+case $instance in
+  "" | *[!a-z0-9-]* | -*)
+    printf 'lockstep: LOCKSTEP_INSTANCE may hold only lower-case letters, digits and dashes.\n' >&2
+    exit 64
+    ;;
+esac
+network=lockstep-$instance
+app=lockstep-$instance-app
+database=lockstep-$instance-postgres
 data_dir=${LOCKSTEP_DATA:-$root/.local/reset}
+if [ "$instance" = reset ]; then
+  password_dir=$root/.local/reset
+else
+  case $data_dir in
+    "$root"/*) ;;
+    *)
+      printf 'lockstep: with LOCKSTEP_INSTANCE, LOCKSTEP_DATA must be a folder inside %s.\n' "$root" >&2
+      exit 64
+      ;;
+  esac
+  password_dir=$data_dir
+  export LOCKSTEP_DB_CONTAINER=$database LOCKSTEP_DB_VOLUME=lockstep-$instance-pgdata LOCKSTEP_DB_NETWORK=$network
+  export LOCKSTEP_RESET_DIR=${data_dir#"$root"/}
+fi
 state_dir=$data_dir/state
 bin_dir=$data_dir/bin
 log_dir=$data_dir/logs
@@ -50,6 +81,26 @@ case $port in
 esac
 address=http://127.0.0.1:$port
 tab=$(printf '\t')
+# The provider (runtime/provider): the Claude Code CLI with the owner's sign-in
+# volume, which only this container mounts, and the exchange it shares with the
+# service (owned by the group exchange_gid, which both join).
+provider=lockstep-$instance-provider
+provider_image=lockstep-provider:r2
+provider_auth=lockstep-provider-auth-main
+provider_user=2000000000:2000000000
+# The provider has no network at all; its only way out is the egress container
+# (on Docker's default network), through a socket in a volume the two share,
+# which connects to exactly these hosts and nothing else
+# (runtime/provider/egress): the model API, and the sign-in service that
+# renews the owner's subscription sign-in.
+egress=lockstep-$instance-egress
+egress_volume=lockstep-$instance-egress
+provider_hosts=api.anthropic.com:443,platform.claude.com:443,claude.ai:443
+exchange=lockstep-$instance-exchange
+exchange_gid=4380
+
+# shellcheck source=runtime/vm/vms.sh
+. "$root/runtime/vm/vms.sh"
 
 say() { printf '%s\n' "$*"; }
 complain() { printf 'lockstep: %s\n' "$*" >&2; }
@@ -60,7 +111,7 @@ fail() {
 }
 
 usage() {
-  sed -n '3,21p' "$launcher" | sed 's/^# \{0,1\}//'
+  sed -n '3,27p' "$launcher" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------- prerequisites
@@ -78,17 +129,20 @@ ensure_image() {
 }
 
 build() {
+  local built=/work/.local/reset/bin
   mkdir -p "$bin_dir"
   ensure_image
+  # Another installation builds into its own folder, never into the usual one's.
+  [ "$instance" = reset ] || built=/work/${bin_dir#"$root"/}
   say "Building the Lockstep service (this can take a few minutes the first time)..."
   docker run --rm \
     -v "$root:/work" \
     -v lockstep-stack-root:/stack-root \
     -w /work \
     "$image" \
-    stack build lockstep:exe:lockstep --copy-bins --local-bin-path /work/.local/reset/bin \
+    stack build lockstep:exe:lockstep --copy-bins --local-bin-path "$built" \
     > "$log_dir/build.log" 2>&1 || fail "The build failed; see $log_dir/build.log"
-  if [ "$bin_dir" != "$root/.local/reset/bin" ]; then
+  if [ "$instance" = reset ] && [ "$bin_dir" != "$root/.local/reset/bin" ]; then
     cp "$root/.local/reset/bin/lockstep" "$bin_dir/lockstep"
   fi
 }
@@ -96,7 +150,7 @@ build() {
 write_config() {
   [ -f "$config" ] && return 0
   printf '{"database":{"host":"%s","port":5432,"name":"lockstep","username":"lockstep","password":"%s"},"server":{"listen_port":8080,"public_port":%s,"state_directory":"/state","host_home":"%s"}}\n' \
-    "$database" "$(cat "$root/.local/reset/pg-password")" "$port" "$HOME" > "$config"
+    "$database" "$(cat "$password_dir/pg-password")" "$port" "$HOME" > "$config"
   chmod 600 "$config"
 }
 
@@ -171,6 +225,23 @@ git_identity_of() { # DIR
   stat -L -c '%d:%i' "$1/.git" 2>/dev/null || stat -L -f '%d:%i' "$1/.git" 2>/dev/null || true
 }
 
+# The name and device and inode of the one directory (not a link) in a folder
+# where Lockstep is starting a repository, as NAME/IDENTITY; nothing when there
+# is none or more than one. Lockstep makes that directory .git by renaming it,
+# which keeps the identity, so it can bind the repository it built to the
+# identity the host reports before the repository is published.
+staged_identity_of() { # DIR
+  local found="" candidate
+  for candidate in "$1"/.lockstep-start-*; do
+    if [ -d "$candidate" ] && [ ! -L "$candidate" ]; then
+      [ -z "$found" ] || return 0
+      found=$candidate
+    fi
+  done
+  [ -n "$found" ] || return 0
+  printf '%s/%s' "${found##*/}" "$(identity_of "$found")"
+}
+
 # Whether the first path is the second or inside it.
 within() { # INNER OUTER
   [ "$1" = "$2" ] && return 0
@@ -193,8 +264,10 @@ parent_dirs="/ /tmp /home /root /opt /mnt /media /srv /users /volumes /private /
 # it could not be resolved). Changes nothing.
 folder_problem() { # ACCESS INTENT PATH SOURCE
   local access=$1 intent=$2 path=$3 source=$4 key dest home_key d
+  # An adopted folder is shared read-only unless its owner allowed Lockstep to
+  # write its development branch there (rw adopt); a new project's is written.
   case "$access:$intent" in
-    rw:create | ro:adopt) ;;
+    rw:create | ro:adopt | rw:adopt) ;;
     *) say "Lockstep asked for this folder in a way the launcher does not accept ($access, $intent)."; return ;;
   esac
   case $path in
@@ -262,6 +335,38 @@ line_for() { # FILE KEY
   awk -F '\t' -v key="$2" '$1 == key { print; exit }' "$1"
 }
 
+# Docker's refusal to share a folder, saying what to do about it. Docker
+# Desktop's File Sharing denial (the folder is outside what it shares) is
+# fixed in its settings; any other refusal (the folder was removed or moved
+# after it was checked, say) is fixed where Docker's reason points.
+sharing_refusal() { # REASON
+  case $(lower "$1") in
+    *"mounts denied"* | *"not shared from the host"*)
+      printf 'Docker could not share this folder: %s In Docker Desktop, share it under Settings > Resources > File sharing, then choose Try again.' "$1"
+      ;;
+    *)
+      printf 'Docker refused to share this folder: %s This is not a Docker Desktop sharing setting: fix what Docker names (a folder that was moved or removed, say), then choose Try again.' "$1"
+      ;;
+  esac
+}
+
+# Whether Docker's reason names this folder's source.
+names_source() { # REASON SOURCE
+  case $1 in
+    *"$2" | *"$2"[[:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A test may hold the launcher at a named place (LOCKSTEP_SYNC names a folder
+# holding NAME.hold): it writes NAME.reached and waits until the hold is
+# removed. Nothing sets LOCKSTEP_SYNC in an installation.
+sync_point() { # NAME
+  [ -n "${LOCKSTEP_SYNC:-}" ] && [ -e "$LOCKSTEP_SYNC/$1.hold" ] || return 0
+  : > "$LOCKSTEP_SYNC/$1.reached"
+  while [ -e "$LOCKSTEP_SYNC/$1.hold" ]; do sleep 0.2; done
+}
+
 # ---------------------------------------------------------------- applying folders
 
 # Starts the service with exactly the folders in the list (GRANT TAB IDENTITY
@@ -276,19 +381,91 @@ run_app() { # LIST_FILE
     [ "$access" = ro ] && readonly=",readonly"
     args+=(--mount "type=bind,source=$source,target=$path$readonly")
   done < "$list"
+  vm_prepare_access
+  prepare_exchange
+  # The service runs as you; OpenSSH (its way into the VMs) refuses to run as
+  # a user the container does not know, so it is given an account entry.
+  printf 'root:x:0:0:root:/root:/usr/sbin/nologin\nlockstep:x:%s:%s:Lockstep:/tmp:/usr/sbin/nologin\n' "$(id -u)" "$(id -g)" > "$data_dir/passwd"
   docker rm -f "$app" >/dev/null 2>&1 || true
   docker run -d \
     --name "$app" \
     --network "$network" \
     --publish "127.0.0.1:$port:8080" \
     --user "$(id -u):$(id -g)" \
+    --group-add "$exchange_gid" \
+    --add-host host.docker.internal:host-gateway \
     --env HOME=/tmp \
     --env LOCKSTEP_CONFIG=/config/config.json \
+    --volume "$data_dir/passwd:/etc/passwd:ro" \
     --volume "$config:/config/config.json:ro" \
     --volume "$state_dir:/state" \
     --volume "$bin_dir:/opt/lockstep:ro" \
+    --volume "$vm_dir/access:/vm:ro" \
+    --volume "$exchange:/exchange" \
     ${args[@]+"${args[@]}"} \
     "$image" /opt/lockstep/lockstep serve > "$log_dir/docker-run.log" 2>&1
+}
+
+# The exchange volume: group exchange_gid, setgid, no access for others.
+prepare_exchange() {
+  docker run --rm --network none --volume "$exchange:/exchange" "$provider_image" \
+    sh -c "mkdir -p /exchange/invocations && chgrp -R $exchange_gid /exchange && chmod 2770 /exchange /exchange/invocations" \
+    >> "$log_dir/docker-run.log" 2>&1
+}
+
+provider_running() {
+  [ "$(docker container inspect -f '{{.State.Running}}' "$provider" 2>/dev/null || echo false)" = true ]
+}
+
+egress_running() {
+  [ "$(docker container inspect -f '{{.State.Running}}' "$egress" 2>/dev/null || echo false)" = true ]
+}
+
+# The provider container and its egress boundary, each started if it is not
+# running (they are independent of the service's folders, so a folder change
+# never interrupts an invocation). The provider has no network: it reaches
+# nothing of Lockstep's but the exchange, and nothing outside but the allowed
+# hosts, through the egress container's socket. Both run without
+# capabilities, read-only, the provider as the sign-in volume's owner and the
+# egress boundary as nobody, which alone may write the socket's folder.
+run_provider() {
+  provider_running && egress_running && return 0
+  # Cached when nothing changed: an image from before a change is rebuilt.
+  "$root/scripts/provider-image" > "$log_dir/provider-image.log" 2>&1 || fail "The provider image could not be built; see $log_dir/provider-image.log"
+  if ! egress_running; then
+    docker run --rm --network none --volume "$egress_volume:/egress" "$provider_image" \
+      sh -c "chown 65534:65534 /egress && chmod 0711 /egress" > "$log_dir/egress-run.log" 2>&1 ||
+      fail "The provider's egress could not be prepared; see $log_dir/egress-run.log"
+    docker rm -f "$egress" >/dev/null 2>&1 || true
+    docker run -d \
+      --name "$egress" \
+      --network bridge \
+      --user 65534:65534 \
+      --cap-drop ALL \
+      --security-opt no-new-privileges \
+      --read-only \
+      --volume "$egress_volume:/egress" \
+      "$provider_image" /opt/lockstep/egress serve --listen unix:/egress/egress.sock --allow "$provider_hosts" \
+      >> "$log_dir/egress-run.log" 2>&1 || fail "The provider's egress did not start; see $log_dir/egress-run.log"
+  fi
+  if ! provider_running; then
+    prepare_exchange
+    docker rm -f "$provider" >/dev/null 2>&1 || true
+    docker run -d \
+      --name "$provider" \
+      --network none \
+      --env LOCKSTEP_EGRESS_SOCKET=/egress/egress.sock \
+      --volume "$egress_volume:/egress:ro" \
+      --user "$provider_user" \
+      --group-add "$exchange_gid" \
+      --cap-drop ALL \
+      --security-opt no-new-privileges \
+      --read-only \
+      --tmpfs /tmp:rw,mode=1777 \
+      --volume "$provider_auth:/auth" \
+      --volume "$exchange:/exchange" \
+      "$provider_image" > "$log_dir/provider-run.log" 2>&1 || fail "The provider did not start; see $log_dir/provider-run.log"
+  fi
 }
 
 running() {
@@ -426,12 +603,25 @@ apply_folders() {
   mv "$bindings" "$grants"
 
   # 5. The service sees exactly the accepted folders; Docker may still refuse one.
+  sync_point before-share
   if ! running || ! cmp -s "$accepted" "$shared"; then
     if run_app "$accepted"; then
       cp "$accepted" "$shared"
     else
-      # Keep the folders that were already shared, as they were; refuse the new ones with Docker's reason.
-      reason=$(tr '\n' ' ' < "$log_dir/docker-run.log")
+      # Keep the folders that were already shared, as they were. Refuse the new
+      # ones Docker's reason names, with that reason; if it names none of them,
+      # refuse every new one. The other new ones are shared.
+      reason=$(grep -v "^Run 'docker" "$log_dir/docker-run.log" | tr '\n' ' ' || true)
+      named=false
+      i=0
+      while [ "$i" -lt "$n" ]; do
+        if [ -z "${verdicts[i]}" ] && [ -z "$(line_for "$shared" "${grnts[i]}")" ] && names_source "$reason" "${srcs[i]}"; then
+          named=true
+        fi
+        i=$((i + 1))
+      done
+      tried=$(mktemp "$state_dir/mounts.tried.XXXXXX")
+      mv "$accepted" "$tried"
       : > "$accepted"
       i=0
       while [ "$i" -lt "$n" ]; do
@@ -439,24 +629,28 @@ apply_folders() {
           bound=$(line_for "$shared" "${grnts[i]}")
           if [ -n "$bound" ]; then
             printf '%s\n' "$bound" >> "$accepted"
+          elif $named && ! names_source "$reason" "${srcs[i]}"; then
+            line_for "$tried" "${grnts[i]}" >> "$accepted"
           else
-            verdicts[i]="Docker could not share this folder: $reason In Docker Desktop, share it under Settings > Resources > File sharing, then choose Try again."
+            verdicts[i]=$(sharing_refusal "$reason")
           fi
         fi
         i=$((i + 1))
       done
+      rm -f "$tried"
       run_app "$accepted" || fail "The Lockstep service could not be started; see $log_dir/docker-run.log"
       cp "$accepted" "$shared"
     fi
   fi
 
   # 6. The answer, for the request decided: with each shared folder, the host
-  #    identity of the Git directory in it (empty if there is none yet).
+  #    identity of the Git directory in it (empty if there is none yet) and of
+  #    a repository Lockstep is starting there (empty if none).
   printf 'request\t%s\n' "$request" > "$status"
   i=0
   while [ "$i" -lt "$n" ]; do
     if [ -z "${verdicts[i]}" ]; then
-      printf 'ok\t%s\t%s\n' "${paths[i]}" "$(git_identity_of "${srcs[i]}")" >> "$status"
+      printf 'ok\t%s\t%s\t%s\n' "${paths[i]}" "$(git_identity_of "${srcs[i]}")" "$(staged_identity_of "${srcs[i]}")" >> "$status"
     else
       printf 'error\t%s\t%s\n' "${paths[i]}" "${verdicts[i]}" >> "$status"
     fi
@@ -525,6 +719,10 @@ cmd_tick() {
     say "$(date -u +%FT%TZ) applying request $(request_of "$state_dir/mounts.desired")"
   fi
   sync_folders
+  if vms_changed; then
+    say "$(date -u +%FT%TZ) applying VM request $(request_of "$state_dir/vms.desired")"
+    apply_vms
+  fi
 }
 
 # ---------------------------------------------------------------- commands
@@ -534,6 +732,12 @@ open_browser() {
   token=$(docker exec "$app" /opt/lockstep/lockstep grant 2>> "$log_dir/grant.log") \
     || fail "Lockstep could not start a session; see $log_dir/grant.log"
   url="$address/session/new#$token"
+  # LOCKSTEP_BROWSER=none prints the link instead (for a terminal on another screen, or a script).
+  if [ "${LOCKSTEP_BROWSER:-}" = none ]; then
+    say "Open this address in your browser (it works once, for two minutes):"
+    say "$url"
+    return 0
+  fi
   if command -v open >/dev/null 2>&1 && open "$url" >/dev/null 2>&1; then
     return 0
   fi
@@ -554,9 +758,11 @@ cmd_start() {
   else
     scripts/db up > "$log_dir/db.log" 2>&1 || fail "The database did not start; see $log_dir/db.log"
     write_config
+    run_provider
     apply_folders
     wait_healthy
   fi
+  run_provider
   # The service publishes its folder list as it starts; apply it before opening.
   for _ in 1 2 3 4 5; do
     [ -f "$state_dir/mounts.desired" ] && break
@@ -588,8 +794,40 @@ cmd_folders() {
 cmd_stop() {
   own_installation
   docker rm -f "$app" >/dev/null 2>&1 || true
+  docker rm -f "$provider" >/dev/null 2>&1 || true
+  docker rm -f "$egress" >/dev/null 2>&1 || true
+  stop_vms
   scripts/db down >/dev/null 2>&1 || true
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
+}
+
+# Makes the VMs' image: the pinned image with the Ubuntu packages named (and
+# only those) installed. It is the way to give a project's build, test or
+# checks a program the pinned image lacks, which a run asks for before it
+# starts. With --pinned, the VMs go back to the pinned image. Lockstep must be
+# stopped: no VM may run while its image changes.
+cmd_vm_image() {
+  local p d why
+  own_installation
+  [ $# -gt 0 ] || fail "Name the Ubuntu packages the VMs need (for example: ./lockstep vm-image nodejs npm), or --pinned for the pinned image alone."
+  running && fail "Stop Lockstep first (./lockstep stop): no VM may run while its image changes."
+  for d in "$vm_dir"/*/; do
+    [ -d "$d" ] || continue
+    [ -z "$(vm_pid "$(basename "$d")")" ] || fail "The VM $(basename "$d") is still running; stop Lockstep first (./lockstep stop)."
+  done
+  if [ "$*" = --pinned ]; then
+    rm -f "$vm_dir/provisioned.img" "$vm_dir/provisioned.sha256" "$vm_dir/provisioned.packages"
+    say "The VMs start from the pinned image again; each project's development VM is made again when it next starts."
+    return
+  fi
+  for p in "$@"; do
+    [[ $p =~ ^[a-z0-9][a-z0-9.+-]{0,62}$ ]] || fail "Not an Ubuntu package name: $p"
+  done
+  mkdir -p "$vm_dir"
+  say "Making the VMs' image with: $*. It boots the pinned image once, with a network, to install them; this can take several minutes."
+  why=$(vm_provision "$@")
+  [ "$why" = ok ] || fail "The VMs' image could not be made: $why"
+  say "The VMs now start from an image with: $*. Each project's development VM is made again from it when it next starts."
 }
 
 cmd_diagnose() {
@@ -615,6 +853,9 @@ cmd_diagnose() {
   check "the service container is running" running
   check "the service answers at $address/health" sh -c "curl -fsS '$address/health' | grep -qx ok"
   check "the folder watcher is running" watcher_running
+  check "the provider container is running" provider_running
+  check "the provider's egress boundary is running" egress_running
+  check "QEMU is installed (qemu-system-aarch64)" command -v qemu-system-aarch64
   if [ -f "$state_dir/mounts.status" ]; then
     say "Project folders:"
     while IFS="$tab" read -r verdict path reason; do
@@ -637,7 +878,9 @@ case "${1:-}" in
   folders) cmd_folders ;;
   watch) cmd_watch ;;
   tick) cmd_tick ;;
+  vms) own_installation; apply_vms; cat "$state_dir/vms.status" ;;
   build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
+  vm-image) shift; cmd_vm_image "$@" ;;
   "" | help | -h | --help) usage ;;
   *) complain "unknown command: $1"; usage >&2; exit 64 ;;
 esac

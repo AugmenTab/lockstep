@@ -37,24 +37,30 @@ source-repository head
 
 library
   exposed-modules:
+      Lockstep.Admission
       Lockstep.Components.Attributes
       Lockstep.Components.Board
       Lockstep.Components.Common
+      Lockstep.Components.Engineering
       Lockstep.Components.Icon
       Lockstep.Components.Page
       Lockstep.Components.Pages
       Lockstep.Components.Setup
       Lockstep.Config
       Lockstep.Data.BranchName
+      Lockstep.Data.Commit
       Lockstep.Data.Dependency
       Lockstep.Data.Engineer
+      Lockstep.Data.Engineering
       Lockstep.Data.Fleece
       Lockstep.Data.HostPath
       Lockstep.Data.Human
       Lockstep.Data.Identity
+      Lockstep.Data.JsonSchema
       Lockstep.Data.Project
       Lockstep.Data.ProjectConfiguration
       Lockstep.Data.Repository
+      Lockstep.Data.Roles
       Lockstep.Data.Session
       Lockstep.Data.Text
       Lockstep.Data.Workspace
@@ -64,6 +70,7 @@ library
       Lockstep.Database.Functions
       Lockstep.Database.Migrate
       Lockstep.Database.Schema
+      Lockstep.Database.Schema.Engineering
       Lockstep.Database.Schema.Human
       Lockstep.Database.Schema.Project
       Lockstep.Database.Schema.Session
@@ -72,9 +79,18 @@ library
       Lockstep.Effects.Git
       Lockstep.Effects.GitSupervisor
       Lockstep.Effects.Process
+      Lockstep.Effects.Provider
+      Lockstep.Effects.Sync
+      Lockstep.Effects.Vm
+      Lockstep.Engine
+      Lockstep.Engine.Binding
+      Lockstep.Engine.Machinery
+      Lockstep.Engine.Prompts
       Lockstep.Fields
       Lockstep.Foundation.Filesystem
       Lockstep.Handler
+      Lockstep.Kernel.Candidate
+      Lockstep.Kernel.Engineering
       Lockstep.Kernel.Enum
       Lockstep.Kernel.GitBasis
       Lockstep.Kernel.Identity
@@ -83,14 +99,17 @@ library
       Lockstep.Kernel.Runner
       Lockstep.Mounts
       Lockstep.Projects
+      Lockstep.ProviderAccount
       Lockstep.Routes
       Lockstep.Routes.Common
+      Lockstep.Routes.Engineering
       Lockstep.Routes.Home
       Lockstep.Routes.Projects
       Lockstep.Routes.Respond
       Lockstep.Routes.Session
       Lockstep.Routes.Settings
       Lockstep.Routes.Work
+      Lockstep.Runs
       Lockstep.Server
       Lockstep.Session
       Lockstep.Settings
@@ -109,17 +128,20 @@ library
       NoImplicitPrelude
   ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer
   build-depends:
-      base
+      aeson
+    , base
     , beeline-http-client
     , beeline-routing
     , brigid
     , bytestring
+    , case-insensitive
     , containers
     , cookie
     , crypton
     , directory
     , fast-logger
     , file-embed
+    , filepath
     , flipstone-prelude
     , henforcer
     , http-types
@@ -132,6 +154,7 @@ library
     , orville-postgresql
     , process
     , safe-exceptions
+    , scientific
     , shrubbery
     , string-interpolate
     , text
@@ -139,6 +162,7 @@ library
     , unix
     , unliftio
     , uuid-types
+    , vector
     , wai
     , warp
   default-language: GHC2021
@@ -164,14 +188,19 @@ test-suite lockstep-integration
   main-is: Main.hs
   other-modules:
       Lockstep.BrowserSmokeTest
+      Lockstep.EgressTest
+      Lockstep.EngineTest
       Lockstep.FolderTest
       Lockstep.GitInspectionTest
       Lockstep.GitSupervisorTest
+      Lockstep.GuestExecTest
+      Lockstep.InvokerTest
       Lockstep.LauncherTest
       Lockstep.ProcessRunnerTest
       Lockstep.QueueOrderTest
       Lockstep.ServiceTest
       Lockstep.SnapshotBoundsTest
+      Lockstep.Support.Engine
       Lockstep.Support.Project
       Lockstep.Support.Service
   hs-source-dirs:
@@ -185,6 +214,7 @@ test-suite lockstep-integration
     , bytestring
     , case-insensitive
     , directory
+    , filepath
     , flipstone-prelude
     , henforcer
     , http-client
@@ -228,6 +258,10 @@ test-suite lockstep-unit
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
+      Lockstep.ConfigTest
+      Lockstep.Engine.EndingTest
+      Lockstep.Kernel.CandidateTest
+      Lockstep.Kernel.EngineeringTest
       Lockstep.Kernel.GitBasisTest
       Lockstep.Kernel.QueueTest
       Lockstep.Kernel.RemoteTest
@@ -241,7 +275,9 @@ test-suite lockstep-unit
   ghc-options: -j -Weverything -Werror -Wno-missing-import-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-kind-signatures -Wno-prepositive-qualified-module -Wno-implicit-prelude -Wno-safe -Wno-unsafe -Wno-missing-safe-haskell-mode -Wno-missing-deriving-strategies -Wno-all-missed-specialisations -Wno-missed-specialisations -Wno-unticked-promoted-constructors -fplugin Henforcer -threaded -rtsopts -with-rtsopts=-T -fplugin-opt=Henforcer:--config=henforcer-tests.toml
   build-depends:
       QuickCheck
+    , aeson
     , base
+    , bytestring
     , containers
     , flipstone-prelude
     , henforcer

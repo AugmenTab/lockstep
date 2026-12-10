@@ -1,10 +1,10 @@
 {- | The page bodies of prototype 07 that this release makes real: Home, a
-project (Overview, Work queue, Settings), installation Settings, Inbox,
-Engineers, and the pages that open or end a session.
+project (Overview with the Engineer's run, Work queue, Review & delivery,
+Settings), installation Settings, Inbox, Engineers, and the pages that open or
+end a session.
 
-Nothing here invents activity: no Engineer runs in this release, so the
-pages say so, and capabilities that do not exist yet are shown as
-unavailable.
+Nothing here invents activity: what an Engineer does is read from its runs,
+and capabilities that do not exist yet are shown as unavailable.
 -}
 module Lockstep.Components.Pages
   ( homePage
@@ -33,7 +33,9 @@ import Lockstep.Components.Common
   ( Option (..)
   , ProjectState (..)
   , feedback
+  , hiddenField
   , projectState
+  , projectStateText
   , selectField
   , setupState
   , statusBadge
@@ -41,8 +43,10 @@ import Lockstep.Components.Common
   , textField
   , unavailablePanel
   )
+import Lockstep.Components.Engineering (modelSettings, providerSettings, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.BranchName (branchNameToText)
+import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.HostPath (hostPathToText)
 import Lockstep.Data.Human qualified as Human
 import Lockstep.Data.Project qualified as Project
@@ -62,8 +66,10 @@ import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
+import Lockstep.ProviderAccount (Account)
 import Lockstep.Routes.Common (SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
+import Lockstep.Runs (RunEvidence, RunSummary)
 import Lockstep.Session (Owner (..))
 import Lockstep.Static qualified as Static
 import Lockstep.WorkQueue (Queue (..), nextEligible, unitsIn)
@@ -102,7 +108,7 @@ homePage projects =
       ]
   , E.div
       [classes "stats"]
-      [ stat "Engineers working" (T.pack "0 ") (Just (T.pack ("/ " <> show (L.length projects)))) (T.pack "Engineering is not available yet")
+      [ stat "Engineers" (count projects) Nothing (T.pack "One per project; start it from the project's Overview")
       , stat "Needs your attention" (count (L.filter ((== SetupNeedsAttention) . setupState . summarySetup . fst) projects)) Nothing (T.pack "Projects whose setup needs you")
       , stat "Projects" (count projects) Nothing (T.pack "In your personal workspace")
       , stat "Work units" (count (L.concatMap (queueUnits . snd) projects)) Nothing (T.pack "Across all projects")
@@ -160,14 +166,14 @@ repositoryLine setup =
   case setup of
     Repository.AwaitingAccess -> T.pack "Preparing the repository\8230"
     Repository.SetupFailed _ -> T.pack "Repository setup needs attention"
-    Repository.SetupReady -> T.pack "Repository ready \183 engineering not started"
+    Repository.SetupReady -> T.pack "Repository ready"
 
--- | The project's tabs.
+-- | The project's tabs; Review & delivery with its runs and the evidence shown.
 data ProjectTab
   = OverviewTab
   | QueueTab
+  | ReviewTab [RunSummary] (Maybe RunEvidence)
   | SettingsTab
-  deriving (Eq)
 
 projectPage :: ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
 projectPage view tab message =
@@ -187,11 +193,11 @@ projectPage view tab message =
       ]
   , E.nav
       [classes "tabs", ariaLabel (T.pack "Project navigation")]
-      [ tabLink (tab == OverviewTab) (Common.projectLink (projectKey view)) "Overview"
-      , tabLink (tab == QueueTab) (Common.projectQueueLink (projectKey view)) "Work queue"
+      [ tabLink isOverview (Common.projectLink (projectKey view)) "Overview"
+      , tabLink isQueue (Common.projectQueueLink (projectKey view)) "Work queue"
       , E.span [classes "unavailable", A.title (T.pack "Not available yet")] [E.text (T.pack "Requirements & plan")]
-      , E.span [classes "unavailable", A.title (T.pack "Not available yet")] [E.text (T.pack "Review & delivery")]
-      , tabLink (tab == SettingsTab) (Common.projectSettingsLink (projectKey view)) "Settings"
+      , tabLink isReview (Common.projectReviewLink (projectKey view)) "Review & delivery"
+      , tabLink isSettings (Common.projectSettingsLink (projectKey view)) "Settings"
       ]
   ]
     <> case tab of
@@ -199,7 +205,15 @@ projectPage view tab message =
       QueueTab ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
           <> board ReturnQueue (projectKey view) (viewQueue view) message
+      ReviewTab runs chosen -> feedback "feedback" message : reviewTab view runs chosen
       SettingsTab -> projectSettings view message
+ where
+  (isOverview, isQueue, isReview, isSettings) =
+    case tab of
+      OverviewTab -> (True, False, False, False)
+      QueueTab -> (False, True, False, False)
+      ReviewTab _ _ -> (False, False, True, False)
+      SettingsTab -> (False, False, False, True)
 
 tabLink :: Bool -> B.RelativeURL B.Get -> String -> E.ChildHTML E.Nav E.Division
 tabLink current link label =
@@ -211,17 +225,7 @@ overview :: ProjectView -> Maybe (Bool, T.Text) -> Content
 overview view message =
   [ E.div
       [classes "dash"]
-      [ E.section
-          [classes "panel run"]
-          [ E.div [classes "run-top"] [E.span [classes "label"] [E.text (T.pack "Engineer activity")], statusBadge (projectState view)]
-          , E.h2 [] [E.text (T.pack "No engineering has run")]
-          , E.p [classes "small"] [E.text (T.pack "Creating a project and adding work never starts an Engineer. Engineering is not available in this release.")]
-          , E.div
-              [classes "next-summary"]
-              [ E.span [classes "label"] [E.text (T.pack "Next eligible work")]
-              , E.strong [] [E.text (fromMaybe (T.pack "None available") (nextTitle (viewQueue view)))]
-              ]
-          ]
+      [ runPanel view
       , repositoryPanel view
       ]
   , E.div
@@ -300,35 +304,70 @@ projectSettings view message =
   in
     [ E.div
         [classes "subpage"]
-        [ E.div
-            [classes "run-top"]
-            [ E.h2 [] [E.text (T.pack "Project configuration")]
-            , E.a [classes "outline", A.href (Common.projectConfigurationLink (projectKey view))] [E.text (T.pack "Edit configuration "), icon Arrow]
-            ]
-        , feedback "feedback" message
-        , E.div
-            [classes "panel"]
-            [ summaryRow (T.pack "Name") (projectName view)
-            , summaryRow (T.pack "Project type") (T.pack (if configKind config == NewProject then "New project" else "Existing project"))
-            , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
-            , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
-            , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
-            , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
-            , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
-            , summaryRow (T.pack "Delivery") (deliveryLabel (configDelivery config))
-            ]
-        , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Engineer")]]
-        , E.div
-            [classes "panel"]
-            [ summaryRow (T.pack "Engineer") (projectName view <> T.pack " Engineer")
-            , summaryRow (T.pack "Responsible for") (T.pack "This project's repository only")
-            , summaryRow (T.pack "State") (T.pack "Not started \183 engineering is not available yet")
-            ]
-        ]
+        ( [ E.div
+              [classes "run-top"]
+              [ E.h2 [] [E.text (T.pack "Project configuration")]
+              , E.a [classes "outline", A.href (Common.projectConfigurationLink (projectKey view))] [E.text (T.pack "Edit configuration "), icon Arrow]
+              ]
+          , feedback "feedback" message
+          , E.div
+              [classes "panel"]
+              [ summaryRow (T.pack "Name") (projectName view)
+              , summaryRow (T.pack "Project type") (T.pack (if configKind config == NewProject then "New project" else "Existing project"))
+              , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
+              , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
+              , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
+              , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
+              , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
+              , summaryRow (T.pack "Delivery") (deliveryLabel (configDelivery config))
+              ]
+          ]
+            <> repositoryAccess view
+            <> [ E.div [classes "section"] [E.h2 [] [E.text (T.pack "Engineer")]]
+               , E.div
+                   [classes "panel"]
+                   [ summaryRow (T.pack "Engineer") (projectName view <> T.pack " Engineer")
+                   , summaryRow (T.pack "Responsible for") (T.pack "This project's repository only")
+                   , summaryRow (T.pack "State") (projectStateText (projectState view))
+                   ]
+               ]
+        )
     ]
 
-settingsPage :: Owner -> SettingsSection -> Maybe (Bool, T.Text) -> Content
-settingsPage owner section message =
+{- | For an adopted repository: whether Lockstep may write its own branch
+there, and the control to allow it or stop allowing it. Lockstep only reads an
+adopted repository until its owner allows this.
+-}
+repositoryAccess :: ProjectView -> [E.ChildHTML E.Division grandparent]
+repositoryAccess view =
+  let
+    repository = DB.entity (viewRepository view)
+    allowed = Repository.writable repository
+    form allow label =
+      E.form
+        [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.repositoryWriteLink (projectKey view))]
+        ([hiddenField F.allowWriteField (T.pack "on") | allow] <> [E.button [submitType, classes (if allow then "primary" else "outline")] [E.text (T.pack label)]])
+  in
+    case Repository.repositoryOrigin repository of
+      Repository.CreatedByLockstep -> []
+      Repository.AdoptedExisting ->
+        [ E.div [classes "section"] [E.h2 [] [E.text (T.pack "Repository access")]]
+        , E.div
+            [classes "panel", A.id (elementId 'r' "epository-access")]
+            [ summaryRow (T.pack "Lockstep may") (T.pack (if allowed then "Read the repository and write its own branch, lockstep/development" else "Only read the repository"))
+            , E.p
+                [classes "small"]
+                [ E.text
+                    ( T.pack
+                        "Allowing writes lets the Supervisor add commits to Lockstep's own branch (lockstep/development) and the objects they need. It never changes your checkout, index, uncommitted changes or other branches, and never pushes. The permission is bound to this folder and its Git directory; if either is replaced, Lockstep stops until you set the project up again."
+                    )
+                ]
+            , E.div [classes "actions"] [if allowed then form False "Stop allowing writes" else form True "Allow Lockstep to write its own branch"]
+            ]
+        ]
+
+settingsPage :: Owner -> Account -> Eng.ProviderSetting -> SettingsSection -> Maybe (Bool, T.Text) -> Content
+settingsPage owner account setting section message =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Settings")], E.p [] [E.text (T.pack "Manage your Lockstep installation and engineering defaults.")]]
@@ -343,7 +382,7 @@ settingsPage owner section message =
           )
       , E.div
           [classes "settings-main"]
-          (feedback "setting-result" message : settingsBody owner section)
+          (feedback "setting-result" message : settingsBody owner account setting section)
       ]
   ]
 
@@ -372,10 +411,10 @@ sectionIcon s =
 
 sectionAvailable :: SettingsSection -> Bool
 sectionAvailable s =
-  s == General || s == People
+  s `L.elem` [General, Providers, Models, People]
 
-settingsBody :: Owner -> SettingsSection -> [E.ChildHTML E.Division E.Division]
-settingsBody owner section =
+settingsBody :: Owner -> Account -> Eng.ProviderSetting -> SettingsSection -> [E.ChildHTML E.Division E.Division]
+settingsBody owner account setting section =
   let
     workspace = DB.entity (ownerWorkspace owner)
     human = DB.entity (ownerHuman owner)
@@ -442,6 +481,8 @@ settingsBody owner section =
                 [E.button [submitType, classes "outline"] [E.text (T.pack "Sign out everywhere")]]
             ]
         ]
+      Providers -> providerSettings account
+      Models -> modelSettings setting
       _ ->
         [ unavailablePanel (settingsSectionLabel section) (T.pack "This part of Lockstep is not available in this release. Nothing here can be changed yet.")
         ]
@@ -453,7 +494,7 @@ inboxPage =
       [E.div [] [E.h1 [] [E.text (T.pack "Inbox")], E.p [] [E.text (T.pack "Questions, updates and briefings from your Engineers.")]]]
   , E.div
       [classes "panel setup-no-work"]
-      [E.p [] [E.text (T.pack "No messages. Engineers are not available in this release, so nothing is waiting for you here.")]]
+      [E.p [] [E.text (T.pack "No messages. When an Engineer needs you, its project shows Needs your attention and its Overview asks the question.")]]
   ]
 
 engineersPage :: [ProjectSummary] -> Content
@@ -470,7 +511,7 @@ engineersPage projects =
               ( \summary ->
                   E.div
                     [classes "listrow"]
-                    [ E.div [] [E.strong [] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject summary))) <> T.pack " Engineer")], E.div [classes "small"] [E.text (T.pack "Not started \183 engineering is not available yet")]]
+                    [ E.div [] [E.strong [] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject summary))) <> T.pack " Engineer")], E.div [classes "small"] [E.text (T.pack "Start it and follow its work on the project's Overview")]]
                     , statusBadge (setupState (summarySetup summary))
                     , E.a [classes "outline", A.href (Common.projectLink (DB.entityKey (summaryProject summary)))] [E.text (T.pack "Open project")]
                     ]

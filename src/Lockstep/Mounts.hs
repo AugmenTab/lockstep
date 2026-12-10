@@ -18,7 +18,9 @@ The launcher answers in @mounts.status@: @request TAB id@ (the request it
 decided, from the copy it took), then @ok TAB path@ or
 @error TAB path TAB reason@ for each folder; @ok@ is followed by @TAB git@, the
 host device and inode of the Git directory in the folder (empty if it has
-none). Only an answer to the current
+none), and @TAB name/identity@, the name and host device and inode of the one
+directory in the folder where Lockstep is starting a repository
+(@.lockstep-start-…@; empty if there is none). Only an answer to the current
 request counts; an answer to an older one is ignored. Paths never contain tabs
 or line breaks ('Lockstep.Data.HostPath' refuses control characters).
 -}
@@ -30,8 +32,12 @@ module Lockstep.Mounts
   , requestGeneration
   , parseRequestId
   , renderDesired
+  , renderFolders
+  , readDesired
   , publishDesired
+  , reaskCurrent
   , MountStatus (..)
+  , Staged (..)
   , Decisions (..)
   , parseStatus
   , readDecisions
@@ -42,6 +48,7 @@ import Control.Monad (unless)
 import Crypto.Random (getRandomBytes)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
+import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe)
@@ -139,13 +146,33 @@ publishDesired stateDirectory awaited nextGeneration requests = do
         Nothing -> False
   unless (unchanged && not behind) $ do
     generation <- if behind then pure awaited else nextGeneration
-    liftIO $ do
-      request <- newRequestId generation
-      let
-        target = stateDirectory <> "/mounts.desired"
-        partial = target <> "." <> T.unpack (requestIdText request) <> ".partial"
-      BS.writeFile partial (TE.encodeUtf8 (renderDesired request requests))
-      renameFile partial target
+    liftIO (writeDesired stateDirectory generation (renderFolders requests))
+
+{- | Asks the launcher again about the folders it was last asked about, no
+others, when some repository awaits a request newer than the current one (the
+given generation, the newest any repository awaits): the new request is
+numbered with it. For when the folder list may not change now (applying a
+change restarts the service), yet a project's folder must be measured afresh:
+that project's folder is in the list unchanged, so its answer is a fresh one;
+a project whose folder is changing is answered about its old place only, so it
+is not shared as its records now say. Otherwise nothing is written.
+-}
+reaskCurrent :: MonadIO m => FilePath -> MountGeneration -> m ()
+reaskCurrent stateDirectory awaited = do
+  current <- liftIO (readDesired stateDirectory)
+  for_ current $ \(request, folders) ->
+    when (requestGeneration request < awaited) $
+      liftIO (writeDesired stateDirectory awaited folders)
+
+-- | Replaces @mounts.desired@ in one step with a new request of the generation for the folder lines.
+writeDesired :: FilePath -> MountGeneration -> T.Text -> IO ()
+writeDesired stateDirectory generation folders = do
+  request <- newRequestId generation
+  let
+    target = stateDirectory <> "/mounts.desired"
+    partial = target <> "." <> T.unpack (requestIdText request) <> ".partial"
+  BS.writeFile partial (TE.encodeUtf8 (T.pack "request\t" <> requestIdText request <> T.pack "\n" <> folders))
+  renameFile partial target
 
 -- | The current request's id and its folder lines.
 readDesired :: FilePath -> IO (Maybe (RequestId, T.Text))
@@ -159,11 +186,19 @@ readDesired stateDirectory = do
       pure (request, rest)
 
 {- | What the launcher decided about one folder: shared (with the host
-identity of the Git directory in it, if it had one), or refused.
+identity of the Git directory in it, if it had one, and of the repository
+Lockstep is starting there, if there was one), or refused.
 -}
 data MountStatus
-  = MountReady (Maybe GitIdentity)
+  = MountReady (Maybe GitIdentity) (Maybe Staged)
   | MountRefused T.Text
+  deriving (Eq)
+
+{- | A repository being started in the folder ('Lockstep.Effects.GitSupervisor.stageRepository'):
+the name of its directory and that directory's host identity.
+-}
+data Staged
+  = Staged T.Text GitIdentity
   deriving (Eq)
 
 -- | The launcher's answer to the current request, if it has answered it, and the request's generation.
@@ -179,12 +214,21 @@ parseStatus contents = do
   (first, rest) <- headerLine contents
   request <- requestHeader first
   let
+    identity text =
+      if T.null text then Nothing else Just (GitIdentity text)
+    staged text =
+      case T.breakOnEnd (T.pack "/") text of
+        (name, value) | not (T.null name) && not (T.null value) -> Just (Staged (T.dropEnd 1 name) (GitIdentity value))
+        _ -> Nothing
     entry line =
       case T.splitOn (T.pack "\t") line of
-        [state, path] | state == T.pack "ok" -> withPath path (MountReady Nothing)
+        [state, path] | state == T.pack "ok" -> withPath path (MountReady Nothing Nothing)
         [state, path, git]
           | state == T.pack "ok" ->
-              withPath path (MountReady (if T.null git then Nothing else Just (GitIdentity git)))
+              withPath path (MountReady (identity git) Nothing)
+        [state, path, git, starting]
+          | state == T.pack "ok" ->
+              withPath path (MountReady (identity git) (staged starting))
         state : path : reason | state == T.pack "error" -> withPath path (MountRefused (T.intercalate (T.pack " ") reason))
         _ -> Nothing
     withPath path status =

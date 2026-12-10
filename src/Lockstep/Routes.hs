@@ -18,6 +18,7 @@ import Network.Wai qualified as Wai
 import Orb qualified
 import Shrubbery qualified
 
+import Lockstep.Routes.Engineering qualified as Engineering
 import Lockstep.Routes.Home qualified as Home
 import Lockstep.Routes.Projects qualified as Projects
 import Lockstep.Routes.Session qualified as Session
@@ -44,6 +45,7 @@ type Routes =
     , Projects.ConfigurationGet
     , Projects.ConfigurationPost
     , Projects.RepositoryRetry
+    , Projects.RepositoryWrite
     , Work.NewWork
     , Work.CreateWork
     , Work.WorkUnitGet
@@ -54,6 +56,12 @@ type Routes =
     , Settings.SettingsGet
     , Settings.SettingsSectionGet
     , Settings.SettingsSectionPost
+    , Settings.ProviderActionPost
+    , Engineering.EngineeringPost
+    , Engineering.ProjectReview
+    , Engineering.RunGet
+    , Engineering.RunArtifact
+    , Engineering.WorkDecisionPost
     ]
 
 routes :: Orb.ServerRouter r => r Routes
@@ -76,6 +84,7 @@ routes =
       /: Orb.get Projects.configurationGet
       /: Orb.post Projects.configurationPost
       /: Orb.post Projects.repositoryRetry
+      /: Orb.post Projects.repositoryWrite
       /: Orb.get Work.newWork
       /: Orb.post Work.createWork
       /: Orb.get Work.workUnitGet
@@ -86,6 +95,12 @@ routes =
       /: Orb.get Settings.settingsGet
       /: Orb.get Settings.settingsSectionGet
       /: Orb.post Settings.settingsSectionPost
+      /: Orb.post Settings.providerActionPost
+      /: Orb.post Engineering.engineeringPost
+      /: Orb.get Engineering.projectReview
+      /: Orb.get Engineering.runGet
+      /: Orb.get Engineering.runArtifact
+      /: Orb.post Engineering.workDecisionPost
       /: R.emptyRoutes
 
 dispatch :: Routes -> Lockstep Wai.ResponseReceived

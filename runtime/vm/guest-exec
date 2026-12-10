@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+# The VM side of one bridged tool call.
+#
+# Installed in every Lockstep VM at /opt/lockstep/guest-exec by its first-boot configuration. The
+# Lockstep service (the trusted executor) pipes one request ({"v":1,"seq":N,"op":OP,"args":{...}})
+# over SSH to
+#
+#   guest-exec --workspace DIR --invocation ID --op OP --limit-seconds N --output-limit BYTES
+#
+# as the role's own account (engineer: the Implementer; check: the Planner, the Reviewer and the
+# checks; neither has sudo) and relays the JSON result it prints. This program runs INSIDE the
+# untrusted VM: nothing it prints is trusted. The service takes the outcome, deadline and size from
+# its own observation and only relays this program's JSON to the provider as tool output.
+#
+#   guest-exec --cancel ID SEQ   ends the process group of the running call SEQ of invocation ID, if
+#                                the recorded process is still that call's (its start time), and
+#                                says whether it is gone
+#   guest-exec --settle USER...  (root) kills every process of these accounts and says whether none
+#                                is left: a role's processes cannot outlive its turn
+#   guest-exec --which NAME...   where each program is on the role accounts' search path, or
+#                                nothing ("NAME TAB PATH" lines): what the VM's image provides
+#
+# and the workspace's transfer, in the frame format of Lockstep.Kernel.Candidate (a kind byte f, x
+# or l, the path, NUL, the length in decimal, NUL, the bytes):
+#
+#   guest-exec --restore --workspace DIR [--owner USER | --protect]
+#       (root) refuses (exit 7) frames that are not one tree (a path twice, a path that is not
+#       plain, a path beneath a file or link of another frame); settles the role accounts, then
+#       replaces DIR with the frames on stdin, as its Git baseline, never following a link;
+#       --owner gives it to the account that may change it, --protect makes every file root's and
+#       every directory sticky and writable: a check can add outputs, never change, remove or
+#       rename a file of the candidate
+#   guest-exec --collect --workspace DIR   prints the files Git would consider (tracked, and new
+#                                          files not ignored) as frames
+#   guest-exec --generated --workspace DIR (root) lists what is not part of the baseline (outputs)
+#   guest-exec --clean --workspace DIR [--keep PATH]...
+#       (root) removes what is not part of the baseline but the kept outputs, before the next check
+#   guest-exec --intact --workspace DIR    (root) refuses (exit 5, the paths) if a file of the
+#                                          baseline was changed or removed
+#   guest-exec --fetch PATH --workspace DIR  prints one regular file of the workspace
+#
+# Derived from the Phase 5 capsule guest executor (scripts/capsule/guest-exec at 2e71f9a).
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+# Per-user state for cancellation (the guest user runs both the call and its cancel).
+STATE = os.path.join(os.path.expanduser("~"), ".cache", "lockstep-exec")
+# The accounts a role's processes run as.
+ROLE_ACCOUNTS = ("engineer", "check")
+NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+INVOCATION = re.compile(r"[0-9a-f]{1,64}")
+
+
+def no_duplicates(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def result(seq, status, **kw):
+    out = {"v": 1, "seq": seq, "status": status}
+    out.update(kw)
+    return out
+
+
+def resolve(workspace, path):
+    if not isinstance(path, str) or path == "" or "\0" in path:
+        raise ValueError("bad path")
+    return path if path.startswith("/") else os.path.join(workspace, path)
+
+
+def cut(data, limit):
+    if len(data) > limit:
+        return data[:limit].decode("utf-8", "replace"), True
+    return data.decode("utf-8", "replace"), False
+
+
+def op_read(ws, a, limit):
+    p = resolve(ws, a.get("path"))
+    with open(p, "rb") as f:
+        data = f.read(limit * 4)
+    lines = data.decode("utf-8", "replace").splitlines(keepends=True)
+    start = max(int(a.get("offset") or 1), 1)
+    count = int(a.get("limit") or 2000)
+    chosen = lines[start - 1:start - 1 + count]
+    text = "".join("%6d\t%s" % (start + i, ln) for i, ln in enumerate(chosen))
+    out, trunc = cut(text.encode(), limit)
+    return {"stdout": out, "truncated": trunc}
+
+
+def op_list(ws, a, limit):
+    p = resolve(ws, a.get("path") or ".")
+    rows = []
+    for name in sorted(os.listdir(p)):
+        full = os.path.join(p, name)
+        kind = "link" if os.path.islink(full) else "dir" if os.path.isdir(full) else "file"
+        rows.append("%s %s" % (kind, name))
+    out, trunc = cut("\n".join(rows).encode(), limit)
+    return {"stdout": out, "truncated": trunc}
+
+
+# A search is a lookup, not a job: bounded on its own (a search from / once took 30 minutes and stalled a Planner).
+SEARCH_SECONDS = 120
+SEARCH_SKIP = ("/proc", "/sys", "/dev", "/run", "/snap")
+
+
+def op_search(ws, a, limit, deadline):
+    p = resolve(ws, a.get("path") or ".")
+    pat = a.get("pattern")
+    if not isinstance(pat, str) or pat == "":
+        raise ValueError("bad pattern")
+    real = os.path.realpath(p)
+    if any(real == s or real.startswith(s + "/") for s in SEARCH_SKIP):
+        return {"failed": "%s is a system directory; search the project's files instead" % p}
+    argv = ["grep", "-rnEIs", "--exclude-dir=.git", "--exclude-dir=node_modules"]
+    if real == "/":
+        argv += ["--exclude-dir=%s" % s.lstrip("/") for s in SEARCH_SKIP]
+    budget = min(max(deadline - time.monotonic(), 1), SEARCH_SECONDS)
+    proc = subprocess.Popen(argv + ["--", pat, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        so, se = proc.communicate(timeout=budget)
+        note = b""
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        so, se = proc.communicate()
+        note = ("\nlockstep: the search stopped after %d s (partial results above); search a narrower path"
+                % budget).encode()
+    out, t1 = cut(so + note, limit)
+    err, t2 = cut(se, 65536)
+    return {"exit": proc.returncode, "stdout": out, "stderr": err, "truncated": t1 or t2}
+
+
+def op_write(ws, a, _limit):
+    p = resolve(ws, a.get("path"))
+    content = a.get("content")
+    if not isinstance(content, str):
+        raise ValueError("bad content")
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(content)
+    return {"stdout": "wrote %d bytes to %s" % (len(content.encode()), p)}
+
+
+def op_edit(ws, a, _limit):
+    p = resolve(ws, a.get("path"))
+    old, new = a.get("old_string"), a.get("new_string")
+    if not isinstance(old, str) or not isinstance(new, str) or old == "":
+        raise ValueError("bad edit")
+    with open(p, encoding="utf-8") as f:
+        text = f.read()
+    n = text.count(old)
+    if n != 1:
+        return {"failed": "old_string occurs %d times (must be exactly once)" % n}
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(text.replace(old, new, 1))
+    return {"stdout": "edited %s" % p}
+
+
+def start_time(pid):
+    """The kernel's start time of the process (clock ticks since boot), or None if it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            raw = f.read()
+    except OSError:
+        return None
+    # The command name is in parentheses and may hold spaces: the fields follow its last ")".
+    fields = raw[raw.rindex(")") + 2:].split()
+    return fields[19]
+
+
+def call_state(invocation, seq):
+    return os.path.join(STATE, "%s-%d" % (invocation, seq))
+
+
+def op_exec(ws, a, limit, deadline, invocation, seq):
+    cmd = a.get("command")
+    if not isinstance(cmd, str) or cmd == "":
+        raise ValueError("bad command")
+    want = a.get("timeout_seconds")
+    budget = deadline - time.monotonic()
+    if isinstance(want, int) and 0 < want < budget:
+        budget = want
+    os.makedirs(STATE, exist_ok=True)
+    started = time.monotonic()
+    proc = subprocess.Popen(["/bin/bash", "-c", cmd], cwd=ws, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    record = call_state(invocation, seq)
+    with open(record + ".pgid", "w") as f:
+        f.write("%d %s" % (proc.pid, start_time(proc.pid)))
+    outcome = "exited"
+    try:
+        try:
+            out, err = proc.communicate(timeout=max(budget, 1))
+        except subprocess.TimeoutExpired:
+            outcome = "timed-out"
+            kill_group(proc.pid)
+            out, err = proc.communicate()
+        if os.path.exists(record + ".cancelled"):
+            outcome = "cancelled"
+    finally:
+        for suffix in (".pgid", ".cancelled"):
+            try:
+                os.unlink(record + suffix)
+            except FileNotFoundError:
+                pass
+    o, t1 = cut(out, limit)
+    e, t2 = cut(err, limit)
+    return {"outcome": outcome, "exit": proc.returncode, "stdout": o, "stderr": e, "truncated": t1 or t2,
+            "elapsed_ms": int((time.monotonic() - started) * 1000)}
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def kill_group(pgid):
+    """TERM, then KILL; True once no process of the group is left (within about 5 s)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return True
+        for _ in range(25):
+            if not group_alive(pgid):
+                return True
+            time.sleep(0.1)
+    return not group_alive(pgid)
+
+
+def cancel(invocation, seq):
+    record = call_state(invocation, seq)
+    try:
+        with open(record + ".pgid") as f:
+            pid_text, recorded = f.read().split()
+        pgid = int(pid_text)
+    except (OSError, ValueError):
+        print("not-running")
+        return 0
+    # A recorded process whose start time differs is another process that took the number.
+    if start_time(pgid) != recorded:
+        print("not-running")
+        return 0
+    with open(record + ".cancelled", "w") as f:
+        f.write("1")
+    if kill_group(pgid):
+        print("cancelled")
+        return 0
+    print("still-running")
+    return 6
+
+
+def uid_of(name):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+
+def processes_of(uids):
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + entry).st_uid in uids:
+                found.append(int(entry))
+        except OSError:
+            pass
+    return found
+
+
+def settle(names):
+    """Kills every process of the accounts; 0 once none is left (within about 10 s), else 6."""
+    uids = set()
+    for name in names:
+        if not NAME.fullmatch(name) or name not in ROLE_ACCOUNTS:
+            sys.stderr.write("not a role account: %s\n" % name)
+            return 64
+        uid = uid_of(name)
+        if uid is not None and uid != 0:
+            uids.add(uid)
+    for _ in range(100):
+        left = [p for p in processes_of(uids) if p != os.getpid()]
+        if not left:
+            return 0
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.1)
+    sys.stderr.write("still running: %s\n" % " ".join(str(p) for p in processes_of(uids)))
+    return 6
+
+
+GIT_ENV = {"GIT_AUTHOR_NAME": "Lockstep", "GIT_AUTHOR_EMAIL": "basis@lockstep.invalid",
+           "GIT_COMMITTER_NAME": "Lockstep", "GIT_COMMITTER_EMAIL": "basis@lockstep.invalid"}
+
+
+# The workspace's own repository is Lockstep's baseline: nothing a candidate holds may run from it.
+GIT_SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
+              "-c", "core.pager=cat", "-c", "safe.directory=*"]
+
+
+def git(ws, *args, check=True):
+    env = dict(os.environ, **GIT_ENV)
+    return subprocess.run(["git", "--no-pager", "-C", ws] + GIT_SAFETY + list(args), env=env, check=check,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+
+def read_frames(data):
+    frames, i = [], 0
+    while i < len(data):
+        kind = chr(data[i])
+        end = data.index(b"\0", i + 1)
+        path = data[i + 1:end].decode("utf-8")
+        size_end = data.index(b"\0", end + 1)
+        size = int(data[end + 1:size_end])
+        body = data[size_end + 1:size_end + 1 + size]
+        if kind not in "fxl" or len(body) != size or path.startswith("/") or ".." in path.split("/"):
+            raise ValueError("malformed frame")
+        frames.append((kind, path, body))
+        i = size_end + 1 + size
+    return frames
+
+
+def frame(kind, path, body):
+    return kind.encode() + path.encode("utf-8") + b"\0" + str(len(body)).encode() + b"\0" + body
+
+
+def plain(path):
+    """A plain relative path: no empty, ".", ".." or ".git" segment (in any letter case)."""
+    parts = path.split("/")
+    return not path.startswith("/") and "\0" not in path and \
+        all(s not in ("", ".", "..") and s.lower() != ".git" for s in parts)
+
+
+def conflicts(frames):
+    """The paths that keep the frames from being one tree: a path given twice, a path that is
+    not plain, or a path beneath another frame (a file or a link where it needs a directory).
+    Restoring such a tree would write through a link, or put one file in place of another."""
+    paths = [p for _, p, _ in frames]
+    seen, bad = set(), set()
+    for p in paths:
+        if p in seen:
+            bad.add(p)
+        seen.add(p)
+    for p in paths:
+        parts = p.split("/")
+        if not plain(p) or any("/".join(parts[:n]) in seen for n in range(1, len(parts))):
+            bad.add(p)
+    return sorted(bad)
+
+
+def write_frame(root, kind, path, body):
+    """Writes one frame beneath the directory open as root, never following a link: each
+    directory on the way is made or opened with O_NOFOLLOW, the file is created anew."""
+    parts = path.split("/")
+    fd = os.dup(root)
+    try:
+        for name in parts[:-1]:
+            try:
+                os.mkdir(name, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        if kind == "l":
+            os.symlink(body.decode("utf-8"), parts[-1], dir_fd=fd)
+            return
+        mode = 0o755 if kind == "x" else 0o644
+        out = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
+        os.fchmod(out, mode)
+        with os.fdopen(out, "wb") as f:
+            f.write(body)
+    finally:
+        os.close(fd)
+
+
+def restore(ws, owner, protect):
+    frames = read_frames(sys.stdin.buffer.read())
+    # Refused before anything is touched: the tree must be one a write cannot leave.
+    bad = conflicts(frames)
+    if bad:
+        sys.stderr.write("conflicting paths: %s\n" % " ".join(bad[:20]))
+        return 7
+    # No process of a role's earlier turn may outlive it into this workspace.
+    if settle(ROLE_ACCOUNTS) != 0:
+        sys.stderr.write("an earlier role's process is still running\n")
+        return 6
+    os.umask(0o022)
+    os.makedirs(ws, mode=0o755, exist_ok=True)
+    root = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchown(root, 0, 0)
+        os.fchmod(root, 0o755)
+        for name in os.listdir(root):
+            st = os.lstat(name, dir_fd=root)
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(os.path.join(ws, name))
+            else:
+                os.unlink(name, dir_fd=root)
+        for kind, path, body in frames:
+            write_frame(root, kind, path, body)
+    finally:
+        os.close(root)
+    git(ws, "init", "-q", "-b", "basis")
+    git(ws, "add", "-A", "-f")
+    git(ws, "commit", "-q", "--allow-empty", "--no-verify", "-m", "Lockstep basis")
+    if owner is not None:
+        account = pwd.getpwnam(owner)
+        for here, dirs, files in os.walk(ws):
+            for name in dirs + files:
+                os.lchown(os.path.join(here, name), account.pw_uid, account.pw_gid)
+        os.chown(ws, account.pw_uid, account.pw_gid)
+    elif protect:
+        # Every file stays root's; every directory but the baseline's own repository becomes sticky
+        # and writable, so a check adds outputs beside the candidate but cannot touch the candidate.
+        for here, dirs, _ in os.walk(ws):
+            if here == os.path.join(ws, ".git") or here.startswith(os.path.join(ws, ".git") + os.sep):
+                continue
+            for name in dirs:
+                full = os.path.join(here, name)
+                if name != ".git" or here != ws:
+                    if not os.path.islink(full):
+                        os.chmod(full, 0o1777)
+        os.chmod(ws, 0o1777)
+    return 0
+
+
+def generated(ws):
+    """What is not part of the baseline: every untracked file or directory, ignored or not."""
+    listed = git(ws, "ls-files", "-z", "-o", "--directory")
+    for raw in sorted(p for p in listed.split(b"\0") if p):
+        print(raw.decode("utf-8", "replace"))
+    return 0
+
+
+def clean(ws, keep):
+    """(root) Removes what was added beside the baseline, but the kept outputs (a path, or a
+    directory ending in /): what one check leaves must not become the next one's input. Never
+    follows a link; prints what it removed."""
+    # No process of the earlier check may change the workspace while it is swept.
+    if settle(ROLE_ACCOUNTS) != 0:
+        sys.stderr.write("an earlier check's process is still running\n")
+        return 6
+    tracked = set(p.decode("utf-8", "surrogateescape") for p in git(ws, "ls-files", "-z").split(b"\0") if p)
+    kept = [k.rstrip("/") for k in keep]
+    on_the_way = set()
+    for p in list(tracked) + kept:
+        parts = p.split("/")
+        on_the_way.update("/".join(parts[:n]) for n in range(1, len(parts)))
+
+    def is_kept(rel):
+        return rel in tracked or any(rel == k or rel.startswith(k + "/") for k in kept)
+
+    removed = []
+
+    def sweep(rel_dir):
+        here = os.path.join(ws, rel_dir) if rel_dir else ws
+        for name in sorted(os.listdir(here)):
+            rel = rel_dir + "/" + name if rel_dir else name
+            if rel == ".git" or is_kept(rel):
+                continue
+            full = os.path.join(here, name)
+            st = os.lstat(full)
+            if stat.S_ISDIR(st.st_mode) and rel in on_the_way:
+                sweep(rel)
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(full)
+            else:
+                os.unlink(full)
+            removed.append(rel)
+
+    sweep("")
+    for rel in removed:
+        print(rel)
+    return 0
+
+
+def intact(ws):
+    changed = git(ws, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "HEAD", "--")
+    paths = [p.decode("utf-8", "replace") for p in changed.split(b"\0") if p]
+    if paths:
+        sys.stdout.write("\n".join(paths) + "\n")
+        return 5
+    return 0
+
+
+def collect(ws):
+    listed = git(ws, "ls-files", "-z", "-c", "-o", "--exclude-standard")
+    out = sys.stdout.buffer
+    for raw in sorted(set(p for p in listed.split(b"\0") if p)):
+        path = raw.decode("utf-8", "surrogateescape")
+        full = os.path.join(ws, path)
+        try:
+            st = os.lstat(full)
+        except FileNotFoundError:
+            continue  # removed: the service sees its absence
+        if stat.S_ISLNK(st.st_mode):
+            out.write(frame("l", path, os.readlink(full).encode("utf-8", "surrogateescape")))
+        elif stat.S_ISREG(st.st_mode):
+            with open(full, "rb") as f:
+                body = f.read()
+            out.write(frame("x" if st.st_mode & 0o100 else "f", path, body))
+        elif stat.S_ISDIR(st.st_mode):
+            continue  # a nested repository; never part of a candidate
+        else:
+            sys.stderr.write("special file: %s\n" % path)
+            return 3
+    return 0
+
+
+def fetch(ws, path):
+    real_ws = os.path.realpath(ws)
+    full = os.path.realpath(os.path.join(ws, path))
+    if not full.startswith(real_ws + "/") or not os.path.isfile(full):
+        sys.stderr.write("not a file of the workspace: %s\n" % path)
+        return 4
+    with open(full, "rb") as f:
+        sys.stdout.buffer.write(f.read(64 * 1024 * 1024 + 1))
+    return 0
+
+
+def transfer(argv):
+    mode, rest = argv[0], argv[1:]
+    target = None
+    owner = None
+    protect = False
+    keep = []
+    if mode == "--fetch" and rest:
+        target = rest.pop(0)
+    while mode == "--clean" and len(rest) >= 4 and rest[-2] == "--keep":
+        if not re.fullmatch(r"[A-Za-z0-9._+@/-]{1,1024}", rest[-1]) or not plain(rest[-1].rstrip("/")):
+            sys.stderr.write("not a plain path: %s\n" % rest[-1])
+            return 64
+        keep.append(rest[-1])
+        rest = rest[:-2]
+    if mode == "--restore" and rest and rest[0] == "--protect":
+        protect = True
+        rest.pop(0)
+    if mode == "--restore" and len(rest) == 4 and rest[2] == "--owner" and NAME.fullmatch(rest[3]) \
+            and rest[3] in ROLE_ACCOUNTS:
+        owner = rest[3]
+        rest = rest[:2]
+    if len(rest) != 2 or rest[0] != "--workspace":
+        sys.stderr.write("usage\n")
+        return 64
+    ws = rest[1]
+    if mode == "--restore":
+        return restore(ws, owner, protect)
+    if mode == "--collect":
+        return collect(ws)
+    if mode == "--generated":
+        return generated(ws)
+    if mode == "--clean":
+        return clean(ws, keep)
+    if mode == "--intact":
+        return intact(ws)
+    return fetch(ws, target)
+
+
+def which(names):
+    """Each program name, and where the checks would find it (the search path sudo gives
+    the role accounts), or nothing: "NAME TAB PATH" lines."""
+    path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+    if not all(re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", n) for n in names):
+        sys.stderr.write("not a program name\n")
+        return 64
+    for name in names:
+        sys.stdout.write("%s\t%s\n" % (name, shutil.which(name, path=path) or ""))
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if len(argv) >= 2 and argv[0] == "--which":
+        return which(argv[1:])
+    if len(argv) == 3 and argv[0] == "--cancel" and INVOCATION.fullmatch(argv[1]) \
+            and re.fullmatch(r"[0-9]{1,9}", argv[2]):
+        return cancel(argv[1], int(argv[2]))
+    if len(argv) >= 2 and argv[0] == "--settle":
+        return settle(argv[1:])
+    if argv and argv[0] in ("--restore", "--collect", "--generated", "--clean", "--intact", "--fetch"):
+        try:
+            return transfer(argv)
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
+            sys.stderr.write("%s: %s\n" % (type(e).__name__, e))
+            return 1
+    opts = {"--workspace": None, "--invocation": None, "--op": None, "--limit-seconds": "600",
+            "--output-limit": "1048576"}
+    while argv:
+        k = argv.pop(0)
+        if k not in opts or not argv:
+            print(json.dumps(result(None, "refused", detail="usage")))
+            return 64
+        opts[k] = argv.pop(0)
+    ws = opts["--workspace"]
+    invocation = opts["--invocation"]
+    if ws is None or invocation is None or not INVOCATION.fullmatch(invocation):
+        print(json.dumps(result(None, "refused", detail="usage")))
+        return 64
+    try:
+        os.makedirs(ws, exist_ok=True)
+    except OSError:
+        print(json.dumps(result(None, "failed", detail="workspace-unavailable")))
+        return 0
+    limit = int(opts["--output-limit"])
+    deadline = time.monotonic() + int(opts["--limit-seconds"])
+    raw = sys.stdin.buffer.read(8 * 1024 * 1024)
+    try:
+        req = json.loads(raw, object_pairs_hook=no_duplicates)
+        seq = int(req["seq"])
+        op = req["op"]
+        args = req.get("args") or {}
+    except (ValueError, KeyError, TypeError):
+        print(json.dumps(result(None, "refused", detail="malformed-request")))
+        return 0
+    # The host checked the operation against the binding and names it here; the request must agree.
+    if op != opts["--op"]:
+        print(json.dumps(result(seq, "refused", detail="op-mismatch")))
+        return 0
+    try:
+        if op == "read":
+            body = op_read(ws, args, limit)
+        elif op == "list":
+            body = op_list(ws, args, limit)
+        elif op == "search":
+            body = op_search(ws, args, limit, deadline)
+        elif op == "write":
+            body = op_write(ws, args, limit)
+        elif op == "edit":
+            body = op_edit(ws, args, limit)
+        elif op == "exec":
+            body = op_exec(ws, args, limit, deadline, invocation, seq)
+        else:
+            print(json.dumps(result(seq, "refused", detail="unknown-op")))
+            return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        print(json.dumps(result(seq, "failed", detail="%s: %s" % (type(e).__name__, e))))
+        return 0
+    if "failed" in body:
+        print(json.dumps(result(seq, "failed", detail=body["failed"])))
+    else:
+        print(json.dumps(result(seq, "ok", **body)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

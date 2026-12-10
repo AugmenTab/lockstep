@@ -31,13 +31,15 @@ import Lockstep.Effects.GitSupervisor
   , blobId
   , branchHead
   , commitChanges
-  , createWorkBranch
+  , commitDiff
+  , createBranch
   , observeBasis
   , snapshotChanges
   , treeEntries
   , writeSnapshot
   )
-import Lockstep.Kernel.GitBasis (Change (..), TreeEntry (..), TreeMode (..))
+import Lockstep.Kernel.GitBasis (Change (..), TreeEntry (..), TreeMode (..), commitIdFromText)
+import Lockstep.Runs (changeDiff)
 
 tests :: TestTree
 tests =
@@ -56,6 +58,9 @@ tests =
     , testCase "an invalid change set is refused before anything is written" invalidChanges
     , testCase "the branch moves only from the expected commit, never while checked out" branchMove
     , testCase "a repository's configured file-system monitor never runs" inertConfiguration
+    , testCase "R2-B1: a diff (as the review and the evidence show it) runs no configured textconv, external diff or pager" inertDiff
+    , testCase "R2-B2: a symbolic, dangling or non-commit development ref is refused; main, HEAD, index and files stay" symbolicRefs
+    , testCase "R2-B2: a development branch at main's tip moves alone; main and the checkout stay" sameTip
     ]
 
 -- Fixtures ------------------------------------------------------------------------
@@ -166,16 +171,18 @@ workBranch :: Assertion
 workBranch =
   withRepo $ \_ repo -> do
     first <- headOf repo
-    ready (createWorkBranch repo "lockstep/wo-1" first)
-    ready (createWorkBranch repo "lockstep/wo-1" first)
+    ready (createBranch repo "lockstep/wo-1" first)
+    -- Never taken over, even at the same commit: nothing shows who made it.
+    again <- refusal (createBranch repo "lockstep/wo-1" first)
+    again @?= "branch-exists"
     branchHead repo "lockstep/wo-1" >>= (@?= Right (Just first))
     writeFile (repo <> "/b.txt") "beta\n"
     void (gitIn repo ["add", "b.txt"])
     void (gitIn repo ["commit", "-q", "-m", "second"])
     second <- headOf repo
-    elsewhere <- refusal (createWorkBranch repo "lockstep/wo-1" second)
+    elsewhere <- refusal (createBranch repo "lockstep/wo-1" second)
     elsewhere @?= "branch-exists"
-    bad <- refusal (createWorkBranch repo "lockstep/wo..1" first)
+    bad <- refusal (createBranch repo "lockstep/wo..1" first)
     bad @?= "branch-invalid"
     branchHead repo "lockstep/absent" >>= (@?= Right Nothing)
     current <- line1 <$> gitIn repo ["symbolic-ref", "HEAD"]
@@ -356,7 +363,7 @@ branchMove :: Assertion
 branchMove =
   withRepo $ \tmp repo -> do
     basis <- headOf repo
-    ready (createWorkBranch repo "lockstep/wo-2" basis)
+    ready (createBranch repo "lockstep/wo-2" basis)
     c1 <- ready (commitChanges repo basis [Change "a.txt" (Just (ModeFile, "one\n"))] meta)
     c2 <- ready (commitChanges repo basis [Change "a.txt" (Just (ModeFile, "two\n"))] meta)
     ready (advanceBranch repo "lockstep/wo-2" basis c1)
@@ -388,9 +395,97 @@ inertConfiguration =
     writeFile (tmp <> "/snap/a.txt") "changed\n"
     found <- ready (snapshotChanges entries (tmp <> "/snap"))
     commit <- ready (commitChanges repo basis found meta)
-    ready (createWorkBranch repo "lockstep/wo-3" basis)
+    ready (createBranch repo "lockstep/wo-3" basis)
     ready (advanceBranch repo "lockstep/wo-3" basis commit)
     ran <- doesFileExist marker
     ran @?= False
     present <- doesPathExist (tmp <> "/snap/.git")
     present @?= False
+
+inertDiff :: Assertion
+inertDiff =
+  withRepo $ \tmp repo -> do
+    basis <- headOf repo
+    let
+      marker = tmp <> "/converted"
+      program = tmp <> "/convert.sh"
+    writeFile program ("#!/bin/sh\ntouch " <> marker <> "\necho CONVERTED\ncat \"$1\"\n")
+    setFileMode program 0o755
+    writeFile (repo <> "/.git/info/attributes") "*.txt diff=sentinel\n"
+    void (gitIn repo ["config", "diff.sentinel.textconv", program])
+    void (gitIn repo ["config", "diff.external", program])
+    void (gitIn repo ["config", "core.pager", program])
+    candidate <- ready (commitChanges repo basis [Change "a.txt" (Just (ModeFile, "alpha changed\n"))] meta)
+    shown <- ready (commitDiff repo basis candidate)
+    assertBool "the raw change is shown" ("+alpha changed" `BS.isInfixOf` shown)
+    assertBool "nothing converted it" (not ("CONVERTED" `BS.isInfixOf` shown))
+    from <- commitOf basis
+    to <- commitOf candidate
+    rendered <- changeDiff repo from to
+    assertBool "the review's diff is the raw change" ("+alpha changed" `T.isInfixOf` rendered && not ("CONVERTED" `T.isInfixOf` rendered))
+    ran <- doesFileExist marker
+    ran @?= False
+    -- The sentinel is real: Git's own diff, as configured, runs it.
+    witnessed <- gitIn repo ["diff", "--no-ext-diff", T.unpack basis, T.unpack candidate]
+    assertBool "a plain git diff converts" ("CONVERTED" `L.isInfixOf` witnessed)
+    doesFileExist marker >>= (@?= True)
+ where
+  commitOf text =
+    maybe (assertFailure ("not a commit id: " <> T.unpack text)) pure (commitIdFromText text)
+
+symbolicRefs :: Assertion
+symbolicRefs =
+  withRepo $ \_ repo -> do
+    basis <- headOf repo
+    candidate <- ready (commitChanges repo basis [Change "a.txt" (Just (ModeFile, "one\n"))] meta)
+    indexBefore <- digest (repo <> "/.git/index")
+    void (gitIn repo ["symbolic-ref", "refs/heads/lockstep/development", "refs/heads/main"])
+    branchHead repo "lockstep/development" >>= (@?= Left "branch-symbolic")
+    made <- refusal (createBranch repo "lockstep/development" basis)
+    made @?= "branch-symbolic"
+    moved <- refusal (advanceBranch repo "lockstep/development" basis candidate)
+    moved @?= "branch-symbolic"
+    -- A dangling symbolic ref is refused too, and its target is never created.
+    void (gitIn repo ["symbolic-ref", "refs/heads/lockstep/dangling", "refs/heads/elsewhere"])
+    branchHead repo "lockstep/dangling" >>= (@?= Left "branch-symbolic")
+    dangling <- refusal (createBranch repo "lockstep/dangling" basis)
+    dangling @?= "branch-symbolic"
+    elsewhere <- gitExitCode repo ["rev-parse", "--verify", "--quiet", "refs/heads/elsewhere"]
+    elsewhere @?= False
+    -- A ref to a blob (Git will not make one; a loose ref file can say anything) is not a branch Lockstep moves.
+    blob <- line1 <$> gitIn repo ["rev-parse", basis' basis "a.txt"]
+    writeFile (repo <> "/.git/refs/heads/lockstep/blob") (T.unpack blob <> "\n")
+    branchHead repo "lockstep/blob" >>= (@?= Left "branch-unexpected")
+    -- Nothing of the person's moved.
+    headOf repo >>= (@?= basis)
+    gitIn repo ["symbolic-ref", "HEAD"] >>= (@?= "refs/heads/main") . line1
+    gitIn repo ["rev-parse", "refs/heads/main"] >>= (@?= basis) . line1
+    digest (repo <> "/.git/index") >>= (@?= indexBefore)
+    gitIn repo ["status", "--porcelain"] >>= (@?= "")
+    BS.readFile (repo <> "/a.txt") >>= (@?= "alpha\n")
+ where
+  basis' commit path =
+    T.unpack commit <> ":" <> path
+
+sameTip :: Assertion
+sameTip =
+  withRepo $ \_ repo -> do
+    basis <- headOf repo
+    void (gitIn repo ["branch", "other"])
+    ready (createBranch repo "lockstep/development" basis)
+    candidate <- ready (commitChanges repo basis [Change "a.txt" (Just (ModeFile, "one\n"))] meta)
+    indexBefore <- digest (repo <> "/.git/index")
+    ready (advanceBranch repo "lockstep/development" basis candidate)
+    branchHead repo "lockstep/development" >>= (@?= Right (Just candidate))
+    gitIn repo ["rev-parse", "refs/heads/main"] >>= (@?= basis) . line1
+    gitIn repo ["rev-parse", "refs/heads/other"] >>= (@?= basis) . line1
+    gitIn repo ["symbolic-ref", "HEAD"] >>= (@?= "refs/heads/main") . line1
+    digest (repo <> "/.git/index") >>= (@?= indexBefore)
+    gitIn repo ["status", "--porcelain"] >>= (@?= "")
+    BS.readFile (repo <> "/a.txt") >>= (@?= "alpha\n")
+
+-- | Whether git exited 0.
+gitExitCode :: FilePath -> [String] -> IO Bool
+gitExitCode dir args = do
+  (code, _, _) <- Process.readCreateProcessWithExitCode ((Process.proc "git" ("-C" : dir : args)) {Process.env = Just gitEnv}) ""
+  pure (code == ExitSuccess)

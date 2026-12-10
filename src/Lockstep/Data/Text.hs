@@ -2,6 +2,7 @@
 module Lockstep.Data.Text
   ( boundedName
   , enumField
+  , enumFieldWithin
   ) where
 
 import Data.NonEmptyText qualified as NET
@@ -27,7 +28,12 @@ boundedName what limit raw =
 
 -- | A closed enumeration stored as its canonical text.
 enumField :: (Bounded a, Enum a) => (a -> T.Text) -> String -> O.FieldDefinition O.NotNull a
-enumField toText name =
+enumField =
+  enumFieldWithin 32
+
+-- | A closed enumeration stored as its canonical text, in a column of this width.
+enumFieldWithin :: (Bounded a, Enum a) => Int32 -> (a -> T.Text) -> String -> O.FieldDefinition O.NotNull a
+enumFieldWithin width toText name =
   O.convertField
     (O.tryConvertSqlType toText (\t -> maybe (Left ("unknown " <> name <> ": " <> T.unpack t)) Right (parseEnumText toText t)))
-    (O.boundedTextField name 32)
+    (O.boundedTextField name width)

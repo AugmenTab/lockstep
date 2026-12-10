@@ -1,0 +1,350 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE TypeFamilies #-}
+
+{- | Engineering, as a person drives it: Start the Engineer on the project's
+first eligible Ready Work Unit, Pause or Stop it, answer it and resume, see
+the runs and their evidence, download a run's artifact, and accept
+technically accepted work into Done or send it back with a correction.
+
+Every action is checked again on the server by the Supervisor's own rules
+("Lockstep.Engine"); a refused one shows the page again with the reason.
+-}
+module Lockstep.Routes.Engineering
+  ( EngineeringPost (..)
+  , engineeringPost
+  , ProjectReview (..)
+  , projectReview
+  , RunGet (..)
+  , runGet
+  , RunArtifact (..)
+  , runArtifact
+  , WorkDecisionPost (..)
+  , workDecisionPost
+  ) where
+
+import Beeline.Routing qualified as R
+import Brigid.HTML.Elements qualified as E
+import Brigid.HTML.Render.ByteString (renderLazyHTML)
+import Control.Exception (IOException, try)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BS8
+import Data.ByteString.Lazy qualified as LBS
+import Data.CaseInsensitive qualified as CI
+import Data.Char qualified as Char
+import Data.List qualified as L
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Flipstone.Prelude
+import Orb qualified
+import Orville.PostgreSQL qualified as O
+
+import Lockstep.Components.Attributes (classes)
+import Lockstep.Components.Page (Active (..))
+import Lockstep.Components.Pages (ProjectTab (..), projectPage)
+import Lockstep.Data.Engineering qualified as Eng
+import Lockstep.Data.Identity (identityValidator)
+import Lockstep.Database qualified as DB
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, activeRunOf, approveRevision, correctWork, requestPause, requestStop, resumeRun, startRun)
+import Lockstep.Fields qualified as F
+import Lockstep.Handler (OwnerSession, mkOwnerSession)
+import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText)
+import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId (..))
+import Lockstep.Projects (ProjectView (..), loadProject)
+import Lockstep.Routes.Common (EngineeringAction (..), WorkDecision (..))
+import Lockstep.Routes.Common qualified as Common
+import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
+import Lockstep.Runs (RunSummary (..), artifactPath, projectRuns, runArtifactOf, runEvidence, sha256Hex)
+import Lockstep.Session (Owner (..))
+import Lockstep.Types (Lockstep)
+import Lockstep.Validation qualified as V
+import Lockstep.WorkQueue (findOwnedUnit)
+
+-- Start, Stop, Pause, Resume ----------------------------------------------------
+
+data EngineeringPost
+  = EngineeringPost
+  { engineeringProject :: ProjectId
+  , engineeringAction :: EngineeringAction
+  }
+
+engineeringPost :: R.Router r => R.Builder r EngineeringPost EngineeringPost
+engineeringPost =
+  Common.engineeringPath EngineeringPost engineeringProject engineeringAction
+
+{- | The Work Unit to start (Start only), the person's answer (Resume only),
+the run and Contract revision an approval is about, as the page showed them
+(Approve only), and whether the person authorizes a new allowance although
+some of the run's usage is unknown (Resume and Approve).
+-}
+data EngineeringForm
+  = EngineeringForm
+  { formUnit :: Maybe WorkUnitId
+  , formAnswer :: T.Text
+  , formShownRun :: Maybe RunId
+  , formShownRevision :: Maybe Int32
+  , formRenewUsage :: Bool
+  }
+
+instance Orb.HasHandler EngineeringPost where
+  type HandlerRequestBody EngineeringPost = EngineeringForm
+  type HandlerResponses EngineeringPost = PageResponses
+  type HandlerPermissionAction EngineeringPost = OwnerSession
+  type HandlerMonad EngineeringPost = Lockstep
+
+  routeHandler =
+    formHandler
+      "Engineering.Action"
+      ( EngineeringForm
+          <$> V.optional F.unitField identityValidator
+          <*> V.optionalText F.answerField
+          <*> V.optional F.runField identityValidator
+          <*> V.optional F.contractRevisionField V.integral
+          <*> V.checkbox F.renewUsageField
+      )
+      $ \req owner -> do
+        let
+          route = Orb.reqRoute req
+          body = Orb.reqBody req
+          project = engineeringProject route
+          consent = if formRenewUsage body then AuthorizeDespiteUnknown else KeepUsageGate
+        withProject owner project $ \view -> do
+          directory <- stateDirectory
+          current <- activeRunOf project
+          outcome <-
+            case (engineeringAction route, current) of
+              (StartAction, _) ->
+                case formUnit body of
+                  Nothing -> pure (Left (T.pack "Choose the Work Unit to start."))
+                  Just unit -> void <$> startRun directory (DB.entityKey (ownerHuman owner)) (DB.entityKey (ownerWorkspace owner)) project unit
+              (StopAction, Just r) -> Right () <$ requestStop (DB.entityKey r)
+              (PauseAction, Just r) -> Right () <$ requestPause (DB.entityKey r)
+              (ResumeAction, Just r) -> resumeRun directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey r) (formAnswer body) consent
+              (ApproveAction, Just r) ->
+                -- Only the run and revision the page showed (R2-B8): a stale page approves nothing.
+                case (formShownRun body, formShownRevision body) of
+                  (Just shownRun, Just shown)
+                    | shownRun == DB.entityKey r -> approveRevision directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey (ownerHuman owner)) shownRun shown consent
+                  _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
+              (_, Nothing) -> pure (Left (T.pack "The Engineer is not working on this project now."))
+          case outcome of
+            Right () -> redirect (Common.projectLink project)
+            Left reason -> overviewWith Orb.return409 owner view reason
+
+overviewWith :: (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond
+overviewWith status owner view reason =
+  status
+    =<< ownerPage
+      owner
+      (ActiveProject (DB.entityKey (viewProject view)))
+      (viewName view)
+      [T.pack "Projects", viewName view]
+      Nothing
+      (projectPage view OverviewTab (Just (True, reason)))
+
+-- Review & delivery ---------------------------------------------------------------
+
+newtype ProjectReview
+  = ProjectReview {reviewProject :: ProjectId}
+
+projectReview :: R.Router r => R.Builder r ProjectReview ProjectReview
+projectReview =
+  Common.projectReviewPath ProjectReview reviewProject
+
+instance Orb.HasHandler ProjectReview where
+  type HandlerResponses ProjectReview = PageResponses
+  type HandlerPermissionAction ProjectReview = OwnerSession
+  type HandlerMonad ProjectReview = Lockstep
+
+  routeHandler =
+    ownerHandler "Engineering.Review" $ \req owner ->
+      reviewResponse Orb.return200 owner (reviewProject (Orb.reqRoute req)) Nothing Nothing
+
+data RunGet
+  = RunGet
+  { runGetProject :: ProjectId
+  , runGetRun :: RunId
+  }
+
+runGet :: R.Router r => R.Builder r RunGet RunGet
+runGet =
+  Common.runPath RunGet runGetProject runGetRun
+
+instance Orb.HasHandler RunGet where
+  type HandlerResponses RunGet = PageResponses
+  type HandlerPermissionAction RunGet = OwnerSession
+  type HandlerMonad RunGet = Lockstep
+
+  routeHandler =
+    ownerHandler "Engineering.Run" $ \req owner -> do
+      let
+        route = Orb.reqRoute req
+      reviewResponse Orb.return200 owner (runGetProject route) (Just (runGetRun route)) Nothing
+
+{- | The runs, and the chosen run's evidence (the newest when none is
+chosen); a run of another project is not found.
+-}
+reviewResponse :: (E.HTML -> Respond) -> Owner -> ProjectId -> Maybe RunId -> Maybe (Bool, T.Text) -> Respond
+reviewResponse status owner project chosen message =
+  withProject owner project $ \view -> do
+    runs <- projectRuns project
+    let
+      shown =
+        case (chosen, runs) of
+          (Just key, _) -> Just key
+          (Nothing, newest : _) -> Just (DB.entityKey (summaryRun newest))
+          (Nothing, []) -> Nothing
+    found <- traverse (runEvidence project) shown
+    case found of
+      Just Nothing -> notFound owner
+      _ ->
+        status
+          =<< ownerPage
+            owner
+            (ActiveProject project)
+            (viewName view)
+            [T.pack "Projects", viewName view, T.pack "Review & delivery"]
+            Nothing
+            (projectPage view (ReviewTab runs (join found)) message)
+
+-- Accepting or correcting -------------------------------------------------------
+
+data WorkDecisionPost
+  = WorkDecisionPost
+  { decisionUnit :: WorkUnitId
+  , decisionChoice :: WorkDecision
+  }
+
+workDecisionPost :: R.Router r => R.Builder r WorkDecisionPost WorkDecisionPost
+workDecisionPost =
+  Common.workDecisionPath WorkDecisionPost decisionUnit decisionChoice
+
+-- | The result a decision is about (the run and its result revision), and a correction's text.
+data DecisionForm
+  = DecisionForm
+  { formRun :: RunId
+  , formResult :: CommitId
+  , formCorrection :: T.Text
+  }
+
+instance Orb.HasHandler WorkDecisionPost where
+  type HandlerRequestBody WorkDecisionPost = DecisionForm
+  type HandlerResponses WorkDecisionPost = PageResponses
+  type HandlerPermissionAction WorkDecisionPost = OwnerSession
+  type HandlerMonad WorkDecisionPost = Lockstep
+
+  routeHandler =
+    formHandler
+      "Engineering.Decision"
+      ( DecisionForm
+          <$> V.required F.runField identityValidator
+          <*> V.required F.resultField (V.text `V.chain` V.maybeValidator commitIdFromText (T.pack "Not a result revision."))
+          <*> V.optionalText F.correctionField
+      )
+      $ \req owner -> do
+        let
+          route = Orb.reqRoute req
+          body = Orb.reqBody req
+          unit = decisionUnit route
+          result = Decided (formRun body) (formResult body)
+        owned <- findOwnedUnit (DB.entityKey (ownerWorkspace owner)) unit
+        case owned of
+          Nothing -> notFound owner
+          Just (project, _) -> do
+            outcome <-
+              case decisionChoice route of
+                AcceptDecision -> acceptWork unit result
+                CorrectDecision -> correctWork unit result (formCorrection body)
+            case outcome of
+              Right () -> redirect (Common.projectQueueLink (DB.entityKey project))
+              Left reason -> reviewResponse Orb.return409 owner (DB.entityKey project) Nothing (Just (True, reason))
+
+-- The artifact ---------------------------------------------------------------------
+
+data RunArtifact
+  = RunArtifact
+  { artifactProject :: ProjectId
+  , artifactRun :: RunId
+  }
+
+runArtifact :: R.Router r => R.Builder r RunArtifact RunArtifact
+runArtifact =
+  Common.runArtifactPath RunArtifact artifactProject artifactRun
+
+type ArtifactResponses =
+  '[ Orb.Response200 LBS.ByteString
+   , Orb.Response303 Orb.NoContent
+   , Orb.Response404 E.HTML
+   , Orb.Response500 Orb.InternalServerError
+   ]
+
+instance Orb.HasHandler RunArtifact where
+  type HandlerResponses RunArtifact = ArtifactResponses
+  type HandlerPermissionAction RunArtifact = OwnerSession
+  type HandlerMonad RunArtifact = Lockstep
+
+  routeHandler =
+    Orb.Handler
+      { Orb.handlerId = "Engineering.Artifact"
+      , Orb.requestBody = Orb.EmptyRequestBody
+      , Orb.requestQuery = Orb.EmptyRequestQuery
+      , Orb.requestHeaders = Orb.EmptyRequestHeaders
+      , Orb.handlerResponseBodies =
+          Orb.responseBodies
+            . Orb.addResponseBody200 (BS8.pack "application/octet-stream") id
+            . Orb.addResponseBody303 Orb.textPlain (const mempty)
+            . Orb.addResponseBody404 Orb.textHtml renderLazyHTML
+            . Orb.addResponseSchema500 Orb.internalServerErrorSchema
+            $ Orb.noResponseBodies
+      , Orb.mkPermissionAction = mkOwnerSession
+      , Orb.handleRequest = \req owner -> do
+          let
+            route = Orb.reqRoute req
+          view <- loadProject (DB.entityKey (ownerWorkspace owner)) (artifactProject route)
+          found <- maybe (pure Nothing) (const (O.findEntity DB.runTable (artifactRun route))) view
+          directory <- stateDirectory
+          recorded <-
+            case found of
+              Just r | Eng.runProjectId (DB.entity r) == artifactProject route -> runArtifactOf r
+              _ -> pure Nothing
+          case recorded of
+            Just artifact
+              | Just path <- artifactPath directory (Eng.artifactRunId artifact) (Eng.artifactSha256 artifact) -> do
+                  bytes <- liftIO (try (BS.readFile path))
+                  case bytes of
+                    -- Served only while they are still the bytes that verification built (R2-B4).
+                    Right content
+                      | sha256Hex content == Eng.artifactSha256 artifact ->
+                          Orb.return200WithHeaders
+                            [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> safeName (Eng.artifactName artifact) <> T.pack "\""))]
+                            (LBS.fromStrict content)
+                    Right _ -> Orb.return404 =<< missing owner
+                    Left (_ :: IOException) -> Orb.return404 =<< missing owner
+            _ -> Orb.return404 =<< missing owner
+      }
+
+-- | The file name, in the characters a header can carry as they are.
+safeName :: T.Text -> T.Text
+safeName name =
+  let
+    kept = T.filter (\c -> Char.isAsciiLower c || Char.isAsciiUpper c || Char.isDigit c || c `L.elem` ['.', '-', '_']) name
+  in
+    if T.null kept then T.pack "artifact" else kept
+
+-- | No such artifact: the run has none, it is gone, or the run is not the owner's.
+missing :: Owner -> Lockstep E.HTML
+missing owner =
+  ownerPage
+    owner
+    ActiveNone
+    (T.pack "Not found")
+    [T.pack "Not found"]
+    Nothing
+    [ E.div
+        [classes "head"]
+        [ E.div
+            []
+            [ E.h1 [] [E.text (T.pack "No artifact")]
+            , E.p [] [E.text (T.pack "This run has no artifact, it is no longer kept, or it is not part of your workspace.")]
+            ]
+        ]
+    ]

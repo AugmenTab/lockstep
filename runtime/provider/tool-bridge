@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+# The Engineer's tools, as a stdio MCP server that the provider CLI starts as its only tool source.
+#
+# The CLI runs with `--tools ""` and `--strict-mcp-config`, so it has no built-in tool that could run
+# anything in its own, credential-bearing container. Every tool call becomes one request file in the
+# invocation's channel directory; the Lockstep service (the trusted executor) checks it against the
+# invocation's own record (which tools its role has, which VM, which deadline), runs it in that VM,
+# and writes the result back. This program never runs a command, never opens a project file and never
+# learns which VM it serves: nothing a request says decides where or whether it runs.
+#
+#   tool-bridge --channel DIR --tools read,list,search[,write,edit,exec] [--wait-limit SECONDS]
+#
+# DIR holds requests/ (written here) and results/ (written by the service). A request is
+# <seq>.json: {"v":1,"seq":N,"op":OP,"args":{...}}. A result's first line is the service's own
+# envelope {"seq":N,"host_outcome":"completed"|...,"host_detail":...}; the rest is the VM's answer
+# (untrusted data, shown to the model as tool output only).
+#
+# Derived from the Phase 5 capsule bridge (scripts/runner/provider/capsule-bridge at 2e71f9a).
+import json
+import os
+import sys
+import threading
+import time
+
+PROTOCOL = "2025-06-18"
+
+TOOLS = {
+    "read": {
+        "description": "Read a text file in the project workspace (the repository, in a Linux VM). "
+        "Paths are relative to the workspace or absolute inside the VM.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "offset": {"type": "integer", "description": "first line, 1-based"},
+            "limit": {"type": "integer", "description": "number of lines"}},
+            "required": ["path"]},
+    },
+    "list": {
+        "description": "List a directory in the VM.",
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    },
+    "search": {
+        "description": "Search file contents in the VM with an extended regular expression (grep -rnE).",
+        "inputSchema": {"type": "object", "properties": {
+            "pattern": {"type": "string"}, "path": {"type": "string"}}, "required": ["pattern"]},
+    },
+    "write": {
+        "description": "Create or replace a file in the workspace.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+    },
+    "edit": {
+        "description": "Replace exactly one occurrence of old_string with new_string in a file in the workspace.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}},
+            "required": ["path", "old_string", "new_string"]},
+    },
+    "exec": {
+        "description": "Run a bash command in the workspace of the project's development VM (Ubuntu; no "
+        "network). Returns the exit status, stdout and stderr. timeout_seconds bounds the command.",
+        "inputSchema": {"type": "object", "properties": {
+            "command": {"type": "string"}, "timeout_seconds": {"type": "integer"}}, "required": ["command"]},
+    },
+}
+
+MAX_REQUEST = 4 * 1024 * 1024
+SEND_LOCK = threading.Lock()
+
+
+def send(msg):
+    with SEND_LOCK:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+
+def error_result(text):
+    return {"content": [{"type": "text", "text": text}], "isError": True}
+
+
+class Bridge:
+    def __init__(self, channel, ops, wait_limit):
+        self.requests = os.path.join(channel, "requests")
+        self.results = os.path.join(channel, "results")
+        self.ops = ops
+        self.wait_limit = wait_limit
+        # Never reuse a sequence number of an earlier bridge on this channel.
+        self.seq = 0
+        for d in (self.requests, self.results):
+            for name in os.listdir(d):
+                stem = name.lstrip(".").split(".")[0]
+                if stem.isdigit():
+                    self.seq = max(self.seq, int(stem))
+        self.inflight = {}
+
+    def tools(self):
+        return [dict(name=n, **TOOLS[n]) for n in self.ops]
+
+    def call(self, name, args, rpc_id):
+        if name not in self.ops:
+            return error_result("lockstep: the tool %s is not available to this role" % name)
+        if not isinstance(args, dict):
+            return error_result("lockstep: malformed arguments")
+        with SEND_LOCK:
+            self.seq += 1
+            seq = self.seq
+        body = json.dumps({"v": 1, "seq": seq, "op": name, "args": args})
+        if len(body) > MAX_REQUEST:
+            return error_result("lockstep: request too large")
+        tmp = os.path.join(self.requests, ".%d.tmp" % seq)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o660)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.rename(tmp, os.path.join(self.requests, "%d.json" % seq))
+        self.inflight[rpc_id] = seq
+        path = os.path.join(self.results, "%d.json" % seq)
+        deadline = time.monotonic() + self.wait_limit
+        while not os.path.exists(path):
+            if time.monotonic() > deadline:
+                self.inflight.pop(rpc_id, None)
+                # Fail closed: no answer means no effect is claimed, and nothing runs here instead.
+                return error_result("lockstep: the VM did not answer in time (outcome unknown)")
+            time.sleep(0.05)
+        self.inflight.pop(rpc_id, None)
+        try:
+            with open(path, "rb") as f:
+                first = f.readline()
+                rest = f.read()
+            host = json.loads(first)
+        except (OSError, ValueError):
+            return error_result("lockstep: unreadable result (outcome unknown)")
+        if host.get("seq") != seq:
+            return error_result("lockstep: mismatched result (outcome unknown)")
+        if host.get("host_outcome") != "completed":
+            text = "lockstep: %s (%s)" % (host.get("host_outcome"), host.get("host_detail", ""))
+            if rest:
+                text += "\npartial output:\n" + rest.decode("utf-8", "replace")
+            return error_result(text)
+        try:
+            r = json.loads(rest)
+        except ValueError:
+            return error_result("lockstep: the VM's answer was not readable:\n" + rest[:65536].decode("utf-8", "replace"))
+        if not isinstance(r, dict) or r.get("seq") != seq:
+            return error_result("lockstep: the VM answered another request (outcome unknown)")
+        return {"content": [{"type": "text", "text": render(r)}], "isError": r.get("status") != "ok"}
+
+    def cancel(self, rpc_id):
+        seq = self.inflight.get(rpc_id)
+        if seq is not None:
+            with open(os.path.join(self.requests, "%d.cancel" % seq), "w", encoding="utf-8") as f:
+                f.write("cancel\n")
+
+
+def render(r):
+    parts = []
+    if r.get("status") != "ok":
+        parts.append("status: %s (%s)" % (r.get("status"), r.get("detail", "")))
+    if r.get("outcome") is not None:
+        parts.append("outcome: %s" % r["outcome"])
+    if r.get("exit") is not None:
+        parts.append("exit: %s" % r["exit"])
+    if r.get("stdout"):
+        parts.append("stdout:\n" + r["stdout"])
+    if r.get("stderr"):
+        parts.append("stderr:\n" + r["stderr"])
+    if r.get("truncated"):
+        parts.append("(output truncated at the VM's limit)")
+    return "\n".join(parts) if parts else "(no output)"
+
+
+def main():
+    channel = None
+    ops = None
+    wait_limit = 1800
+    argv = sys.argv[1:]
+    while argv:
+        a = argv.pop(0)
+        if a == "--channel" and argv:
+            channel = argv.pop(0)
+        elif a == "--tools" and argv:
+            ops = tuple(t for t in argv.pop(0).split(",") if t)
+        elif a == "--wait-limit" and argv:
+            wait_limit = int(argv.pop(0))
+        else:
+            sys.stderr.write("tool-bridge: unknown argument %s\n" % a)
+            return 64
+    if channel is None or ops is None or any(t not in TOOLS for t in ops):
+        sys.stderr.write("usage: tool-bridge --channel DIR --tools read,list,...\n")
+        return 64
+    bridge = Bridge(channel, ops, wait_limit)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method = msg.get("method")
+        rpc_id = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {
+                "protocolVersion": params.get("protocolVersion", PROTOCOL),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "lockstep", "version": "2"}}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": bridge.tools()}})
+        elif method == "tools/call":
+            def run(name=params.get("name"), args=params.get("arguments") or {}, rid=rpc_id):
+                send({"jsonrpc": "2.0", "id": rid, "result": bridge.call(name, args, rid)})
+            threading.Thread(target=run, daemon=True).start()
+        elif method == "notifications/cancelled":
+            bridge.cancel(params.get("requestId"))
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {}})
+        elif rpc_id is not None:
+            send({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": "method not found"}})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

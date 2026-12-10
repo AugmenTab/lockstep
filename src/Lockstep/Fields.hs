@@ -40,6 +40,23 @@ module Lockstep.Fields
   , setupPreferenceField
   , workspaceNameField
   , displayNameField
+
+    -- * Engineering
+  , unitField
+  , answerField
+  , correctionField
+  , runField
+  , resultField
+  , contractRevisionField
+  , renewUsageField
+  , modelField
+  , effortField
+  , attemptsField
+  , supersessionsField
+  , unreadableField
+  , tokensField
+  , codeField
+  , allowWriteField
   ) where
 
 import Brigid.Types qualified as B
@@ -144,3 +161,52 @@ workspaceNameField = name 'w' "orkspace_name"
 
 displayNameField :: B.Name
 displayNameField = name 'd' "isplay_name"
+
+unitField :: B.Name
+unitField = name 'u' "nit"
+
+answerField :: B.Name
+answerField = name 'a' "nswer"
+
+correctionField :: B.Name
+correctionField = name 'c' "orrection"
+
+-- | The run whose result a decision is about.
+runField :: B.Name
+runField = name 'r' "un"
+
+-- | The result revision (commit) a decision is about.
+resultField :: B.Name
+resultField = name 'r' "esult"
+
+-- | The Contract revision an approval is about.
+contractRevisionField :: B.Name
+contractRevisionField = name 'c' "ontract_revision"
+
+-- | A person authorizes a new allowance although some of the run's usage is unknown.
+renewUsageField :: B.Name
+renewUsageField = name 'r' "enew_usage"
+
+modelField :: B.Name
+modelField = name 'm' "odel"
+
+effortField :: B.Name
+effortField = name 'e' "ffort"
+
+attemptsField :: B.Name
+attemptsField = name 'a' "ttempts"
+
+supersessionsField :: B.Name
+supersessionsField = name 's' "upersessions"
+
+unreadableField :: B.Name
+unreadableField = name 'u' "nreadable"
+
+tokensField :: B.Name
+tokensField = name 't' "okens"
+
+codeField :: B.Name
+codeField = name 'c' "ode"
+
+allowWriteField :: B.Name
+allowWriteField = name 'a' "llow_write"

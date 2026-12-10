@@ -15,7 +15,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.List qualified as L
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
@@ -24,8 +24,11 @@ import System.Directory
   ( createDirectoryIfMissing
   , createDirectoryLink
   , doesDirectoryExist
+  , doesFileExist
   , listDirectory
+  , removeDirectory
   , removeDirectoryLink
+  , removeFile
   , renameDirectory
   )
 import System.IO (FilePath)
@@ -54,7 +57,9 @@ import Lockstep.Support.Service
   , openSession
   , post
   , refuseSharing
+  , syncDirectory
   , withService
+  , withServiceProcess
   )
 
 tests :: TestTree
@@ -67,7 +72,8 @@ tests =
     , testCase "two projects asking for one folder at once: one is created, one refused" concurrentCreates
     , testCase "an answer to an older request is ignored" staleAnswer
     , testCase "a project set up in the wrong folder is moved; the wrong folder is left as it was and no longer shared" wrongFolder
-    , testCase "Lockstep's own interrupted start is finished, published or not" interruptedStart
+    , testCase "Lockstep's own interrupted start is begun again; one published without being bound is refused" interruptedStart
+    , testCase "a new repository replaced before the host confirms it, even by one holding its commit, is refused" substitutedBeforeConfirmation
     , testCase "an unrelated repository without commits or refs is never taken over" unrelatedUnborn
     , testCase "an unrelated repository with a detached HEAD and no refs is never taken over" unrelatedDetached
     , testCase "a ready project whose folder disappears is reported after a restart, and found again" folderRemoved
@@ -76,6 +82,9 @@ tests =
     , testCase "a Git directory replaced before a restart, even by a clone sharing its commits, is refused until authorized; an intact one stays ready" replacementRepository
     , testCase "an authorization that is not committed is never published" uncommittedChange
     , testCase "a committed retry is published even when its request was interrupted" committedRetry
+    , testCase "a folder removed after it was checked is refused by Docker itself, not as a File Sharing setting; the other new folder is shared" vanishedBeforeSharing
+    , testCase "the service process killed before an authorization commits: nothing of it exists or is published" killedBeforeCommit
+    , testCase "the service process killed after an authorization commits, before publishing: it is published and set up" killedAfterCommit
     , testCase "a directory Docker refused stays bound: a link retargeted before trying again is refused" refusedThenRetargeted
     , testCase "a link that now leads to another folder is refused until it is authorized again" retargetedLink
     , testCase "a created folder that is gone is not created again" vanishedFolder
@@ -274,8 +283,9 @@ wrongFolder =
     BS.readFile (wrong <> "/holiday.jpg") >>= (@?= utf8 "not a repository")
 
 {- | Two interruptions of Lockstep's own start, with the real initializer: one
-before the repository was published (its unfinished build is begun again), one
-after (the published repository is accepted as it is, not made again).
+before the repository was bound (its unfinished build is begun again and
+bound), one that published a repository it never bound (it cannot be told
+from a replacement, so it is refused and left as it is).
 -}
 interruptedStart :: Assertion
 interruptedStart =
@@ -283,7 +293,7 @@ interruptedStart =
     cookie <- openSession service
     let
       unpublished = serviceRoot service <> "/half-built"
-      published = serviceRoot service <> "/built-not-recorded"
+      published = serviceRoot service <> "/built-not-bound"
       meta = CommitMeta {metaMessage = T.pack "Start\n", metaEpoch = 1700000000}
     createDirectoryIfMissing True unpublished
     createDirectoryIfMissing True published
@@ -291,21 +301,71 @@ interruptedStart =
     second <- newIn service cookie "Built" published
     firstToken <- identityText . DB.entityKey <$> repositoryOf service first
     secondToken <- identityText . DB.entityKey <$> repositoryOf service second
-    -- What a start that stopped before publishing leaves: its build directory, unfinished.
+    -- What a start that stopped before binding leaves: its build directory, unfinished.
     let
       building = unpublished <> "/.lockstep-start-" <> T.unpack firstToken
     createDirectoryIfMissing True building
     _ <- git building ["init", "-q", "--bare"]
-    -- What a start that stopped after publishing, before recording, leaves.
+    -- A repository published for this start without its identity ever being bound.
     made <- initializeRepository published secondToken (T.pack "main") meta
     commit <- either (assertFailure . T.unpack) pure made
     _ <- applyFolders service
     ready service first
-    ready service second
+    failedWith service second (T.pack "could not confirm")
     git unpublished ["rev-list", "--count", "HEAD"] >>= (@?= T.pack "1")
     listDirectory unpublished >>= (@?= [".git"])
+    recognized <- Repository.repositoryGitIdentity . DB.entity <$> repositoryOf service first
+    assertBool "the new repository's Git directory is bound" (isJust recognized)
     git published ["rev-parse", "HEAD"] >>= (@?= commit)
-    git published ["rev-list", "--count", "HEAD"] >>= (@?= T.pack "1")
+
+{- | The new repository's Git directory is replaced after Lockstep published
+it and before the host confirmed it, by a repository holding the very same
+commit: it is refused, not taken as Lockstep's. The same happens to the
+directory Lockstep built while it is still unpublished: the impostor is never
+bound, and the build is begun again.
+-}
+substitutedBeforeConfirmation :: Assertion
+substitutedBeforeConfirmation =
+  withService $ \service -> do
+    cookie <- openSession service
+    let
+      path = serviceRoot service <> "/fresh"
+      kept = serviceRoot service <> "/lockstep-built-git"
+      impostor = serviceRoot service <> "/impostor"
+    project <- newIn service cookie "Fresh" path
+    token <- identityText . DB.entityKey <$> repositoryOf service project
+    let
+      starting = path <> "/.lockstep-start-" <> T.unpack token
+    -- 1. Built, not published; its directory recorded as the service sees it.
+    _ <- applyFolders service
+    eventually "the repository to be built" (isJust . Repository.repositoryStaged . DB.entity <$> repositoryOf service project)
+    firstBuild <- Repository.repositoryStaged . DB.entity <$> repositoryOf service project
+    -- The built directory is swapped for a copy before the launcher reports it: never bound.
+    _ <- git (serviceRoot service) ["clone", "-q", "--bare", starting, impostor]
+    renameDirectory starting (serviceRoot service <> "/swapped-out")
+    renameDirectory impostor starting
+    _ <- applyFolders service
+    eventually "the build to begin again" $ do
+      current <- DB.entity <$> repositoryOf service project
+      pure (Repository.repositoryStaged current /= firstBuild && isJust (Repository.repositoryStaged current))
+    unbound <- Repository.repositoryGitIdentity . DB.entity <$> repositoryOf service project
+    assertBool "the copy was not bound" (isNothing unbound)
+    -- 2. The rebuilt directory is reported and bound, then published as .git.
+    _ <- applyFolders service
+    eventually "the repository to be bound and published" $ do
+      current <- DB.entity <$> repositoryOf service project
+      published <- doesDirectoryExist (path <> "/.git")
+      pure (published && isJust (Repository.repositoryGitIdentity current))
+    commit <- git path ["rev-parse", "HEAD"]
+    -- Replaced before the host confirms it, by a clone holding the same commit.
+    _ <- git (serviceRoot service) ["clone", "-q", path, serviceRoot service <> "/clone"]
+    renameDirectory (path <> "/.git") kept
+    renameDirectory (serviceRoot service <> "/clone/.git") (path <> "/.git")
+    git path ["rev-parse", "HEAD"] >>= (@?= commit)
+    _ <- applyFolders service
+    failedWith service project (T.pack "took the place")
+    -- Lockstep's own repository was left where the test put it, untouched.
+    git (serviceRoot service) ["--git-dir", kept, "rev-parse", "HEAD"] >>= (@?= commit)
 
 -- | Git's own record of a repository, compared before and after.
 gitState :: FilePath -> IO (BS.ByteString, BS.ByteString, T.Text, [FilePath])
@@ -396,7 +456,7 @@ staleSetupAfterChange =
       move = setupForm [("name", "Moving"), ("kind", "new"), ("repository", "create"), ("location", new)]
     changed <- post service (Just cookie) (projectPath project <> "/configuration") move
     replyStatus changed @?= 303
-    O.runOrville (servicePool service) (settleSetup seen (Just (Answer oldRequest (MountReady Nothing))))
+    O.runOrville (servicePool service) (settleSetup seen (Just (Answer oldRequest (MountReady Nothing Nothing))))
     current <- DB.entity <$> repositoryOf service project
     (Repository.repositoryPath current == Repository.repositoryPath (DB.entity seen)) @?= False
     case Repository.repositorySetup current of
@@ -567,6 +627,97 @@ committedRetry =
     refuseSharing service ""
     _ <- applyFolders service
     ready service project
+
+{- | Creates a project with the real service process held at the sync point;
+once it is held there, kills the process (SIGKILL) and starts it again. The
+request that was being handled gets no answer.
+-}
+killedWhileCreating :: Service -> BS.ByteString -> FilePath -> String -> String -> IO ()
+killedWhileCreating service cookie point name location = do
+  let
+    hold = syncDirectory service <> "/" <> point <> ".hold"
+  BS.writeFile hold BS.empty
+  creating <- UnliftIO.async (UnliftIO.tryAny (post service (Just cookie) "/projects/setup" (setupForm [("name", name), ("kind", "new"), ("repository", "create"), ("location", location)])))
+  eventually "the service to be held" (doesFileExist (syncDirectory service <> "/" <> point <> ".reached"))
+  serviceRestart service
+  removeFile hold
+  answered <- UnliftIO.wait creating
+  assertBool "the killed process did not answer the request" (either (const True) ((/= 303) . replyStatus) answered)
+
+projectsNamed :: Service -> String -> IO Int
+projectsNamed service name = do
+  projects <- O.runOrville (servicePool service) (O.findEntitiesBy DB.projectTable mempty)
+  pure (L.length [p | p <- projects, Project.projectNameToText (Project.projectName (DB.entity p)) == T.pack name])
+
+{- | The real service process is killed while a new project's authorization
+is written but not committed: when it starts again nothing of it exists, the
+launcher is asked for nothing new, and its folder is never created.
+-}
+killedBeforeCommit :: Assertion
+killedBeforeCommit =
+  withServiceProcess $ \service -> do
+    cookie <- openSession service
+    let
+      folder = serviceRoot service <> "/never-committed"
+    before <- desiredFolders service
+    killedWhileCreating service cookie "authorization-open" "Never" folder
+    -- The restarted reconciler's rounds publish only what was committed.
+    threadDelay 4000000
+    _ <- applyFolders service
+    desiredFolders service >>= (@?= before)
+    doesDirectoryExist folder >>= (@?= False)
+    projectsNamed service "Never" >>= (@?= 0)
+
+{- | The real service process is killed after a new project's authorization is
+committed, before it is published: the restarted service publishes it from
+the committed records, the launcher answers, and the project is set up.
+-}
+killedAfterCommit :: Assertion
+killedAfterCommit =
+  withServiceProcess $ \service -> do
+    cookie <- openSession service
+    let
+      folder = serviceRoot service <> "/committed-unpublished"
+    killedWhileCreating service cookie "authorization-committed" "Committed" folder
+    projectsNamed service "Committed" >>= (@?= 1)
+    eventually "the committed authorization to be published" $
+      L.any (\(_, _, path) -> path == T.pack folder) <$> desiredFolders service
+    _ <- applyFolders service
+    projects <- O.runOrville (servicePool service) (O.findEntitiesBy DB.projectTable mempty)
+    case [DB.entityKey p | p <- projects, Project.projectNameToText (Project.projectName (DB.entity p)) == T.pack "Committed"] of
+      [project] -> ready service project
+      _ -> assertFailure "the committed project is not there once"
+    doesDirectoryExist (folder <> "/.git") >>= (@?= True)
+
+{- | A new folder is removed after the launcher checked it, before Docker
+shares it (the launcher held there): Docker itself refuses the mount, in the
+daemon's own words. The project's setup fails with Docker's reason, not as a
+Docker Desktop File Sharing setting, and the other new folder of the same
+request is still shared.
+-}
+vanishedBeforeSharing :: Assertion
+vanishedBeforeSharing =
+  withService $ \service -> do
+    cookie <- openSession service
+    let
+      gone = serviceRoot service <> "/vanishing"
+      kept = serviceRoot service <> "/staying"
+      hold = syncDirectory service <> "/before-share.hold"
+    vanishing <- newIn service cookie "Vanishing" gone
+    staying <- newIn service cookie "Staying" kept
+    BS.writeFile hold BS.empty
+    applying <- UnliftIO.async (applyFolders service)
+    eventually "the launcher to be held before sharing" (doesFileExist (syncDirectory service <> "/before-share.reached"))
+    removeDirectory gone
+    removeFile hold
+    _ <- UnliftIO.wait applying
+    failedWith service vanishing (T.pack "bind source path does not exist")
+    failedWith service vanishing (T.pack "not a Docker Desktop sharing setting")
+    answer <- launcherAnswer service gone
+    assertBool ("not answered as a File Sharing setting: " <> T.unpack answer) (not (T.pack "File sharing" `T.isInfixOf` answer))
+    ready service staying
+    shared <- lastShared service
+    assertBool "the other new folder is shared" (L.any (\(source, _, _) -> source == T.pack kept) shared)
 
 -- | The generation of the request in @mounts.desired@.
 desiredGeneration :: Service -> IO (Maybe Repository.MountGeneration)

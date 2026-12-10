@@ -1,0 +1,1611 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+{- | The Supervisor end to end, against the real service, database and Git,
+and the real guest executor on local directories ("Lockstep.Support.Engine");
+only the roles' answers are scripted.
+-}
+module Lockstep.EngineTest
+  ( tests
+  ) where
+
+import Control.Concurrent (threadDelay)
+import Control.Monad (forever, unless)
+import Data.Aeson ((.:))
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Types (parseMaybe)
+import Data.ByteString qualified as BS
+import Data.Foldable (for_)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List qualified as L
+import Data.Maybe (isJust, isNothing, listToMaybe)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Traversable (for)
+import Flipstone.Prelude
+import Orville.PostgreSQL qualified as O
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
+import System.IO (FilePath)
+import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (createSymbolicLink, setFileMode)
+import System.Posix.Signals (nullSignal, signalProcessGroup)
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
+import Text.Show (show)
+import UnliftIO.Async (concurrently, withAsync)
+import UnliftIO.Exception (finally, tryAny)
+
+import Lockstep.Data.Engineering qualified as E
+import Lockstep.Data.Project qualified as Project
+import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
+import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Data.Roles qualified as Roles
+import Lockstep.Data.WorkUnit qualified as WorkUnit
+import Lockstep.Database qualified as DB
+import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
+import Lockstep.Effects.Provider (exchangeRoot)
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, correctWork, effectiveSetting, requestStop, resumeRun, saveSetting, startRun)
+import Lockstep.Engine.Machinery (Checkpoint (..))
+import Lockstep.Kernel.Engineering (ContractCheck (..), Role (..), Stage (..), stageText)
+import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
+import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId, identityText)
+import Lockstep.Kernel.Queue (Column (..))
+import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
+import Lockstep.Projects (ProjectView (..))
+import Lockstep.Runs (artifactPath, sha256Hex)
+import Lockstep.Session (Owner (..), findOwner)
+import Lockstep.Support.Engine
+  ( ContractSpec (..)
+  , Fixture (..)
+  , Step
+  , answering
+  , answeringCostly
+  , answeringUnmetered
+  , contract
+  , contractJson
+  , fixtureMachinery
+  , holdAt
+  , implementerJson
+  , newFixture
+  , promptsTo
+  , providerFailure
+  , reviewJson
+  , ruledJson
+  , script
+  , throughExchange
+  , unreadableAnswer
+  , unsettledEnd
+  , waitingForCancel
+  , writing
+  )
+import Lockstep.Support.Project (addDependency, createProject, loadView, projectPath, setupForm, setupState, unitNamed, waitForSetup)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, desiredFolders, get, git, openSession, post, withServiceUsing)
+import Lockstep.WorkQueue (Outcome (..), UnitEdit (..), saveUnit)
+
+tests :: TestTree
+tests =
+  testGroup
+    "Supervisor (engine)"
+    [ testCase "two Work Units are engineered in turn, each on the last accepted result, and the owner's checkout is never touched" twoUnits
+    , testCase "failed checks, a changed protected test, a file outside the scope, a review asking for changes and unreadable answers are retried with their feedback; exhausted attempts ask a person, who resumes" retries
+    , testCase "a Contract defect is answered by a revision that justifies every change, planned on exactly the basis" contractDefect
+    , testCase "a revision that drops an obligation binds only once a person approves it" revisionApproval
+    , testCase "a check that can never fail, a behavior check that already passes before the work or fails for another reason than the missing behavior, and a skipped project check are refused; the project's own checks bind" contractRules
+    , testCase "a check cannot change the candidate it verifies; generated files are listed, never committed, and the artifact is kept by its digest" generatedFiles
+    , testCase "Stop cancels the running invocation; nothing is accepted and the Work Unit is Ready again" stopRun
+    , testCase "only the project's first eligible Ready Work Unit starts, and one run at a time in the whole installation" startRules
+    , testCase "a provider failure, the token allowance and an answer without usage ask a person" attention
+    , testCase "an invocation whose end cannot be confirmed blocks every dispatch until it is" quarantine
+    , testCase "a run whose Work Unit changes while it works ends without writing" bindingChanges
+    , testCase "a repository replaced by a clone sharing its commits, before the write or before acceptance, is never written to" replacedRepository
+    , testCase "the first write: a repository replaced before the first Start, or a branch of Lockstep's name it did not make, is never written or taken over" firstWrite
+    , testCase "a protected test beneath a basis link is refused before anything is written; what one check leaves does not reach the next, but what it declares does" treeAndLeftovers
+    , testCase "while a run works, its project's settings, its Work Unit and its prerequisites cannot change; the name can" guardedChanges
+    , testCase "simultaneous Starts in two projects and a Start racing a folder change: one wins, never both; Resume waits while another runs" startRaces
+    , testCase "after a restart an interrupted run waits for a person and resumes; an interrupted acceptance is finished from the branch" recovery
+    , testCase "the service stops while an invocation really runs: once it starts again, the invocation is cancelled through the provider, its processes end, and the run waits for a person" liveInterruption
+    , testCase "a receipt that does not say every process ended, or cannot be read, keeps the invocation quarantined and its usage unknown" receiptsAreProof
+    , testCase "a project whose commands run a program its VM lacks asks a person before any model call; the Planner is told what the VMs have" readinessCheck
+    , testCase "through the pages: Start, the live run, Pause and the answer that resumes it, the evidence, the artifact, correcting and accepting" throughThePages
+    , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it" decisions
+    , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
+    ]
+
+-- Harness ----------------------------------------------------------------------------------
+
+data Setup
+  = Setup
+  { setupService :: Service
+  , setupFixture :: Fixture
+  , setupCookie :: BS.ByteString
+  }
+
+withEngine :: (Setup -> Assertion) -> Assertion
+withEngine action =
+  withSystemTempDirectory "lockstep-vms" $ \root -> do
+    -- The role accounts must reach their workspaces through it, as through /srv/lockstep in a VM.
+    setFileMode root 0o755
+    fixture <- newFixture (root <> "/vms")
+    withServiceUsing (const (pure (fixtureMachinery fixture))) $ \service ->
+      -- The launcher's watcher, as ./lockstep runs it: each new request about the folders is answered.
+      withAsync (forever (tryAny (applyFolders service) >> threadDelay 300000)) $ \_ -> do
+        cookie <- openSession service
+        action (Setup service fixture cookie)
+
+-- | A new project with a ready repository, and its folder.
+readyProject :: Setup -> String -> IO (ProjectId, FilePath)
+readyProject setup name =
+  readyProjectWith setup name []
+
+-- | 'readyProject' with more setup fields (the project's build and test commands).
+readyProjectWith :: Setup -> String -> [(String, String)] -> IO (ProjectId, FilePath)
+readyProjectWith setup name extra = do
+  let
+    service = setupService setup
+    location = serviceHome service <> "/" <> name
+  project <- createProject service (setupCookie setup) ([("name", name), ("kind", "new"), ("repository", "create"), ("location", location)] <> extra)
+  state <- waitForSetup service project
+  case state of
+    Repository.SetupReady -> pure (project, location)
+    Repository.SetupFailed reason -> assertFailure ("the repository is not ready: " <> T.unpack reason)
+    Repository.AwaitingAccess -> assertFailure "the repository is still waiting"
+
+-- | That the repository's setup finished ready; otherwise why not.
+assertReady :: String -> Repository.SetupState -> Assertion
+assertReady what state =
+  case state of
+    Repository.SetupReady -> pure ()
+    Repository.SetupFailed reason -> assertFailure (what <> ": it failed: " <> T.unpack reason)
+    Repository.AwaitingAccess -> assertFailure (what <> ": it is still waiting")
+
+addUnit :: Setup -> ProjectId -> String -> IO WorkUnitId
+addUnit setup project title = do
+  _ <- post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/work") [("title", title), ("column", "ready")]
+  unitNamed (setupService setup) project title
+
+orville :: Setup -> O.Orville a -> IO a
+orville setup =
+  O.runOrville (servicePool (setupService setup))
+
+owner :: Setup -> IO Owner
+owner setup =
+  orville setup findOwner >>= maybe (assertFailure "no owner") pure
+
+start :: Setup -> ProjectId -> WorkUnitId -> IO (Either T.Text RunId)
+start setup project unit = do
+  o <- owner setup
+  orville setup $
+    startRun (serviceState (setupService setup)) (DB.entityKey (ownerHuman o)) (DB.entityKey (ownerWorkspace o)) project unit
+
+started :: Setup -> ProjectId -> WorkUnitId -> IO RunId
+started setup project unit =
+  start setup project unit >>= either (assertFailure . ("the run did not start: " <>) . T.unpack) pure
+
+-- | Starts the run once admission allows it (the launcher's answer about a changed folder may still be coming), waiting up to 10 s.
+startedWhenAdmitted :: Setup -> ProjectId -> WorkUnitId -> IO RunId
+startedWhenAdmitted setup project unit =
+  go (100 :: Int)
+ where
+  go remaining = do
+    result <- start setup project unit
+    case result of
+      Right key -> pure key
+      Left reason
+        | remaining <= 0 -> assertFailure ("the run did not start: " <> T.unpack reason)
+        | otherwise -> threadDelay 100000 >> go (remaining - 1)
+
+-- | Whether the run was refused because Lockstep may only read the repository.
+refusedReadOnly :: Either T.Text RunId -> Bool
+refusedReadOnly =
+  either ("may only read" `T.isInfixOf`) (const False)
+
+-- | Whether the refusal is the installation-wide one (another run, or an unconfirmed invocation).
+refusedElsewhere :: Either T.Text a -> Bool
+refusedElsewhere =
+  either ("One run works at a time" `T.isInfixOf`) (const False)
+
+resumeWith :: Setup -> RunId -> T.Text -> IO (Either T.Text ())
+resumeWith setup key answer =
+  resumeConsenting setup key answer KeepUsageGate
+
+resumeConsenting :: Setup -> RunId -> T.Text -> UsageConsent -> IO (Either T.Text ())
+resumeConsenting setup key answer consent = do
+  o <- owner setup
+  orville setup (resumeRun (serviceState (setupService setup)) (DB.entityKey (ownerWorkspace o)) key answer consent)
+
+{- | Resumes the run, trying again for up to 10 s while the folder's answer is
+still coming (as a person told to wait a moment would).
+-}
+resume :: Setup -> RunId -> T.Text -> Assertion
+resume setup key answer =
+  resuming setup key answer KeepUsageGate
+
+-- | 'resume', the person authorizing a new allowance although some of the run's usage is unknown.
+resumeAuthorized :: Setup -> RunId -> T.Text -> Assertion
+resumeAuthorized setup key answer =
+  resuming setup key answer AuthorizeDespiteUnknown
+
+resuming :: Setup -> RunId -> T.Text -> UsageConsent -> Assertion
+resuming setup key answer consent =
+  go (100 :: Int)
+ where
+  go remaining = do
+    result <- resumeConsenting setup key answer consent
+    case result of
+      Right () -> pure ()
+      Left reason
+        | "Wait a moment" `T.isInfixOf` reason && remaining > 0 -> threadDelay 100000 >> go (remaining - 1)
+        | otherwise -> assertFailure ("the run did not resume: " <> T.unpack reason)
+
+runOf :: Setup -> RunId -> IO E.Run
+runOf setup key =
+  orville setup (O.findEntity DB.runTable key) >>= maybe (assertFailure "the run is gone") (pure . DB.entity)
+
+-- | Waits (up to 60 s) for the run to reach the stage; fails at once if it ends in another.
+reaches :: Setup -> RunId -> Stage -> IO E.Run
+reaches setup key stage =
+  go (600 :: Int)
+ where
+  go remaining = do
+    run <- runOf setup key
+    let
+      now = E.runStage run
+      ended = now `L.elem` [Accepted, Attention, Stopped, Failed]
+    case () of
+      _
+        | now == stage -> pure run
+        | ended -> assertFailure ("the run reached " <> T.unpack (stageText now) <> " instead of " <> T.unpack (stageText stage) <> ": " <> T.unpack (E.runMessage run) <> "\nIts last feedback: " <> T.unpack (E.runFeedback run))
+        | remaining <= 0 -> assertFailure ("the run is still " <> T.unpack (stageText now))
+        | otherwise -> threadDelay 100000 >> go (remaining - 1)
+
+-- | Waits (up to 10 s) for the condition.
+until' :: String -> IO Bool -> Assertion
+until' description check =
+  go (100 :: Int)
+ where
+  go remaining = do
+    ok <- check
+    case () of
+      _
+        | ok -> pure ()
+        | remaining <= 0 -> assertFailure ("timed out waiting for: " <> description)
+        | otherwise -> threadDelay 100000 >> go (remaining - 1)
+
+columnOf :: Setup -> WorkUnitId -> IO Column
+columnOf setup unit =
+  orville setup (O.findEntity DB.workUnitTable unit) >>= maybe (assertFailure "the unit is gone") (pure . WorkUnit.workUnitColumn . DB.entity)
+
+developmentHead :: FilePath -> IO T.Text
+developmentHead path =
+  git path ["rev-parse", "refs/heads/lockstep/development"]
+
+-- | The owner's side of the repository: HEAD, its branch, the status and every ref but Lockstep's.
+checkout :: FilePath -> IO [T.Text]
+checkout path = do
+  headCommit <- git path ["rev-parse", "HEAD"]
+  branch <- git path ["symbolic-ref", "HEAD"]
+  status <- git path ["status", "--porcelain=v1", "--untracked-files=all"]
+  refs <- git path ["for-each-ref", "--format=%(refname) %(objectname)"]
+  pure ([headCommit, branch, status] <> L.filter (not . T.isPrefixOf "refs/heads/lockstep/") (T.lines refs))
+
+{- | A Contract with one check (bash) that must fail before the work, one
+protected test file, and the files the Implementer may change.
+-}
+simpleContract :: T.Text -> T.Text -> T.Text -> [T.Text] -> Step
+simpleContract name command testFile scope =
+  answering (contractJson (contract [(name, command)] [(testFile, "# protected test of " <> name <> "\n")] scope))
+
+candidate :: [(FilePath, T.Text)] -> Step
+candidate files =
+  writing files (implementerJson "candidate" "")
+
+accept :: Step
+accept =
+  answering (reviewJson "accept" [])
+
+-- | Records whether each path exists in the role's workspace, then takes the step.
+seeing :: IORef [(FilePath, Bool)] -> [FilePath] -> Step -> Step
+seeing seen paths next directory cancel = do
+  for_ paths $ \p -> do
+    present <- doesFileExist (directory <> "/" <> p)
+    atomicModifyIORef' seen (\s -> (s <> [(p, present)], ()))
+  next directory cancel
+
+-- | Runs the action as the role works (as a person would act meanwhile), then takes the step.
+meanwhile :: IO () -> Step -> Step
+meanwhile action next directory cancel =
+  action >> next directory cancel
+
+checksOf :: Setup -> RunId -> IO [E.CheckResult]
+checksOf setup key =
+  fmap DB.entity <$> orville setup (O.findEntitiesBy DB.checkResultTable (O.where_ (O.fieldEquals DB.checkRunField key)))
+
+contractsOf :: Setup -> RunId -> IO [E.ContractRevision]
+contractsOf setup key =
+  L.sortOn E.contractRevision . fmap DB.entity <$> orville setup (O.findEntitiesBy DB.contractTable (O.where_ (O.fieldEquals DB.contractRunField key)))
+
+-- | What a decision form posts: the run and the result revision the page showed.
+decision :: RunId -> CommitId -> [(String, String)]
+decision key result =
+  [("run", T.unpack (identityText key)), ("result", T.unpack (commitIdText result))]
+
+acceptedOf :: E.Run -> IO CommitId
+acceptedOf run =
+  maybe (assertFailure "the run accepted nothing") pure (E.runAccepted run)
+
+-- Cases -------------------------------------------------------------------------------------
+
+twoUnits :: Assertion
+twoUnits =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Cumulative"
+    first <- addUnit setup project "Greeting"
+    second <- addUnit setup project "Farewell"
+    before <- checkout path
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "greeting" "test \"$(cat hello.txt)\" = hello && test -f tests/greeting.sh" "tests/greeting.sh" ["hello.txt"])
+      , (Implementer, candidate [("hello.txt", "hello")])
+      , (Reviewer, accept)
+      ]
+    one <- started setup project first
+    accepted <- reaches setup one Accepted
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField one)))
+    assertEqual
+      "the Reviewer is recorded with the attempt it reviewed"
+      [(Planner, 0), (Implementer, 1), (Reviewer, 1)]
+      (L.sortOn (fromEnum . fst) (fmap ((\i -> (E.invocationRole i, E.invocationAttempt i)) . DB.entity) invocations))
+    tip <- developmentHead path
+    assertEqual "the development branch holds the accepted candidate" (fmap commitIdText (E.runAccepted accepted)) (Just tip)
+    shown <- git path ["show", "refs/heads/lockstep/development:hello.txt"]
+    assertEqual "the candidate's file is committed" "hello" shown
+    protected <- git path ["show", "refs/heads/lockstep/development:tests/greeting.sh"]
+    assertBool "the protected test is committed" ("protected test" `T.isInfixOf` protected)
+    assertEqual "the Work Unit waits for the person" InReview =<< columnOf setup first
+    firstChecks <- checksOf setup one
+    assertEqual
+      "the behavior check failed before the work, then passed on the candidate"
+      [(E.CheckFailedFirst, 0), (E.CheckPassed, 1)]
+      (L.sortOn snd [(E.checkOutcome c, E.checkAttempt c) | c <- firstChecks])
+    -- The second unit builds on the first: its Planner sees the first's accepted file, its check needs it.
+    seen <- newIORef []
+    script
+      (setupFixture setup)
+      [ (Planner, seeing seen ["hello.txt", "tests/greeting.sh"] (simpleContract "farewell" "test -f hello.txt && test \"$(cat bye.txt)\" = bye" "tests/farewell.sh" ["bye.txt"]))
+      , (Implementer, candidate [("bye.txt", "bye")])
+      , (Reviewer, accept)
+      ]
+    two <- started setup project second
+    secondRun <- reaches setup two Accepted
+    assertEqual "the second Planner saw what the first unit added" [("hello.txt", True), ("tests/greeting.sh", True)] =<< readIORef seen
+    assertEqual "the second run started from the first's result" (Just (E.runBasis secondRun)) (E.runAccepted accepted)
+    parent <- git path ["rev-parse", "refs/heads/lockstep/development^"]
+    assertEqual "the second result's parent is the first" tip parent
+    after <- checkout path
+    assertEqual "the owner's HEAD, branch, status and refs are untouched" before after
+    verifiers <- readIORef (fixtureVerifiers (setupFixture setup))
+    assertEqual "each test-first run and each candidate had a fresh verifier" 4 verifiers
+    tools <- readIORef (fixtureTools (setupFixture setup))
+    assertBool "the Planner and the Reviewer may only read" (L.all ((== ["read", "list", "search"]) . snd) (L.filter ((/= Implementer) . fst) tools))
+    assertBool "the Implementer may write" (L.all (("write" `L.elem`) . snd) (L.filter ((== Implementer) . fst) tools))
+    result <- acceptedOf accepted
+    done <- orville setup (acceptWork first (Decided one result))
+    assertEqual "the person accepts the first" (Right ()) done
+    assertEqual "accepted work is Done" Done =<< columnOf setup first
+
+retries :: Assertion
+retries =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Retries"
+    unit <- addUnit setup project "Answer"
+    let
+      check = "test \"$(cat answer.txt)\" = 42"
+    script
+      (setupFixture setup)
+      [ (Planner, unreadableAnswer)
+      , (Planner, simpleContract "answer" check "tests/answer.sh" ["answer.txt", "NOTES"])
+      , -- 1: the check fails in the verifier
+        (Implementer, candidate [("answer.txt", "41")])
+      , -- 2: changes the protected test
+        (Implementer, candidate [("answer.txt", "42"), ("tests/answer.sh", "exit 0\n")])
+      , -- 3: right, but the review asks for changes; no attempt is left
+        (Implementer, candidate [("tests/answer.sh", "# protected test of answer\n"), ("answer.txt", "42")])
+      , (Reviewer, answering (reviewJson "accept" ["the answer needs a comment"]))
+      , -- after the person resumes: a file outside the scope, then right
+        (Implementer, candidate [("answer.txt", "42"), ("elsewhere.txt", "not asked for")])
+      , (Implementer, implementerAfterScope)
+      , (Reviewer, unreadableAnswer)
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    waiting <- reaches setup key Attention
+    assertBool ("a person is asked after the last attempt: " <> T.unpack (E.runMessage waiting)) ("every attempt allowed" `T.isInfixOf` E.runMessage waiting)
+    assertEqual "the Work Unit needs attention" NeedsAttention =<< columnOf setup unit
+    planner <- promptsTo (setupFixture setup) Planner
+    assertBool "the Planner is told its answer could not be used" (L.any ("could not be used" `T.isInfixOf`) (L.drop 1 planner))
+    implementer <- promptsTo (setupFixture setup) Implementer
+    case implementer of
+      [_, afterChecks, afterProtected] -> do
+        assertBool "attempt 2 is told the checks failed, with the exit status" ("Independent verification failed" `T.isInfixOf` afterChecks && "exit status 1" `T.isInfixOf` afterChecks)
+        assertBool "attempt 3 is told it changed a protected test" ("protected tests" `T.isInfixOf` afterProtected)
+      other -> assertFailure ("expected three Implementer attempts, got " <> show (L.length other))
+    checks <- checksOf setup key
+    assertBool "the failed check is recorded with its real exit status" (L.any (\c -> E.checkExit c == Just 1 && E.checkOutcome c == E.CheckFailed) checks)
+    resume setup key "Add a short note, then it is fine."
+    accepted <- reaches setup key Accepted
+    resumed <- promptsTo (setupFixture setup) Implementer
+    assertBool "the resumed attempt is given the person's answer" (L.any ("Add a short note" `T.isInfixOf`) resumed)
+    assertBool "the attempt after it is told a file was outside the scope" (L.any ("outside the Contract's scope: elsewhere.txt" `T.isInfixOf`) resumed)
+    notes <- git path ["show", "refs/heads/lockstep/development:NOTES"]
+    assertEqual "the accepted result is the resumed attempt's" "42 is the answer" notes
+    tree <- git path ["ls-tree", "-r", "--name-only", "refs/heads/lockstep/development"]
+    assertBool "the file outside the scope is not committed" (not ("elsewhere.txt" `T.isInfixOf` tree))
+    assertEqual "the protected test is the Contract's" "# protected test of answer" =<< git path ["show", "refs/heads/lockstep/development:tests/answer.sh"]
+    assertBool "the run used tokens" (E.runTokens accepted > 0)
+ where
+  -- The workspace still holds the refused attempt's file: the Implementer removes it.
+  implementerAfterScope directory cancel = do
+    removeFile (directory <> "/elsewhere.txt")
+    candidate [("answer.txt", "42"), ("NOTES", "42 is the answer")] directory cancel
+
+contractDefect :: Assertion
+contractDefect =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Defect"
+    unit <- addUnit setup project "Feature"
+    seen <- newIORef []
+    let
+      first = contract [("a", "false")] [("tests/a.sh", "a\n")] ["feature.txt"]
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson first))
+      , (Implementer, writing [("scratch.txt", "left by the attempt")] (implementerJson "contract-defect" "check a can never pass: it runs false"))
+      , -- a revision that drops check a without a word is refused; the Planner sees only the basis
+        (Planner, seeing seen ["scratch.txt", "tests/a.sh"] (answering (contractJson first {specChecks = [("b", "test -d tests")]})))
+      , (Planner, answering (contractJson first {specChecks = [("a", "test -f feature.txt"), ("b", "test -d tests")], specSupersessions = [("a", "false can never pass; the check now looks for the feature")]}))
+      , (Implementer, candidate [("feature.txt", "on")])
+      , -- an accepting review that does not rule on the refinement cannot be used; the Reviewer is asked again
+        (Reviewer, accept)
+      , -- one that finds the refinement changes the intent asks a person, though it accepts
+        (Reviewer, answering (ruledJson [(1, False, "the check no longer shows the defect's case")]))
+      ]
+    key <- started setup project unit
+    rejected <- reaches setup key Attention
+    assertBool
+      ("a refinement the Reviewer did not uphold goes to a person: " <> T.unpack (E.runMessage rejected))
+      ("do not keep the Work Unit's intent: 1. " `T.isInfixOf` E.runMessage rejected && "no longer shows the defect's case" `T.isInfixOf` E.runMessage rejected)
+    assertEqual "the refused revision and the review without rulings counted as unreadable answers" 2 (E.runUnreadable rejected)
+    script (setupFixture setup) [(Reviewer, answering (ruledJson [(1, True, "the check now looks for the feature, as the unit intends")]))]
+    resume setup key "Review it again."
+    run <- reaches setup key Accepted
+    assertEqual "one supersession" 1 (E.runSupersessions run)
+    assertEqual "the revising Planner saw no leftover of the attempt and no protected test of the old Contract" [("scratch.txt", False), ("tests/a.sh", False)] =<< readIORef seen
+    contracts <- contractsOf setup key
+    assertEqual "two Contract revisions are kept" [1, 2] (fmap E.contractRevision contracts)
+    case L.find ((== 2) . E.contractRevision) contracts of
+      Just revised -> do
+        assertBool "the revision records why" ("can never pass" `T.isInfixOf` E.contractReason revised)
+        assertBool "the refinement is kept for the Reviewer's scrutiny" ("its command changes" `T.isInfixOf` E.contractScrutiny revised)
+        assertBool "it bound without a person" (not (E.contractPending revised))
+      Nothing -> assertFailure "no revision 2"
+    planner <- promptsTo (setupFixture setup) Planner
+    assertBool "the unjustified change was refused" (L.any ("without a recorded justification: a" `T.isInfixOf`) planner)
+    reviewer <- promptsTo (setupFixture setup) Reviewer
+    assertBool "the Reviewer is shown the refinement" (L.any ("its command changes" `T.isInfixOf`) reviewer)
+    assertEqual "the revised work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+revisionApproval :: Assertion
+revisionApproval =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Approval"
+    unit <- addUnit setup project "Feature"
+    let
+      first = contract [("a", "test -f feature.txt"), ("b", "test -f other.txt")] [("tests/a.sh", "a\n")] ["feature.txt"]
+      dropped = first {specChecks = [("a", "test -f feature.txt")], specSupersessions = [("b", "other.txt is not part of this Work Unit")]}
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson first))
+      , (Implementer, answering (implementerJson "contract-defect" "check b needs other.txt, which is outside the scope"))
+      , (Planner, answering (contractJson dropped))
+      ]
+    key <- started setup project unit
+    waiting <- reaches setup key Attention
+    assertBool ("a person must approve: " <> T.unpack (E.runMessage waiting)) ("binds only once you approve" `T.isInfixOf` E.runMessage waiting)
+    assertEqual "the revision waits" (Just 2) (E.runPendingRevision waiting)
+    page <- get (setupService setup) (Just (setupCookie setup)) (projectPath project)
+    assertBool "the page offers the approval" ("Approve" `T.isInfixOf` replyBody page)
+    assertBool "of exactly this run's revision 2" (L.all (`T.isInfixOf` replyBody page) ["name=\"run\" value=\"" <> identityText key <> "\"", "name=\"contract_revision\" value=\"2\""])
+    pending <- contractsOf setup key
+    assertEqual "the pending revision is kept, not bound" [(1, False), (2, True)] (fmap (\c -> (E.contractRevision c, E.contractPending c)) pending)
+    script
+      (setupFixture setup)
+      [ (Implementer, candidate [("feature.txt", "on")])
+      , (Reviewer, accept)
+      ]
+    -- An approval that does not name the revision waiting now (a stale page) approves nothing.
+    let
+      approve = post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/engineering/approve")
+      thisRun = ("run", T.unpack (identityText key))
+    for_ [[], [thisRun], [thisRun, ("contract_revision", "1")], [("run", T.unpack (identityText unit)), ("contract_revision", "2")]] $ \fields -> do
+      stale <- approve fields
+      assertEqual ("a stale approval is refused: " <> show fields) 409 (replyStatus stale)
+      still <- runOf setup key
+      assertEqual "the revision still waits" (Just 2) (E.runPendingRevision still)
+    approved <- approve [thisRun, ("contract_revision", "2")]
+    assertEqual "approving answers with the Overview" 303 (replyStatus approved)
+    _ <- reaches setup key Accepted
+    contracts <- contractsOf setup key
+    o <- owner setup
+    assertEqual
+      "the revision binds, recorded with who approved it"
+      [(2, False, Just (DB.entityKey (ownerHuman o)))]
+      [(E.contractRevision c, E.contractPending c, E.contractApprovedBy c) | c <- contracts, E.contractRevision c == 2]
+    assertEqual "the work is accepted under it" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+contractRules :: Assertion
+contractRules =
+  withEngine $ \setup -> do
+    (project, path) <- readyProjectWith setup "Rules" [("test", "test -d tests")]
+    unit <- addUnit setup project "Feature"
+    -- Four Contracts are refused before the good one: the Planner may be asked again that often.
+    o <- owner setup
+    orville setup $ do
+      setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
+      saveSetting setting {E.settingUnreadable = 4}
+    let
+      good = contract [("feature", "test -f feature.txt")] [("tests/feature.sh", "f\n")] ["feature.txt"]
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson good {specChecks = [("feature", "test -f feature.txt || true")], specFailsWith = Just "not done: feature"}))
+      , (Planner, answering (contractJson good {specChecks = [("feature", "test -f tests/feature.sh")]}))
+      , (Planner, answering (contractJson good {specFailsWith = Just "error"}))
+      , -- It fails before the work, but because a tool is missing, not because the feature is.
+        (Planner, answering (contractJson good {specChecks = [("feature", "no-such-tool --check && test -f feature.txt")], specFailsWith = Just "not done: feature"}))
+      , (Planner, answering (contractJson good))
+      , (Implementer, candidate [("feature.txt", "on")])
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    _ <- reaches setup key Accepted
+    planner <- promptsTo (setupFixture setup) Planner
+    assertBool "a check that cannot fail is refused" (L.any ("every check must be able to fail" `T.isInfixOf`) planner)
+    assertBool "a behavior check that passes before the work is refused" (L.any ("already pass on the project before the work" `T.isInfixOf`) planner)
+    assertBool "a behavior check stating only a general failure is refused" (L.any ("must say how it fails while the behavior is missing: feature" `T.isInfixOf`) planner)
+    assertBool "a behavior check that fails for another reason is refused" (L.any ("not with the failure they state" `T.isInfixOf`) planner)
+    assertBool "and the Planner is shown what it printed" (L.any ("no-such-tool" `T.isInfixOf`) planner)
+    checks <- checksOf setup key
+    assertBool "the passing-first check is recorded" (L.any ((== E.CheckPassedFirst) . E.checkOutcome) checks)
+    assertBool "the check that failed otherwise is recorded so" (L.any ((== E.CheckFailedOtherwise) . E.checkOutcome) checks)
+    assertBool "the bound Contract's check failed first as it states" (L.any ((== E.CheckFailedFirst) . E.checkOutcome) checks)
+    assertBool
+      "the project's configured test binds, though the Planner did not name it"
+      (L.any (\c -> E.checkName c == "project test" && E.checkOutcome c == E.CheckPassed) checks)
+    contracts <- contractsOf setup key
+    assertBool "the bound Contract holds the project's check" (L.all (L.elem "project test" . fmap checkName . Roles.contractChecks . E.contractBody) contracts)
+    assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+generatedFiles :: Assertion
+generatedFiles =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Generated"
+    unit <- addUnit setup project "Package"
+    script
+      (setupFixture setup)
+      [
+        ( Planner
+        , answering
+            ( contractJson
+                (contract [("build", "mkdir -p build && cp hello.txt build/hello.out"), ("tamper", "echo changed > hello.txt; rm -f .gitignore; test -f build/hello.out")] [] ["hello.txt", ".gitignore"])
+                  { specArtifact = Just "build/hello.out"
+                  }
+            )
+        )
+      , (Implementer, candidate [("hello.txt", "packaged"), (".gitignore", "build/\n")])
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    run <- reaches setup key Accepted
+    assertBool ("the generated directory is listed: " <> T.unpack (E.runOutputs run)) ("build/" `T.isInfixOf` E.runOutputs run)
+    tree <- git path ["ls-tree", "-r", "--name-only", "refs/heads/lockstep/development"]
+    assertBool "no generated file is committed" (not ("build/" `T.isInfixOf` tree))
+    assertEqual "the check could not change the candidate" "packaged" =<< git path ["show", "refs/heads/lockstep/development:hello.txt"]
+    assertEqual "the artifact's name" (Just "hello.out") (E.runArtifact run)
+    artifacts <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.artifactTable (O.where_ (O.fieldEquals DB.artifactRunField key)))
+    case artifacts of
+      [a] -> do
+        assertEqual "the artifact is bound to the verified candidate" (E.runAccepted run) (Just (E.artifactCandidate a))
+        assertEqual "and to the Contract revision" 1 (E.artifactContract a)
+        file <- maybe (assertFailure "no path for the artifact") pure (artifactPath (serviceState (setupService setup)) key (E.artifactSha256 a))
+        kept <- BS.readFile file
+        assertEqual "the artifact is what the check built" "packaged" (TE.decodeUtf8 kept)
+        assertEqual "it is kept by its digest" (E.artifactSha256 a) (sha256Hex kept)
+      other -> assertFailure ("one artifact was expected, not " <> show (L.length other))
+
+stopRun :: Assertion
+stopRun =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Stopping"
+    unit <- addUnit setup project "Long"
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    key <- started setup project unit
+    until' "the Planner to be invoked" (readIORef planning)
+    basis <- developmentHead path
+    orville setup (requestStop key)
+    run <- reaches setup key Stopped
+    assertBool "nothing is accepted" (isNothing (E.runAccepted run))
+    assertEqual "the development branch did not move" basis =<< developmentHead path
+    assertEqual "the Work Unit is Ready again" Ready =<< columnOf setup unit
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertEqual "the invocation was cancelled" [E.OutcomeCancelled] (fmap (E.invocationOutcome . DB.entity) invocations)
+
+startRules :: Assertion
+startRules =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Rules"
+    (other, _) <- readyProject setup "Other"
+    first <- addUnit setup project "First"
+    second <- addUnit setup project "Second"
+    elsewhere <- addUnit setup other "Elsewhere"
+    notFirst <- start setup project second
+    assertBool "a unit behind another Ready unit is refused" (either ("first Ready" `T.isInfixOf`) (const False) notFirst)
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    key <- started setup project first
+    until' "the Planner to be invoked" (readIORef planning)
+    again <- start setup project second
+    assertBool "a second run of the project is refused" (either ("already working" `T.isInfixOf`) (const False) again)
+    otherProject <- start setup other elsewhere
+    assertBool "a run of another project is refused while one works" (refusedElsewhere otherProject)
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    planningOther <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planningOther)]
+    otherKey <- started setup other elsewhere
+    until' "the other Planner to be invoked" (readIORef planningOther)
+    orville setup (requestStop otherKey)
+    _ <- reaches setup otherKey Stopped
+    pure ()
+
+attention :: Assertion
+attention =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Attention"
+    unit <- addUnit setup project "Thing"
+    script (setupFixture setup) [(Planner, providerFailure "You are not signed in.")]
+    key <- started setup project unit
+    run <- reaches setup key Attention
+    assertBool "the provider's failure is shown" ("not signed in" `T.isInfixOf` E.runMessage run)
+    assertEqual "a person must act" NeedsAttention =<< columnOf setup unit
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    -- An answer whose usage the provider did not report is not used.
+    script (setupFixture setup) [(Planner, answeringUnmetered (contractJson (contract [("ok", "test -f ok.txt")] [] ["ok.txt"])))]
+    unmetered <- started setup project unit
+    unknown <- reaches setup unmetered Attention
+    assertBool ("unknown usage stops the run: " <> T.unpack (E.runMessage unknown)) ("did not report the invocation's whole usage" `T.isInfixOf` E.runMessage unknown)
+    assertBool "its answer is not used" . L.null =<< contractsOf setup unmetered
+    assertBool "the run records that its usage is unknown" (E.runUsageUnknown unknown)
+    -- Unknown usage stays unknown: a plain Resume is refused and nothing is sent to the model.
+    asked <- L.length <$> promptsTo (setupFixture setup) Planner
+    plain <- resumeWith setup unmetered ""
+    assertBool ("a plain Resume is refused: " <> show plain) (either ("usage is unknown" `T.isInfixOf`) (const False) plain)
+    assertEqual "nothing was dispatched" asked . L.length =<< promptsTo (setupFixture setup) Planner
+    -- The person authorizes usage again: only then does the run go on.
+    script (setupFixture setup) [(Planner, providerFailure "after the authorization")]
+    resumeAuthorized setup unmetered ""
+    authorized <- reaches setup unmetered Attention
+    assertBool ("then the Planner is asked again: " <> T.unpack (E.runMessage authorized)) ("after the authorization" `T.isInfixOf` E.runMessage authorized)
+    assertEqual "once" (asked + 1) . L.length =<< promptsTo (setupFixture setup) Planner
+    unmeteredInvocations <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField unmetered)))
+    assertEqual
+      "the first invocation's usage is still recorded as unknown"
+      [(E.OutcomeUsageUnknown, Nothing)]
+      [(E.invocationOutcome i, E.invocationInputTokens i) | i <- unmeteredInvocations, E.invocationOutcome i == E.OutcomeUsageUnknown]
+    orville setup (requestStop unmetered)
+    _ <- reaches setup unmetered Stopped
+    -- The smallest allowance, and an answer that costs more than it.
+    o <- owner setup
+    orville setup $ do
+      setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
+      saveSetting setting {E.settingTokens = 10000}
+    script (setupFixture setup) [(Planner, answeringCostly 20000 (contractJson (contract [("ok", "test -f ok.txt")] [] ["ok.txt"])))]
+    again <- started setup project unit
+    limited <- reaches setup again Attention
+    assertBool ("the allowance stops the run: " <> T.unpack (E.runMessage limited)) ("token allowance" `T.isInfixOf` E.runMessage limited)
+    assertEqual "its usage is counted" 20000 (E.runTokens limited)
+    assertBool "an answer past the allowance is not used" . L.null =<< contractsOf setup again
+    -- Resumed without more allowance than a fresh one, nothing is dispatched past it.
+    before <- L.length <$> promptsTo (setupFixture setup) Planner
+    orville setup (requestStop again)
+    _ <- reaches setup again Stopped
+    after <- L.length <$> promptsTo (setupFixture setup) Planner
+    assertEqual "no invocation after the allowance" before after
+
+quarantine :: Assertion
+quarantine =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Quarantine"
+    (other, _) <- readyProject setup "Bystander"
+    unit <- addUnit setup project "Thing"
+    elsewhere <- addUnit setup other "Elsewhere"
+    let
+      fixture = setupFixture setup
+      confirming yes = atomicModifyIORef' (fixtureConfirms fixture) (const (yes, ()))
+    confirming False
+    script fixture [(Planner, unsettledEnd)]
+    key <- started setup project unit
+    waiting <- reaches setup key Attention
+    assertBool ("a person is told: " <> T.unpack (E.runMessage waiting)) ("could not be confirmed ended" `T.isInfixOf` E.runMessage waiting)
+    invocations <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertBool "the invocation is quarantined" (fmap E.invocationState invocations == [E.InvocationUnsettled])
+    assertBool "it has no end time" (L.all (isNothing . E.invocationFinishedAt) invocations)
+    blocked <- start setup other elsewhere
+    assertBool "no run starts anywhere while it is unconfirmed" (refusedElsewhere blocked)
+    -- Another project's folder may be changed, but the change (which restarts the service) is not applied meanwhile.
+    let
+      service = setupService setup
+      movedTo = serviceHome service <> "/Bystander moved"
+    published <- desiredFolders service
+    moved <- post service (Just (setupCookie setup)) (projectPath other <> "/configuration") (setupForm [("name", "Bystander"), ("kind", "new"), ("repository", "create"), ("location", movedTo)])
+    assertEqual "the change is saved" 303 (replyStatus moved)
+    threadDelay 1500000
+    assertEqual "the folders are not changed while the invocation is unconfirmed" published =<< desiredFolders service
+    -- Its usage is unknown too: without the person's authorization it does not even resume.
+    assertBool "a plain Resume is refused" . either ("usage is unknown" `T.isInfixOf`) (const False) =<< resumeWith setup key ""
+    -- Resumed while the end still cannot be confirmed: nothing is dispatched, a person is asked again.
+    resumeAuthorized setup key ""
+    again <- reaches setup key Attention
+    assertBool "still waiting for the end" ("could not be confirmed ended" `T.isInfixOf` E.runMessage again)
+    assertEqual "the Planner was invoked once" 1 . L.length =<< promptsTo fixture Planner
+    ended <- readIORef (fixtureEnded fixture)
+    assertBool "its end was asked for" (not (L.null ended) && L.all (`L.elem` fmap E.invocationExchange invocations) ended)
+    -- Once the end is confirmed, the run goes on.
+    -- Once the end is confirmed it is settled; what it used since the last authorization is not known, so the person authorizes again.
+    confirming True
+    script fixture [(Planner, providerFailure "a later failure")]
+    assertBool "a plain Resume is still refused" . either ("usage is unknown" `T.isInfixOf`) (const False) =<< resumeWith setup key ""
+    resumeAuthorized setup key ""
+    confirmed <- reaches setup key Attention
+    settled <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertBool "the quarantined invocation is settled" (L.all ((== E.InvocationSettled) . E.invocationState) settled)
+    assertBool ("its unreported usage asks for authorization again: " <> T.unpack (E.runMessage confirmed)) ("authorize usage again" `T.isInfixOf` E.runMessage confirmed)
+    assertEqual "nothing was dispatched meanwhile" 1 . L.length =<< promptsTo fixture Planner
+    resumeAuthorized setup key ""
+    _ <- reaches setup key Attention
+    assertEqual "the Planner was dispatched again only then" 2 . L.length =<< promptsTo fixture Planner
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    until' "the folder change to be applied once nothing executes" (L.any (\(_, _, p) -> p == T.pack movedTo) <$> desiredFolders service)
+    assertReady "the moved repository is set up" =<< waitForSetup service other
+    assertBool "the other project may start now" . isRight =<< startOther setup other elsewhere
+ where
+  startOther setup other elsewhere = do
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    result <- start setup other elsewhere
+    for_ result $ \k -> do
+      until' "the other Planner to be invoked" (readIORef planning)
+      orville setup (requestStop k)
+      void (reaches setup k Stopped)
+    pure result
+
+bindingChanges :: Assertion
+bindingChanges =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Binding"
+    unit <- addUnit setup project "Feature"
+    let
+      edit =
+        orville setup $ do
+          found <- O.findEntity DB.workUnitTable unit
+          for_ found $ \u -> O.updateEntity DB.workUnitTable unit (DB.entity u) {WorkUnit.workUnitAcceptance = "- something else entirely"}
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "feature" "test -f feature.txt" "tests/feature.sh" ["feature.txt"])
+      , (Implementer, meanwhile edit (candidate [("feature.txt", "on")]))
+      ]
+    key <- started setup project unit
+    run <- untilEnded setup key
+    assertEqual ("the run fails: " <> T.unpack (E.runMessage run)) Failed (E.runStage run)
+    assertBool "it says what changed" ("What this run was started on changed" `T.isInfixOf` E.runMessage run)
+    assertEqual "no candidate was written" Nothing (E.runCandidate run)
+    assertEqual "the development branch did not move" (commitIdText (E.runBasis run)) =<< developmentHead path
+    assertEqual "the Work Unit is Ready again" Ready =<< columnOf setup unit
+ where
+  untilEnded setup key = go setup key (600 :: Int)
+  go setup key remaining = do
+    run <- runOf setup key
+    if E.runStage run `L.elem` [Accepted, Attention, Stopped, Failed] || remaining <= 0
+      then pure run
+      else threadDelay 100000 >> go setup key (remaining - 1)
+
+{- | Puts a clone's Git directory in place of the repository's (the original
+is kept aside): it shares every commit, and has Lockstep's branch where the
+original has it, so only its identity tells them apart.
+-}
+replaceGitDirectory :: FilePath -> FilePath -> IO ()
+replaceGitDirectory path aside = do
+  let
+    clone = path <> "-clone"
+  branch <- developmentHead path
+  _ <- git path ["clone", "-q", path, clone]
+  _ <- git clone ["update-ref", "refs/heads/lockstep/development", T.unpack branch]
+  renameDirectory (path <> "/.git") aside
+  renameDirectory (clone <> "/.git") (path <> "/.git")
+
+-- | Whether the Git directory holds the object (a blob of exactly these bytes).
+holdsBlob :: FilePath -> T.Text -> IO Bool
+holdsBlob gitDirectory contents = do
+  let
+    probe = gitDirectory <> "-probe"
+  BS.writeFile probe (TE.encodeUtf8 contents)
+  blob <- git gitDirectory ["hash-object", "--no-filters", probe]
+  objects <- git gitDirectory ["--git-dir", gitDirectory, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]
+  pure (blob `L.elem` T.lines objects)
+
+replacedRepository :: Assertion
+replacedRepository =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+    -- Replaced after Start was admitted, while the Implementer works: the write is refused.
+    (project, path) <- readyProject setup "Swapped"
+    unit <- addUnit setup project "Feature"
+    let
+      aside = serviceHome service <> "/swapped-original.git"
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "feature" "test -f feature.txt" "tests/feature.sh" ["feature.txt"])
+      , (Implementer, meanwhile (replaceGitDirectory path aside) (candidate [("feature.txt", "swapped work")]))
+      ]
+    key <- started setup project unit
+    waiting <- reaches setup key Attention
+    assertBool ("the write is refused: " <> T.unpack (E.runMessage waiting)) ("may not be written now" `T.isInfixOf` E.runMessage waiting)
+    assertEqual "no candidate" Nothing (E.runCandidate waiting)
+    let
+      basis = commitIdText (E.runBasis waiting)
+    assertEqual "the replacement's branch did not move" basis =<< developmentHead path
+    assertEqual "the original's branch did not move" basis =<< git path ["--git-dir", aside, "rev-parse", "refs/heads/lockstep/development"]
+    assertBool "nothing of the candidate was written in the replacement" . not =<< holdsBlob (path <> "/.git") "swapped work"
+    assertBool "nor in the original" . not =<< holdsBlob aside "swapped work"
+    until' "the project to say its folder holds another repository" $ do
+      state <- setupState service project
+      pure $ case state of
+        Repository.SetupFailed reason -> "different repository" `T.isInfixOf` reason
+        _ -> False
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    -- Replaced after the candidate was written, while the Reviewer works: the branch is not moved.
+    (later, laterPath) <- readyProject setup "Swapped later"
+    laterUnit <- addUnit setup later "Feature"
+    let
+      laterAside = serviceHome service <> "/swapped-later-original.git"
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "feature" "test -f feature.txt" "tests/feature.sh" ["feature.txt"])
+      , (Implementer, candidate [("feature.txt", "later work")])
+      , (Reviewer, meanwhile (replaceGitDirectory laterPath laterAside) accept)
+      ]
+    laterKey <- started setup later laterUnit
+    notAccepted <- reaches setup laterKey Attention
+    assertBool ("the acceptance is refused: " <> T.unpack (E.runMessage notAccepted)) ("was not accepted" `T.isInfixOf` E.runMessage notAccepted)
+    assertEqual "nothing is accepted" Nothing (E.runAccepted notAccepted)
+    let
+      laterBasis = commitIdText (E.runBasis notAccepted)
+    assertEqual "the replacement's branch did not move" laterBasis =<< developmentHead laterPath
+    assertEqual "the original's branch did not move" laterBasis =<< git laterPath ["--git-dir", laterAside, "rev-parse", "refs/heads/lockstep/development"]
+    orville setup (requestStop laterKey)
+    _ <- reaches setup laterKey Stopped
+    pure ()
+
+{- | The first write of a project's development branch (R2-B7) is bound to the
+folder as the launcher measures it at that Start, and to Lockstep's own
+record: a clone sharing the history put in place before the first Start gets
+no branch (nor does the original kept aside), and a branch of Lockstep's name
+that Lockstep did not make is refused even where it points at the very commit
+Lockstep would start from.
+-}
+firstWrite :: Assertion
+firstWrite =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      lockstepRefs path = git path ["for-each-ref", "--format=%(refname)", "refs/heads/lockstep/"]
+    -- Replaced before the first Start.
+    (project, path) <- readyProject setup "First swapped"
+    unit <- addUnit setup project "Feature"
+    let
+      clone = path <> "-clone"
+      aside = serviceHome service <> "/first-swapped-original.git"
+    _ <- git path ["clone", "-q", path, clone]
+    renameDirectory (path <> "/.git") aside
+    renameDirectory (clone <> "/.git") (path <> "/.git")
+    refused <- start setup project unit
+    assertBool ("the first Start is refused: " <> show refused) (either (const True) (const False) refused)
+    assertEqual "the replacement gets no branch" "" =<< lockstepRefs path
+    assertEqual "nor the original" "" =<< git path ["--git-dir", aside, "for-each-ref", "--format=%(refname)", "refs/heads/lockstep/"]
+    assertEqual "nothing was sent to the model" [] =<< promptsTo (setupFixture setup) Planner
+    until' "the project to say its folder holds another repository" $ do
+      state <- setupState service project
+      pure $ case state of
+        Repository.SetupFailed reason -> "different repository" `T.isInfixOf` reason
+        _ -> False
+    -- A branch of Lockstep's name that Lockstep did not make, at the commit it would start from.
+    (foreign', foreignPath) <- readyProject setup "First foreign"
+    foreignUnit <- addUnit setup foreign' "Feature"
+    tip <- git foreignPath ["rev-parse", "HEAD"]
+    _ <- git foreignPath ["update-ref", "refs/heads/lockstep/development", T.unpack tip]
+    for_ [1 :: Int, 2] $ \_ -> do
+      taken <- start setup foreign' foreignUnit
+      assertBool ("a foreign branch is refused: " <> show taken) (either ("no record of making" `T.isInfixOf`) (const False) taken)
+      assertEqual "it is left where it was" tip =<< developmentHead foreignPath
+    recorded <- Repository.repositoryDevelopmentHead . DB.entity . viewRepository <$> loadView service foreign'
+    assertEqual "Lockstep records no branch of its own" Nothing recorded
+    assertEqual "nothing was sent to the model" [] =<< promptsTo (setupFixture setup) Planner
+
+{- | R2-B4, through the engine. The basis holds a link @tests@ to a sentinel
+directory outside the workspace, and the Contract a protected test
+@tests/a.sh@: test first refuses the Contract before any workspace is
+restored, and the sentinel is unchanged. Then, between checks, what an
+earlier check left beside the candidate is removed, but what it declares it
+builds for later checks.
+-}
+treeAndLeftovers :: Assertion
+treeAndLeftovers =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      outside = serviceHome service <> "/sentinel-outside"
+    createDirectory outside
+    BS.writeFile (outside <> "/sentinel") "untouched\n"
+    (project, path) <- readyProject setup "Linked"
+    unit <- addUnit setup project "Feature"
+    createSymbolicLink outside (path <> "/tests")
+    _ <- git path ["add", "tests"]
+    _ <- git path ["-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "a link out of the repository"]
+    let
+      through = contract [("feature", "test -f feature.txt")] [("tests/a.sh", "exit 0\n")] ["feature.txt"]
+      leaving =
+        (contract [("feature", "test -f feature.txt"), ("leave", "echo x > stray.txt && mkdir -p build && echo out > build/o"), ("after", "test ! -e stray.txt && test -f build/o")] [("checks/feature.sh", "exit 0\n")] ["feature.txt"])
+          { specOutputs = [("leave", ["build/"])]
+          }
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson through))
+      , (Planner, answering (contractJson leaving))
+      , (Implementer, candidate [("feature.txt", "on")])
+      , (Reviewer, accept)
+      ]
+    key <- startedWhenAdmitted setup project unit
+    done <- reaches setup key Accepted
+    planner <- promptsTo (setupFixture setup) Planner
+    assertBool "the Planner is told the protected test cannot be put in place" (L.any (\p -> "the protected tests cannot be put in place" `T.isInfixOf` p && "do not fit the project's files" `T.isInfixOf` p && "tests/a.sh" `T.isInfixOf` p) planner)
+    assertEqual "the sentinel directory holds only its file" ["sentinel"] =<< listDirectory outside
+    assertEqual "the sentinel is unchanged" "untouched\n" =<< BS.readFile (outside <> "/sentinel")
+    checks <- checksOf setup key
+    assertBool
+      ("the later check saw the declared output and not the leftover: " <> show (fmap (\c -> (E.checkName c, E.checkOutcome c)) checks))
+      (L.any (\c -> E.checkName c == "after" && E.checkOutcome c == E.CheckPassed) checks)
+    assertEqual "the work is accepted" "on" =<< git path ["show", T.unpack (maybe "" commitIdText (E.runAccepted done)) <> ":feature.txt"]
+
+guardedChanges :: Assertion
+guardedChanges =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = Just (setupCookie setup)
+    (project, location) <- readyProject setup "Guarded"
+    first <- addUnit setup project "First"
+    other <- addUnit setup project "Other"
+    let
+      form name test = setupForm [("name", name), ("kind", "new"), ("repository", "create"), ("location", location), ("test", test)]
+      configure = post service cookie (projectPath project <> "/configuration")
+      testCommand = configTestCommand . Project.projectConfiguration . DB.entity . viewProject <$> loadView service project
+    unchanged <- testCommand
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    key <- started setup project first
+    until' "the Planner to be invoked" (readIORef planning)
+    -- The project's settings the run is bound to.
+    changed <- configure (form "Guarded" "make test")
+    assertEqual "changing the test command is refused" 409 (replyStatus changed)
+    assertBool "the person is told why" ("Stop that run before changing them" `T.isInfixOf` replyBody changed)
+    assertEqual "the test command is unchanged" unchanged =<< testCommand
+    renamed <- configure (form "Guarded and renamed" "")
+    assertEqual "renaming is allowed" 303 (replyStatus renamed)
+    -- The Work Unit's prerequisites.
+    linked <- addDependency service (setupCookie setup) first other
+    assertBool "adding a prerequisite to the running unit is refused" (replyStatus linked /= 303)
+    edges <- orville setup (O.findEntitiesBy DB.dependencyTable (O.where_ (O.fieldEquals DB.dependencyUnitField first)))
+    assertBool "no prerequisite was added" (L.null edges)
+    -- The Work Unit itself.
+    current <- orville setup (O.findEntity DB.workUnitTable first) >>= maybe (assertFailure "the unit is gone") pure
+    let
+      unitNow = DB.entity current
+    edited <-
+      orville setup . saveUnit first (WorkUnit.workUnitRevision unitNow) $
+        UnitEdit
+          { editTitle = WorkUnit.workUnitTitle unitNow
+          , editDescription = "something else"
+          , editAcceptance = "- something else entirely"
+          , editColumn = InProgress
+          }
+    assertBool "editing the running unit is refused" (edited /= Applied)
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    -- Once the run ended, all of it may change.
+    afterwards <- configure (form "Guarded and renamed" "make test")
+    assertEqual "the setting is saved once no run works" 303 (replyStatus afterwards)
+    assertEqual "the test command changed" "make test" =<< testCommand
+    relinked <- addDependency service (setupCookie setup) first other
+    assertEqual "the prerequisite is added once no run works" 303 (replyStatus relinked)
+
+startRaces :: Assertion
+startRaces =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = Just (setupCookie setup)
+    (a, _) <- readyProject setup "Racing"
+    (b, _) <- readyProject setup "Racer"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    -- Simultaneous Starts in two projects: exactly one run.
+    for_ [1 :: Int .. 3] $ \_ -> do
+      planning <- newIORef False
+      script (setupFixture setup) [(Planner, waitingForCancel planning)]
+      (left, right) <- concurrently (start setup a unitA) (start setup b unitB)
+      case (left, right) of
+        (Right key, Left _) -> assertBool "the other is refused as one run at a time" (refusedElsewhere right) >> stopped setup planning key
+        (Left _, Right key) -> assertBool "the other is refused as one run at a time" (refusedElsewhere left) >> stopped setup planning key
+        _ -> assertFailure ("exactly one Start must win: " <> show (fmap identityText left, fmap identityText right))
+    -- A Start racing a change of the project's folder: one of them, never both.
+    for_ [1 :: Int .. 3] $ \i -> do
+      planning <- newIORef False
+      script (setupFixture setup) [(Planner, waitingForCancel planning)]
+      let
+        location = serviceHome service <> "/Racing-" <> show i
+        moved = setupForm [("name", "Racing"), ("kind", "new"), ("repository", "create"), ("location", location)]
+      (begun, change) <- concurrently (start setup a unitA) (post service cookie (projectPath a <> "/configuration") moved)
+      case begun of
+        Right key -> do
+          assertEqual "the folder change is refused while the run works" 409 (replyStatus change)
+          stopped setup planning key
+        Left _ -> do
+          assertEqual "the folder change won" 303 (replyStatus change)
+          assertReady "the moved repository is set up" =<< waitForSetup service a
+          -- The Planner step was not used: take it back.
+          atomicModifyIORef' (fixtureSteps (setupFixture setup)) (\s -> (L.drop 1 s, ()))
+    -- Resume while another project's run works: refused until it ends.
+    script (setupFixture setup) [(Planner, providerFailure "not now")]
+    waiting <- startedWhenAdmitted setup a unitA
+    _ <- reaches setup waiting Attention
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    working <- started setup b unitB
+    until' "the other Planner to be invoked" (readIORef planning)
+    assertBool "Resume waits while another run works" . refusedElsewhere =<< resumeWith setup waiting ""
+    orville setup (requestStop working)
+    _ <- reaches setup working Stopped
+    script (setupFixture setup) [(Planner, providerFailure "again")]
+    resume setup waiting ""
+    _ <- reaches setup waiting Attention
+    orville setup (requestStop waiting)
+    _ <- reaches setup waiting Stopped
+    pure ()
+ where
+  -- The winning run is planning; it is stopped, so the next round starts from nothing running.
+  stopped setup planning key = do
+    until' "the Planner to be invoked" (readIORef planning)
+    orville setup (requestStop key)
+    void (reaches setup key Stopped)
+
+throughThePages :: Assertion
+throughThePages =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Pages"
+    unit <- addUnit setup project "Packaged"
+    let
+      service = setupService setup
+      cookie = Just (setupCookie setup)
+      page = projectPath project
+      unitPage = "/work/" <> T.unpack (identityText unit)
+      shows' reply text = assertBool ("the page shows " <> show text) (text `T.isInfixOf` replyBody reply)
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    idle <- get service cookie page
+    shows' idle "Start the Engineer"
+    begun <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
+    assertEqual "Start is answered with the Overview" 303 (replyStatus begun)
+    runs <- orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runProjectField project)))
+    key <- case runs of
+      [r] -> pure (DB.entityKey r)
+      _ -> assertFailure ("one run was expected, not " <> show (L.length runs))
+    until' "the Planner to be invoked" (readIORef planning)
+    working <- get service cookie page
+    for_ ["Planning for", "Running for", "Pause", "Stop", "every 2s"] (shows' working)
+    again <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
+    assertEqual "a second Start is refused" 409 (replyStatus again)
+    shows' again "already working"
+    paused <- post service cookie (page <> "/engineering/pause") []
+    assertEqual "Pause is answered with the Overview" 303 (replyStatus paused)
+    _ <- reaches setup key Attention
+    waiting <- get service cookie page
+    -- The paused invocation reported only part of its usage: the page asks for the person's authorization.
+    for_ ["Paused", "Answer and resume", "Needs your attention", "Authorize a new allowance although some usage is unknown"] (shows' waiting)
+    unauthorized <- post service cookie (page <> "/engineering/resume") [("answer", "Go on")]
+    assertEqual "Resume without the authorization is refused" 409 (replyStatus unauthorized)
+    shows' unauthorized "usage is unknown"
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson (contract [("build", "mkdir -p build && cp hello.txt build/hello.out && grep -q packaged build/hello.out")] [("tests/hello.sh", "# protected\n")] ["hello.txt", ".gitignore"]) {specArtifact = Just "build/hello.out"}))
+      , (Implementer, candidate [("hello.txt", "packaged"), (".gitignore", "build/\n")])
+      , (Reviewer, accept)
+      ]
+    resumed <- post service cookie (page <> "/engineering/resume") [("answer", "Package hello.txt as hello.out"), ("renew_usage", "on")]
+    assertEqual "Resume is answered with the Overview" 303 (replyStatus resumed)
+    accepted <- reaches setup key Accepted
+    result <- acceptedOf accepted
+    told <- promptsTo (setupFixture setup) Planner
+    assertBool "the Planner is told the person's answer" (L.any ("Package hello.txt as hello.out" `T.isInfixOf`) told)
+    review <- get service cookie (page <> "/review")
+    for_ ["Revision 1", "tests/hello.sh", "passed", "build/", "Download hello.out", "+packaged", "Accept: move to Done", "Planner", "Reviewer", commitIdText result] (shows' review)
+    artifact <- get service cookie (page <> "/runs/" <> T.unpack (identityText key) <> "/artifact")
+    assertEqual "the artifact is downloaded" 200 (replyStatus artifact)
+    assertEqual "the artifact is what the check built" "packaged" (replyBody artifact)
+    other <- get service cookie (page <> "/runs/" <> T.unpack (identityText unit) <> "/artifact")
+    assertEqual "no other run's artifact" 404 (replyStatus other)
+    corrected <- post service cookie (unitPage <> "/decision/correct") (decision key result <> [("correction", "Say hello louder")])
+    assertEqual "the correction is answered with the queue" 303 (replyStatus corrected)
+    assertEqual "corrected work is Ready again" Ready =<< columnOf setup unit
+    refused <- post service cookie (unitPage <> "/decision/accept") (decision key result)
+    assertEqual "work that is not In review cannot be accepted" 409 (replyStatus refused)
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson (contract [("loud", "grep -q HELLO hello.txt")] [("tests/loud.sh", "# loud\n")] ["hello.txt"])))
+      , (Implementer, candidate [("hello.txt", "HELLO")])
+      , (Reviewer, accept)
+      ]
+    _ <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
+    second <- orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runProjectField project)))
+    secondKey <- case L.filter ((/= key) . DB.entityKey) second of
+      [r] -> DB.entityKey r <$ reaches setup (DB.entityKey r) Accepted
+      _ -> assertFailure "the corrected unit did not start again"
+    secondResult <- acceptedOf =<< runOf setup secondKey
+    corrections <- promptsTo (setupFixture setup) Planner
+    assertBool "the Planner is told the correction" (L.any ("Say hello louder" `T.isInfixOf`) corrections)
+    stale <- post service cookie (unitPage <> "/decision/accept") (decision key result)
+    assertEqual "accepting the earlier result is refused" 409 (replyStatus stale)
+    assertEqual "the unit still waits" InReview =<< columnOf setup unit
+    done <- post service cookie (unitPage <> "/decision/accept") (decision secondKey secondResult)
+    assertEqual "accepting is answered with the queue" 303 (replyStatus done)
+    assertEqual "accepted work is Done" Done =<< columnOf setup unit
+
+decisions :: Assertion
+decisions =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Decisions"
+    base <- addUnit setup project "Base"
+    upper <- addUnit setup project "Upper"
+    linked <- addDependency (setupService setup) (setupCookie setup) upper base
+    assertEqual "the dependency is added" 303 (replyStatus linked)
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "base" "test -f base.txt" "tests/base.sh" ["base.txt"])
+      , (Implementer, candidate [("base.txt", "base")])
+      , (Reviewer, accept)
+      ]
+    baseRun <- started setup project base
+    baseResult <- acceptedOf =<< reaches setup baseRun Accepted
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "upper" "test -f base.txt && test -f upper.txt" "tests/upper.sh" ["upper.txt"])
+      , (Implementer, candidate [("upper.txt", "upper")])
+      , (Reviewer, accept)
+      ]
+    upperRun <- started setup project upper
+    upperResult <- acceptedOf =<< reaches setup upperRun Accepted
+    wrong <- orville setup (acceptWork upper (Decided upperRun baseResult))
+    assertBool "a decision about another result is refused" (either ("no longer the one waiting" `T.isInfixOf`) (const False) wrong)
+    wrongRun <- orville setup (acceptWork upper (Decided baseRun upperResult))
+    assertBool "a decision about another run is refused" (either ("no longer the one waiting" `T.isInfixOf`) (const False) wrongRun)
+    assertEqual "the unit still waits" InReview =<< columnOf setup upper
+    done <- orville setup (acceptWork upper (Decided upperRun upperResult))
+    assertEqual "the right decision is taken" (Right ()) done
+    corrected <- orville setup (correctWork base (Decided baseRun baseResult) "The base must say more.")
+    assertEqual "the prerequisite is corrected" (Right ()) corrected
+    assertEqual "it is Ready again" Ready =<< columnOf setup base
+    assertEqual "what was accepted on top of it is reopened" Ready =<< columnOf setup upper
+    reopened <- orville setup (O.findEntity DB.workUnitTable upper)
+    assertBool "with a note saying why" (maybe False (("which was corrected" `T.isInfixOf`) . WorkUnit.workUnitDescription . DB.entity) reopened)
+    twice <- orville setup (correctWork base (Decided baseRun baseResult) "Again.")
+    assertBool "a second correction of the same result is refused" (either (const True) (const False) twice)
+
+recovery :: Assertion
+recovery =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+    (project, path) <- readyProject setup "Recovery"
+    unit <- addUnit setup project "Survive"
+    let
+      -- The launcher answers the service's new request about the same folders, as its watcher does.
+      restart = serviceRestart service >> void (applyFolders service)
+      -- One unit's work: a file named for it.
+      work name =
+        script
+          (setupFixture setup)
+          [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
+          , (Implementer, candidate [(T.unpack name <> ".txt", name)])
+          , (Reviewer, accept)
+          ]
+      changeUnit changed acceptance =
+        orville setup $ do
+          found <- O.findEntity DB.workUnitTable changed
+          for_ found $ \u -> O.updateEntity DB.workUnitTable changed (DB.entity u) {WorkUnit.workUnitAcceptance = acceptance}
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    key <- started setup project unit
+    until' "the Planner to be invoked" (readIORef planning)
+    serviceRestart service
+    -- The launcher answers the service's new request about the same folders, as its watcher does.
+    _ <- applyFolders service
+    run <- runOf setup key
+    assertEqual "the interrupted run waits for a person" Attention (E.runStage run)
+    assertEqual "it resumes where it was" (Just Planning) (E.runResumeStage run)
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertEqual "the interrupted invocation is recorded" [E.OutcomeInterrupted] (fmap (E.invocationOutcome . DB.entity) invocations)
+    assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
+    ended <- readIORef (fixtureEnded (setupFixture setup))
+    assertEqual "its end was confirmed" (fmap (E.invocationExchange . DB.entity) invocations) ended
+    -- The provider reported none of its usage: that stays unknown after the restart, and only the person's authorization resumes it.
+    assertBool "the run records that its usage is unknown" (E.runUsageUnknown run)
+    assertBool "a plain Resume is refused" . either ("usage is unknown" `T.isInfixOf`) (const False) =<< resumeWith setup key ""
+    -- The service stops in the acceptance transaction, the branch moved but not yet recorded.
+    work "ok"
+    holdAt (setupFixture setup) AfterBranchMove
+    resumeAuthorized setup key ""
+    held <- heldAt setup key
+    candidateCommit <- maybe (assertFailure "no candidate") (pure . commitIdText) (E.runCandidate held)
+    assertEqual "the branch moved" candidateCommit =<< developmentHead path
+    restart
+    finished <- reaches setup key Accepted
+    assertEqual "the acceptance is recorded from the branch" (Just candidateCommit) (fmap commitIdText (E.runAccepted finished))
+    view <- loadView service project
+    assertEqual "the repository's development head is the candidate" (Just candidateCommit) (fmap commitIdText (Repository.repositoryDevelopmentHead (DB.entity (viewRepository view))))
+    -- The service stops in the acceptance transaction before moving the branch: it is moved after the restart.
+    second <- addUnit setup project "Second"
+    work "two"
+    holdAt (setupFixture setup) BeforeBranchMove
+    secondKey <- started setup project second
+    secondHeld <- heldAt setup secondKey
+    assertEqual "the branch did not move yet" (commitIdText (E.runBasis secondHeld)) =<< developmentHead path
+    restart
+    secondDone <- reaches setup secondKey Accepted
+    assertEqual "the branch was moved to the candidate" (fmap commitIdText (E.runAccepted secondDone)) . Just =<< developmentHead path
+    -- Stopped before the move, with the Work Unit changed meanwhile: nothing is accepted, the run ends.
+    third <- addUnit setup project "Third"
+    work "three"
+    holdAt (setupFixture setup) BeforeBranchMove
+    thirdKey <- started setup project third
+    thirdHeld <- heldAt setup thirdKey
+    changeUnit third "- changed while it was accepted"
+    restart
+    unbound <- untilNotAccepting setup thirdKey
+    assertEqual ("a changed Work Unit is not accepted: " <> T.unpack (E.runMessage unbound)) Failed (E.runStage unbound)
+    assertEqual "the branch was not moved" (commitIdText (E.runBasis thirdHeld)) =<< developmentHead path
+    -- Stopped after the move, with the Work Unit changed meanwhile: nothing is recorded, a person decides.
+    work "four"
+    holdAt (setupFixture setup) AfterBranchMove
+    fourthKey <- started setup project third
+    fourthHeld <- heldAt setup fourthKey
+    changeUnit third "- changed again while it was accepted"
+    restart
+    waiting <- untilNotAccepting setup fourthKey
+    assertEqual ("a person decides: " <> T.unpack (E.runMessage waiting)) Attention (E.runStage waiting)
+    assertBool "told what changed" ("What this run was started on changed" `T.isInfixOf` E.runMessage waiting)
+    assertEqual "nothing is recorded" Nothing (E.runAccepted waiting)
+    assertEqual "the repository's development head is still the basis" (Just (E.runBasis fourthHeld)) . Repository.repositoryDevelopmentHead . DB.entity . viewRepository =<< loadView service project
+    orville setup (requestStop fourthKey)
+    _ <- reaches setup fourthKey Stopped
+    -- Stopped after the move, the folder then holding a clone with the moved branch: it is not taken for the repository.
+    (replaced, replacedPath) <- readyProject setup "Recovery replaced"
+    fifth <- addUnit setup replaced "Fifth"
+    work "five"
+    holdAt (setupFixture setup) AfterBranchMove
+    fifthKey <- started setup replaced fifth
+    fifthHeld <- heldAt setup fifthKey
+    replaceGitDirectory replacedPath (serviceHome service <> "/recovery-original.git")
+    restart
+    unconfirmed <- untilNotAccepting setup fifthKey
+    assertEqual ("a person decides: " <> T.unpack (E.runMessage unconfirmed)) Attention (E.runStage unconfirmed)
+    assertEqual "nothing is recorded" Nothing (E.runAccepted unconfirmed)
+    assertEqual "the recorded development head is still the basis" (Just (E.runBasis fifthHeld)) . Repository.repositoryDevelopmentHead . DB.entity . viewRepository =<< loadView service replaced
+    orville setup (requestStop fifthKey)
+    _ <- reaches setup fifthKey Stopped
+    -- Stopped before the move, the folder then gone: nothing moves while it is; once it is back and set up again, the run is accepted.
+    (moving, movingPath) <- readyProject setup "Recovery moved"
+    sixth <- addUnit setup moving "Sixth"
+    work "six"
+    holdAt (setupFixture setup) BeforeBranchMove
+    sixthKey <- started setup moving sixth
+    sixthHeld <- heldAt setup sixthKey
+    renameDirectory movingPath (movingPath <> "-away")
+    restart
+    away <- untilNotAccepting setup sixthKey
+    assertEqual ("a person is asked: " <> T.unpack (E.runMessage away)) Attention (E.runStage away)
+    assertEqual "nothing is recorded" Nothing (E.runAccepted away)
+    until' "the project to say its folder is not there" $ do
+      state <- setupState service moving
+      pure $ case state of
+        Repository.SetupFailed reason -> "not there" `T.isInfixOf` reason
+        _ -> False
+    renameDirectory (movingPath <> "-away") movingPath
+    assertEqual "the branch did not move" (commitIdText (E.runBasis sixthHeld)) =<< developmentHead movingPath
+    retried <- post service (Just (setupCookie setup)) (projectPath moving <> "/repository/retry") []
+    assertEqual "the setup is tried again" 303 (replyStatus retried)
+    assertReady "the folder is the project's again" =<< waitForSetup service moving
+    resume setup sixthKey ""
+    sixthDone <- reaches setup sixthKey Accepted
+    assertEqual "then the branch is moved to the candidate" (fmap commitIdText (E.runAccepted sixthDone)) . Just =<< developmentHead movingPath
+ where
+  -- The run, once the Supervisor is held at the armed checkpoint (it is then accepting).
+  heldAt setup key = do
+    waitHeld setup (600 :: Int)
+    run <- runOf setup key
+    assertEqual "it is accepting" Accepting (E.runStage run)
+    pure run
+  waitHeld setup remaining = do
+    held <- readIORef (fixtureHeld (setupFixture setup))
+    case () of
+      _
+        | held -> pure ()
+        | remaining <= 0 -> assertFailure "the Supervisor did not reach the checkpoint"
+        | otherwise -> threadDelay 100000 >> waitHeld setup (remaining - 1)
+  untilNotAccepting setup key = go setup key (600 :: Int)
+  go setup key remaining = do
+    run <- runOf setup key
+    if E.runStage run /= Accepting || remaining <= 0
+      then pure run
+      else threadDelay 100000 >> go setup key (remaining - 1)
+
+adoptedWrites :: Assertion
+adoptedWrites =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = setupCookie setup
+      path = serviceHome service <> "/Adopted"
+    -- The owner's repository: a commit, an uncommitted change and an untracked file.
+    createDirectory path
+    _ <- git path ["init", "-q", "-b", "main"]
+    BS.writeFile (path <> "/README") "the owner's file\n"
+    _ <- git path ["add", "README"]
+    _ <- git path ["-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "the owner's commit"]
+    BS.writeFile (path <> "/README") "the owner's uncommitted change\n"
+    BS.writeFile (path <> "/scratch.txt") "the owner's untracked file\n"
+    project <- createProject service cookie [("name", "Adopted"), ("kind", "existing"), ("repository", "local"), ("location", path)]
+    state <- waitForSetup service project
+    case state of
+      Repository.SetupReady -> pure ()
+      Repository.SetupFailed reason -> assertFailure ("the adopted repository is not ready: " <> T.unpack reason)
+      Repository.AwaitingAccess -> assertFailure "the adopted repository is still waiting"
+    first <- addUnit setup project "Greeting"
+    assertBool "a read-only repository is refused" . refusedReadOnly =<< start setup project first
+    settings <- get service (Just cookie) (projectPath project <> "/settings")
+    assertBool "the settings offer the write permission" ("Allow Lockstep to write its own branch" `T.isInfixOf` replyBody settings)
+    before <- checkout path
+    allowed <- post service (Just cookie) (projectPath project <> "/repository/write") [("allow_write", "on")]
+    assertEqual "allowing writes answers with the settings" 303 (replyStatus allowed)
+    granted <- loadView service project
+    assertBool "the permission is recorded with who gave it" (Repository.writable (DB.entity (viewRepository granted)))
+    -- The launcher applies the change of access, as its watcher does.
+    _ <- applyFolders service
+    seen <- newIORef []
+    script
+      (setupFixture setup)
+      [ (Planner, seeing seen ["README", "scratch.txt"] (simpleContract "greeting" "test \"$(cat hello.txt)\" = hello" "tests/greeting.sh" ["hello.txt"]))
+      , (Implementer, candidate [("hello.txt", "hello")])
+      , (Reviewer, accept)
+      ]
+    key <- startedWhenAdmitted setup project first
+    _ <- reaches setup key Accepted
+    assertEqual "the Planner saw the adopted commit, not the owner's untracked file" [("README", True), ("scratch.txt", False)] =<< readIORef seen
+    shown <- git path ["show", "refs/heads/lockstep/development:hello.txt"]
+    assertEqual "the accepted work is on Lockstep's branch" "hello" shown
+    after <- checkout path
+    assertEqual "the owner's HEAD, branch, status and refs are untouched" before after
+    readme <- BS.readFile (path <> "/README")
+    assertEqual "the owner's uncommitted change is kept" "the owner's uncommitted change\n" readme
+    present <- doesFileExist (path <> "/hello.txt")
+    assertBool "nothing is written into the owner's checkout" (not present)
+    revoked <- post service (Just cookie) (projectPath project <> "/repository/write") []
+    assertEqual "revoking answers with the settings" 303 (replyStatus revoked)
+    _ <- applyFolders service
+    second <- addUnit setup project "Farewell"
+    assertBool "after revoking, the Engineer is refused again" . refusedReadOnly =<< start setup project second
+
+{- | The service stops while a role's invocation really runs: the real
+invoker (@runtime/provider/invoker@) runs a stand-in CLI that starts a child
+in its process group and waits on another, as a long model call does (in this
+test's own container; nothing reaches a model provider). Nothing cancels the
+invocation as the service stops, as when its process is killed. When the
+service starts again, the invocation is cancelled through the provider, every
+process of its group ends, and the run waits for a person.
+-}
+liveInterruption :: Assertion
+liveInterruption =
+  withEngine $ \setup -> withInvoker $ do
+    (project, _) <- readyProject setup "Live"
+    unit <- addUnit setup project "Feature"
+    throughExchange (setupFixture setup)
+    key <- started setup project unit
+    (name, group) <- startedInvocation
+    assertBool "the CLI's process group runs" =<< groupAlive group
+    serviceRestart (setupService setup)
+    _ <- applyFolders (setupService setup)
+    run <- reaches setup key Attention
+    assertEqual "it resumes where it was" (Just Planning) (E.runResumeStage run)
+    until' "every process of the CLI's group to end" (not <$> groupAlive group)
+    ending <- BS.readFile (exchangeRoot <> "/" <> name <> "/exit.json")
+    assertBool ("the provider says it was cancelled: " <> show ending) ("\"cancelled\"" `BS.isInfixOf` ending)
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertEqual "the interrupted invocation is recorded" [E.OutcomeInterrupted] (fmap (E.invocationOutcome . DB.entity) invocations)
+    assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
+    assertEqual "it is the one that ran" [T.pack name] (fmap (E.invocationExchange . DB.entity) invocations)
+
+{- | Only a settled receipt confirms an invocation ended (R2-B6). Here the test
+plays the provider by hand: its receipt says the CLI exited but not that its
+processes are gone, then it is unreadable. Either way the invocation stays
+quarantined, its usage unknown, and a Resume dispatches nothing. Once the
+receipt says it settled, the next Resume confirms the end and the run goes
+on.
+-}
+receiptsAreProof :: Assertion
+receiptsAreProof =
+  withExchange . withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Receipts"
+    unit <- addUnit setup project "Feature"
+    throughExchange (setupFixture setup)
+    key <- started setup project unit
+    let
+      receipt name = BS.writeFile (exchangeRoot <> "/" <> T.unpack name <> "/exit.json")
+      invocationsOf = fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+      quarantined description = do
+        waiting <- reaches setup key Attention
+        assertBool (description <> ": a person is told: " <> T.unpack (E.runMessage waiting)) ("could not be confirmed ended" `T.isInfixOf` E.runMessage waiting)
+        assertBool (description <> ": the invocation stays quarantined") . (== [E.InvocationUnsettled]) . fmap E.invocationState =<< invocationsOf
+        assertBool (description <> ": its usage is unknown") (E.runUsageUnknown waiting)
+    first <- requested setup key invocationsOf []
+    receipt first "{\"outcome\": \"exited\", \"code\": 0}"
+    quarantined "a receipt that does not say it settled"
+    receipt first "{\"outcome\": "
+    resumeAuthorized setup key ""
+    quarantined "an unreadable receipt"
+    assertEqual "nothing more was dispatched" 1 . L.length =<< invocationsOf
+    receipt first "{\"outcome\": \"cancelled\", \"settled\": true}"
+    resumeAuthorized setup key ""
+    -- Settled now, but it reported no usage: what it used since the last authorization is not known.
+    renewed <- reaches setup key Attention
+    assertBool ("settled without usage, it asks for authorization again: " <> T.unpack (E.runMessage renewed)) ("authorize usage again" `T.isInfixOf` E.runMessage renewed)
+    assertBool "the invocation is settled" . (== [E.InvocationSettled]) . fmap E.invocationState =<< invocationsOf
+    assertBool "its usage is unknown" (E.runUsageUnknown renewed)
+    resumeAuthorized setup key ""
+    second <- requested setup key invocationsOf [first]
+    receipt second "{\"outcome\": \"refused\", \"detail\": \"no model here\", \"settled\": true}"
+    _ <- reaches setup key Attention
+    assertBool "once the end is confirmed, every invocation is settled" . L.all ((== E.InvocationSettled) . E.invocationState) =<< invocationsOf
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    pure ()
+ where
+  -- The run's invocation that is not one of these, once its request is in the exchange (up to 60 s).
+  requested setup key invocationsOf known = do
+    let
+      look = do
+        names <- L.filter (`L.notElem` known) . fmap E.invocationExchange <$> invocationsOf
+        case names of
+          name : _ -> do
+            present <- doesFileExist (exchangeRoot <> "/" <> T.unpack name <> "/request.json")
+            pure (if present then Just name else Nothing)
+          [] -> pure Nothing
+      go remaining = do
+        found <- look
+        case found of
+          Just name -> pure name
+          Nothing
+            | remaining <= (0 :: Int) -> do
+                run <- runOf setup key
+                assertFailure ("no request of an invocation after " <> show (L.length known) <> " others; the run is " <> T.unpack (stageText (E.runStage run)) <> ": " <> T.unpack (E.runMessage run))
+            | otherwise -> threadDelay 100000 >> go (remaining - 1)
+    go 600
+
+{- | A project whose test command runs a program its VM does not have (here
+flutter): the run asks a person before any model call, saying what is
+missing and how to provide it. A project whose commands run what the VM has
+is planned, and its Planner is told which toolchains the VMs have.
+-}
+readinessCheck :: Assertion
+readinessCheck =
+  withEngine $ \setup -> do
+    (missing, _) <- readyProjectWith setup "Missing tools" [("test", "flutter test")]
+    first <- addUnit setup missing "Feature"
+    key <- started setup missing first
+    waiting <- reaches setup key Attention
+    assertBool ("the missing program is named: " <> T.unpack (E.runMessage waiting)) ("does not have flutter" `T.isInfixOf` E.runMessage waiting)
+    assertBool "and how to provide it" ("./lockstep vm-image" `T.isInfixOf` E.runMessage waiting)
+    assertEqual "nothing was sent to the model" [] =<< promptsTo (setupFixture setup) Planner
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    assertEqual "no invocation was made" 0 (L.length invocations)
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    (present, path) <- readyProjectWith setup "Present tools" [("test", "python3 -c pass")]
+    second <- addUnit setup present "Feature"
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "feature" "test -f feature.txt" "tests/feature.sh" ["feature.txt"])
+      , (Implementer, candidate [("feature.txt", "on")])
+      , (Reviewer, accept)
+      ]
+    accepted <- started setup present second
+    _ <- reaches setup accepted Accepted
+    planner <- promptsTo (setupFixture setup) Planner
+    let
+      told = [l | p <- planner, l <- T.lines p, "have no network" `T.isInfixOf` l]
+    assertBool
+      ("the Planner is told the VMs have python3 and no network: " <> show told)
+      (L.any (\l -> "python3" `T.isInfixOf` fst (T.breakOn "They do not have" l) && "flutter" `T.isInfixOf` snd (T.breakOn "They do not have" l)) told)
+    assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+-- | The invocation the invoker started, and its process group.
+startedInvocation :: IO (FilePath, Int)
+startedInvocation = do
+  found <- newIORef Nothing
+  until' "the invoker to start the CLI" $ do
+    names <- listDirectory exchangeRoot
+    pids <- for names $ \n -> do
+      body <- tryAny (BS.readFile (exchangeRoot <> "/" <> n <> "/started.json"))
+      pure [(n, pid) | Right b <- [body], Just record <- [Aeson.decodeStrict b], Just pid <- [parseMaybe (.: "pid") record]]
+    atomicModifyIORef' found (const (listToMaybe (L.concat pids), ()))
+    isJust <$> readIORef found
+  readIORef found >>= maybe (assertFailure "no invocation started") pure
+
+-- | Whether any process of the group is left.
+groupAlive :: Int -> IO Bool
+groupAlive group =
+  isRight <$> tryAny (signalProcessGroup nullSignal (fromIntegral group))
+
+-- | An empty exchange and no invoker: the test plays the provider by hand.
+withExchange :: IO a -> IO a
+withExchange action = do
+  removePathForcibly exchangeRoot
+  createDirectoryIfMissing True exchangeRoot
+  action `finally` removePathForcibly exchangeRoot
+
+{- | The real invoker serving the exchange for the action, with a stand-in at
+the CLI's path (this test's own container has no real CLI; the test refuses
+to replace one).
+-}
+withInvoker :: IO a -> IO a
+withInvoker action = do
+  let
+    cli = "/usr/local/bin/claude"
+  present <- doesFileExist cli
+  standIn <- if present then BS.isPrefixOf "#!/bin/sh\n" <$> BS.readFile cli else pure True
+  unless standIn (assertFailure "this container has a real CLI at the invoker's path; the test will not replace it")
+  BS.writeFile cli "#!/bin/sh\nsleep 300 &\nsleep 301\n"
+  setFileMode cli 0o755
+  removePathForcibly exchangeRoot
+  createDirectoryIfMissing True exchangeRoot
+  invoker <- makeAbsolute "runtime/provider/invoker"
+  cancel <- newCancel
+  let
+    spec =
+      RunSpec
+        { runArgv = ["python3", T.pack invoker]
+        , runDirectory = "/"
+        , runEnvironment = runnerEnvironment "/root"
+        , runLimits = Limits {limitWallMillis = 600000, limitStdoutBytes = 1048576, limitStderrBytes = 1048576}
+        }
+  withAsync (runDirect cancel spec) $ \_ ->
+    action `finally` (cancelRun cancel >> removeFile cli >> removePathForcibly exchangeRoot)

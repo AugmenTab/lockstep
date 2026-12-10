@@ -13,7 +13,11 @@ module Lockstep.Kernel.GitBasis
   , protectedPathValid
   , pathsFoldTogether
   , isCommitId
-  , workBranch
+  , CommitId
+  , commitIdFromText
+  , commitIdText
+  , commitIdShort
+  , developmentBranch
   , supervisorName
   , supervisorEmail
   , checkChanges
@@ -119,10 +123,31 @@ isCommitId :: T.Text -> Bool
 isCommitId text =
   T.length text == 40 && T.all (\c -> Char.isDigit c || (c >= 'a' && c <= 'f')) text
 
--- | The Work Order's branch: @lockstep/<work order>@.
-workBranch :: T.Text -> T.Text
-workBranch workOrder =
-  T.pack "lockstep/" <> workOrder
+-- | A commit's id: forty lower-case hex characters ('isCommitId').
+newtype CommitId
+  = CommitId T.Text
+  deriving (Eq, Ord, Show)
+
+commitIdFromText :: T.Text -> Maybe CommitId
+commitIdFromText text =
+  if isCommitId text then Just (CommitId text) else Nothing
+
+commitIdText :: CommitId -> T.Text
+commitIdText (CommitId text) =
+  text
+
+-- | The first twelve characters, as a person reads a commit.
+commitIdShort :: CommitId -> T.Text
+commitIdShort (CommitId text) =
+  T.take 12 text
+
+{- | The branch where the Supervisor accumulates a project's accepted work
+(@refs/heads/lockstep/development@). Lockstep moves it only by
+compare-and-swap; it is never the branch the person has checked out.
+-}
+developmentBranch :: T.Text
+developmentBranch =
+  T.pack "lockstep/development"
 
 supervisorName :: T.Text
 supervisorName =

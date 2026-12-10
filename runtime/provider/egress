@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+# The provider's egress boundary: the only way out of the provider container.
+#
+# The provider container has no network at all (--network none). The egress container, on
+# Docker's default network, serves a Unix socket in a volume the two share; inside the provider,
+# "egress relay" (started by the invoker) offers that socket on 127.0.0.1:3128, which the CLI uses
+# as its HTTPS proxy. The relay only passes bytes; the policy is here, in "egress serve":
+#
+#   - it answers only CONNECT host:port, to exactly one of the allowed host:port pairs; any other
+#     request, method or target is refused (403 or 405) and nothing is connected;
+#   - it never sees or changes what passes through: the CLI's TLS runs end to end with the
+#     provider, which it verifies itself (no credential, no inspection, no termination here);
+#   - it logs one line for each request: "allowed HOST:PORT" or "refused WHAT".
+#
+#   egress serve --listen unix:PATH|HOST:PORT --allow HOST:PORT[,HOST:PORT...]
+#   egress relay --listen HOST:PORT --to PATH
+import argparse
+import os
+import selectors
+import socket
+import socketserver
+import sys
+
+HEAD_LIMIT = 8192
+CONNECT_TIMEOUT = 15
+IDLE_TIMEOUT = 600
+
+
+def log(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def read_head(sock):
+    """The request head (up to its blank line), and whatever followed it; None if there is none."""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        if len(data) > HEAD_LIMIT:
+            return None, b""
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None, b""
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    return head, rest
+
+
+def answer(sock, status):
+    sock.sendall(("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").encode())
+
+
+def pump(a, b):
+    """Copies both ways until either side closes or nothing passes for IDLE_TIMEOUT seconds."""
+    selector = selectors.DefaultSelector()
+    selector.register(a, selectors.EVENT_READ, b)
+    selector.register(b, selectors.EVENT_READ, a)
+    try:
+        while True:
+            events = selector.select(IDLE_TIMEOUT)
+            if not events:
+                return
+            for key, _ in events:
+                data = key.fileobj.recv(65536)
+                if not data:
+                    return
+                key.data.sendall(data)
+    except OSError:
+        return
+    finally:
+        selector.close()
+
+
+class Boundary(socketserver.BaseRequestHandler):
+    allowed = frozenset()
+
+    def handle(self):
+        client = self.request
+        client.settimeout(CONNECT_TIMEOUT)
+        try:
+            head, rest = read_head(client)
+        except OSError:
+            return
+        if head is None:
+            log("refused an incomplete request")
+            return
+        parts = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")
+        if len(parts) != 3 or parts[0] != "CONNECT":
+            log("refused " + (parts[0] if parts else "") + " (only CONNECT)")
+            answer(client, "405 Method Not Allowed")
+            return
+        target = parts[1].lower()
+        if target not in self.allowed:
+            log("refused " + target)
+            answer(client, "403 Forbidden")
+            return
+        host, _, port = target.rpartition(":")
+        try:
+            upstream = socket.create_connection((host, int(port)), timeout=CONNECT_TIMEOUT)
+        except OSError as e:
+            log("unreachable " + target + ": " + str(e))
+            answer(client, "502 Bad Gateway")
+            return
+        log("allowed " + target)
+        with upstream:
+            client.settimeout(None)
+            upstream.settimeout(None)
+            client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            if rest:
+                upstream.sendall(rest)
+            pump(client, upstream)
+
+
+class Relay(socketserver.BaseRequestHandler):
+    to = ""
+
+    def handle(self):
+        try:
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.connect(self.to)
+        except OSError as e:
+            log("the egress boundary is not reachable: " + str(e))
+            return
+        with upstream:
+            pump(self.request, upstream)
+
+
+class TcpServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class UnixServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
+def target(text):
+    host, sep, port = text.strip().lower().rpartition(":")
+    if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise argparse.ArgumentTypeError("not HOST:PORT: " + text)
+    return host + ":" + port
+
+
+def tcp_server(listen, handler):
+    host, _, port = listen.rpartition(":")
+    return TcpServer((host, int(port)), handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="egress")
+    modes = parser.add_subparsers(dest="mode", required=True)
+    serve = modes.add_parser("serve")
+    serve.add_argument("--listen", required=True)
+    serve.add_argument("--allow", required=True, type=lambda s: [target(t) for t in s.split(",")])
+    relay = modes.add_parser("relay")
+    relay.add_argument("--listen", required=True, type=target)
+    relay.add_argument("--to", required=True)
+    args = parser.parse_args()
+    if args.mode == "serve":
+        Boundary.allowed = frozenset(args.allow)
+        if args.listen.startswith("unix:"):
+            path = args.listen[len("unix:"):]
+            if os.path.exists(path):
+                os.unlink(path)
+            # Anyone who can reach the socket's folder may connect: the provider's account.
+            os.umask(0)
+            server = UnixServer(path, Boundary)
+        else:
+            server = tcp_server(target(args.listen), Boundary)
+        log("listening on " + args.listen + "; allowed " + ",".join(sorted(Boundary.allowed)))
+    else:
+        Relay.to = args.to
+        server = tcp_server(args.listen, Relay)
+        log("relaying " + args.listen + " to " + args.to)
+    with server:
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

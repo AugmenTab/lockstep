@@ -20,6 +20,7 @@ module Lockstep.Routes.Common
   , projectSettingsPath
   , projectConfigurationPath
   , repositoryRetryPath
+  , repositoryWritePath
   , newWorkPath
   , workPath
   , workUnitPath
@@ -30,6 +31,12 @@ module Lockstep.Routes.Common
   , settingsSectionPath
   , inboxPath
   , engineersPath
+  , engineeringPath
+  , projectReviewPath
+  , runPath
+  , runArtifactPath
+  , workDecisionPath
+  , providerActionPath
 
     -- * Links
   , linkText
@@ -47,6 +54,7 @@ module Lockstep.Routes.Common
   , projectConfigurationLink
   , saveConfigurationLink
   , repositoryRetryLink
+  , repositoryWriteLink
   , newWorkLink
   , createWorkLink
   , workUnitLink
@@ -59,6 +67,12 @@ module Lockstep.Routes.Common
   , saveSettingsSectionLink
   , inboxLink
   , engineersLink
+  , engineeringLink
+  , projectReviewLink
+  , runLink
+  , runArtifactLink
+  , workDecisionLink
+  , providerActionLink
 
     -- * Values in paths
   , setupModeParam
@@ -67,6 +81,12 @@ module Lockstep.Routes.Common
   , settingsSectionLabel
   , settingsSectionParam
   , allSettingsSections
+  , EngineeringAction (..)
+  , engineeringActionText
+  , WorkDecision (..)
+  , workDecisionText
+  , ProviderAction (..)
+  , providerActionText
   ) where
 
 import Beeline.HTTP.Client qualified as H
@@ -78,7 +98,7 @@ import Flipstone.Prelude
 
 import Lockstep.Data.Identity (identityParam)
 import Lockstep.Kernel.Enum (parseEnumText)
-import Lockstep.Kernel.Identity (DependencyId (..), ProjectId (..), WorkUnitId (..))
+import Lockstep.Kernel.Identity (DependencyId (..), ProjectId (..), RunId (..), WorkUnitId (..))
 import Lockstep.Setup (SetupMode, setupModeText)
 
 setupModeParam :: R.ParameterDefinition SetupMode
@@ -128,6 +148,51 @@ settingsSectionParam =
 allSettingsSections :: [SettingsSection]
 allSettingsSections =
   [minBound .. maxBound]
+
+-- | What a person does to the project's engineering.
+data EngineeringAction
+  = StartAction
+  | StopAction
+  | PauseAction
+  | ResumeAction
+  | -- | approve the Contract revision the run waits on, and resume
+    ApproveAction
+  deriving (Bounded, Enum, Eq)
+
+engineeringActionText :: EngineeringAction -> T.Text
+engineeringActionText action =
+  case action of
+    StartAction -> "start"
+    StopAction -> "stop"
+    PauseAction -> "pause"
+    ResumeAction -> "resume"
+    ApproveAction -> "approve"
+
+-- | What a person decides about technically accepted work.
+data WorkDecision
+  = AcceptDecision
+  | CorrectDecision
+  deriving (Bounded, Enum, Eq)
+
+workDecisionText :: WorkDecision -> T.Text
+workDecisionText decision =
+  case decision of
+    AcceptDecision -> "accept"
+    CorrectDecision -> "correct"
+
+-- | The provider account's actions in Settings.
+data ProviderAction
+  = CheckStatusAction
+  | SignInAction
+  | SendCodeAction
+  deriving (Bounded, Enum, Eq)
+
+providerActionText :: ProviderAction -> T.Text
+providerActionText action =
+  case action of
+    CheckStatusAction -> "status"
+    SignInAction -> "sign-in"
+    SendCodeAction -> "code"
 
 enumParam :: (Bounded a, Enum a) => T.Text -> (a -> T.Text) -> R.ParameterDefinition a
 enumParam name toText =
@@ -203,6 +268,10 @@ repositoryRetryPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId
 repositoryRetryPath constructor accessor =
   projectSubPath "repository" constructor accessor /- "retry"
 
+repositoryWritePath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+repositoryWritePath constructor accessor =
+  projectSubPath "repository" constructor accessor /- "write"
+
 newWorkPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
 newWorkPath constructor accessor =
   projectSubPath "work" constructor accessor /- "new"
@@ -252,6 +321,47 @@ inboxPath route =
 engineersPath :: R.Router r => route -> R.Builder r route route
 engineersPath route =
   R.make route /- "engineers"
+
+engineeringPath ::
+  R.Router r =>
+  (ProjectId -> EngineeringAction -> route) ->
+  (route -> ProjectId) ->
+  (route -> EngineeringAction) ->
+  R.Builder r route route
+engineeringPath constructor projectOf actionOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "engineering"
+    /+ R.Param (enumParam "action" engineeringActionText) actionOf
+
+projectReviewPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+projectReviewPath =
+  projectSubPath "review"
+
+runPath :: R.Router r => (ProjectId -> RunId -> route) -> (route -> ProjectId) -> (route -> RunId) -> R.Builder r route route
+runPath constructor projectOf runOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "runs"
+    /+ R.Param (identityParam "run") runOf
+
+runArtifactPath :: R.Router r => (ProjectId -> RunId -> route) -> (route -> ProjectId) -> (route -> RunId) -> R.Builder r route route
+runArtifactPath constructor projectOf runOf =
+  runPath constructor projectOf runOf /- "artifact"
+
+workDecisionPath :: R.Router r => (WorkUnitId -> WorkDecision -> route) -> (route -> WorkUnitId) -> (route -> WorkDecision) -> R.Builder r route route
+workDecisionPath constructor unitOf decisionOf =
+  R.make constructor
+    /- "work"
+    /+ R.Param (identityParam "unit") unitOf
+    /- "decision"
+    /+ R.Param (enumParam "decision" workDecisionText) decisionOf
+
+providerActionPath :: R.Router r => (ProviderAction -> route) -> (route -> ProviderAction) -> R.Builder r route route
+providerActionPath constructor accessor =
+  R.make constructor /- "settings" /- "provider" /+ R.Param (enumParam "action" providerActionText) accessor
 
 -- Links ------------------------------------------------------------------------
 
@@ -334,6 +444,10 @@ repositoryRetryLink :: ProjectId -> B.RelativeURL B.Post
 repositoryRetryLink project =
   B.post (ByProject project) (repositoryRetryPath ByProject byProject)
 
+repositoryWriteLink :: ProjectId -> B.RelativeURL B.Post
+repositoryWriteLink project =
+  B.post (ByProject project) (repositoryWritePath ByProject byProject)
+
 newWorkLink :: ProjectId -> B.RelativeURL B.Get
 newWorkLink project =
   B.get (ByProject project) (newWorkPath ByProject byProject)
@@ -383,3 +497,43 @@ inboxLink =
 engineersLink :: B.RelativeURL B.Get
 engineersLink =
   B.get H.NoPathParams (engineersPath H.NoPathParams)
+
+data ByAction
+  = ByAction ProjectId EngineeringAction
+
+engineeringLink :: ProjectId -> EngineeringAction -> B.RelativeURL B.Post
+engineeringLink project action =
+  B.post
+    (ByAction project action)
+    (engineeringPath ByAction (\(ByAction p _) -> p) (\(ByAction _ a) -> a))
+
+projectReviewLink :: ProjectId -> B.RelativeURL B.Get
+projectReviewLink project =
+  B.get (ByProject project) (projectReviewPath ByProject byProject)
+
+data ByRun
+  = ByRun ProjectId RunId
+
+runLink :: ProjectId -> RunId -> B.RelativeURL B.Get
+runLink project run =
+  B.get (ByRun project run) (runPath ByRun (\(ByRun p _) -> p) (\(ByRun _ r) -> r))
+
+runArtifactLink :: ProjectId -> RunId -> B.RelativeURL B.Get
+runArtifactLink project run =
+  B.get (ByRun project run) (runArtifactPath ByRun (\(ByRun p _) -> p) (\(ByRun _ r) -> r))
+
+data ByDecision
+  = ByDecision WorkUnitId WorkDecision
+
+workDecisionLink :: WorkUnitId -> WorkDecision -> B.RelativeURL B.Post
+workDecisionLink unit decision =
+  B.post
+    (ByDecision unit decision)
+    (workDecisionPath ByDecision (\(ByDecision u _) -> u) (\(ByDecision _ d) -> d))
+
+newtype ByProviderAction
+  = ByProviderAction {byProviderAction :: ProviderAction}
+
+providerActionLink :: ProviderAction -> B.RelativeURL B.Post
+providerActionLink action =
+  B.post (ByProviderAction action) (providerActionPath ByProviderAction byProviderAction)

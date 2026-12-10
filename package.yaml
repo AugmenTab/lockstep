@@ -50,16 +50,19 @@ ghc-options:
 library:
   source-dirs: src
   dependencies:
+    - aeson
     - beeline-http-client
     - beeline-routing
     - brigid
     - bytestring
+    - case-insensitive
     - containers
     - cookie
     - crypton
     - directory
     - fast-logger
     - file-embed
+    - filepath
     - http-types
     - json-fleece-aeson
     - json-fleece-core
@@ -70,6 +73,7 @@ library:
     - orville-postgresql
     - process
     - safe-exceptions
+    - scientific
     - shrubbery
     - string-interpolate
     - text
@@ -77,6 +81,7 @@ library:
     - unix
     - unliftio
     - uuid-types
+    - vector
     - wai
     - warp
 
@@ -103,6 +108,8 @@ tests:
     source-dirs: test/unit
     dependencies:
       - lockstep
+      - aeson
+      - bytestring
       - containers
       - QuickCheck
       - tasty
@@ -127,6 +134,7 @@ tests:
       - bytestring
       - case-insensitive
       - directory
+      - filepath
       - http-client
       - http-types
       - network
