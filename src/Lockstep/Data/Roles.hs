@@ -113,6 +113,13 @@ checkSchema =
       #+ FC.required "name" checkName (described "A short name: letters, digits, spaces, dots, dashes or underscores." FC.text)
       #+ FC.required "command" checkCommand (described "The bash command." FC.text)
       #+ FC.required "covers" checkCovers (described "The acceptance cases this check shows." (FC.list obligationIdSchema))
+      #+ FC.optional
+        "fails_with"
+        checkFailsWith
+        ( described
+            "Required for a check that shows a behavior change: text its output contains when it fails because the behavior is still missing, such as the failing test's name or its assertion message (not a general word like error or failed). Before the work, the check must fail with this text in its output."
+            FC.text
+        )
 
 testSchema :: FC.Fleece t => FC.Schema t ContractTest
 testSchema =
@@ -157,7 +164,7 @@ fromLegacy legacy =
     , contractRequirements = [Requirement (numbered 'R' n) text False [] | (n, text) <- L.zip [1 :: Int ..] (legacyRequirements legacy)]
     , contractCases = [AcceptanceCase (numbered 'A' n) (numbered 'R' 1) Positive text | (n, text) <- L.zip [1 :: Int ..] (legacyAcceptance legacy)]
     , contractTests = [ContractTest path content [] | (path, content) <- legacyTests legacy]
-    , contractChecks = [ContractCheck name command [] | (name, command) <- legacyChecks legacy]
+    , contractChecks = [ContractCheck name command [] Nothing | (name, command) <- legacyChecks legacy]
     , contractScope = legacyScope legacy
     , contractArtifact = legacyArtifact legacy
     , contractNotes = legacyNotes legacy

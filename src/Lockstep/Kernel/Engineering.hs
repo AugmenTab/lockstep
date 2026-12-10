@@ -49,6 +49,8 @@ module Lockstep.Kernel.Engineering
   , inScope
   , contractRefusal
   , behaviorChecks
+  , specificFailure
+  , failsAsStated
   , Supersession (..)
   , Revision (..)
   , revisionOf
@@ -343,6 +345,11 @@ data ContractCheck
   { checkName :: T.Text
   , checkCommand :: T.Text
   , checkCovers :: [ObligationId]
+  , checkFailsWith :: Maybe T.Text
+  {- ^ for a check that shows a behavior change: text its output contains when
+  it fails because the behavior is missing (the failing test's name or
+  assertion), so test first can tell that failure from any other
+  -}
   }
   deriving (Eq, Show)
 
@@ -394,7 +401,7 @@ every Contract of the run whatever the Planner wrote (R2-B5).
 -}
 projectChecks :: T.Text -> T.Text -> [ContractCheck]
 projectChecks build test =
-  [ ContractCheck name command []
+  [ ContractCheck name command [] Nothing
   | (name, command) <- L.zip projectCheckNames [T.strip build, T.strip test]
   , not (T.null command)
   ]
@@ -468,6 +475,12 @@ contractRefusal criteria obligations =
     , (L.any (trivialCommand . checkCommand) checks, T.pack "A check succeeds whatever the candidate is (" <> named [checkName c | c <- checks, trivialCommand (checkCommand c)] <> T.pack "): every check must be able to fail.")
     , (L.any (`L.notElem` caseIds) (checkedCases <> testedCases), T.pack "A check or protected test covers an acceptance case that does not exist.")
     , (L.any (`L.notElem` checkedCases) caseIds, T.pack "Acceptance cases no check shows: " <> idList [c | c <- caseIds, c `L.notElem` checkedCases] <> T.pack ".")
+    ,
+      ( not (L.null vague)
+      , T.pack "A check that shows a behavior change must say how it fails while the behavior is missing: "
+          <> named vague
+          <> T.pack ". Give it fails_with: text its output then contains, such as the failing test's name or assertion (a general word like error or failed does not tell that failure from any other)."
+      )
     , (not (L.null (without (\r -> not (requirementBehavior r) || L.any ((`L.elem` testedCases) . caseId) (casesOf r)))), T.pack "A behavior change needs a protected test written now: " <> idList (fmap requirementId (without (\r -> not (requirementBehavior r) || L.any ((`L.elem` testedCases) . caseId) (casesOf r)))) <> T.pack ".")
     , (not (L.all (protectedPathValid . testPath) tests), T.pack "A protected test has a path that is not a plain relative path.")
     , (L.nub paths /= paths, T.pack "Two protected tests have the same path.")
@@ -477,8 +490,45 @@ contractRefusal criteria obligations =
     ]
   bothPolarities r =
     L.any ((== Positive) . casePolarity) (casesOf r) && L.any ((== Negative) . casePolarity) (casesOf r)
+  vague = [checkName c | c <- behaviorChecks obligations, not (maybe False specificFailure (checkFailsWith c))]
   nameValid name =
     not (T.null name) && T.length name <= 64 && T.all (\c -> Char.isAlphaNum c || c `L.elem` (" .-_" :: String)) name
+
+{- | Whether a check's stated failure names something of its own: at least 6
+characters, at most 200, and not a word any failure prints (an error, a
+traceback, a missing command or file).
+-}
+specificFailure :: T.Text -> Bool
+specificFailure text =
+  T.length stripped >= 6 && T.length stripped <= 200 && T.toLower stripped `L.notElem` general
+ where
+  stripped = T.strip text
+  general =
+    fmap
+      T.pack
+      [ "error"
+      , "errors"
+      , "failed"
+      , "failure"
+      , "failures"
+      , "traceback"
+      , "exception"
+      , "assertionerror"
+      , "assertion failed"
+      , "not found"
+      , "command not found"
+      , "no such file or directory"
+      , "exit status 1"
+      , "exit code 1"
+      ]
+
+{- | Whether a check's failure on the basis is the one it states: its output
+holds its 'checkFailsWith' text. A check that states none (one not showing a
+behavior change) has no such failure.
+-}
+failsAsStated :: ContractCheck -> T.Text -> Bool
+failsAsStated check output =
+  maybe False (\text -> T.strip text `T.isInfixOf` output) (checkFailsWith check)
 
 {- | The checks that must fail on the basis with the protected tests in place
 (R2-B5's test-first gate): those that show a case of a behavior change. A
@@ -565,6 +615,7 @@ revisionOf old new supersessions
         Just c'
           | L.any (`L.notElem` checkCovers c') (checkCovers c) -> [(checkName c, T.pack "it no longer shows every case it did", True)]
           | checkCommand c /= checkCommand c' -> [(checkName c, T.pack "its command changes", False)]
+          | checkFailsWith c /= checkFailsWith c' -> [(checkName c, T.pack "the failure it states changes", False)]
           | otherwise -> []
     ]
   testChanges =

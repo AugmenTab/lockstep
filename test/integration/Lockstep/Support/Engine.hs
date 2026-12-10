@@ -273,6 +273,11 @@ data ContractSpec
   , specScope :: [T.Text]
   , specSupersessions :: [(T.Text, T.Text)]
   , specFulfils :: [T.Text]
+  , specFailsWith :: Maybe T.Text
+  {- ^ the failure the behavior check (the first, when there are tests)
+  states. Nothing: its command is given as written, followed by printing
+  @not done: NAME@ when it fails, and that is the failure it states
+  -}
   }
 
 contract :: [(T.Text, T.Text)] -> [(T.Text, T.Text)] -> [T.Text] -> ContractSpec
@@ -284,6 +289,7 @@ contract checks tests scope =
     , specScope = scope
     , specSupersessions = []
     , specFulfils = ["W1"]
+    , specFailsWith = Nothing
     }
 
 contractJson :: ContractSpec -> Aeson.Value
@@ -296,7 +302,7 @@ contractJson spec =
            , Aeson.object ["id" .= ("A2" :: T.Text), "requirement" .= ("R1" :: T.Text), "polarity" .= ("negative" :: T.Text), "text" .= ("bad input is refused" :: T.Text)]
            ]
     , "tests" .= [Aeson.object ["path" .= p, "content" .= c, "covers" .= cases] | (p, c) <- specTests spec]
-    , "checks" .= [Aeson.object ["name" .= n, "command" .= c, "covers" .= (if i == (0 :: Int) then cases else [])] | (i, (n, c)) <- L.zip [0 ..] (specChecks spec)]
+    , "checks" .= [checkJson (i == (0 :: Int)) n c | (i, (n, c)) <- L.zip [0 ..] (specChecks spec)]
     , "scope" .= specScope spec
     , "notes" .= ("" :: T.Text)
     , "supersessions" .= [Aeson.object ["obligation" .= o, "justification" .= j] | (o, j) <- specSupersessions spec]
@@ -305,6 +311,19 @@ contractJson spec =
  where
   behavior = not (L.null (specTests spec))
   cases = ["A1", "A2"] :: [T.Text]
+  checkJson first name command
+    | first && behavior =
+        case specFailsWith spec of
+          Just stated -> Aeson.object ["name" .= name, "command" .= command, "covers" .= cases, "fails_with" .= stated]
+          Nothing ->
+            Aeson.object
+              [ "name" .= name
+              , "command" .= ("( " <> command <> " ) || { echo 'not done: " <> name <> "'; exit 1; }")
+              , "covers" .= cases
+              , "fails_with" .= ("not done: " <> name)
+              ]
+    | first = Aeson.object ["name" .= name, "command" .= command, "covers" .= cases]
+    | otherwise = Aeson.object ["name" .= name, "command" .= command, "covers" .= ([] :: [T.Text])]
 
 implementerJson :: T.Text -> T.Text -> Aeson.Value
 implementerJson outcome detail =

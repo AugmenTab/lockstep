@@ -223,11 +223,15 @@ moveUnit unit revision seen to index =
             advanceQueue (WorkUnit.workUnitProjectId (DB.entity current)) queue
             pure Applied
 
--- | Records that the unit depends on the prerequisite, a unit of the same project.
+{- | Records that the unit depends on the prerequisite, a unit of the same
+project. Like its text, a unit's prerequisites change only while it waits in
+Backlog or Ready: a run is bound to the prerequisites it started with (R2-B7).
+-}
 addDependency :: O.MonadOrville m => WorkUnitId -> WorkUnit.Revision -> WorkUnitId -> DependencyKind -> m Outcome
 addDependency unit revision prerequisite kind =
   withCurrentUnit unit revision $ \queue current ->
     case dependencyRefusal (queueCards queue) (queueEdges queue) unit prerequisite of
+      _ | not (WorkUnit.editableColumn (WorkUnit.workUnitColumn (DB.entity current))) -> pure (Refused engagedPrerequisites)
       Just refusal -> pure (Refused (renderDependencyRefusal refusal))
       Nothing -> do
         O.insertEntity DB.dependencyTable $
@@ -242,13 +246,19 @@ addDependency unit revision prerequisite kind =
 
 removeDependency :: O.MonadOrville m => WorkUnitId -> WorkUnit.Revision -> DependencyId -> m Outcome
 removeDependency unit revision dependency =
-  withCurrentUnit unit revision $ \queue _ ->
+  withCurrentUnit unit revision $ \queue current ->
     case L.find (\d -> DB.entityKey d == dependency && Dependency.dependencyUnitId (DB.entity d) == unit) (queueDependencies queue) of
       Nothing -> pure Missing
-      Just _ -> do
-        O.deleteEntity DB.dependencyTable dependency
-        bumpRevision unit revision
-        pure Applied
+      Just _
+        | not (WorkUnit.editableColumn (WorkUnit.workUnitColumn (DB.entity current))) -> pure (Refused engagedPrerequisites)
+        | otherwise -> do
+            O.deleteEntity DB.dependencyTable dependency
+            bumpRevision unit revision
+            pure Applied
+
+engagedPrerequisites :: T.Text
+engagedPrerequisites =
+  T.pack "A Work Unit's prerequisites change only while it waits in Backlog or Ready; the Engineer works on this one with those it had when it started."
 
 {- | Moves a unit to the end of a column for the Supervisor: engineering
 taking it (In progress), a question (Needs attention), technical acceptance

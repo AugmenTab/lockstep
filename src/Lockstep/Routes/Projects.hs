@@ -328,11 +328,15 @@ instance Orb.HasHandler ConfigurationPost where
                 case changed of
                   Left (CreateRefusal section problem) -> configurationResponse Orb.return409 owner view draft (Just (section, problem))
                   Right () -> do
-                    save name
-                    redirect (Common.projectLink project)
+                    saved' <- save name
+                    case saved' of
+                      Left problem -> configurationResponse Orb.return409 owner view draft (Just (3, problem))
+                      Right () -> redirect (Common.projectLink project)
             | otherwise -> do
-                save name
-                redirect (Common.projectSettingsLink project)
+                saved' <- save name
+                case saved' of
+                  Left problem -> configurationResponse Orb.return409 owner view draft (Just (3, problem))
+                  Right () -> redirect (Common.projectSettingsLink project)
 
 -- | The project has a run working or waiting for a person: its repository stays as it is.
 engineering :: ProjectView -> Bool

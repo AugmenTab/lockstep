@@ -161,6 +161,7 @@ import Lockstep.Kernel.Engineering
   , behaviorChecks
   , contractRefusal
   , defaultPolicy
+  , failsAsStated
   , inScope
   , projectChecks
   , revisionOf
@@ -175,7 +176,7 @@ import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode
 import Lockstep.Kernel.Identity (HumanId, ProjectId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Runner (RunOutcome (..))
-import Lockstep.Projects (activeRunExists, activeRunExistsBesides, lockFolders)
+import Lockstep.Projects (activeRunExists, activeRunExistsBesides, folderAnswered, lockFolders, recheckProjectFolder)
 import Lockstep.Runs (artifactPath, changeDiff, plainName, sha256Hex)
 import Lockstep.WorkQueue (Queue (..), engineeringMove, loadQueue, nextEligible)
 
@@ -549,13 +550,16 @@ testFirst engine r contract =
         Right (Right results) ->
           let
             passing = [checkName c | (c, Recorded "passed-first" _ _) <- results]
-            inconclusive = [checkName c | (c, Recorded outcome _ _) <- results, outcome /= "passed-first", outcome /= "failed-first"]
+            otherwise' = [checkName c <> " (it was to fail with: " <> fromMaybe "" (checkFailsWith c) <> ")" | (c, Recorded "failed-otherwise" _ _) <- results]
+            inconclusive = [checkName c | (c, Recorded outcome _ _) <- results, outcome `L.notElem` ["passed-first", "failed-first", "failed-otherwise"]]
             summary = T.unlines [line | (_, Recorded _ _ line) <- results]
           in
             case () of
               _
                 | not (L.null passing) ->
                     Left (TestFirstRefused ("these behavior checks already pass on the project before the work, so they do not show the behavior is missing: " <> T.intercalate ", " passing <> ". Make the protected tests encode the new behavior."))
+                | not (L.null otherwise') ->
+                    Left (TestFirstRefused ("these behavior checks failed on the project before the work, but not with the failure they state, so the failure does not show the behavior is missing (it may not build, a tool may be missing, or a test may error before it asserts): " <> T.intercalate ", " otherwise' <> ". Make each fail only for the missing behavior, or state the failure it shows. What the checks printed:\n" <> summary))
                 | not (L.null inconclusive) ->
                     Left (TestFirstRefused ("these behavior checks did not fail by their own verdict on the project before the work (they timed out or could not run): " <> T.intercalate ", " inconclusive <> "."))
                 | otherwise -> Right summary
@@ -674,6 +678,7 @@ makeCandidate engine run contract attempt = do
                     else do
                       now <- Time.getCurrentTime
                       title <- unitTitle engine (E.runUnitId run)
+                      askedAgain engine (E.runProjectId run)
                       written <-
                         atWriteBoundary engine run (E.runBasis run) $
                           commitChanges
@@ -847,8 +852,9 @@ data CheckPhase
 
 {- | One check, recorded with the exit status SSH reported for it. On a
 candidate the outcome is passed, failed, timed-out or error; in the
-test-first run on the basis it is failed-first (as required), passed-first,
-or as above.
+test-first run on the basis it is failed-first (failed, with the failure the
+check states, as required), failed-otherwise (failed some other way),
+passed-first, or as above.
 -}
 recordCheck :: Engine -> RunId -> Int32 -> CommitId -> CheckPhase -> ContractCheck -> IO Recorded
 recordCheck engine key attempt commit phase check = do
@@ -862,7 +868,11 @@ recordCheck engine key attempt commit phase check = do
           case resultOutcome res of
             Exited 0 -> (if first then "passed-first" else "passed", Just 0, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
             Exited n | n == 124 || n == 137 -> ("timed-out", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
-            Exited n -> (if first then "failed-first" else "failed", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+            Exited n
+              | not first -> ("failed", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+              -- Before the work, a failure counts only as the one the check states (R2-B5).
+              | failsAsStated check (decoded (resultStdout res) <> "\n" <> decoded (resultStderr res)) -> ("failed-first", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
+              | otherwise -> ("failed-otherwise", Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
             other -> ("error", Nothing, decoded (resultStdout res), T.pack (show other), resultMillis res)
     shown = outcome == "passed" || outcome == "failed-first"
   db engine . void . O.insertEntity DB.checkResultTable $
@@ -975,10 +985,11 @@ reviewWhileHeld engine key revision candidate checks outputs = do
 previous service moved it and stopped before recording that: the acceptance
 is recorded once the run's binding and the repository (the same folder and
 Git directory, the branch exactly where that move left it) are confirmed
-again; otherwise a person decides. If not, the repository is admitted again
-(asked patiently while the launcher answers a new request), and then in one
-transaction the binding and admission are checked and the branch is moved
-from the basis to the candidate only if it is still at the basis.
+again; otherwise a person decides. If not, then in one transaction the binding
+and admission are checked and the branch is moved from the basis to the
+candidate only if it is still at the basis. Either way the launcher is first
+asked about the folder again ('askedAgain'), so the Git directory there is the
+one recognized, measured now.
 -}
 acceptingStep :: Engine -> DB.Entity E.Run -> IO ()
 acceptingStep engine r = do
@@ -992,7 +1003,7 @@ acceptingStep engine r = do
       decision <-
         if current == Right (Just (commitIdText candidate))
           then do
-            _ <- patiently 30 (db engine (admitMoved (engineState engine) (E.runProjectId run) (E.runBasis run) candidate))
+            askedAgain engine (E.runProjectId run)
             db engine . O.withTransaction $ do
               lockFolders
               lockProjectRow (E.runProjectId run)
@@ -1003,30 +1014,27 @@ acceptingStep engine r = do
                 (_, Left reason) -> pure (Waits ("The development branch holds this run's result, but the repository could not be confirmed as the one it was accepted into: " <> reason))
                 (Nothing, Right _) -> AcceptedNow <$ recordAcceptance key candidate
           else do
-            ready <- patiently 30 (db engine (admit (engineState engine) (E.runProjectId run)))
-            case ready of
-              Left reason -> pure (Waits ("The work was not accepted: " <> reason))
-              Right _ ->
-                db engine . O.withTransaction $ do
-                  lockFolders
-                  lockProjectRow (E.runProjectId run)
-                  problem <- runBindingProblem run
-                  admitted <- admit (engineState engine) (E.runProjectId run)
-                  case (problem, admitted) of
-                    (Just reason, _) -> pure (Ends reason)
-                    (_, Left reason) -> pure (Waits ("The work was not accepted: " <> reason))
-                    (Nothing, Right a)
-                      | admittedHead a /= E.runBasis run -> pure (Ends movedBranch)
-                      | otherwise -> do
-                          liftIO (reached (engineMachinery engine) BeforeBranchMove)
-                          moved <- liftIO (advanceBranch path developmentBranch (commitIdText (E.runBasis run)) (commitIdText candidate))
-                          case moved of
-                            Right () -> do
-                              liftIO (reached (engineMachinery engine) AfterBranchMove)
-                              AcceptedNow <$ recordAcceptance key candidate
-                            Left code
-                              | code == "branch-moved" -> pure (Ends movedBranch)
-                              | otherwise -> pure (Waits ("Git could not move the development branch (" <> code <> ")."))
+            askedAgain engine (E.runProjectId run)
+            db engine . O.withTransaction $ do
+              lockFolders
+              lockProjectRow (E.runProjectId run)
+              problem <- runBindingProblem run
+              admitted <- admit (engineState engine) (E.runProjectId run)
+              case (problem, admitted) of
+                (Just reason, _) -> pure (Ends reason)
+                (_, Left reason) -> pure (Waits ("The work was not accepted: " <> reason))
+                (Nothing, Right a)
+                  | admittedHead a /= E.runBasis run -> pure (Ends movedBranch)
+                  | otherwise -> do
+                      liftIO (reached (engineMachinery engine) BeforeBranchMove)
+                      moved <- liftIO (advanceBranch path developmentBranch (commitIdText (E.runBasis run)) (commitIdText candidate))
+                      case moved of
+                        Right () -> do
+                          liftIO (reached (engineMachinery engine) AfterBranchMove)
+                          AcceptedNow <$ recordAcceptance key candidate
+                        Left code
+                          | code == "branch-moved" -> pure (Ends movedBranch)
+                          | otherwise -> pure (Waits ("Git could not move the development branch (" <> code <> ")."))
       case decision of
         AcceptedNow -> pure ()
         Waits reason -> toAttention engine key Accepting reason
@@ -1038,17 +1046,22 @@ data AcceptanceDecision
   | Waits T.Text
   | Ends T.Text
 
-{- | Admission before the write boundary, asked again every two seconds for a
-while: right after the service starts, the launcher has not yet answered its
-new request about the folders, and an acceptance should wait for that answer
-rather than ask a person. The decision itself is made again at the boundary.
+{- | Before a write (R2-B7): a new answer about the project's folder is asked
+for ('recheckProjectFolder'), so the Git directory there is measured afresh by
+the launcher, and that answer is waited for (up to a minute; the launcher's
+watcher looks every second). The decision is then made at the write boundary,
+where admission refuses without that answer, or with one that names another
+Git directory.
 -}
-patiently :: Int -> IO (Either T.Text a) -> IO (Either T.Text a)
-patiently tries check = do
-  result <- check
-  case result of
-    Left _ | tries > 1 -> threadDelay 2000000 >> patiently (tries - 1) check
-    _ -> pure result
+askedAgain :: Engine -> ProjectId -> IO ()
+askedAgain engine project = do
+  db engine (recheckProjectFolder (engineState engine) project)
+  let
+    wait :: Int -> IO ()
+    wait tries = do
+      answered <- db engine (folderAnswered (engineState engine) project)
+      unless (answered || tries <= 0) (threadDelay 500000 >> wait (tries - 1))
+  wait 120
 
 {- | The branch holds the candidate: the run is technically accepted, the
 repository's development head is the candidate, and the Work Unit waits in

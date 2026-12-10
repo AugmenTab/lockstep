@@ -10,6 +10,7 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
+import Text.Show (show)
 
 import Lockstep.Kernel.Engineering
   ( AcceptanceCase (..)
@@ -38,6 +39,7 @@ import Lockstep.Kernel.Engineering
   , behaviorChecks
   , contractRefusal
   , defaultPolicy
+  , failsAsStated
   , inScope
   , initialCounters
   , noUsage
@@ -126,7 +128,12 @@ oid =
 
 check :: T.Text -> T.Text -> ContractCheck
 check name command =
-  ContractCheck name command []
+  ContractCheck name command [] Nothing
+
+-- | The behavior check of 'valid', showing the cases, with the failure it states before the work.
+unitCheck :: T.Text -> [ObligationId] -> ContractCheck
+unitCheck command covers =
+  ContractCheck "unit" command covers (Just "FAIL: test_list_prints_in_order")
 
 -- | A Contract that binds for a unit with criteria W1 and W2: one behavior change, its two cases, a test and a check showing both.
 valid :: Obligations
@@ -137,7 +144,7 @@ valid =
         [ AcceptanceCase (oid "A1") (oid "R1") Positive "two tasks are printed in order"
         , AcceptanceCase (oid "A2") (oid "R1") Negative "an unknown flag is refused"
         ]
-    , obligationChecks = [ContractCheck "unit" "python3 -m unittest" [oid "A1", oid "A2"]]
+    , obligationChecks = [unitCheck "python3 -m unittest" [oid "A1", oid "A2"]]
     , obligationTests = [ContractTest "tests/test_cli.py" "import unittest\n" [oid "A1", oid "A2"]]
     , obligationScope = ["todo.py", "docs/"]
     , obligationArtifact = Nothing
@@ -162,21 +169,30 @@ contracts = do
   assertBool "two obligations of one id" (refusedWith "same id" valid {obligationCases = [AcceptanceCase (oid "R1") (oid "R1") Positive "x", AcceptanceCase (oid "A2") (oid "R1") Negative "y"]})
   assertBool "a behavior change without a negative case" (refusedWith "positive and a negative" valid {obligationCases = [AcceptanceCase (oid "A1") (oid "R1") Positive "x"]})
   assertBool "a behavior change without a protected test" (refusedWith "protected test written now" valid {obligationTests = []})
-  assertBool "a case no check shows" (refusedWith "no check shows: A2" valid {obligationChecks = [ContractCheck "unit" "python3 -m unittest" [oid "A1"]]})
-  assertBool "a check covering a case that does not exist" (refusedWith "does not exist" valid {obligationChecks = [ContractCheck "unit" "python3 -m unittest" [oid "A1", oid "A2", oid "A9"]]})
+  assertBool "a case no check shows" (refusedWith "no check shows: A2" valid {obligationChecks = [unitCheck "python3 -m unittest" [oid "A1"]]})
+  assertBool "a check covering a case that does not exist" (refusedWith "does not exist" valid {obligationChecks = [unitCheck "python3 -m unittest" [oid "A1", oid "A2", oid "A9"]]})
+  -- A behavior check states the failure that shows the behavior is missing, in words of its own.
+  for_ [Nothing, Just "", Just "FAIL", Just "error", Just "  Failed ", Just "Traceback", Just "No such file or directory", Just (T.replicate 201 "x")] $ \stated ->
+    assertBool
+      ("a behavior check stating " <> show stated)
+      (refusedWith "must say how it fails while the behavior is missing: unit" valid {obligationChecks = [(unitCheck "python3 -m unittest" [oid "A1", oid "A2"]) {checkFailsWith = stated}]})
+  assertBool "a check that shows no behavior change need not state one" (not (refusedWith "must say how it fails" valid {obligationChecks = obligationChecks valid <> [check "lint" "ruff check ."]}))
+  failsAsStated (unitCheck "x" []) "Ran 2 tests\nFAIL: test_list_prints_in_order (tests.test_cli)\n" @?= True
+  failsAsStated (unitCheck "x" []) "ImportError: cannot import name 'list_tasks'\n" @?= False
+  failsAsStated (check "lint" "ruff check .") "anything" @?= False
   -- A non-behavior requirement needs one case and no test.
   contractRefusal
     criteria
     valid
       { obligationRequirements = [Requirement (oid "R1") "the README explains list" False [oid "W1", oid "W2"]]
       , obligationCases = [AcceptanceCase (oid "A1") (oid "R1") Positive "the README has a list section"]
-      , obligationChecks = [ContractCheck "docs" "grep -q '## list' README.md" [oid "A1"]]
+      , obligationChecks = [ContractCheck "docs" "grep -q '## list' README.md" [oid "A1"] Nothing]
       , obligationTests = []
       }
     @?= Nothing
   -- Checks: present, plainly and distinctly named, never the project's own names, able to fail.
   assertBool "no check" (refusedWith "no verification command" valid {obligationChecks = []})
-  assertBool "a name with a slash" (refusedWith "check name" valid {obligationChecks = [ContractCheck "unit/all" "python3 -m unittest" [oid "A1", oid "A2"]]})
+  assertBool "a name with a slash" (refusedWith "check name" valid {obligationChecks = [(unitCheck "python3 -m unittest" [oid "A1", oid "A2"]) {checkName = "unit/all"}]})
   assertBool "two checks of one name" (refusedWith "same name" valid {obligationChecks = obligationChecks valid <> [check "unit" "make test"]})
   assertBool "the project's own check name" (refusedWith "project's own checks" valid {obligationChecks = obligationChecks valid <> [check "project test" "make test"]})
   assertBool "a command over 4000 characters" (refusedWith "longer than 4000" valid {obligationChecks = obligationChecks valid <> [check "long" (T.replicate 4001 "x")]})
@@ -211,9 +227,11 @@ supersession = do
   revisionOf valid added [] @?= Right Additive
   -- A refinement binds when justified, and is named for the Reviewer's scrutiny.
   let
-    refined = valid {obligationChecks = [ContractCheck "unit" "python3 -m unittest -v" [oid "A1", oid "A2"]]}
+    refined = valid {obligationChecks = [unitCheck "python3 -m unittest -v" [oid "A1", oid "A2"]]}
+    restated = valid {obligationChecks = [(unitCheck "python3 -m unittest" [oid "A1", oid "A2"]) {checkFailsWith = Just "FAIL: test_unknown_flag"}]}
   assertBool "an unjustified change is refused" (either ("without a recorded justification: unit" `T.isInfixOf`) (const False) (revisionOf valid refined []))
   revisionOf valid refined [Supersession "unit" "verbose output"] @?= Right (Refined ["unit: its command changes"])
+  revisionOf valid restated [Supersession "unit" "the first test to fail is another"] @?= Right (Refined ["unit: the failure it states changes"])
   assertBool "a blank justification is refused" (either ("no justification" `T.isInfixOf`) (const False) (revisionOf valid refined [Supersession "unit" " "]))
   assertBool "justifying what does not change is refused" (either ("does not make: A1" `T.isInfixOf`) (const False) (revisionOf valid refined [Supersession "unit" "v", Supersession "A1" "x"]))
   -- Changing what was agreed needs a person.
@@ -222,7 +240,7 @@ supersession = do
   needsPerson valid {obligationRequirements = [Requirement (oid "R1") "list prints the tasks" False [oid "W1", oid "W2"]]} ["R1"]
   needsPerson valid {obligationCases = [AcceptanceCase (oid "A1") (oid "R1") Positive "two tasks are printed in order"]} ["A2"]
   needsPerson valid {obligationCases = [AcceptanceCase (oid "A1") (oid "R1") Positive "two tasks are printed in order", AcceptanceCase (oid "A2") (oid "R1") Positive "an unknown flag is refused"]} ["A2"]
-  needsPerson valid {obligationChecks = [ContractCheck "unit" "python3 -m unittest" [oid "A1"]]} ["unit"]
+  needsPerson valid {obligationChecks = [unitCheck "python3 -m unittest" [oid "A1"]]} ["unit"]
   needsPerson valid {obligationChecks = [check "other" "make test"]} ["unit"]
   needsPerson valid {obligationTests = []} ["tests/test_cli.py"]
   needsPerson valid {obligationScope = ["todo.py", "docs/", "billing/"]} ["scope"]

@@ -45,6 +45,8 @@ module Lockstep.Projects
   , authorizeChange
   , authorizeRetry
   , recheckFolders
+  , recheckProjectFolder
+  , folderAnswered
   , publishFolders
   , Answer (..)
   , settleSetup
@@ -248,27 +250,41 @@ lockFolders =
 {- | Saves the configuration that does not concern the repository: name,
 description, work sources and Engineer defaults. The repository (kind,
 folder, branch) changes only through 'changeRepository'.
+
+A run is bound to the configuration it started with (R2-B7), so while the
+project's Engineer is working or waiting for a person only the name and
+description may change; the check and the change are made with folders
+locked, as a run starts and as it writes, so neither comes between them.
 -}
-saveConfiguration :: O.MonadOrville m => ProjectId -> Project.ProjectName -> T.Text -> ProjectConfiguration -> m ()
-saveConfiguration project name description config = do
-  found <- O.findEntity DB.projectTable project
-  for_ found $ \p -> do
-    let
-      saved = Project.projectConfiguration (DB.entity p)
-      kept =
-        config
-          { configKind = configKind saved
-          , configRepository = configRepository saved
-          , configBaseBranch = configBaseBranch saved
-          }
-    O.updateFields
-      DB.projectTable
-      ( O.setField Project.projectNameField name
-          :| [ O.setField Project.projectDescriptionField description
-             , O.setField DB.projectConfigurationField kept
-             ]
-      )
-      (Just (O.fieldEquals projectKeyField project))
+saveConfiguration :: O.MonadOrville m => ProjectId -> Project.ProjectName -> T.Text -> ProjectConfiguration -> m (Either T.Text ())
+saveConfiguration project name description config =
+  O.withTransaction $ do
+    lockFolders
+    found <- O.findEntity DB.projectTable project
+    engaged <- engineeringEngaged project
+    case found of
+      Nothing -> pure (Right ())
+      Just p -> do
+        let
+          saved = Project.projectConfiguration (DB.entity p)
+          kept =
+            config
+              { configKind = configKind saved
+              , configRepository = configRepository saved
+              , configBaseBranch = configBaseBranch saved
+              }
+        if engaged && kept /= saved
+          then pure (Left (T.pack "The Engineer is working on this project, or waiting for your answer about it, with these settings. Stop that run before changing them (the name and description can still be changed)."))
+          else do
+            O.updateFields
+              DB.projectTable
+              ( O.setField Project.projectNameField name
+                  :| [ O.setField Project.projectDescriptionField description
+                     , O.setField DB.projectConfigurationField kept
+                     ]
+              )
+              (Just (O.fieldEquals projectKeyField project))
+            pure (Right ())
 
 {- | Puts the project's repository in another folder, or changes whether
 Lockstep creates it or adopts an existing one: correcting a wrong choice. The
@@ -374,6 +390,39 @@ recheckFolders stateDirectory = do
     request <- newRequest
     O.updateFields DB.repositoryTable (O.setField Repository.mountGenerationField request :| []) Nothing
   publishFolders stateDirectory
+
+{- | Before Lockstep writes in a repository (R2-B7): it waits for a new answer
+about the project's folder, so the launcher measures the Git directory there
+afresh (its host identity: another directory put in its place, even a clone
+sharing every commit, differs). Only the same folders are asked about, which
+the launcher answers without restarting the service. Admission then refuses
+until that answer is in, and after it unless it names the recognized directory.
+-}
+recheckProjectFolder :: O.MonadOrville m => FilePath -> ProjectId -> m ()
+recheckProjectFolder stateDirectory project = do
+  O.withTransaction $ do
+    lockFolders
+    engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project))
+    for_ engineer $ \e -> do
+      request <- newRequest
+      O.updateFields
+        DB.repositoryTable
+        (O.setField Repository.mountGenerationField request :| [])
+        (Just (O.fieldEquals DB.repositoryEngineerField (DB.entityKey e)))
+  publishFolders stateDirectory
+
+-- | Whether the launcher has answered the request the project's repository waits for.
+folderAnswered :: O.MonadOrville m => FilePath -> ProjectId -> m Bool
+folderAnswered stateDirectory project = do
+  engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project))
+  repository <- maybe (pure Nothing) repositoryOfEngineer engineer
+  decisions <- liftIO (readDecisions stateDirectory)
+  pure $ case (repository, decisions) of
+    (Just r, Decided generation _) -> generation >= Repository.repositoryAwaits (DB.entity r)
+    _ -> False
+ where
+  repositoryOfEngineer e =
+    O.findFirstEntityBy DB.repositoryTable (O.where_ (O.fieldEquals DB.repositoryEngineerField (DB.entityKey e)))
 
 {- | A new request's number. Taken with folders locked, so a request published
 later (also with folders locked) is never numbered below it.

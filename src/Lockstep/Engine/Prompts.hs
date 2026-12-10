@@ -64,7 +64,7 @@ plannerSystem =
     , "Give acceptance cases (A1, …) for each requirement. A behavior change needs a positive case (it does what is asked) and a negative case (what it must refuse or must not do)."
     , "Write the protected tests now: complete test files that encode the cases. A behavior change needs at least one. The Implementer may not change them."
     , "Give verification commands (checks) that run those tests and any other necessary verification from the repository root, each naming the cases it shows; every case must be shown by a check. A check must be able to fail: never `true`, `|| true` or the like."
-    , "Test first: before the Contract binds, the Supervisor runs the checks that show a behavior change on the project as it is now with your tests added. Each must fail there; a check that passes before the work is done shows nothing and the Contract is refused."
+    , "Test first: before the Contract binds, the Supervisor runs the checks that show a behavior change on the project as it is now with your tests added. Each must fail there, and fail because the behavior is missing: give each such check fails_with, text its output contains in that failure (the failing test's name or assertion message). A check that passes before the work shows nothing, and one that fails otherwise (it does not build, a tool is missing, the test errors before it asserts) does not show the behavior is missing: either way the Contract is refused."
     , "The project's own build and test commands, if it has any, are added as binding checks by the Supervisor; do not repeat them."
     , "Name the scope: the files and directories the Implementer may change. A candidate that changes anything else is refused."
     , "If the work produces something a person would try (a program, a package), name it as the artifact and make a check build it. Keep build outputs out of version control (a .gitignore in scope)."
@@ -178,7 +178,7 @@ renderContract contract =
       <> ["Scope:"]
       <> fmap ("- " <>) (contractScope contract)
       <> ["Checks (each must exit 0):"]
-      <> ["- " <> checkName c <> " (shows " <> ids (checkCovers c) <> "): " <> checkCommand c | c <- contractChecks contract]
+      <> ["- " <> checkName c <> " (shows " <> ids (checkCovers c) <> "): " <> checkCommand c <> maybe "" (\f -> " [before the work it fails with: " <> f <> "]") (checkFailsWith c) | c <- contractChecks contract]
       <> ["Protected tests:"]
       <> L.concat [["### " <> testPath t <> " (encodes " <> ids (testCovers t) <> ")", "```", testContent t, "```"] | t <- contractTests contract]
       <> maybe [] (\a -> ["Artifact: " <> a]) (contractArtifact contract)
