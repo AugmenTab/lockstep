@@ -304,12 +304,24 @@ workEditor projectName queue unit message =
                 ( E.h3 [] [E.text (T.pack "Depended on by")]
                     : fmap (\d -> let u = Dependency.dependencyUnitId (DB.entity d) in E.a [classes "dep-link small", A.href (Common.workUnitLink u)] [E.text (unitTitle u), icon Arrow]) dependents
                 )
-        , E.h2 [] [E.text (T.pack "Verification & review")]
+        , E.h2 [] [E.text (T.pack "Engineering")]
         , E.div
-            [classes "panel evidence-summary"]
-            [ E.strong [] [E.text (T.pack "No accepted verification")]
-            , E.p [] [E.text (T.pack "No engineering has run. Work cannot be marked Done before technical acceptance.")]
+            [classes "actions"]
+            [ if current `L.elem` [Ready, InProgress, NeedsAttention]
+                then
+                  E.form
+                    [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.unitActionLink key Common.CancelUnitAction)]
+                    [E.button [submitType, classes "outline"] [E.text (T.pack "Cancel: stop it and move it to Backlog")]]
+                else E.noElement
+            , if current == NeedsAttention
+                then
+                  E.form
+                    [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.unitActionLink key Common.RetryUnitAction)]
+                    [E.button [submitType, classes "outline"] [E.text (T.pack "Retry: back to Ready")]]
+                else E.noElement
+            , E.a [classes "outline", A.href (Common.projectReviewLink (WorkUnit.workUnitProjectId (DB.entity unit)))] [E.text (T.pack "Runs and evidence")]
             ]
+        , E.p [classes "small"] [E.text (T.pack "Work cannot be marked Done before technical acceptance.")]
         ]
     ]
 
@@ -330,7 +342,7 @@ newWorkForm projectName project message (titleValue, description, acceptance, co
               , areaField F.acceptanceField (T.pack "Acceptance requirements") acceptance T.empty T.empty []
               , selectField F.columnField (T.pack "Initial status") (columnText column) [Option (columnText Backlog) (columnLabel Backlog) True, Option (columnText Ready) (columnLabel Ready) True] T.empty []
               ]
-          , E.p [classes "small"] [E.text (T.pack "Adding work does not start an Engineer. Engineering is not available in this release.")]
+          , E.p [classes "small"] [E.text (T.pack "Adding work does not start an Engineer. An Engineer you have started takes work from Ready, in order.")]
           , feedback "editor-feedback" message
           , E.div
               [classes "editor-footer"]

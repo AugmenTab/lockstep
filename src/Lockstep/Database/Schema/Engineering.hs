@@ -13,6 +13,8 @@ module Lockstep.Database.Schema.Engineering
   , runCountersFields
   , runTokensField
   , runStageSinceField
+  , runWaitingField
+  , invocationAccountField
   , contractTable
   , contractRunField
   , contractRevisionField
@@ -45,13 +47,15 @@ import Lockstep.Data.Engineering qualified as Engineering
 import Lockstep.Data.Fleece (fleeceField)
 import Lockstep.Data.Identity (identityField)
 import Lockstep.Data.Roles (storedContractSchema)
+import Lockstep.Data.Schedule (roleConfigsField, roleOverridesField)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
 import Lockstep.Database.Schema.Project (projectIdField)
+import Lockstep.Database.Schema.Schedule (accountIdField)
 import Lockstep.Kernel.Engineering (Effort, Model, Stage, stageText)
 import Lockstep.Kernel.GitBasis (CommitId)
-import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId (..), WorkspaceId)
+import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId, WorkUnitId (..), WorkspaceId)
 
 runTable :: Entity.Table Engineering.Run
 runTable =
@@ -87,6 +91,14 @@ runTable =
       <*> O.marshallField Engineering.runBinding Engineering.bindingField
       <*> O.marshallField Engineering.runPendingRevision (O.nullableField (O.integerField "pending_revision"))
       <*> O.marshallField Engineering.runUsageUnknown (O.setDefaultValue (O.booleanDefault False) (O.booleanField "usage_unknown"))
+      <*> O.marshallField Engineering.runContinues (O.nullableField (identityField "continues_run_id"))
+      <*> O.marshallField Engineering.runWaiting runWaitingField
+      <*> O.marshallField Engineering.runRoles roleConfigsField
+      <*> O.marshallField Engineering.runRevalidates (O.nullableField (identityField "revalidates_run_id"))
+
+runWaitingField :: O.FieldDefinition O.NotNull T.Text
+runWaitingField =
+  O.setDefaultValue (O.textDefault (T.pack "")) (O.unboundedTextField "waiting")
 
 runIdField :: O.FieldDefinition O.NotNull RunId
 runIdField =
@@ -218,8 +230,15 @@ invocationTable =
       <*> O.marshallField Engineering.invocationCacheReadTokens (tokens "cache_read_tokens")
       <*> O.marshallField Engineering.invocationAnswer (O.nullableField (O.unboundedTextField "answer"))
       <*> O.marshallField Engineering.invocationFinishedAt finishedField
+      <*> O.marshallField Engineering.invocationAccount invocationAccountField
+      <*> O.marshallField Engineering.invocationEffort (Engineering.effortField "effort")
+      <*> O.marshallField Engineering.invocationSlot (O.nullableField (O.integerField "verifier_slot"))
  where
   tokens name = O.nullableField (O.integerField name)
+
+invocationAccountField :: O.FieldDefinition O.Nullable (Maybe ProviderAccountId)
+invocationAccountField =
+  O.nullableField accountIdField
 
 invocationRunField :: O.FieldDefinition O.NotNull RunId
 invocationRunField =
@@ -295,6 +314,7 @@ providerSettingTable =
       <*> O.marshallField Engineering.settingSupersessions limitSupersessions
       <*> O.marshallField Engineering.settingUnreadable limitUnreadable
       <*> O.marshallField Engineering.settingTokens limitTokens
+      <*> O.marshallField Engineering.settingRoles (roleOverridesField "roles")
 
 -- | One setting per workspace.
 providerWorkspaceField :: O.FieldDefinition O.NotNull WorkspaceId

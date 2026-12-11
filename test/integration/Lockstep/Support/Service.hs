@@ -171,18 +171,18 @@ withService =
 inertMachinery :: Machinery
 inertMachinery =
   Machinery
-    { holdDevelopment = const (pure (Left none))
+    { holdDevelopment = \_ _ -> pure (Left none)
     , releaseDevelopment = const (pure ())
-    , acquireVerifier = pure (Left none)
-    , releaseVerifier = pure (Right ())
+    , acquireVerifier = \_ _ -> pure (Left none)
+    , releaseVerifier = const (pure (Right ()))
     , restoreIn = \_ _ -> pure (Left none)
     , collectFrom = const (pure (Left none))
     , generatedIn = const (pure [])
     , cleanIn = \_ _ -> pure (Left none)
     , intactIn = const (pure (Left none))
     , programsAt = \_ _ -> pure (Left none)
-    , checkIn = \_ _ -> pure (Left none)
-    , fetchFrom = const (pure (Left none))
+    , checkIn = \_ _ _ -> pure (Left none)
+    , fetchFrom = \_ _ -> pure (Left none)
     , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
     , confirmEnded = \_ _ -> pure (Ended True (ReportedFinal noUsage))
     , reached = const (pure ())

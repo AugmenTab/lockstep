@@ -51,4 +51,11 @@ nav.tabs{justify-content:flex-start;align-items:flex-end;scrollbar-width:none}na
 .run .inline-form .setup-field{margin:10px 0}.run textarea,.decision textarea{width:100%;min-height:84px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:10px 12px}.decision{display:grid;gap:10px;margin-top:12px;border-top:1px solid var(--line);padding-top:12px}.decision .inline-form{display:grid;gap:8px}
 .subpage details{border-bottom:1px solid var(--line);padding:10px 0}.subpage details summary{cursor:pointer;font-size:13px}.subpage details ul{margin:6px 0 10px;padding-left:18px;font-size:13px}pre.diff,.subpage pre,.panel pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:var(--bg);padding:12px;border-radius:7px;border:1px solid var(--line);max-height:640px;overflow:auto;margin:8px 0}pre.stderr{color:var(--warn)}
 /* The settings menu is a nav, which Pico lays out as one row: keep it a column beside the settings, and a wrapping row on narrow screens. */
+/* Pico also widens submit buttons and pulls a field's hint up over its control; a field is its name, control and hint, evenly spaced. */
+button[type=submit]{width:auto}
+label.setup-field{align-content:start;margin:0}label.setup-field>:is(input,select,textarea){margin:0;height:auto}label.setup-field>small{margin:0}
+/* R3: the Engineers, the questions and the settings they share. */
+.questions:not(:empty){display:grid;gap:12px;margin-bottom:12px}.engineer-row+.engineer-row{margin-top:12px}.engineer-row .setup-summary-row{padding:6px 0}.engineer-row .actions{margin-top:12px}.run textarea+small{display:block}.run .inline-form .setup-field{margin:10px 0}
+.settings-main form{margin-top:14px}.settings-main form>.inline-form,.settings-main .panel>h2~h2,.settings-main form>h2{margin-top:20px}.settings-main form>h2,form.panel>p{margin-bottom:12px}.setting-fields+.setting-fields{margin-top:14px}.settings-main .panel>form.inline-form{display:block;margin-top:10px}.setting-fields .setup-sources{margin:0}
+@media(min-width:721px){.head>.actions{flex:none}}
 .settings-layout>nav.settings-menu{display:block}.settings-menu .unavailable-note{margin-left:auto;font-size:11px;color:var(--muted)}@media(max-width:950px){.settings-layout>nav.settings-menu{display:flex;flex-wrap:wrap;gap:3px}}

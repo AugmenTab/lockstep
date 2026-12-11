@@ -723,6 +723,7 @@ cmd_tick() {
     say "$(date -u +%FT%TZ) applying VM request $(request_of "$state_dir/vms.desired")"
     apply_vms
   fi
+  measure_vms
 }
 
 # ---------------------------------------------------------------- commands

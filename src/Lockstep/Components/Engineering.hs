@@ -12,6 +12,7 @@ Supervisor wrote, or from what the provider printed.
 -}
 module Lockstep.Components.Engineering
   ( runPanel
+  , questionPanels
   , reviewTab
   , providerSettings
   , modelSettings
@@ -19,18 +20,21 @@ module Lockstep.Components.Engineering
 
 import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
-import Brigid.Types qualified as B
 import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Text.Show (show)
 
+import Lockstep.Capacity (EngineerState (..))
 import Lockstep.Components.Attributes (classes, elementId, hx, submitType)
-import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, selectField, summaryRow, textField)
+import Lockstep.Components.Capacity (decisionText, engineerActions, roleFields, skippedText)
+import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField, unavailablePanel)
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Roles (Contract (..))
+import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Provider (Ending (..))
@@ -54,6 +58,7 @@ import Lockstep.Kernel.Engineering qualified as Obligation
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (ProjectId, identityText)
 import Lockstep.Kernel.Queue (Column (..))
+import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.ProviderAccount (Account (..), Check (..), SignedIn (..))
 import Lockstep.Routes.Common (EngineeringAction (..), ProviderAction (..), SettingsSection (..), WorkDecision (..))
@@ -97,27 +102,48 @@ number :: Integral a => a -> T.Text
 number n =
   T.pack (show (toInteger n))
 
-postForm :: B.RelativeURL B.Post -> [E.ChildHTML E.Form E.Division] -> Child grandparent
-postForm link =
-  E.form [classes "inline-form", A.customAttribute "method" "post", A.action link]
-
 -- The run on the Overview --------------------------------------------------------
 
-{- | The Engineer's run. While it works the panel asks the server again every
-two seconds and replaces itself; while it waits for an answer it does not,
-so nothing the person types is lost.
+{- | The Engineer: its run, what it does next or why it waits, and its
+controls. While a run works, or the Engineer is running and may take work,
+the panel asks the server again every two seconds and replaces itself; the
+questions it asks are in panels of their own ('questionPanels') that never
+do, so nothing the person types is lost.
 -}
-runPanel :: ProjectView -> Child grandparent
-runPanel view =
+runPanel :: Maybe EngineerState -> ProjectView -> Child grandparent
+runPanel state view =
   E.div
     ([classes "panel run", A.id (elementId 'e' "ngineer-run")] <> polling)
-    (E.div [classes "run-top"] [E.span [classes "label"] [E.text "Engineer activity"], stagePill] : body)
+    ( [E.div [classes "run-top"] [E.span [classes "label"] [E.text "Engineer activity"], stagePill]]
+        <> body
+        <> questionsNotice
+        <> controls
+    )
  where
   current = viewRun view
   stage = fmap (Eng.runStage . DB.entity . summaryRun) current
   working = maybe False stageActive stage
+  intent = Engineer.engineerIntent (DB.entity (viewEngineer view))
+  questionsNotice =
+    case waitingRuns state view of
+      [] -> []
+      waiting ->
+        [ E.p
+            [classes "setup-error"]
+            [ E.text (number (L.length waiting) <> (if L.length waiting == 1 then " Work Unit needs" else " Work Units need") <> " your answer. ")
+            , E.a [A.href (Common.projectLink (projectKey view))] [E.text "Show the questions"]
+            ]
+        ]
+  controls =
+    [ summaryRow "Engineer" (Schedule.intentLabel intent)
+    , maybe E.noElement (summaryRow "Now" . decisionText . stateDecision) state
+    , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (maybe [] skippedText state))
+    , if intent == Schedule.Idle && not (ready view)
+        then E.p [classes "small"] [E.text "The repository must be ready before the Engineer can start."]
+        else E.div [classes "actions"] (engineerActions (projectKey view) intent)
+    ]
   polling =
-    if working
+    if working || intent == Schedule.Running
       then
         [ hx "get" (Common.linkText (Common.projectLink (projectKey view)))
         , hx "trigger" "every 2s"
@@ -127,7 +153,7 @@ runPanel view =
       else []
   stagePill =
     case stage of
-      Nothing -> pill "paused" "Not started"
+      Nothing -> pill "paused" (Schedule.intentLabel intent)
       Just s
         | stageActive s -> pill "working" (stageLabel s)
         | s == Attention -> pill "attention" (stageLabel s)
@@ -136,8 +162,27 @@ runPanel view =
   body =
     case current of
       Just summary | working -> workingBody view summary
-      Just summary | stage == Just Attention -> waitingBody view summary
       _ -> idleBody view current
+
+-- | The project's runs waiting for a person's answer.
+waitingRuns :: Maybe EngineerState -> ProjectView -> [DB.Entity Eng.Run]
+waitingRuns state view =
+  L.filter
+    ((== Attention) . Eng.runStage . DB.entity)
+    (maybe (maybe [] (pure . summaryRun) (viewRun view)) stateRuns state)
+
+-- | Each question, with the run it is about and the forms that answer it.
+questionPanels :: Maybe EngineerState -> ProjectView -> [Child grandparent]
+questionPanels state view =
+  fmap
+    ( \r ->
+        E.div
+          [classes "panel run"]
+          ( E.div [classes "run-top"] [E.span [classes "label"] [E.text "Question"], pill "attention" (stageLabel Attention)]
+              : waitingBody view r
+          )
+    )
+    (waitingRuns state view)
 
 workingBody :: ProjectView -> RunSummary -> [Child grandparent]
 workingBody view summary =
@@ -151,22 +196,23 @@ workingBody view summary =
     , summaryRow "Running for" (duration (Time.diffUTCTime now (DB.entityInsertedAt r)))
     , summaryRow "Tokens used" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
     , summaryRow "Implementer attempts" (number (Eng.runAttempts run) <> " of " <> number (Eng.runLimitAttempts run))
-    , summaryRow "Model" (modelText (Eng.runModel run) <> maybe "" ((" \183 effort " <>) . effortText) (Eng.runEffort run))
+    , E.div [] (fmap (uncurry summaryRow) (modelRows run))
+    , if T.null (Eng.runWaiting run) then E.noElement else summaryRow "Waiting" (Eng.runWaiting run)
     , activityList (summaryActivity summary)
     , if Eng.runStopRequested run || Eng.runPauseRequested run
-        then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stopping at the next step\8230" else "Pausing at the next step\8230")]
+        then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stopping\8230" else "Pausing once what it is doing now ends\8230")]
         else E.noElement
-    , E.div
-        [classes "actions"]
-        [ if Eng.runStage run == Accepting
-            then E.noElement
-            else postForm (Common.engineeringLink (projectKey view) PauseAction) [E.button [submitType, classes "outline"] [E.text "Pause"]]
-        , if Eng.runStage run == Accepting
-            then E.noElement
-            else postForm (Common.engineeringLink (projectKey view) StopAction) [E.button [submitType, classes "outline"] [E.text "Stop"]]
-        , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence so far"]
-        ]
+    , E.div [classes "actions"] [E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence so far"]]
     ]
+
+-- | The model of each activity, as the run started with it.
+modelRows :: Eng.Run -> [(T.Text, T.Text)]
+modelRows run =
+  case Eng.runRoles run of
+    Just roles -> fmap (\c -> (roleLabel (S.configRole c) <> " model", described (S.configModel c) (S.configEffort c))) roles
+    Nothing -> [("Model", described (Eng.runModel run) (Eng.runEffort run))]
+ where
+  described model effort = modelText model <> maybe "" ((" \183 effort " <>) . effortText) effort
 
 activityList :: Maybe Activity -> Child grandparent
 activityList found =
@@ -181,10 +227,9 @@ activityList found =
             else E.ul [classes "activity-steps"] (fmap (\s -> E.li [] [E.text s]) (activitySteps activity))
         ]
 
-waitingBody :: ProjectView -> RunSummary -> [Child grandparent]
-waitingBody view summary =
+waitingBody :: ProjectView -> DB.Entity Eng.Run -> [Child grandparent]
+waitingBody view r =
   let
-    r = summaryRun summary
     run = DB.entity r
     -- Unknown usage stays unknown: only the person's explicit authorization lets the run spend again (R2-B6).
     renewal =
@@ -223,13 +268,13 @@ waitingBody view summary =
             )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        ( [E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
+        ( [hiddenField F.runField (identityText (DB.entityKey r)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
             <> renewal
             <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
         )
     , E.div
         [classes "actions"]
-        [ postForm (Common.engineeringLink (projectKey view) StopAction) [E.button [submitType, classes "outline"] [E.text "Stop this run"]]
+        [ postForm (Common.engineeringLink (projectKey view) StopRunAction) [hiddenField F.runField (identityText (DB.entityKey r)), E.button [submitType, classes "outline"] [E.text "Stop this run"]]
         , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "See the evidence"]
         ]
     ]
@@ -258,15 +303,8 @@ idleBody view latest =
              , E.strong [] [E.text (maybe "None available" (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) eligible)]
              ]
          , case eligible of
-             Just unit
-               | ready view ->
-                   postForm
-                     (Common.engineeringLink (projectKey view) StartAction)
-                     [ hiddenField F.unitField (identityText (DB.entityKey unit))
-                     , E.button [submitType, classes "primary"] [E.text "Start the Engineer"]
-                     ]
-               | otherwise -> E.p [classes "small"] [E.text "The repository must be ready before the Engineer can start."]
-             Nothing -> E.p [classes "small"] [E.text "Move a Work Unit to Ready, with its prerequisites done, to start the Engineer on it."]
+             Just _ -> E.noElement
+             Nothing -> E.p [classes "small"] [E.text "Move a Work Unit to Ready, with its prerequisites done, for the Engineer to take it."]
          ]
 
 -- Review & delivery --------------------------------------------------------------
@@ -512,7 +550,7 @@ modelSettings setting =
   [ E.section
       [classes "panel"]
       [ E.h2 [] [E.text "Model and limits"]
-      , E.p [classes "settings-intro"] [E.text "A run keeps the model, effort and limits it started with; changes here apply to the next Start."]
+      , E.p [classes "settings-intro"] [E.text "A run keeps the model, effort and limits it started with; changes here apply to the next run."]
       , E.form
           [A.customAttribute "method" "post", A.action (Common.saveSettingsSectionLink Models)]
           [ E.div
@@ -530,7 +568,10 @@ modelSettings setting =
               , textField F.unreadableField "Unreadable answers per run" (number (Eng.settingUnreadable setting)) "Answers that do not match the role's form before a person is asked." "" [A.required]
               , textField F.tokensField "Tokens per run" (number (Eng.settingTokens setting)) "Input, output and cache tokens together; reaching it asks a person." "" [A.required]
               ]
+          , E.h2 [] [E.text "For one activity"]
+          , E.div [classes "setting-fields"] (roleFields (Eng.settingRoles setting) (const "the model above"))
           , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text "Save"]]
           ]
       ]
+  , unavailablePanel "Conversation and Bard" "Talking to Engineers and the Bard are not part of this release, so they have no model to choose."
   ]

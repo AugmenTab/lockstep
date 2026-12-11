@@ -12,6 +12,14 @@ Every action is checked again on the server by the Supervisor's own rules
 module Lockstep.Routes.Engineering
   ( EngineeringPost (..)
   , engineeringPost
+  , EveryonePost (..)
+  , everyonePost
+  , PriorityPost (..)
+  , priorityPost
+  , EngineerConfigurationPost (..)
+  , engineerConfigurationPost
+  , UnitActionPost (..)
+  , unitActionPost
   , ProjectReview (..)
   , projectReview
   , RunGet (..)
@@ -38,21 +46,43 @@ import Flipstone.Prelude
 import Orb qualified
 import Orville.PostgreSQL qualified as O
 
+import Lockstep.Capacity (configureEngineer)
 import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
+import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
-import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, activeRunOf, approveRevision, correctWork, requestPause, requestStop, resumeRun, startRun)
+import Lockstep.Engine
+  ( Decided (..)
+  , UsageConsent (..)
+  , acceptWork
+  , approveRevision
+  , attentionRunOf
+  , cancelUnit
+  , correctWork
+  , movePriority
+  , pauseAll
+  , pauseEngineer
+  , requestStop
+  , resumeAll
+  , resumeRun
+  , retryUnit
+  , startEngineer
+  , stopEngineer
+  )
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId (..))
+import Lockstep.Kernel.Schedule (Allocation (..))
 import Lockstep.Projects (ProjectView (..), loadProject)
-import Lockstep.Routes.Common (EngineeringAction (..), WorkDecision (..))
+import Lockstep.Routes.Common (EngineeringAction (..), EveryoneAction (..), PriorityMove (..), UnitAction (..), WorkDecision (..))
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
+import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, wholeNumber)
+import Lockstep.Routes.Respond (PageResponses, Respond, engineerSettings, formHandler, installation, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Runs (RunSummary (..), artifactPath, projectRuns, runArtifactOf, runEvidence, sha256Hex)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
@@ -71,15 +101,14 @@ engineeringPost :: R.Router r => R.Builder r EngineeringPost EngineeringPost
 engineeringPost =
   Common.engineeringPath EngineeringPost engineeringProject engineeringAction
 
-{- | The Work Unit to start (Start only), the person's answer (Resume only),
-the run and Contract revision an approval is about, as the page showed them
-(Approve only), and whether the person authorizes a new allowance although
-some of the run's usage is unknown (Resume and Approve).
+{- | The person's answer (Resume only), the run an answer, approval or stop is
+about and the Contract revision an approval is about, as the page showed them,
+and whether the person authorizes a new allowance although some of the run's
+usage is unknown (Resume and Approve).
 -}
 data EngineeringForm
   = EngineeringForm
-  { formUnit :: Maybe WorkUnitId
-  , formAnswer :: T.Text
+  { formAnswer :: T.Text
   , formShownRun :: Maybe RunId
   , formShownRevision :: Maybe Int32
   , formRenewUsage :: Bool
@@ -95,8 +124,7 @@ instance Orb.HasHandler EngineeringPost where
     formHandler
       "Engineering.Action"
       ( EngineeringForm
-          <$> V.optional F.unitField identityValidator
-          <*> V.optionalText F.answerField
+          <$> V.optionalText F.answerField
           <*> V.optional F.runField identityValidator
           <*> V.optional F.contractRevisionField V.integral
           <*> V.checkbox F.renewUsageField
@@ -107,31 +135,36 @@ instance Orb.HasHandler EngineeringPost where
           body = Orb.reqBody req
           project = engineeringProject route
           consent = if formRenewUsage body then AuthorizeDespiteUnknown else KeepUsageGate
+          human = DB.entityKey (ownerHuman owner)
+          workspace = DB.entityKey (ownerWorkspace owner)
+          -- Only a run of this project that waits for the person (R2-B8): a stale page changes nothing.
+          waiting act = do
+            found <- attentionRunOf project (formShownRun body)
+            maybe (pure (Left (T.pack "This run is not waiting for you now (the page was out of date). Look at it again, then decide."))) (act . DB.entityKey) found
         withProject owner project $ \view -> do
-          directory <- stateDirectory
-          current <- activeRunOf project
+          let
+            start
+              | Repository.repositorySetup (DB.entity (viewRepository view)) == Repository.SetupReady = Right () <$ startEngineer human project
+              | otherwise = pure (Left (T.pack "The repository must be ready before the Engineer can start."))
           outcome <-
-            case (engineeringAction route, current) of
-              (StartAction, _) ->
-                case formUnit body of
-                  Nothing -> pure (Left (T.pack "Choose the Work Unit to start."))
-                  Just unit -> void <$> startRun directory (DB.entityKey (ownerHuman owner)) (DB.entityKey (ownerWorkspace owner)) project unit
-              (StopAction, Just r) -> Right () <$ requestStop (DB.entityKey r)
-              (PauseAction, Just r) -> Right () <$ requestPause (DB.entityKey r)
-              (ResumeAction, Just r) -> resumeRun directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey r) (formAnswer body) consent
-              (ApproveAction, Just r) ->
-                -- Only the run and revision the page showed (R2-B8): a stale page approves nothing.
+            case engineeringAction route of
+              StartAction -> start
+              ContinueAction -> start
+              PauseAction -> Right () <$ pauseEngineer human project
+              StopAction -> Right () <$ stopEngineer human project
+              StopRunAction -> waiting (fmap Right . requestStop)
+              ResumeAction -> waiting (\run -> resumeRun workspace run (formAnswer body) consent)
+              ApproveAction ->
                 case (formShownRun body, formShownRevision body) of
-                  (Just shownRun, Just shown)
-                    | shownRun == DB.entityKey r -> approveRevision directory (DB.entityKey (ownerWorkspace owner)) (DB.entityKey (ownerHuman owner)) shownRun shown consent
+                  (Just _, Just shown) -> waiting (\run -> approveRevision workspace human run shown consent)
                   _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
-              (_, Nothing) -> pure (Left (T.pack "The Engineer is not working on this project now."))
           case outcome of
             Right () -> redirect (Common.projectLink project)
             Left reason -> overviewWith Orb.return409 owner view reason
 
 overviewWith :: (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond
-overviewWith status owner view reason =
+overviewWith status owner view reason = do
+  found <- installation
   status
     =<< ownerPage
       owner
@@ -139,7 +172,157 @@ overviewWith status owner view reason =
       (viewName view)
       [T.pack "Projects", viewName view]
       Nothing
-      (projectPage view OverviewTab (Just (True, reason)))
+      (projectPage view (OverviewTab found) (Just (True, reason)))
+
+-- Every Engineer ------------------------------------------------------------------
+
+newtype EveryonePost
+  = EveryonePost {everyoneAction :: EveryoneAction}
+
+everyonePost :: R.Router r => R.Builder r EveryonePost EveryonePost
+everyonePost =
+  Common.everyonePath EveryonePost everyoneAction
+
+instance Orb.HasHandler EveryonePost where
+  type HandlerRequestBody EveryonePost = ()
+  type HandlerResponses EveryonePost = PageResponses
+  type HandlerPermissionAction EveryonePost = OwnerSession
+  type HandlerMonad EveryonePost = Lockstep
+
+  routeHandler =
+    formHandler "Engineering.Everyone" (V.valid ()) $ \req owner -> do
+      let
+        human = DB.entityKey (ownerHuman owner)
+      case everyoneAction (Orb.reqRoute req) of
+        PauseAllAction -> pauseAll human
+        ResumeAllAction -> resumeAll human
+      redirect Common.engineersLink
+
+data PriorityPost
+  = PriorityPost
+  { priorityProject :: ProjectId
+  , priorityMove :: PriorityMove
+  }
+
+priorityPost :: R.Router r => R.Builder r PriorityPost PriorityPost
+priorityPost =
+  Common.priorityPath PriorityPost priorityProject priorityMove
+
+instance Orb.HasHandler PriorityPost where
+  type HandlerRequestBody PriorityPost = ()
+  type HandlerResponses PriorityPost = PageResponses
+  type HandlerPermissionAction PriorityPost = OwnerSession
+  type HandlerMonad PriorityPost = Lockstep
+
+  routeHandler =
+    formHandler "Engineering.Priority" (V.valid ()) $ \req owner -> do
+      let
+        route = Orb.reqRoute req
+      withProject owner (priorityProject route) $ \_ -> do
+        movePriority (priorityProject route) (priorityMove route == PriorityUp)
+        redirect Common.engineersLink
+
+-- One Engineer's configuration ------------------------------------------------------
+
+newtype EngineerConfigurationPost
+  = EngineerConfigurationPost {configurationProject :: ProjectId}
+
+engineerConfigurationPost :: R.Router r => R.Builder r EngineerConfigurationPost EngineerConfigurationPost
+engineerConfigurationPost =
+  Common.engineerConfigurationPath EngineerConfigurationPost configurationProject
+
+-- | Each activity's model, and the development VM's size, as typed.
+data EngineerForm
+  = EngineerForm
+  { engineerRoles :: RoleFields
+  , engineerCpus :: T.Text
+  , engineerMemory :: T.Text
+  , engineerDisk :: T.Text
+  }
+
+instance Orb.HasHandler EngineerConfigurationPost where
+  type HandlerRequestBody EngineerConfigurationPost = EngineerForm
+  type HandlerResponses EngineerConfigurationPost = PageResponses
+  type HandlerPermissionAction EngineerConfigurationPost = OwnerSession
+  type HandlerMonad EngineerConfigurationPost = Lockstep
+
+  routeHandler =
+    formHandler
+      "Engineering.Configuration"
+      ( EngineerForm
+          <$> roleFieldsValidator
+          <*> V.optionalText F.cpusField
+          <*> V.optionalText F.memoryField
+          <*> V.optionalText F.diskField
+      )
+      $ \req owner -> do
+        let
+          project = configurationProject (Orb.reqRoute req)
+          form = Orb.reqBody req
+        withProject owner project $ \view -> do
+          let
+            existing = Engineer.engineerOverrides (DB.entity (viewEngineer view))
+          case (,) <$> roleOverrides existing (engineerRoles form) <*> ownSize form of
+            Right (overrides, size) -> do
+              configureEngineer project overrides size
+              redirect (Common.projectSettingsLink project)
+            Left reason -> do
+              inherited <- engineerSettings owner
+              Orb.return422
+                =<< ownerPage
+                  owner
+                  (ActiveProject project)
+                  (viewName view)
+                  [T.pack "Projects", viewName view]
+                  Nothing
+                  (projectPage view (SettingsTab inherited) (Just (True, reason)))
+
+-- | The development VM's own size: all three given, or none.
+ownSize :: EngineerForm -> Either T.Text (Maybe Allocation)
+ownSize form
+  | L.all (T.null . T.strip) [engineerCpus form, engineerMemory form, engineerDisk form] = Right Nothing
+  | otherwise = do
+      size <-
+        Allocation
+          <$> wholeNumber "Development VM CPUs" 1 8 (engineerCpus form)
+          <*> wholeNumber "Development VM memory" 1024 16384 (engineerMemory form)
+          <*> wholeNumber "Development VM disk" 8 256 (engineerDisk form)
+      pure (Just size)
+
+-- One Work Unit ------------------------------------------------------------------------
+
+data UnitActionPost
+  = UnitActionPost
+  { unitActionUnit :: WorkUnitId
+  , unitActionChoice :: UnitAction
+  }
+
+unitActionPost :: R.Router r => R.Builder r UnitActionPost UnitActionPost
+unitActionPost =
+  Common.unitActionPath UnitActionPost unitActionUnit unitActionChoice
+
+instance Orb.HasHandler UnitActionPost where
+  type HandlerRequestBody UnitActionPost = ()
+  type HandlerResponses UnitActionPost = PageResponses
+  type HandlerPermissionAction UnitActionPost = OwnerSession
+  type HandlerMonad UnitActionPost = Lockstep
+
+  routeHandler =
+    formHandler "Engineering.Unit" (V.valid ()) $ \req owner -> do
+      let
+        route = Orb.reqRoute req
+        unit = unitActionUnit route
+      owned <- findOwnedUnit (DB.entityKey (ownerWorkspace owner)) unit
+      case owned of
+        Nothing -> notFound owner
+        Just (project, _) -> do
+          outcome <-
+            case unitActionChoice route of
+              CancelUnitAction -> cancelUnit unit
+              RetryUnitAction -> retryUnit unit
+          case outcome of
+            Right () -> redirect (Common.projectQueueLink (DB.entityKey project))
+            Left reason -> withProject owner (DB.entityKey project) $ \view -> overviewWith Orb.return409 owner view reason
 
 -- Review & delivery ---------------------------------------------------------------
 

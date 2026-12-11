@@ -16,6 +16,7 @@ module Lockstep.Components.Common
   , Choice (..)
   , choiceList
   , checkList
+  , postForm
   , summaryRow
   , panel
   , feedback
@@ -26,11 +27,13 @@ import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Types qualified as HTML
 import Brigid.Types qualified as B
+import Data.List qualified as L
 import Data.Text qualified as T
 import Flipstone.Prelude
 
 import Lockstep.Components.Attributes (classes, placeholderText, valueText)
 import Lockstep.Components.Page (Active, NavProject (..), Shell (..))
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.Human qualified as Human
 import Lockstep.Data.Project qualified as Project
@@ -38,6 +41,7 @@ import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
 import Lockstep.Kernel.Engineering (Stage (..), stageActive)
+import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.Runs (RunSummary (..))
 import Lockstep.Session (Owner (..))
@@ -57,7 +61,7 @@ navProject :: ProjectSummary -> NavProject
 navProject summary =
   let
     project = DB.entity (summaryProject summary)
-    state = setupState (summarySetup summary)
+    state = summaryState summary
   in
     NavProject
       { navProjectId = DB.entityKey (summaryProject summary)
@@ -76,17 +80,35 @@ data ProjectState
   | NotStarted
   | EngineerWorking
   | EngineerWaiting
+  | EngineerPaused
   | EngineerIdle
   deriving (Eq)
 
 projectState :: ProjectView -> ProjectState
 projectState view =
-  case (setupState (Repository.repositorySetup (DB.entity (viewRepository view))), fmap (E.runStage . DB.entity . summaryRun) (viewRun view)) of
-    (NotStarted, Just stage)
-      | stageActive stage -> EngineerWorking
-      | stage == Attention -> EngineerWaiting
-      | otherwise -> EngineerIdle
-    (state, _) -> state
+  engineerOr
+    (Repository.repositorySetup (DB.entity (viewRepository view)))
+    (Engineer.engineerIntent (DB.entity (viewEngineer view)))
+    (maybe [] (pure . E.runStage . DB.entity . summaryRun) (viewRun view))
+
+-- | The project's state in navigation, as 'projectState' is on its pages.
+summaryState :: ProjectSummary -> ProjectState
+summaryState summary =
+  engineerOr (summarySetup summary) (summaryIntent summary) (summaryStages summary)
+
+-- | What the Engineer does (its person's intent, and where its runs are), once the repository is ready.
+engineerOr :: Repository.SetupState -> Schedule.Intent -> [Stage] -> ProjectState
+engineerOr setup intent stages =
+  case setupState setup of
+    NotStarted
+      | L.any stageActive stages -> EngineerWorking
+      | Attention `L.elem` stages -> EngineerWaiting
+      | otherwise ->
+          case intent of
+            Schedule.Idle -> NotStarted
+            Schedule.Running -> EngineerIdle
+            Schedule.Paused -> EngineerPaused
+    state -> state
 
 setupState :: Repository.SetupState -> ProjectState
 setupState setup =
@@ -104,6 +126,7 @@ projectStateClass state =
       NotStarted -> "paused"
       EngineerWorking -> "working"
       EngineerWaiting -> "attention"
+      EngineerPaused -> "paused"
       EngineerIdle -> "paused"
 
 projectStateText :: ProjectState -> T.Text
@@ -115,7 +138,8 @@ projectStateText state =
       NotStarted -> "Not started"
       EngineerWorking -> "Engineer working"
       EngineerWaiting -> "Needs your attention"
-      EngineerIdle -> "Idle"
+      EngineerPaused -> "Paused"
+      EngineerIdle -> "Waiting for work"
 
 statusBadge :: ProjectState -> E.ChildHTML parent grandparent
 statusBadge state =
@@ -239,6 +263,11 @@ choiceItem kind name c =
         , E.small [] [E.text (choiceHint c)]
         ]
     ]
+
+-- | A form of its own for one action, inline among others.
+postForm :: B.RelativeURL B.Post -> [E.ChildHTML E.Form E.Division] -> E.ChildHTML E.Division grandparent
+postForm link =
+  E.form [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action link]
 
 summaryRow :: E.ValidChild E.Division parent grandparent => T.Text -> T.Text -> E.ChildHTML parent grandparent
 summaryRow label value =

@@ -20,6 +20,9 @@ module Lockstep.Kernel.Identity
   , CheckResultId (..)
   , ArtifactId (..)
   , ProviderSettingId (..)
+  , ResourceLimitId (..)
+  , ProviderAccountId (..)
+  , VerifierSlotId (..)
   , parseUuid
   , uuidText
   , uuidFromWords
@@ -92,6 +95,18 @@ newtype ArtifactId
 
 newtype ProviderSettingId
   = ProviderSettingId UUID
+  deriving (Eq, Ord, Show)
+
+newtype ResourceLimitId
+  = ResourceLimitId UUID
+  deriving (Eq, Ord, Show)
+
+newtype ProviderAccountId
+  = ProviderAccountId UUID
+  deriving (Eq, Ord, Show)
+
+newtype VerifierSlotId
+  = VerifierSlotId UUID
   deriving (Eq, Ord, Show)
 
 {- | The canonical form only: lowercase hex in 8-4-4-4-12 groups. The library

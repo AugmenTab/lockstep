@@ -136,20 +136,20 @@ workspace :: Fixture -> Place -> FilePath
 workspace fixture place =
   fixtureRoot fixture <> case place of
     DevelopmentOf project -> "/dev-" <> T.unpack (identityText project)
-    Verifier -> "/verify"
+    Verifier slot -> "/verify-" <> show slot
 
 fixtureMachinery :: Fixture -> Machinery
 fixtureMachinery fixture =
   Machinery
-    { holdDevelopment = const (pure (Right ()))
+    { holdDevelopment = \_ _ -> pure (Right ())
     , releaseDevelopment = const (pure ())
-    , acquireVerifier = do
-        removePathForcibly (workspace fixture Verifier)
+    , acquireVerifier = \slot _ -> do
+        removePathForcibly (workspace fixture (Verifier slot))
         atomicModifyIORef' (fixtureVerifiers fixture) (\n -> (n + 1, ()))
         pure (Right ())
-    , releaseVerifier = do
+    , releaseVerifier = \slot -> do
         settled <- asRoot ["--settle", "check"] Nothing
-        removePathForcibly (workspace fixture Verifier)
+        removePathForcibly (workspace fixture (Verifier slot))
         pure (() <$ settled)
     , restoreIn = \place frames -> do
         let
@@ -157,7 +157,7 @@ fixtureMachinery fixture =
           mode =
             case place of
               DevelopmentOf _ -> ["--restore", "--workspace", directory, "--owner", "engineer"]
-              Verifier -> ["--restore", "--protect", "--workspace", directory]
+              Verifier _ -> ["--restore", "--protect", "--workspace", directory]
         createDirectoryIfMissing True directory
         result <- asRoot mode (Just frames)
         pure (() <$ result)
@@ -174,11 +174,11 @@ fixtureMachinery fixture =
           other -> Left (either id (T.pack . show . resultOutcome) other)
     , programsAt = \_ programs ->
         fmap (foundPrograms . TE.decodeUtf8With lenientDecode) <$> asRoot ("--which" : fmap T.unpack programs) Nothing
-    , checkIn = \command seconds -> do
-        result <- as (Just "check") ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture Verifier <> " && " <> T.unpack command] Nothing
+    , checkIn = \slot command seconds -> do
+        result <- as (Just "check") ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture (Verifier slot) <> " && " <> T.unpack command] Nothing
         settled <- asRoot ["--settle", "check"] Nothing
         pure (either (\reason -> Left ("the check's processes could not be ended: " <> reason)) (const result) settled)
-    , fetchFrom = \path -> guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture Verifier] Nothing
+    , fetchFrom = \slot path -> guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] Nothing
     , invoke = \place request shouldCancel -> do
         live <- readIORef (fixtureExchange fixture)
         if live then exchanged request else scripted place request shouldCancel

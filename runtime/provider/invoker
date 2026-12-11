@@ -65,7 +65,7 @@ def claim(directory):
         return False
 
 
-def environment():
+def environment(name):
     home = "/tmp/agent-home"
     os.makedirs(home, mode=0o700, exist_ok=True)
     # The container has no network; its only way out is the egress boundary, through the relay.
@@ -74,6 +74,8 @@ def environment():
         "HOME": home,
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "LANG": "C.UTF-8",
+        # Inherited by everything it starts: whose a process is (invocation_of).
+        "LOCKSTEP_INVOCATION": name,
         "CLAUDE_CONFIG_DIR": "/auth",
         "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -161,7 +163,7 @@ def start(directory):
     err = open(os.path.join(directory, "stderr.txt"), "wb")
     work = os.path.join("/tmp/work", os.path.basename(directory))
     os.makedirs(work, mode=0o700, exist_ok=True)
-    process = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=err, cwd=work, env=environment(),
+    process = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=err, cwd=work, env=environment(os.path.basename(directory)),
                                start_new_session=True)
     out.close()
     err.close()
@@ -234,10 +236,25 @@ def become_reaper():
         pass
 
 
-def settled(group, own_groups):
-    """Whether nothing of the invocation's process group is left, and no descendant of this
-    program has escaped every known group (one that left its group with a new session or group
-    is ended here, since nothing can tell whose it was). Sends SIGKILL to whatever is left."""
+def invocation_of(pid):
+    """The invocation the process was started by (the name in the environment it inherited), or
+    None when it is not readable or says none."""
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            entries = f.read().split(b"\0")
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.startswith(b"LOCKSTEP_INVOCATION="):
+            return entry.partition(b"=")[2].decode(errors="replace")
+    return None
+
+
+def settled(group, own_groups, others):
+    """Whether nothing of the invocation's process group is left, and no process it started has
+    escaped every known group (with a new session or group of its own). Sends SIGKILL to whatever
+    is left. A process that says it belongs to another running invocation is that one's: it is
+    left alone; one that says nothing is ended, since nothing can tell whose it was."""
     table = processes()
     mine = {os.getpid()}
     grew = True
@@ -251,7 +268,7 @@ def settled(group, own_groups):
     for pid, _, pgrp in table:
         if pid == os.getpid():
             continue
-        if pgrp == group or (pid in mine and pgrp not in own_groups):
+        if pgrp == group or (pid in mine and pgrp not in own_groups and invocation_of(pid) not in others):
             left = True
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -260,7 +277,7 @@ def settled(group, own_groups):
     return not left
 
 
-def tend(running, own_groups):
+def tend(running, own_groups, others):
     """One look at a running invocation; True when it has ended and every process it started is
     confirmed gone: only then is exit.json written, saying so ("settled": true)."""
     directory = running.directory
@@ -287,7 +304,7 @@ def tend(running, own_groups):
         os.killpg(running.process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    if running.process.poll() is None or not settled(running.process.pid, own_groups):
+    if running.process.poll() is None or not settled(running.process.pid, own_groups, others):
         # Not yet confirmed: no receipt, so the service keeps it quarantined; looked at again.
         return False
     path = os.path.join(directory, "stderr.txt")
@@ -340,7 +357,7 @@ def main():
                     running[name] = started
         own_groups = {os.getpgid(0)} | {r.process.pid for r in running.values()}
         for name in list(running):
-            if tend(running[name], own_groups):
+            if tend(running[name], own_groups, set(running) - {name}):
                 del running[name]
         reap({r.process.pid for r in running.values()} | ({relaying.pid} if relaying is not None else set()))
         relaying = relay(relaying)

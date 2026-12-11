@@ -54,6 +54,7 @@ import Lockstep.Data.Fleece (fleeceField)
 import Lockstep.Data.Identity (identitySchema)
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration, configurationSchema)
 import Lockstep.Data.Roles (Contract)
+import Lockstep.Data.Schedule (RoleConfig, RoleOverride)
 import Lockstep.Data.Text (enumField, enumFieldWithin)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Kernel.Engineering (Counters (..), Effort, Model, Policy (..), Role, Stage, Usage (..), effortText, modelText, parseModel, roleText, stageText)
@@ -65,6 +66,7 @@ import Lockstep.Kernel.Identity
   , HumanId (..)
   , InvocationId (..)
   , ProjectId
+  , ProviderAccountId
   , ProviderSettingId (..)
   , RepositoryId (..)
   , RunId (..)
@@ -116,6 +118,20 @@ data Run
   {- ^ an invocation of the run ended without the provider reporting its whole
   usage, so what remains of the allowance is not known: nothing is dispatched
   until a person authorizes usage again (R2-B6)
+  -}
+  , runContinues :: Maybe RunId
+  {- ^ the run this one continues: it waited (for a person, or paused) while
+  its project's development head moved, so its work goes on here, planned
+  afresh on the current head, with its question and answer
+  -}
+  , runWaiting :: T.Text
+  -- ^ what an active run waits for now (the provider, a verifier), if anything
+  , runRoles :: Maybe [RoleConfig]
+  -- ^ each activity's model, effort and account, fixed when the run starts
+  , runRevalidates :: Maybe RunId
+  {- ^ a revalidation: the unit's accepted run whose Contract is checked again
+  on the current head, after a prerequisite was corrected; nothing is
+  implemented unless that fails
   -}
   }
 
@@ -280,6 +296,11 @@ data Invocation
   , invocationAnswer :: Maybe T.Text
   -- ^ the answer as the provider gave it (JSON), kept as evidence
   , invocationFinishedAt :: Maybe Time.UTCTime
+  , invocationAccount :: Maybe ProviderAccountId
+  -- ^ the account it was sent on (none: before R3, the one account)
+  , invocationEffort :: Maybe Effort
+  , invocationSlot :: Maybe Int32
+  -- ^ the verifier slot a Reviewer worked in
   }
 
 type instance Entity.EntityKey Invocation = InvocationId
@@ -399,6 +420,8 @@ data ProviderSetting
   , settingSupersessions :: Int32
   , settingUnreadable :: Int32
   , settingTokens :: Int32
+  , settingRoles :: Maybe [RoleOverride]
+  -- ^ the installation's choice per activity, where it differs from the default
   }
 
 type instance Entity.EntityKey ProviderSetting = ProviderSettingId

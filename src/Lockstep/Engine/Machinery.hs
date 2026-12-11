@@ -22,21 +22,17 @@ module Lockstep.Engine.Machinery
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.MVar (modifyMVar_, newMVar, putMVar, readMVar, takeMVar)
-import Control.Exception (finally, onException)
+import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
+import Control.Exception (onException)
 import Control.Monad (unless)
-import Crypto.Random (getRandomBytes)
 import Data.Aeson qualified as Aeson
-import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
-import Data.Set qualified as Set
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
 import GHC.Clock (getMonotonicTimeNSec)
 import System.IO (FilePath)
@@ -89,10 +85,10 @@ import Lockstep.Effects.Vm
 import Lockstep.Kernel.Engineering (Reported (..), Usage, noUsage, reportedUsage)
 import Lockstep.Kernel.Identity (ProjectId)
 
--- | Where a role works: the project's development VM, or the clean verifier.
+-- | Where a role works: the project's development VM, or a clean verifier slot (1 or 2) its run leases.
 data Place
   = DevelopmentOf ProjectId
-  | Verifier
+  | Verifier Int
   deriving (Eq)
 
 -- | How a role's invocation ended, as the Supervisor tells them apart.
@@ -132,15 +128,16 @@ data Ended
 
 data Machinery
   = Machinery
-  { holdDevelopment :: ProjectId -> IO (Either T.Text ())
-  -- ^ the project's development VM, started and reachable
+  { holdDevelopment :: ProjectId -> VmAllocation -> IO (Either T.Text ())
+  -- ^ the project's development VM, of this size, started and reachable
   , releaseDevelopment :: ProjectId -> IO ()
-  , acquireVerifier :: IO (Either T.Text ())
-  {- ^ the installation's verifier, confirmed stopped and then newly started
-  from the clean image (it holds this start's token), for this caller alone
+  , acquireVerifier :: Int -> T.Text -> IO (Either T.Text ())
+  {- ^ the verifier slot, confirmed stopped and then newly started from the
+  clean image for the lease (it holds the lease's token), for its holder alone
+  (the lease is the database's, 'Lockstep.Capacity')
   -}
-  , releaseVerifier :: IO (Either T.Text ())
-  -- ^ stops it (its disk is discarded), confirmed, and lets the next caller have it
+  , releaseVerifier :: Int -> IO (Either T.Text ())
+  -- ^ stops the slot's VM (its disk is discarded), confirmed
   , restoreIn :: Place -> BS.ByteString -> IO (Either T.Text ())
   -- ^ every role process of the place ended, then exactly these files, as the baseline
   , collectFrom :: Place -> IO (Either T.Text BS.ByteString)
@@ -151,10 +148,10 @@ data Machinery
   -- ^ the baseline's files changed or removed since it was restored
   , programsAt :: Place -> [T.Text] -> IO (Either T.Text [(T.Text, Bool)])
   -- ^ which of the programs the place's image provides (the readiness check)
-  , checkIn :: T.Text -> Int -> IO (Either T.Text RunResult)
-  -- ^ a check's command in the verifier, within the seconds given, its processes ended after
-  , fetchFrom :: T.Text -> IO (Either T.Text BS.ByteString)
-  -- ^ a file of the verifier's workspace
+  , checkIn :: Int -> T.Text -> Int -> IO (Either T.Text RunResult)
+  -- ^ a check's command in the verifier slot, within the seconds given, its processes ended after
+  , fetchFrom :: Int -> T.Text -> IO (Either T.Text BS.ByteString)
+  -- ^ a file of the verifier slot's workspace
   , invoke :: Place -> RoleRequest -> (Maybe Usage -> IO Bool) -> IO RoleResult
   {- ^ runs the role, its tools in the place as its account, until it ends
   (or its deadline); asked with the usage so far whether to cancel it. Every
@@ -182,9 +179,9 @@ data Checkpoint
 -- | The VMs the service wants, and the launcher request that says so.
 data Wanted
   = Wanted
-  { wantedProjects :: Set.Set ProjectId
-  , wantedVerifier :: Maybe T.Text
-  -- ^ the token of the verifier's current start
+  { wantedProjects :: Map.Map ProjectId VmAllocation
+  , wantedVerifiers :: Map.Map Int T.Text
+  -- ^ each verifier slot in use, with its lease's token (its current start)
   , wantedRequest :: T.Text
   }
 
@@ -205,19 +202,23 @@ liveDeadlines =
 
 {- | The real machinery: VMs through the launcher (@vms.desired@), tools and
 checks over SSH, roles through the provider container's exchange. Every VM
-not wanted is stopped at once (nothing runs while no run is active).
+not wanted is stopped at once (nothing runs while no run is active). Each
+request names every VM wanted now, so one project's VM, or one verifier
+slot, coming or going never stops another's: a verifier named again with the
+same lease token is left running ("runtime/vm/vms.sh").
 -}
 liveMachinery :: VmAllocation -> FilePath -> IO Machinery
 liveMachinery allocation stateDirectory = do
   first <- requestVms stateDirectory []
-  wanted <- newMVar (Wanted Set.empty Nothing first)
-  verifierLock <- newMVar ()
+  wanted <- newMVar (Wanted Map.empty Map.empty first)
   let
     publish change =
       modifyMVar_ wanted $ \w -> do
         let
           next = change w
-          specs = fmap (developmentSpec allocation) (Set.toList (wantedProjects next)) <> [verifierSpec allocation t | Just t <- [wantedVerifier next]]
+          specs =
+            [developmentSpec size project | (project, size) <- Map.toList (wantedProjects next)]
+              <> [verifierSpec allocation slot token | (slot, token) <- Map.toList (wantedVerifiers next)]
         request <- requestVms stateDirectory specs
         pure next {wantedRequest = request}
     started name = do
@@ -255,9 +256,9 @@ liveMachinery allocation stateDirectory = do
           case L.lookup (vmNameText name) (answerStopFailures a) of
             Just reason -> Left (T.pack "The VM " <> vmNameText name <> T.pack " could not be stopped: " <> reason)
             Nothing -> Right ()
-    verifierStopped = do
-      publish (\w -> w {wantedVerifier = Nothing})
-      confirmedStopped verifierVm
+    verifierStopped slot = do
+      publish (\w -> w {wantedVerifiers = Map.delete slot (wantedVerifiers w)})
+      confirmedStopped (verifierVm slot)
     {- Every process of the place's role accounts ended: ended by the guest, or
     gone with the VM, which the launcher confirms is not running. -}
     placeSettled place = do
@@ -269,50 +270,47 @@ liveMachinery allocation stateDirectory = do
           let
             stillWanted =
               case place of
-                DevelopmentOf project -> Set.member project (wantedProjects w)
-                Verifier -> isJust (wantedVerifier w)
+                DevelopmentOf project -> Map.member project (wantedProjects w)
+                Verifier slot -> Map.member slot (wantedVerifiers w)
           if stillWanted
             then pure (Left reason)
             else confirmedStopped (vmOf place)
-    freshVerifier = do
-      token <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString)
-      publish (\w -> w {wantedVerifier = Just token})
-      reached <- started verifierVm
+    freshVerifier slot token = do
+      publish (\w -> w {wantedVerifiers = Map.insert slot token (wantedVerifiers w)})
+      reached <- started (verifierVm slot)
       case reached of
         Left reason -> pure (Left reason)
         Right () -> do
-          said <- vmInstance verifierVm
+          said <- vmInstance (verifierVm slot)
           pure $ case said of
             Right t | t == token -> Right ()
-            Right _ -> Left (T.pack "The verifier that answered is not the one just started.")
+            Right _ -> Left (T.pack "The verifier that answered is not the one just started for this lease.")
             Left reason -> Left (T.pack "The verifier could not be confirmed fresh: " <> reason)
   pure
     Machinery
-      { holdDevelopment = \project -> do
-          publish (\w -> w {wantedProjects = Set.insert project (wantedProjects w)})
+      { holdDevelopment = \project size -> do
+          publish (\w -> w {wantedProjects = Map.insert project size (wantedProjects w)})
           started (developmentVm project)
-      , releaseDevelopment = \project ->
-          publish (\w -> w {wantedProjects = Set.delete project (wantedProjects w)})
-      , acquireVerifier = do
-          takeMVar verifierLock
-          -- A verifier still running from before is stopped first, confirmed: its disk is discarded.
-          result <- (verifierStopped >>= either (pure . Left) (const freshVerifier)) `onException` putMVar verifierLock ()
+      , releaseDevelopment = \project -> do
+          w <- readMVar wanted
+          when (Map.member project (wantedProjects w)) $
+            publish (\current -> current {wantedProjects = Map.delete project (wantedProjects current)})
+      , acquireVerifier = \slot token -> do
+          -- A verifier still running there from before is stopped first, confirmed: its disk is discarded.
+          result <- (verifierStopped slot >>= either (pure . Left) (const (freshVerifier slot token))) `onException` verifierStopped slot
           case result of
-            Left _ -> do
-              _ <- verifierStopped
-              putMVar verifierLock ()
+            Left _ -> void (verifierStopped slot)
             Right () -> pure ()
           pure result
-      , releaseVerifier =
-          verifierStopped `finally` putMVar verifierLock ()
+      , releaseVerifier = verifierStopped
       , restoreIn = \place -> restoreWorkspace (vmOf place) (workspaceOf place)
       , collectFrom = \place -> collectWorkspace (vmOf place) (workspaceOf place)
       , generatedIn = \place -> generatedOutputs (vmOf place) (workspaceOf place)
       , cleanIn = \place -> cleanWorkspace (vmOf place) (workspaceOf place)
       , intactIn = \place -> workspaceIntact (vmOf place) (workspaceOf place)
       , programsAt = programsIn . vmOf
-      , checkIn = runCheck verifierVm
-      , fetchFrom = fetchFile verifierVm
+      , checkIn = runCheck . verifierVm
+      , fetchFrom = fetchFile . verifierVm
       , invoke = invokeLive liveDeadlines
       , confirmEnded = \place name -> do
           provider <- confirmProviderEnded liveDeadlines name
@@ -326,20 +324,20 @@ vmOf :: Place -> VmName
 vmOf place =
   case place of
     DevelopmentOf project -> developmentVm project
-    Verifier -> verifierVm
+    Verifier slot -> verifierVm slot
 
 workspaceOf :: Place -> Workspace
 workspaceOf place =
   case place of
     DevelopmentOf _ -> DevelopmentWorkspace
-    Verifier -> CheckWorkspace
+    Verifier _ -> CheckWorkspace
 
 -- | Every role account that may have processes in the place.
 placeAccounts :: Place -> [Account]
 placeAccounts place =
   case place of
     DevelopmentOf _ -> [Engineer, Checker]
-    Verifier -> [Checker]
+    Verifier _ -> [Checker]
 
 {- | The account a role's tools run as: the one that may change the workspace
 only for a role given a tool that changes it (R2-B4); every other role reads
@@ -490,6 +488,7 @@ endingOf how stream =
                 <> T.pack (show code)
                 <> maybe (T.pack " without a result") (\subtype -> T.pack " (" <> subtype <> T.pack ")") (streamResult stream)
                 <> T.pack "; nothing it said is used. Check the provider's sign-in in Settings."
+                <> (if T.null (streamResultText stream) then T.empty else T.pack " It said: " <> T.take 600 (streamResultText stream))
             )
     EndedExited _ ->
       case (streamAnswer stream, streamResult stream) of

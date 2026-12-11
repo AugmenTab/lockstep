@@ -26,6 +26,9 @@ module Lockstep.Effects.Vm
   , developmentSpec
   , verifierSpec
   , requestVms
+  , VmUsage (..)
+  , Measured (..)
+  , readUsage
   , vmStarted
   , VmsAnswer (..)
   , vmsAnswer
@@ -56,10 +59,13 @@ import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Time (UTCTime)
 import Flipstone.Prelude
 import GHC.Clock (getMonotonicTimeNSec)
-import System.Directory (doesFileExist, renameFile)
+import GHC.Float (Double)
+import System.Directory (doesFileExist, getModificationTime, renameFile)
 import System.IO (FilePath)
+import Text.Read (readMaybe)
 import Text.Show (Show, show)
 
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
@@ -80,10 +86,10 @@ developmentVm :: ProjectId -> VmName
 developmentVm project =
   VmName (T.pack "dev-" <> T.filter (/= '-') (identityText project))
 
--- | The installation's one verification slot.
-verifierVm :: VmName
-verifierVm =
-  VmName (T.pack "verify")
+-- | One of the installation's verifier slots (1 or 2).
+verifierVm :: Int -> VmName
+verifierVm slot =
+  VmName (T.pack "verify-" <> T.pack (show slot))
 
 -- | What each VM is given (R2-B7: configured, within bounds).
 data VmAllocation
@@ -123,9 +129,61 @@ developmentSpec :: VmAllocation -> ProjectId -> VmSpec
 developmentSpec allocation project =
   VmSpec (T.pack "dev") (developmentVm project) allocation Nothing
 
-verifierSpec :: VmAllocation -> T.Text -> VmSpec
-verifierSpec allocation token =
-  VmSpec (T.pack "verify") verifierVm allocation (Just token)
+verifierSpec :: VmAllocation -> Int -> T.Text -> VmSpec
+verifierSpec allocation slot token =
+  VmSpec (T.pack "verify") (verifierVm slot) allocation (Just token)
+
+-- | One running VM as the launcher last measured it ('readUsage'); Nothing where it could not.
+data VmUsage
+  = VmUsage
+  { usageName :: T.Text
+  , usageReserved :: Maybe VmAllocation
+  , usageResidentKib :: Maybe Int
+  , usageCpuPercent :: Maybe Double
+  , usageDiskUsedKib :: Maybe Int
+  }
+
+-- | The host and Lockstep's running VMs, as the launcher last measured them.
+data Measured
+  = Measured
+  { measuredCpus :: Maybe Int
+  , measuredMemoryMib :: Maybe Int
+  , measuredFreeDiskGib :: Maybe Int
+  , measuredVms :: [VmUsage]
+  , measuredAt :: Maybe UTCTime
+  -- ^ when the measurement was written
+  }
+
+{- | The launcher's latest measurement (@vms.usage@, written every second
+while it runs); Nothing when there is none.
+-}
+readUsage :: FilePath -> IO (Maybe Measured)
+readUsage stateDirectory = do
+  let
+    path = stateDirectory <> "/vms.usage"
+  exists <- doesFileExist path
+  if not exists
+    then pure Nothing
+    else do
+      written <- getModificationTime path
+      fields <- fmap (T.splitOn (T.pack "\t")) . T.lines . TE.decodeUtf8With lenientDecode <$> BS.readFile path
+      let
+        number t = readMaybe (T.unpack t) :: Maybe Int
+        host = [(number c, number m, number f) | [k, c, m, f] <- fields, k == T.pack "host"]
+        vms =
+          [ VmUsage
+              { usageName = name
+              , usageReserved = VmAllocation <$> number c <*> number m <*> number d
+              , usageResidentKib = number rss
+              , usageCpuPercent = readMaybe (T.unpack cpu)
+              , usageDiskUsedKib = number used
+              }
+          | [k, name, c, m, d, rss, cpu, used] <- fields
+          , k == T.pack "vm"
+          ]
+      pure $ case host of
+        (c, m, f) : _ -> Just (Measured c m f vms (Just written))
+        [] -> Nothing
 
 {- | Asks the launcher for exactly these VMs (every other one is stopped), as
 a new request; its id is returned.

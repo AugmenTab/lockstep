@@ -42,7 +42,6 @@ module Lockstep.Fields
   , displayNameField
 
     -- * Engineering
-  , unitField
   , answerField
   , correctionField
   , runField
@@ -57,12 +56,26 @@ module Lockstep.Fields
   , tokensField
   , codeField
   , allowWriteField
+
+    -- * Shared capacity
+  , engineersField
+  , verifiersField
+  , cpusField
+  , memoryField
+  , diskField
+  , concurrencyField
+  , allowanceField
+  , renewAllowanceField
+  , roleModelField
+  , roleEffortField
   ) where
 
 import Brigid.Types qualified as B
 import Data.NonEmptyText qualified as NET
 import Data.Text qualified as T
 import Flipstone.Prelude
+
+import Lockstep.Kernel.Engineering (Role, roleText)
 
 name :: Char -> String -> B.Name
 name first rest =
@@ -162,9 +175,6 @@ workspaceNameField = name 'w' "orkspace_name"
 displayNameField :: B.Name
 displayNameField = name 'd' "isplay_name"
 
-unitField :: B.Name
-unitField = name 'u' "nit"
-
 answerField :: B.Name
 answerField = name 'a' "nswer"
 
@@ -210,3 +220,38 @@ codeField = name 'c' "ode"
 
 allowWriteField :: B.Name
 allowWriteField = name 'a' "llow_write"
+
+engineersField :: B.Name
+engineersField = name 'e' "ngineers"
+
+verifiersField :: B.Name
+verifiersField = name 'v' "erifiers"
+
+cpusField :: B.Name
+cpusField = name 'c' "pus"
+
+memoryField :: B.Name
+memoryField = name 'm' "emory"
+
+diskField :: B.Name
+diskField = name 'd' "isk"
+
+-- | Invocations of a provider account at once.
+concurrencyField :: B.Name
+concurrencyField = name 'c' "oncurrency"
+
+-- | Tokens a provider account may use (blank: no limit of its own).
+allowanceField :: B.Name
+allowanceField = name 'a' "llowance"
+
+-- | Counts the account's use from now.
+renewAllowanceField :: B.Name
+renewAllowanceField = name 'r' "enew_allowance"
+
+-- | One activity's own model (blank: inherited).
+roleModelField :: Role -> B.Name
+roleModelField role = name 'm' ("odel_" <> T.unpack (roleText role))
+
+-- | One activity's own effort (blank: inherited).
+roleEffortField :: Role -> B.Name
+roleEffortField role = name 'e' ("ffort_" <> T.unpack (roleText role))

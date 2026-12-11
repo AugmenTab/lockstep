@@ -5,6 +5,9 @@ module Lockstep.Database.Schema.Project
   , engineerTable
   , engineerIdField
   , engineerProjectField
+  , engineerIntentField
+  , engineerIntentByField
+  , engineerPriorityField
   , repositoryTable
   , repositoryEngineerField
   , repositoryPathField
@@ -22,9 +25,12 @@ import Lockstep.Data.HostPath (HostPath, hostPathField)
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration, configurationField)
 import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Data.Schedule (allocationField, intentField, roleOverridesField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
+import Lockstep.Kernel.Identity (HumanId)
 import Lockstep.Kernel.Repository (RepositoryObservation (..))
+import Lockstep.Kernel.Schedule (Intent)
 
 projectTable :: Entity.Table Project.Project
 projectTable =
@@ -49,6 +55,30 @@ engineerTable =
   Entity.mkEntityTable "engineer" (O.coerceField Entity.entityIdField) $
     Engineer.Engineer
       <$> O.marshallField Engineer.engineerProjectId engineerProjectField
+      <*> O.marshallField Engineer.engineerIntent engineerIntentField
+      <*> O.marshallField Engineer.engineerIntentBy engineerIntentByField
+      <*> O.marshallField Engineer.engineerPriority engineerPriorityField
+      <*> O.marshallField Engineer.engineerAllocation allocationField
+      <*> O.marshallField Engineer.engineerOverrides (roleOverridesField "overrides")
+      <*> O.marshallField Engineer.engineerRefusal engineerRefusalField
+      <*> O.marshallField Engineer.engineerRefusedUntil (O.nullableField (O.utcTimestampField "refused_until"))
+
+engineerRefusalField :: O.FieldDefinition O.NotNull T.Text
+engineerRefusalField =
+  O.setDefaultValue (O.textDefault T.empty) (O.unboundedTextField "refusal")
+
+engineerIntentField :: O.FieldDefinition O.NotNull Intent
+engineerIntentField =
+  intentField
+
+engineerIntentByField :: O.FieldDefinition O.Nullable (Maybe HumanId)
+engineerIntentByField =
+  O.nullableField (O.prefixField "intent_by" humanIdField)
+
+-- | Every Engineer that existed before R3 has the same priority: the one made first goes first.
+engineerPriorityField :: O.FieldDefinition O.NotNull Int32
+engineerPriorityField =
+  O.setDefaultValue (O.integerDefault 0) (O.integerField "priority")
 
 -- | One Engineer per project in this release.
 engineerProjectField :: O.FieldDefinition O.NotNull Project.ProjectId
