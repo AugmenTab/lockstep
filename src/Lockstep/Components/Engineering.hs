@@ -23,6 +23,7 @@ import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Types qualified as HTML
 import Brigid.Types qualified as B
 import Data.List qualified as L
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
@@ -508,7 +509,7 @@ providerSettings account =
   and the code field are not replaced under the person; only a running check's
   line is refreshed.
   -}
-  waitingForCode = maybe False (\check -> running (Just check) && signInAddress (checkOutput check) /= Nothing) (accountSignIn account)
+  waitingForCode = maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check))) (accountSignIn account)
   polling selector refreshing =
     if refreshing
       then
