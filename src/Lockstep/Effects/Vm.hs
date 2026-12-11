@@ -54,6 +54,7 @@ module Lockstep.Effects.Vm
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Exception (throwIO, try)
 import Data.ByteString qualified as BS
 import Data.List qualified as L
 import Data.Text qualified as T
@@ -65,6 +66,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Float (Double)
 import System.Directory (doesFileExist, getModificationTime, renameFile)
 import System.IO (FilePath)
+import System.IO.Error (isDoesNotExistError)
 import Text.Read (readMaybe)
 import Text.Show (Show, show)
 
@@ -224,11 +226,15 @@ vmsAnswer :: FilePath -> T.Text -> IO (Maybe VmsAnswer)
 vmsAnswer stateDirectory request = do
   let
     path = stateDirectory <> "/vms.status"
-  exists <- doesFileExist path
-  if not exists
-    then pure Nothing
-    else do
-      fields <- fmap (T.splitOn (T.pack "\t")) . T.lines . TE.decodeUtf8With lenientDecode <$> BS.readFile path
+  -- The launcher replaces the file by renaming another onto it; across the shared folder it can be missing for a moment, which is no answer yet.
+  read' <- try (BS.readFile path)
+  case read' of
+    Left e
+      | isDoesNotExistError e -> pure Nothing
+      | otherwise -> throwIO e
+    Right bytes -> do
+      let
+        fields = fmap (T.splitOn (T.pack "\t")) (T.lines (TE.decodeUtf8With lenientDecode bytes))
       pure $ case fields of
         [k, r] : rest
           | k == T.pack "request" && r == request ->

@@ -486,7 +486,8 @@ endingOf how stream =
           RoleFailed
             ( T.pack "The provider exited with status "
                 <> T.pack (show code)
-                <> maybe (T.pack " without a result") (\subtype -> T.pack " (" <> subtype <> T.pack ")") (streamResult stream)
+                -- The result's subtype is left out: a refused call can still say "success".
+                <> maybe (T.pack " without a result") (const T.empty) (streamResult stream)
                 <> T.pack "; nothing it said is used. Check the provider's sign-in in Settings."
                 <> (if T.null (streamResultText stream) then T.empty else T.pack " It said: " <> T.take 600 (streamResultText stream))
             )

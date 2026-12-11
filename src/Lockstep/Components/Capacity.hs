@@ -85,10 +85,14 @@ decisionText decision =
 -- | Ready work passed over because something it depends on is not finished.
 skippedText :: EngineerState -> [T.Text]
 skippedText state =
-  [ unitTitle unit <> " is skipped until " <> T.intercalate ", " (fmap prerequisite edges) <> " is finished."
+  [ unitTitle unit <> " is skipped until " <> listed (fmap prerequisite edges) <> (if L.length edges == 1 then " is finished." else " are finished.")
   | (unit, edges) <- stateSkipped state
   ]
  where
+  listed titles =
+    case L.reverse titles of
+      lastTitle : earlier@(_ : _) -> T.intercalate ", " (L.reverse earlier) <> " and " <> lastTitle
+      _ -> T.concat titles
   unitTitle = WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity
   prerequisite edge =
     maybe
