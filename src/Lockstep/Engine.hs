@@ -538,7 +538,7 @@ stepChecked engine r = do
       | not (L.and settled) ->
           toAttention engine key stage "An invocation of this run could not be confirmed ended (the provider, or a process it started in the VM). Nothing new runs until it is; Resume to try again."
       | stage /= Accepting && E.runStopRequested run -> finish engine key Stopped Ready "Stopped by you. Nothing from this run was accepted."
-      | stage /= Accepting && E.runPauseRequested run -> toPaused engine key stage "Paused by you. Resume the Engineer to continue."
+      | stage /= Accepting && E.runPauseRequested run -> toPaused engine key stage "Paused by you. Continue the Engineer to go on from here."
       | stage == Accepting -> acceptingStep engine r
       | otherwise -> do
           problem <- db engine (runBindingProblem run)
