@@ -109,6 +109,7 @@ tests:
     dependencies:
       - lockstep
       - aeson
+      - brigid
       - bytestring
       - containers
       - QuickCheck

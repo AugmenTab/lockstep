@@ -20,6 +20,8 @@ module Lockstep.Components.Engineering
 
 import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
+import Brigid.HTML.Types qualified as HTML
+import Brigid.Types qualified as B
 import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time qualified as Time
@@ -484,13 +486,16 @@ invocationRow invocation =
 providerSettings :: Account -> [Child grandparent]
 providerSettings account =
   [ E.div
-      ([classes "panel", A.id (elementId 'p' "rovider-account")] <> polling)
+      ([classes "panel", A.id (elementId 'p' "rovider-account")] <> polling "#provider-account" (anyRunning && not waitingForCode))
       ( [ E.h2 [] [E.text "Claude Code"]
         , E.p [classes "settings-intro"] [E.text "The Engineer's roles run Claude Code, signed in with your Claude subscription. Lockstep never uses an API key and has no other way to reach a model. The sign-in stays in the provider's container; project code never sees it."]
-        , summaryRow "Signed in" (signedInText (accountSignedIn account) (accountStatus account))
-        , postForm (Common.providerActionLink CheckStatusAction) [E.button [submitType, classes "outline"] [E.text "Check again"]]
+        , E.div
+            ([A.id (elementId 'p' "rovider-status")] <> polling "#provider-status" (running (accountStatus account) && waitingForCode))
+            [ summaryRow "Signed in" (signedInText (accountSignedIn account) (accountStatus account))
+            , postForm (Common.providerActionLink CheckStatusAction) [E.button [submitType, classes "outline"] [E.text "Check again"]]
+            ]
         , E.h2 [] [E.text "Sign in"]
-        , E.p [classes "small"] [E.text "Starts Claude Code's own sign-in. Open the address it shows, sign in with your Claude account, and paste the code you are given here."]
+        , E.p [classes "small"] [E.text "Starts Claude Code's own sign-in. Open Claude's sign-in page, sign in with your Claude account, and paste the code you are given here."]
         , postForm (Common.providerActionLink SignInAction) [E.button [submitType, classes "outline"] [E.text "Start signing in"]]
         ]
           <> maybe [] signInBody (accountSignIn account)
@@ -498,26 +503,42 @@ providerSettings account =
   ]
  where
   running = maybe False ((== Nothing) . checkEnding)
-  polling =
-    if running (accountStatus account) || running (accountSignIn account)
+  anyRunning = running (accountStatus account) || running (accountSignIn account)
+  {- While the sign-in waits for its code the panel stands still, so the link
+  and the code field are not replaced under the person; only a running check's
+  line is refreshed.
+  -}
+  waitingForCode = maybe False (\check -> running (Just check) && signInAddress (checkOutput check) /= Nothing) (accountSignIn account)
+  polling selector refreshing =
+    if refreshing
       then
         [ hx "get" (Common.linkText (Common.settingsSectionLink Providers))
         , hx "trigger" "every 2s"
-        , hx "select" "#provider-account"
+        , hx "select" selector
         , hx "swap" "outerHTML"
         ]
       else []
   signInBody check =
-    [ E.pre [classes "signin-output"] [E.text (if T.null (checkOutput check) then "Starting\8230" else checkOutput check)]
-    , case checkEnding check of
-        Nothing ->
-          postForm
+    case (checkEnding check, signInAddress (checkOutput check)) of
+      (Just ending, _) -> [E.p [classes "small"] [E.text ("This sign-in has ended: " <> endingText ending <> ". \"Signed in\" above shows the result.")]]
+      (Nothing, Nothing) -> [E.pre [classes "signin-output"] [E.text (if T.null (checkOutput check) then "Starting\8230" else checkOutput check)]]
+      (Nothing, Just address) ->
+        [ E.p [] [E.a [classes "primary", A.href (B.mkRawURL address), A.target HTML.Blank, A.rel HTML.Rel_NoOpener] [E.text "Open Claude's sign-in page"]]
+        , postForm
             (Common.providerActionLink SendCodeAction)
             [ E.div [] [textField F.codeField "Code" "" "The code the sign-in page showed." "" [A.required]]
             , E.button [submitType, classes "primary"] [E.text "Send code"]
             ]
-        Just ending -> E.p [classes "small"] [E.text ("This sign-in has ended: " <> endingText ending <> ". Check again to see the result.")]
-    ]
+        ]
+
+{- | The sign-in page's address in what the CLI printed: its first word that
+begins with @https://@. Nothing until the CLI has printed it. The link's
+attribute is written as it is, so an address with a character that could end
+it is not taken.
+-}
+signInAddress :: T.Text -> Maybe T.Text
+signInAddress output =
+  L.find (\word -> T.isPrefixOf "https://" word && T.all (`L.notElem` ['"', '\'', '<', '>', '\\']) word) (T.words output)
 
 signedInText :: Maybe SignedIn -> Maybe Check -> T.Text
 signedInText signed status =

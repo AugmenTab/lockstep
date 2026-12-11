@@ -293,7 +293,7 @@ instance Orb.HasHandler ProviderActionPost where
       case done of
         Right () -> do
           -- A person checks the sign-in: what was held for it may be tried again (and is held again if it is still refused).
-          when (providerActionOf (Orb.reqRoute req) == CheckStatusAction) $
+          when (providerActionOf (Orb.reqRoute req) /= SignInAction) $
             saveAccount (\account -> account {S.accountSignInNeeded = Nothing})
           redirect (Common.settingsSectionLink Providers)
         Left problem -> settingsResponse Orb.return409 owner Providers (Just (True, problem))

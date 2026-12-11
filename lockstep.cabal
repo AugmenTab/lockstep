@@ -274,6 +274,7 @@ test-suite lockstep-unit
       Lockstep.Kernel.RepositoryTest
       Lockstep.Kernel.RunnerTest
       Lockstep.Kernel.ScheduleTest
+      Lockstep.ProviderPanelTest
       Lockstep.SetupTest
   hs-source-dirs:
       test/unit
@@ -284,6 +285,7 @@ test-suite lockstep-unit
       QuickCheck
     , aeson
     , base
+    , brigid
     , bytestring
     , containers
     , flipstone-prelude

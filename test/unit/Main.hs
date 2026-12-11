@@ -15,6 +15,7 @@ import Lockstep.Kernel.RemoteTest qualified as RemoteTest
 import Lockstep.Kernel.RepositoryTest qualified as RepositoryTest
 import Lockstep.Kernel.RunnerTest qualified as RunnerTest
 import Lockstep.Kernel.ScheduleTest qualified as ScheduleTest
+import Lockstep.ProviderPanelTest qualified as ProviderPanelTest
 import Lockstep.SetupTest qualified as SetupTest
 
 main :: IO ()
@@ -33,4 +34,5 @@ main =
       , CandidateTest.tests
       , ConfigTest.tests
       , EndingTest.tests
+      , ProviderPanelTest.tests
       ]
