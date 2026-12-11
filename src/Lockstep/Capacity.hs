@@ -37,6 +37,7 @@ module Lockstep.Capacity
   , accountUse
   , recordProviderLimit
   , clearProviderLimit
+  , recordSignInNeeded
   , effectiveRoles
   , roleOrigin
   , overridableRoles
@@ -510,6 +511,7 @@ admitInvocation account invocation =
               { providerConcurrency = fromIntegral (S.accountConcurrency a)
               , providerRunning = useRunning use
               , providerCooldownUntil = S.accountCooldownUntil a
+              , providerSignInNeeded = isJust (S.accountSignInNeeded a)
               }
           overAllowance =
             case S.accountAllowance a of
@@ -518,6 +520,7 @@ admitInvocation account invocation =
               _ -> Nothing
         case (providerAdmits now state, overAllowance) of
           _ | not (S.accountConnected a) -> pure (Left (T.pack "Waiting: the account " <> S.accountLabel a <> T.pack " is not connected, so nothing is sent on it. Stop the run and choose a connected account in Settings."))
+          (Left ProviderSignedOut, _) -> pure (Left (T.pack "Waiting: Claude's sign-in has expired. Sign in again in Settings, AI providers, then press Check again."))
           (Left (ProviderBusy n), _) -> pure (Left (T.pack ("Waiting for the provider: " <> show n <> " invocations of the account may run at once.")))
           (Left (ProviderCoolingDown until'), _) -> pure (Left (T.pack "Waiting: the provider said the account reached a limit; it is asked again after " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M UTC" until') <> T.pack "."))
           (_, Just reason) -> pure (Left reason)
@@ -553,6 +556,15 @@ clearProviderLimit account =
     for_ found $ \row ->
       when (S.accountStrikes (DB.entity row) /= 0) $
         O.updateEntity DB.providerAccountTable (DB.entityKey row) (DB.entity row) {S.accountStrikes = 0}
+
+-- | The provider refused the account's sign-in: nothing is sent on it until a person has signed in again.
+recordSignInNeeded :: O.MonadOrville m => ProviderAccountId -> m ()
+recordSignInNeeded account =
+  O.withTransaction $ do
+    found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
+    for_ found $ \row -> do
+      now <- liftIO Time.getCurrentTime
+      O.updateEntity DB.providerAccountTable (DB.entityKey row) (DB.entity row) {S.accountSignInNeeded = Just now}
 
 -- | Changes the main account's limits, its row locked as admission locks it.
 saveAccount :: O.MonadOrville m => (S.ProviderAccount -> S.ProviderAccount) -> m ()

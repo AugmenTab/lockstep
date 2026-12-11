@@ -130,6 +130,7 @@ import Lockstep.Capacity
   , providerAccounts
   , recordProviderLimit
   , recordRefusal
+  , recordSignInNeeded
   , releaseLease
   , saveInstallationLimit
   , toVmAllocation
@@ -225,7 +226,7 @@ import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
-import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited)
+import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (askAboutFolderAgain, lockFolders)
 import Lockstep.Runs (artifactPath, changeDiff, plainName, sha256Hex)
@@ -1587,9 +1588,13 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
   let
     label = roleLabel role
     limited = outcome == E.OutcomeFailed && rateLimited detail
+    signedOut = outcome == E.OutcomeFailed && isJust account && signInRequired detail
   -- The account's limits in a row: one more, or none once an invocation ends otherwise.
+  when signedOut $
+    for_ account (db engine . recordSignInNeeded)
   personAsked <-
     case account of
+      Just _ | signedOut -> pure False
       Just a | limited -> db engine (recordProviderLimit a detail)
       Just a | outcome `L.elem` [E.OutcomeAnswered, E.OutcomeMalformed] -> False <$ db engine (clearProviderLimit a)
       _ -> pure False
@@ -1600,6 +1605,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
     account rests and the role is asked again after it (admission waits),
     without a person, unless the limit keeps coming back. -}
     _
+      | signedOut -> pure Nothing -- as after a limit: the role is asked again once the account is signed in
       | limited && personAsked ->
           Nothing <$ toAttention engine key (E.runStage run) ("The provider keeps saying the account reached a limit (" <> T.take 300 detail <> "). Lockstep stopped asking; Resume once the account has capacity again.")
       | limited -> pure Nothing

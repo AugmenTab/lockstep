@@ -46,6 +46,7 @@ module Lockstep.Kernel.Schedule
   , cooldownAfter
   , strikesBeforePerson
   , rateLimited
+  , signInRequired
   , consecutiveFailuresBeforePerson
   ) where
 
@@ -340,11 +341,15 @@ data ProviderState
   -- ^ invocations of the account not known to have ended
   , providerCooldownUntil :: Maybe UTCTime
   -- ^ after a rate or usage limit: nothing is sent before then
+  , providerSignInNeeded :: Bool
+  -- ^ the provider refused its sign-in: nothing is sent until a person has signed in again
   }
   deriving (Eq, Show)
 
 data ProviderWait
-  = -- | the account's invocations allowed at once are all running
+  = -- | the provider refused the account's sign-in
+    ProviderSignedOut
+  | -- | the account's invocations allowed at once are all running
     ProviderBusy Int
   | -- | the provider said a limit was reached; it is asked again after this
     ProviderCoolingDown UTCTime
@@ -354,6 +359,7 @@ data ProviderWait
 providerAdmits :: UTCTime -> ProviderState -> Either ProviderWait ()
 providerAdmits now state =
   case providerCooldownUntil state of
+    _ | providerSignInNeeded state -> Left ProviderSignedOut
     Just until' | until' > now -> Left (ProviderCoolingDown until')
     _
       | providerRunning state >= providerConcurrency state -> Left (ProviderBusy (providerConcurrency state))
@@ -384,6 +390,14 @@ invocation is retried after a rest, not reported as the Engineer's failure.
 rateLimited :: T.Text -> Bool
 rateLimited said =
   L.any ((`T.isInfixOf` T.toLower said) . T.pack) ["rate limit", "rate_limit", "usage limit", "limit reached", "overloaded", "429 ", "status 429", "too many requests"]
+
+{- | Whether what the provider said is that the account must sign in again (its
+sign-in expired or was refused): that too is the account's, not the work's,
+so it holds the account instead of using up one Work Unit after another.
+-}
+signInRequired :: T.Text -> Bool
+signInRequired said =
+  L.any ((`T.isInfixOf` T.toLower said) . T.pack) ["failed to authenticate", "authentication_error", "api error: 401", "oauth token has expired", "not logged in", "run /login"]
 
 -- | Runs of one Work Unit failing in a row before it waits for a person instead of being taken again.
 consecutiveFailuresBeforePerson :: Int

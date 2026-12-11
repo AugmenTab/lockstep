@@ -121,6 +121,10 @@ data ProviderAccount
   (none: only each run's own allowance applies)
   -}
   , accountAllowanceSince :: Time.UTCTime
+  , accountSignInNeeded :: Maybe Time.UTCTime
+  {- ^ when the provider refused its sign-in: nothing is sent until a person
+  has signed in again (and says so: Settings' Check again)
+  -}
   }
 
 type instance Entity.EntityKey ProviderAccount = ProviderAccountId
@@ -152,6 +156,7 @@ newAccount name label now =
     , accountLastLimit = T.empty
     , accountAllowance = Nothing
     , accountAllowanceSince = now
+    , accountSignInNeeded = Nothing
     }
 
 data LeaseState

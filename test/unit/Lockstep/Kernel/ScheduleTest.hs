@@ -36,6 +36,7 @@ import Lockstep.Kernel.Schedule
   , rateLimited
   , reservedForVerifiers
   , schedule
+  , signInRequired
   )
 
 project :: Word64 -> ProjectId
@@ -132,7 +133,8 @@ tests =
     , testCase "the provider's concurrency and cooldown" $ do
         let
           at = Time.UTCTime (Time.fromGregorian 2026 1 1)
-          state = ProviderState {providerConcurrency = 2, providerRunning = 1, providerCooldownUntil = Nothing}
+          state = ProviderState {providerConcurrency = 2, providerRunning = 1, providerCooldownUntil = Nothing, providerSignInNeeded = False}
+        providerAdmits (at 0) state {providerSignInNeeded = True} @?= Left ProviderSignedOut
         providerAdmits (at 0) state @?= Right ()
         providerAdmits (at 0) state {providerRunning = 2} @?= Left (ProviderBusy 2)
         providerAdmits (at 0) state {providerCooldownUntil = Just (at 60)} @?= Left (ProviderCoolingDown (at 60))
@@ -141,6 +143,8 @@ tests =
     , testCase "a limit of the account is told from a failure of the work" $ do
         fmap (rateLimited . T.pack) ["You have hit your usage limit.", "HTTP 429 Too Many Requests", "API is Overloaded"] @?= [True, True, True]
         fmap (rateLimited . T.pack) ["You are not signed in.", "the token allowance"] @?= [False, False]
+        fmap (signInRequired . T.pack) ["Failed to authenticate. API Error: 401 OAuth access token has expired.", "Not logged in \183 Please run /login"] @?= [True, True]
+        fmap (signInRequired . T.pack) ["The provider exited with status 1; nothing it said is used. Check the provider's sign-in in Settings.", "HTTP 429"] @?= [False, False]
     ]
 
 isWaiting :: Decision -> Bool

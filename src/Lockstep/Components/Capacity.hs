@@ -254,6 +254,7 @@ accountPanel now (entity, use) =
               <> utc (S.accountAllowanceSince account)
           )
       , if useUnknown use > 0 then E.p [classes "small"] [E.text (number (useUnknown use) <> " invocations ended without their whole usage being reported; what they used is unknown.")] else E.noElement
+      , maybe E.noElement (summaryRow "Sign-in refused" . (<> " \183 sign in again above, then press Check again") . utc) (S.accountSignInNeeded account)
       , maybe E.noElement (summaryRow "Resting until" . utc) resting
       , if T.null (S.accountLastLimit account) then E.noElement else summaryRow "Last limit" (S.accountLastLimit account)
       , E.form

@@ -98,6 +98,7 @@ tests =
     , testCase "two Engineers work at the same time and go on by themselves; blocked work is skipped and keeps its place" continuous
     , testCase "a question does not hold up its Engineer; answered, its work goes on in a fresh run on the head as it is" questionsAside
     , testCase "the provider account's concurrency and its limits hold invocations back, visibly, without asking a person" providerSlots
+    , testCase "an expired sign-in holds every Engineer, spending no Work Unit, until a person has signed in again" signInExpires
     , testCase "only the project's first eligible Ready Work Unit starts, one run at a time in a project, and no more projects than Engineers allowed at once" startRules
     , testCase "a provider failure, the token allowance and an answer without usage ask a person" attention
     , testCase "an invocation whose end cannot be confirmed blocks every dispatch until it is" quarantine
@@ -1392,6 +1393,32 @@ providerSlots =
     assertEqual "no person is asked" Planning . E.runStage =<< runOf setup second
     orville setup (requestStop second)
     void (reaches setup second Stopped)
+
+{- | The provider refuses the sign-in: the run waits (saying so) instead of
+asking about its Work Unit, the Engineer's other work stays in Ready, and
+once its person has signed in and pressed Check again the run goes on.
+-}
+signInExpires :: Assertion
+signInExpires =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Signed out"
+    first <- addUnit setup project "First"
+    second <- addUnit setup project "Second"
+    script (setupFixture setup) [(Planner, providerFailure "It said: Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.")]
+    startsEngineer setup project
+    until' "the run to wait for the sign-in" (L.any (("sign-in has expired" `T.isInfixOf`) . E.runWaiting . DB.entity) <$> runsOf setup first)
+    threadDelay 3000000
+    assertEqual "nothing more was sent" 1 . L.length =<< promptsTo (setupFixture setup) Planner
+    assertEqual "no person is asked about the work" InProgress =<< columnOf setup first
+    assertEqual "the next Work Unit is not spent" Ready =<< columnOf setup second
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    orville setup (saveAccount (\account -> account {S.accountSignInNeeded = Nothing}))
+    until' "the Planner to be asked again" (readIORef planning)
+    runs <- runsOf setup first
+    for_ runs $ \r -> do
+      orville setup (requestStop (DB.entityKey r))
+      void (reaches setup (DB.entityKey r) Stopped)
 
 {- | The service stops while a running Engineer's candidate is being verified:
 started again, it finishes the work by itself (its person started it before),

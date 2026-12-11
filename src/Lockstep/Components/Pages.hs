@@ -22,7 +22,7 @@ import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Brigid.Types qualified as B
 import Data.List qualified as L
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
@@ -119,25 +119,26 @@ homePage found unordered =
   , E.div
       [classes "stats"]
       [ stat "Engineers working" (known (number . viewWorking)) (Just (T.pack " / " <> known (number . limitEngineers . viewLimits))) projectCount
-      , stat "Needs your attention" (number (L.length attention + L.length failedSetups)) Nothing (T.pack "Questions, and projects whose setup needs you")
+      , stat "Needs your attention" (number (L.length attention + L.length failedSetups + L.length signedOut)) Nothing (T.pack "Questions, and projects whose setup needs you")
       , stat "Memory reserved" (known (number . allocationMemoryMib . viewReserved)) (Just (T.pack " / " <> known (number . allocationMemoryMib . limitBudget . viewLimits) <> T.pack " MiB")) (T.pack "By working Engineers and the verifiers")
       , stat "Model invocations" (maybe unknown (number . L.sum . fmap (useRunning . snd) . installationAccounts) found) (fmap (\i -> T.pack " / " <> number (L.sum [S.accountConcurrency (DB.entity a) | (a, _) <- installationAccounts i, S.accountConnected (DB.entity a)])) found) (T.pack "Running on your subscription")
       ]
-  , if L.null attention
+  , if L.null attention && L.null signedOut
       then E.noElement
       else
         E.div
           [classes "panel subpage"]
           ( E.h2 [] [E.text (T.pack "Needs your attention")]
-              : fmap
-                ( \(project, unit) ->
-                    E.div
-                      [classes "listrow"]
-                      [ E.div [] [E.strong [] [E.text (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))], E.div [classes "small"] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject project))))]]
-                      , E.a [classes "outline", A.href (Common.projectLink (DB.entityKey (summaryProject project)))] [E.text (T.pack "Open project")]
-                      ]
-                )
-                attention
+              : fmap signInRow signedOut
+                <> fmap
+                  ( \(project, unit) ->
+                      E.div
+                        [classes "listrow"]
+                        [ E.div [] [E.strong [] [E.text (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))], E.div [classes "small"] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject project))))]]
+                        , E.a [classes "outline", A.href (Common.projectLink (DB.entityKey (summaryProject project)))] [E.text (T.pack "Open project")]
+                        ]
+                  )
+                  attention
           )
   , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Projects")], E.span [] [E.text (projectCount <> T.pack ", by priority")]]
   , if L.null projects
@@ -158,6 +159,13 @@ homePage found unordered =
   place (summary, _) = fromMaybe (L.length states) (L.findIndex ((== DB.entityKey (summaryProject summary)) . DB.entityKey . stateProject) states)
   projects = L.sortOn place unordered
   attention = [(summary, unit) | (summary, queue) <- projects, unit <- unitsIn NeedsAttention queue]
+  signedOut = [DB.entity a | (a, _) <- maybe [] installationAccounts found, isJust (S.accountSignInNeeded (DB.entity a))]
+  signInRow account =
+    E.div
+      [classes "listrow"]
+      [ E.div [] [E.strong [] [E.text (T.pack "Sign in again")], E.div [classes "small"] [E.text (S.accountLabel account <> T.pack ": its sign-in has expired, so every Engineer waits.")]]
+      , E.a [classes "outline", A.href (Common.settingsSectionLink Providers)] [E.text (T.pack "Open AI providers")]
+      ]
   failedSetups = L.filter ((== SetupNeedsAttention) . setupState . summarySetup . fst) projects
 
 number :: Integral a => a -> T.Text
