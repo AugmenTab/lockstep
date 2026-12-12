@@ -9,12 +9,15 @@
 # image every time it starts and thrown away when it stops; the token, the
 # slot's lease, new for each start, is written into it so the service can
 # confirm it reached this start's VM, and a later request naming the same
-# token keeps that start running). Every VM not named is stopped. The watcher
-# applies a new request (apply_vms) and answers in vms.status: "request TAB id", then "vm TAB name TAB started TAB port" or
-# "vm TAB name TAB failed TAB reason" for each VM named, and
-# "vm TAB name TAB stopped" (stopped now, or not running) or
-# "vm TAB name TAB stop-failed TAB reason" for every other VM it has: a VM is
-# known to be stopped only when the answer says so. While a VM could not be
+# token keeps that start running), and "stop TAB name" for each VM the service
+# needs confirmed stopped, whether or not it was ever made. Every VM not named
+# to run is stopped. The watcher applies a new request (apply_vms) and answers
+# in vms.status: "request TAB id", then "vm TAB name TAB started TAB port" or
+# "vm TAB name TAB failed TAB reason" for each VM named to run, and
+# "vm TAB name TAB stopped" (stopped now, or not running: also for a VM named
+# in a stop line that was never made) or "vm TAB name TAB stop-failed TAB
+# reason" for every other VM it has: a VM is known to be stopped only when the
+# answer says so. While a VM could not be
 # stopped, no VM is started (what it holds is not given to another). Started
 # means QEMU runs; the service waits for the VM's SSH
 # itself. A VM's QEMU is only ever signalled after its identity is checked (the
@@ -279,12 +282,15 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   [ -f "$backing" ] || { echo "$backing"; return; }
   key="$backing $vm_image_digest"
   [ "$backing" = "$vm_dir/base.img" ] || key="$backing $(cat "$vm_dir/provisioned.sha256")"
+  # The disk's size is part of what it was made as: asked for at another size, it is made again at that size.
+  key="$key ${disk}G"
   vm_prepare "$name"
   vm_write_access
   vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
   # A verifier always starts from the clean image; a development VM's disk is
-  # made again when the image changed (it holds nothing a run needs: each
-  # step restores its workspace).
+  # made again when the image or its size changed (it holds nothing a run
+  # needs: each step restores its workspace), so the size recorded is the
+  # disk's own.
   [ "$kind" = verify ] && rm -f "$d/disk.qcow2"
   [ "$(cat "$d/backing" 2>/dev/null || true)" = "$key" ] || rm -f "$d/disk.qcow2"
   if [ ! -f "$d/disk.qcow2" ]; then
@@ -378,7 +384,7 @@ vm_stop() { # NAME
 # Decides the current VM request: every VM named is started, every other stopped.
 apply_vms() {
   local desired=$state_dir/vms.desired snapshot status request kind name cpus mem disk token why d stuck=""
-  local -a wanted=()
+  local -a wanted=() confirm=()
   snapshot=$(mktemp "$state_dir/vms.snapshot.XXXXXX")
   status=$(mktemp "$state_dir/vms.status.XXXXXX")
   cp "$desired" "$snapshot"
@@ -389,6 +395,9 @@ apply_vms() {
   while IFS="$tab" read -r kind name _; do
     case "$kind:$name" in
       dev:dev-[0-9a-f]* | verify:verify-[0-9]) wanted+=("$name") ;;
+      stop:dev-[0-9a-f]* | stop:verify-[0-9])
+        [[ $name =~ ^[a-z0-9-]{1,48}$ ]] && confirm+=("$name")
+        ;;
     esac
   done < <(sed 1d "$snapshot")
   for d in "$vm_dir"/*/; do
@@ -411,6 +420,13 @@ apply_vms() {
         fi
         ;;
     esac
+  done
+  # A VM the service asks about that was never made (no folder, so no QEMU of it) is not running.
+  for name in ${confirm[@]+"${confirm[@]}"}; do
+    case " ${wanted[*]-} " in
+      *" $name "*) continue ;;
+    esac
+    [ -d "$vm_dir/$name" ] || printf 'vm\t%s\tstopped\n' "$name" >> "$status"
   done
   wanted=()
   while IFS="$tab" read -r kind name cpus mem disk token; do

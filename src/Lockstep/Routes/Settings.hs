@@ -25,7 +25,7 @@ import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orb qualified
 
-import Lockstep.Capacity (Installation (..), ScheduleView (..), releaseProviderHold, saveAccount, saveInstallationLimit)
+import Lockstep.Capacity (Installation (..), releaseProviderHold, saveAccount, saveLimits)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (settingsPage)
 import Lockstep.Data.Engineering qualified as Eng
@@ -39,7 +39,7 @@ import Lockstep.Engine (effectiveSetting, saveSetting)
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Engineering (parseModel)
-import Lockstep.Kernel.Schedule (HostSize (..), limitsProblem)
+import Lockstep.Kernel.Schedule (HostSize (..))
 import Lockstep.ProviderAccount (checkStatus, readAccount, sendSignInCode, startSignIn)
 import Lockstep.Routes.Common (ProviderAction (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
@@ -180,16 +180,13 @@ instance Orb.HasHandler SettingsSectionPost where
                   Left problem -> refused problem
                   Right change -> do
                     let
-                      vm = installationVm current
-                      limits = S.limitsOf vm (change (viewLimit (installationSchedule current)))
                       host = do
                         measured <- installationMeasured current
                         HostSize <$> Vm.measuredCpus measured <*> Vm.measuredMemoryMib measured <*> Vm.measuredFreeDiskGib measured
-                    case limitsProblem host vm limits of
-                      Just problem -> refused problem
-                      Nothing -> do
-                        saveInstallationLimit change
-                        redirect (Common.settingsSectionLink Resources)
+                    saved <- saveLimits (installationVm current) host change
+                    case saved of
+                      Left problem -> refused problem
+                      Right () -> redirect (Common.settingsSectionLink Resources)
           Providers ->
             case accountLimits form of
               Left problem -> refused problem

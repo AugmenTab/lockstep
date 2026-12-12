@@ -188,10 +188,11 @@ readUsage stateDirectory = do
         [] -> Nothing
 
 {- | Asks the launcher for exactly these VMs (every other one is stopped), as
-a new request; its id is returned.
+a new request, naming each VM of the second list that the answer must say is
+stopped, even one that was never made; the request's id is returned.
 -}
-requestVms :: FilePath -> [VmSpec] -> IO T.Text
-requestVms stateDirectory specs = do
+requestVms :: FilePath -> [VmSpec] -> [VmName] -> IO T.Text
+requestVms stateDirectory specs confirm = do
   stamp <- getMonotonicTimeNSec
   let
     request = T.pack (show stamp)
@@ -206,7 +207,8 @@ requestVms stateDirectory specs = do
           ]
             <> maybe [] pure (specToken spec)
         )
-    body = T.unlines ((T.pack "request\t" <> request) : fmap line specs)
+    stop name = T.pack "stop\t" <> vmNameText name
+    body = T.unlines ((T.pack "request\t" <> request) : fmap line specs <> fmap stop confirm)
     target = stateDirectory <> "/vms.desired"
   BS.writeFile (target <> ".partial") (TE.encodeUtf8 body)
   renameFile (target <> ".partial") target

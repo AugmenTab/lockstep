@@ -59,6 +59,7 @@ import Lockstep.Effects.Vm
   ( Account (..)
   , VmAllocation
   , VmName
+  , VmSpec (..)
   , VmsAnswer (..)
   , Workspace (..)
   , cancelToolCall
@@ -199,6 +200,11 @@ data Wanted
   { wantedProjects :: Map.Map ProjectId VmAllocation
   , wantedVerifiers :: Map.Map Int T.Text
   -- ^ each verifier slot in use, with its lease's token (its current start)
+  , wantedConfirm :: [VmName]
+  {- ^ each VM not wanted that the service needs the launcher to say is
+  stopped, even one it never made (a slot's first lease, a VM reserved just
+  before the service stopped)
+  -}
   , wantedRequest :: T.Text
   }
 
@@ -226,8 +232,8 @@ same lease token is left running ("runtime/vm/vms.sh").
 -}
 liveMachinery :: VmAllocation -> FilePath -> IO Machinery
 liveMachinery allocation stateDirectory = do
-  first <- requestVms stateDirectory []
-  wanted <- newMVar (Wanted Map.empty Map.empty first)
+  first <- requestVms stateDirectory [] []
+  wanted <- newMVar (Wanted Map.empty Map.empty [] first)
   let
     publish change =
       modifyMVar_ wanted $ \w -> do
@@ -236,8 +242,10 @@ liveMachinery allocation stateDirectory = do
           specs =
             [developmentSpec size project | (project, size) <- Map.toList (wantedProjects next)]
               <> [verifierSpec allocation slot token | (slot, token) <- Map.toList (wantedVerifiers next)]
-        request <- requestVms stateDirectory specs
-        pure next {wantedRequest = request}
+          -- A VM wanted again is no longer one to confirm stopped.
+          confirm = L.filter (`L.notElem` fmap specName specs) (L.nub (wantedConfirm next))
+        request <- requestVms stateDirectory specs confirm
+        pure next {wantedConfirm = confirm, wantedRequest = request}
     started name = do
       deadline <- (+ 600000000000) <$> getMonotonicTimeNSec
       let
@@ -264,10 +272,12 @@ liveMachinery allocation stateDirectory = do
               | n <= (0 :: Int) -> pure (Left (T.pack "The launcher did not answer. Is ./lockstep running?"))
               | otherwise -> threadDelay 1000000 >> loop (n - 1)
       loop 600
-    {- The launcher answered a request that does not want the VM by saying it
-    is not running (stopped now, or already): its absence from the answer, or
-    a stop that failed, is no proof. -}
-    confirmedStopped name = do
+    {- The VM is no longer wanted (the change), and the launcher answered a
+    request that names it to confirm by saying it is not running (stopped now,
+    already, or never made): its absence from the answer, or a stop that
+    failed, is no proof. -}
+    stopping name change = do
+      publish (\w -> let next = change w in next {wantedConfirm = name : wantedConfirm next})
       answer <- answered
       pure $ case answer of
         Left reason -> Left reason
@@ -276,10 +286,10 @@ liveMachinery allocation stateDirectory = do
             (Just reason, _) -> Left (T.pack "The VM " <> vmNameText name <> T.pack " could not be stopped: " <> reason)
             (Nothing, True) -> Right ()
             (Nothing, False) -> Left (T.pack "The launcher did not confirm that the VM " <> vmNameText name <> T.pack " is stopped.")
+    confirmedStopped name = stopping name id
     -- Whatever runs in the slot is stopped: only for the lease that holds it now, before its own start.
-    slotStopped slot = do
-      publish (\w -> w {wantedVerifiers = Map.delete slot (wantedVerifiers w)})
-      confirmedStopped (verifierVm slot)
+    slotStopped slot =
+      stopping (verifierVm slot) (\w -> w {wantedVerifiers = Map.delete slot (wantedVerifiers w)})
     {- The lease's start of the slot is stopped. A later lease's start is never
     touched: it was made only after the slot's earlier VM was confirmed stopped
     ('acquireVerifier'), so this lease's is gone already. -}
@@ -331,9 +341,8 @@ liveMachinery allocation stateDirectory = do
       { holdDevelopment = \project size -> do
           publish (\w -> w {wantedProjects = Map.insert project size (wantedProjects w)})
           started (developmentVm project)
-      , releaseDevelopment = \project -> do
-          publish (\current -> current {wantedProjects = Map.delete project (wantedProjects current)})
-          confirmedStopped (developmentVm project)
+      , releaseDevelopment = \project ->
+          stopping (developmentVm project) (\current -> current {wantedProjects = Map.delete project (wantedProjects current)})
       , acquireVerifier = \slot token -> do
           -- A verifier still running there from before is stopped first, confirmed: its disk is discarded.
           result <- (slotStopped slot >>= either (pure . Left) (const (freshVerifier slot token))) `onException` slotStopped slot

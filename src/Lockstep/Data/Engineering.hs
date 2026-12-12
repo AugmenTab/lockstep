@@ -145,6 +145,11 @@ data Run
   {- ^ its development VM's size, fixed when it was claimed (a change of its
   Engineer's size applies to its next run); none: a run made before R3-B3
   -}
+  , runBaseline :: Maybe RunId
+  {- ^ a revalidation planned afresh (its obligations changed): the unit's
+  accepted run, whose bound Contract its new one is a revision of, so dropping
+  or weakening what was accepted needs the usual justification and approval
+  -}
   }
 
 type instance Entity.EntityKey Run = RunId
@@ -361,7 +366,10 @@ usageReportOf reported =
     ReportedNone -> UsageNone
 
 {- | Whether the invocation's whole usage is known: reported in full; for one
-recorded before reports were kept, judged from how it ended.
+recorded before reports were kept, only an answer (read or not) is known to
+have come with its final report. Any other ending of such an invocation (a
+failure, a limit, a time-out, a cancel) may have reported only part of what it
+used, so its whole usage stays unknown.
 -}
 usageComplete :: Invocation -> Bool
 usageComplete invocation =
@@ -369,7 +377,7 @@ usageComplete invocation =
     Just report -> report == UsageFinal
     Nothing ->
       isJust (invocationUsage invocation)
-        && invocationOutcome invocation `L.notElem` [OutcomeUsageUnknown, OutcomeUnsettled, OutcomeInterrupted, OutcomeCancelled]
+        && invocationOutcome invocation `L.elem` [OutcomeAnswered, OutcomeMalformed]
 
 invocationUsage :: Invocation -> Maybe Usage
 invocationUsage invocation =

@@ -11,11 +11,13 @@ module Lockstep.Capacity
   , installationLimit
   , lockInstallationLimit
   , saveInstallationLimit
+  , saveLimits
   , providerAccounts
   , mainAccount
   , engineerOf
   , engineersInOrder
   , effectiveAllocation
+  , continuationSize
   , toVmAllocation
   , fromVmAllocation
   , activeStages
@@ -35,6 +37,7 @@ module Lockstep.Capacity
   , releaseLease
   , leases
   , admitInvocation
+  , lockAccount
   , AccountUse (..)
   , accountUse
   , recordProviderLimit
@@ -60,7 +63,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -96,8 +99,10 @@ import Lockstep.Kernel.Schedule
   , Waiting (..)
   , Work (..)
   , addAllocation
+  , allocationLabel
   , claimAdmits
   , cooldownAfter
+  , fitsWithin
   , largerAllocation
   , limitsProblem
   , noAllocation
@@ -149,6 +154,44 @@ saveInstallationLimit change =
     found <- lockInstallationLimit
     for_ found $ \row -> O.updateEntity DB.installationLimitTable (DB.entityKey row) (change (DB.entity row))
 
+{- | A person's change of the installation's limits, its row locked as every
+claim and every verifier grant locks it: refused when the limits cannot be
+used ('limitsProblem'), or when what is held now does not fit the new budget,
+counted as admission counts it: every development VM until its stop is
+confirmed, every writing run's VM, and the verifier slots configured or in
+use, whichever is more. So a verifier slot granted after the change is always
+one the budget holds.
+-}
+saveLimits :: O.MonadOrville m => Allocation -> Maybe HostSize -> (S.InstallationLimit -> S.InstallationLimit) -> m (Either T.Text ())
+saveLimits vm host change =
+  O.withTransaction $ do
+    found <- lockInstallationLimit
+    case found of
+      Nothing -> pure (Left (T.pack "Lockstep is still starting; try again in a moment."))
+      Just row -> do
+        let
+          next = change (DB.entity row)
+        limits <- heldLimits vm next
+        writing <- writingRuns
+        engineers <- engineersInOrder
+        let
+          development = L.foldl' addAllocation noAllocation (fmap (heldBy vm writing . DB.entity) engineers)
+          held = addAllocation (reservedForVerifiers limits) development
+        case limitsProblem host vm (S.limitsOf vm next) of
+          Just problem -> pure (Left problem)
+          Nothing
+            | not (fitsWithin (limitBudget limits) held) ->
+                pure
+                  ( Left
+                      ( T.pack "The work running now holds "
+                          <> allocationLabel development
+                          <> T.pack " of development VMs, and the verifier slots "
+                          <> allocationLabel (reservedForVerifiers limits)
+                          <> T.pack ": the new budget does not hold that. Change it once that work has finished, or stop it first."
+                      )
+                  )
+            | otherwise -> Right () <$ O.updateEntity DB.installationLimitTable (DB.entityKey row) next
+
 rowLock :: O.SelectOptions
 rowLock =
   O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
@@ -175,6 +218,14 @@ engineersInOrder =
 effectiveAllocation :: Allocation -> Engineer.Engineer -> Allocation
 effectiveAllocation vm engineer =
   fromMaybe vm (Engineer.engineerAllocation engineer)
+
+{- | The development VM a paused run goes on with, or is continued in a fresh
+linked run with: the size it was claimed with (its Engineer's now, for a run
+claimed before sizes were fixed), whatever its Engineer's size is now.
+-}
+continuationSize :: Allocation -> Engineer.Engineer -> E.Run -> Allocation
+continuationSize vm engineer run =
+  fromMaybe (effectiveAllocation vm engineer) (E.runAllocation run)
 
 toVmAllocation :: Allocation -> Vm.VmAllocation
 toVmAllocation (Allocation cpus memory disk) =
@@ -296,8 +347,12 @@ claimRefusal stateDirectory vm project authority work = do
               pure (Just (T.pack "Its person started, paused or stopped it since this was proposed; it is decided again."))
         _ -> do
           view <- scheduleOf stateDirectory vm (Just (project, authority))
+          continued <-
+            case work of
+              ContinueRun key -> O.findEntity DB.runTable key
+              StartUnit _ -> pure Nothing
           let
-            size = effectiveAllocation vm (DB.entity e)
+            size = maybe (effectiveAllocation vm (DB.entity e)) (continuationSize vm (DB.entity e) . DB.entity) continued
           pure $ case (hostRefusal measured now size (S.limitsOf vm (DB.entity row)), view) of
             (Just reason, _) -> Just reason
             (_, Nothing) -> Just (T.pack "The installation's limits are not set up yet; try again in a moment.")
@@ -421,6 +476,7 @@ scheduleOf stateDirectory vm claimant = do
             p
       let
         claiming s = fmap fst claimant == Just (DB.entityKey (stateProject s))
+        paused s = listToMaybe [r | r <- stateRuns s, E.runStage (DB.entity r) == Paused]
         candidate s =
           Candidate
             { candidateProject = DB.entityKey (stateProject s)
@@ -430,12 +486,13 @@ scheduleOf stateDirectory vm claimant = do
                   _ -> Engineer.engineerIntent (DB.entity (stateEngineer s))
             , candidateWriting = stateWriting s
             , candidateWork =
-                case [r | r <- stateRuns s, E.runStage (DB.entity r) == Paused] of
+                case paused s of
                   -- What was just refused is not proposed again at once, so it takes no capacity from others.
                   _ | isJust (refusedNow s) && not (claiming s) -> Nothing
-                  r : _ -> Just (ContinueRun (DB.entityKey r))
-                  [] -> StartUnit . DB.entityKey <$> stateNext s
-            , candidateAllocation = stateAllocation s
+                  Just r -> Just (ContinueRun (DB.entityKey r))
+                  Nothing -> StartUnit . DB.entityKey <$> stateNext s
+            , -- A continuation (answered, paused, recovered) goes on at the size its run was claimed with.
+              candidateAllocation = maybe (stateAllocation s) (continuationSize vm (DB.entity (stateEngineer s)) . DB.entity) (paused s)
             , candidateHeld = stateHeld s
             }
         candidates = fmap candidate states
@@ -506,19 +563,26 @@ loadInstallation stateDirectory vm = do
 
 -- Verifier leases -----------------------------------------------------------------------
 
-{- | A free verifier slot (of the first @slots@) for the run, under a new
-lease, or Nothing while every one is held (or unconfirmed). The run's own
-lease, if it holds one, is not given again.
+{- | A free verifier slot for the run, under a new lease, or Nothing while as
+many slots are in use (held, or not confirmed stopped) as the installation
+configures, whichever slots those are: a slot still in use beyond a lowered
+setting keeps what the budget reserves for it, so no other is given meanwhile.
+The limits are locked first, as a claim and a change of the settings lock
+them, so a grant and an edit never both rely on the same capacity.
 -}
-claimLease :: O.MonadOrville m => Int -> RunId -> m (Maybe (Int32, T.Text))
-claimLease slots run =
+claimLease :: O.MonadOrville m => RunId -> m (Maybe (Int32, T.Text))
+claimLease run =
   O.withTransaction $ do
+    limit <- lockInstallationLimit
     rows <-
       O.findEntitiesBy DB.verifierLeaseTable $
-        O.where_ (O.fieldLessThanOrEqualTo DB.leaseSlotField (fromIntegral slots))
-          <> O.orderBy (O.orderByField DB.leaseSlotField O.ascendingOrder)
-          <> rowLock
-    case L.find ((== S.LeaseFree) . S.leaseState . DB.entity) rows of
+        O.orderBy (O.orderByField DB.leaseSlotField O.ascendingOrder) <> rowLock
+    let
+      slots = maybe 1 (S.limitVerifierSlots . DB.entity) limit
+      busy = L.length [l | l <- rows, S.leaseState (DB.entity l) /= S.LeaseFree]
+      open = L.find (\l -> S.leaseState (DB.entity l) == S.LeaseFree && S.leaseSlot (DB.entity l) <= slots) rows
+    case open of
+      _ | busy >= fromIntegral slots -> pure Nothing
       Nothing -> pure Nothing
       Just free -> do
         token <- liftIO (TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString))
@@ -581,6 +645,10 @@ data AccountUse
   , useInvocations :: Int
   , useReserved :: Int
   -- ^ tokens its running invocations reserved of its allowance
+  , useUncovered :: Int
+  {- ^ its running invocations that reserved nothing (admitted while it had no
+  allowance): what they use is not covered by one set since
+  -}
   }
 
 {- | The account's ledger since its allowance began: only its own
@@ -597,11 +665,12 @@ accountUse account = do
   let
     since = S.accountAllowanceSince (DB.entity account)
     ours = O.fieldEquals DB.invocationAccountField (Just (DB.entityKey account))
+  -- One statement, so what is running and what is charged are read as of one moment (an open invocation has not finished).
   invocations <-
     O.findEntitiesBy DB.invocationTable $
-      O.where_ (O.andExpr ours (O.orExpr (O.fieldGreaterThanOrEqualTo DB.invocationFinishedField (Just since)) (O.fieldIsNull DB.invocationFinishedField)))
-  running <- O.findEntitiesBy DB.invocationTable (O.where_ (O.andExpr ours openInvocations))
+      O.where_ (O.andExpr ours (O.orExpr (O.fieldGreaterThanOrEqualTo DB.invocationFinishedField (Just since)) (O.orExpr (O.fieldIsNull DB.invocationFinishedField) openInvocations)))
   let
+    running = [i | i <- invocations, E.invocationState (DB.entity i) `L.elem` [E.InvocationRunning, E.InvocationUnsettled]]
     usages = fmap (E.invocationUsage . DB.entity) invocations
   pure
     AccountUse
@@ -610,6 +679,7 @@ accountUse account = do
       , useUnknown = L.length [i | i <- invocations, E.invocationState (DB.entity i) /= E.InvocationRunning, not (E.usageComplete (DB.entity i))]
       , useInvocations = L.length invocations
       , useReserved = L.sum [fromIntegral (E.invocationReserved (DB.entity i)) | i <- running, E.invocationState (DB.entity i) == E.InvocationRunning]
+      , useUncovered = L.length [i | i <- running, E.invocationState (DB.entity i) == E.InvocationRunning, E.invocationReserved (DB.entity i) <= 0]
       }
 
 {- | Admits one invocation on the account, in one transaction with its row
@@ -657,9 +727,23 @@ admitInvocation account runRemaining invocation =
           (Left ProviderSignedOut, _) -> pure (Left (T.pack "Waiting: Claude's sign-in has expired. Sign in again in Settings, AI providers, then press Check again."))
           (Left (ProviderBusy n), _) -> pure (Left (T.pack ("Waiting for the provider: " <> show n <> " invocations of the account may run at once.")))
           (Left (ProviderCoolingDown until'), _) -> pure (Left (T.pack "Waiting: the provider said the account reached a limit; it is asked again after " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M UTC" until') <> T.pack "."))
+          -- Usage the allowance does not cover yet (an invocation admitted before it was set) is not counted against it until that invocation ends.
+          _
+            | isJust (S.accountAllowance a) && useUncovered use > 0 ->
+                pure (Left (T.pack "Waiting: an invocation admitted before the account's token allowance was set is still running, and what it uses is not covered by the allowance; nothing more is sent on the account until it ends."))
           (_, Left AllowanceUnknown) -> pure (Left (T.pack "Waiting: some of the account's usage is unknown, so what remains of its allowance cannot be established. Renew the allowance in Settings."))
           (_, Left AllowanceUsed) -> pure (Left (T.pack "Waiting: the account's token allowance is used, or reserved by its invocations running now. Raise or renew it in Settings."))
           (Right (), Right reserved) -> Right <$> O.insertAndReturnEntity DB.invocationTable invocation {E.invocationAccount = Just account, E.invocationReserved = fromIntegral reserved}
+
+{- | The account's row, locked for the rest of the caller's transaction, as
+admission locks it: settling an invocation of the account (and recovering
+one), and its policy after a limit, take it first, so an admission sees an
+invocation either running with its reservation or ended with its usage, never
+neither, and a limit's hold is in force before its slot is free.
+-}
+lockAccount :: O.MonadOrville m => ProviderAccountId -> m ()
+lockAccount account =
+  void (O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock))
 
 accountKeyField :: O.FieldDefinition O.NotNull ProviderAccountId
 accountKeyField =

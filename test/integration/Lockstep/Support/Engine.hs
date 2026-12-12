@@ -38,6 +38,8 @@ module Lockstep.Support.Engine
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, putMVar, takeMVar, withMVar)
+import Control.Exception (bracket_)
 import Control.Monad (forever)
 import Data.Aeson ((.=))
 import Data.Aeson qualified as Aeson
@@ -97,7 +99,48 @@ data Fixture
   -- ^ what stopping a development VM answers (a launcher that could not stop it, or confirmed it)
   , fixtureDevelopmentStops :: IORef Int
   -- ^ how many development VM stops were asked for
+  , fixtureAccounts :: AccountsLock
+  {- ^ every place shares this container's role accounts, which a VM has to
+  itself: what ends their processes waits until no other place's are running
+  -}
   }
+
+{- | The fixture's places are directories in one container, so the role
+accounts are shared: a restore, clean or settle in one place would end
+another place's processes, as it never could between VMs. What ends them
+holds this exclusively; any other process of theirs holds it shared.
+-}
+data AccountsLock
+  = AccountsLock
+  { accountsGate :: MVar ()
+  , accountsRunning :: MVar Int
+  , accountsIdle :: MVar ()
+  }
+
+newAccountsLock :: IO AccountsLock
+newAccountsLock =
+  AccountsLock <$> newMVar () <*> newMVar 0 <*> newMVar ()
+
+-- | Runs beside the other places' processes, never beside what ends them.
+sharedAccounts :: AccountsLock -> IO a -> IO a
+sharedAccounts lock =
+  bracket_ enter leave
+ where
+  enter =
+    withMVar (accountsGate lock) $ \_ ->
+      modifyMVar_ (accountsRunning lock) $ \n -> do
+        when (n == 0) (takeMVar (accountsIdle lock))
+        pure (n + 1)
+  leave =
+    modifyMVar_ (accountsRunning lock) $ \n -> do
+      when (n == 1) (putMVar (accountsIdle lock) ())
+      pure (n - 1)
+
+-- | Runs once no other place's process is running, and alone.
+exclusiveAccounts :: AccountsLock -> IO a -> IO a
+exclusiveAccounts lock action =
+  withMVar (accountsGate lock) $ \_ ->
+    withMVar (accountsIdle lock) (const action)
 
 {- | The fixture's VMs live under the directory, which is made traversable
 (as @/srv/lockstep@ is in a VM) so the role accounts reach their workspaces.
@@ -122,6 +165,7 @@ newFixture root = do
     <*> newIORef []
     <*> newIORef (Right ())
     <*> newIORef 0
+    <*> newAccountsLock
 
 {- | From now on every role goes through the real exchange
 ('Lockstep.Effects.Provider.exchangeRoot') to whatever invoker serves it, and
@@ -178,7 +222,7 @@ fixtureMachinery fixture =
         if maybe False (/= token) current
           then pure (Right ())
           else do
-            settled <- asRoot ["--settle", "check"] Nothing
+            settled <- exclusive (asRoot ["--settle", "check"] Nothing)
             removePathForcibly (workspace fixture (Verifier slot))
             atomicModifyIORef' (fixtureSlots fixture) (\s -> (L.filter ((/= slot) . fst) s, ()))
             pure (() <$ settled)
@@ -190,12 +234,12 @@ fixtureMachinery fixture =
               DevelopmentOf _ -> ["--restore", "--workspace", directory, "--owner", "engineer"]
               Verifier _ -> ["--restore", "--protect", "--workspace", directory]
         createDirectoryIfMissing True directory
-        result <- asRoot mode (Just frames)
+        result <- exclusive (asRoot mode (Just frames))
         pure (() <$ result)
-    , collectFrom = \place -> guest (Just "engineer") ["--collect", "--workspace", workspace fixture place] Nothing
+    , collectFrom = \place -> shared (guest (Just "engineer") ["--collect", "--workspace", workspace fixture place] Nothing)
     , generatedIn = \place -> either (const []) (T.lines . TE.decodeUtf8With lenientDecode) <$> asRoot ["--generated", "--workspace", workspace fixture place] Nothing
     , cleanIn = \place keep ->
-        fmap (T.lines . TE.decodeUtf8With lenientDecode) <$> asRoot (["--clean", "--workspace", workspace fixture place] <> L.concatMap (\k -> ["--keep", T.unpack k]) keep) Nothing
+        fmap (T.lines . TE.decodeUtf8With lenientDecode) <$> exclusive (asRoot (["--clean", "--workspace", workspace fixture place] <> L.concatMap (\k -> ["--keep", T.unpack k]) keep) Nothing)
     , intactIn = \place -> do
         result <- run ["python3", fixtureGuest fixture, "--intact", "--workspace", workspace fixture place] Nothing
         pure $ case result of
@@ -206,10 +250,10 @@ fixtureMachinery fixture =
     , programsAt = \_ programs ->
         fmap (foundPrograms . TE.decodeUtf8With lenientDecode) <$> asRoot ("--which" : fmap T.unpack programs) Nothing
     , checkIn = \slot command seconds -> do
-        result <- as (Just "check") ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture (Verifier slot) <> " && " <> T.unpack command] Nothing
-        settled <- asRoot ["--settle", "check"] Nothing
+        result <- shared (as (Just "check") ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture (Verifier slot) <> " && " <> T.unpack command] Nothing)
+        settled <- exclusive (asRoot ["--settle", "check"] Nothing)
         pure (either (\reason -> Left ("the check's processes could not be ended: " <> reason)) (const result) settled)
-    , fetchFrom = \slot path -> guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] Nothing
+    , fetchFrom = \slot path -> shared (guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] Nothing)
     , invoke = \place request shouldCancel -> do
         live <- readIORef (fixtureExchange fixture)
         if live then exchanged request else scripted place request shouldCancel
@@ -229,6 +273,10 @@ fixtureMachinery fixture =
           forever (threadDelay 1000000)
     }
  where
+  shared :: IO a -> IO a
+  shared = sharedAccounts (fixtureAccounts fixture)
+  exclusive :: IO a -> IO a
+  exclusive = exclusiveAccounts (fixtureAccounts fixture)
   -- Through the exchange, watched until the invoker says how it ended (a receipt that is no proof leaves it unsettled).
   exchanged request = do
     prepared <- prepareRun request
