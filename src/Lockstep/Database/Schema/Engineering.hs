@@ -15,6 +15,8 @@ module Lockstep.Database.Schema.Engineering
   , runStageSinceField
   , runWaitingField
   , invocationAccountField
+  , invocationLeaseField
+  , invocationFinishedField
   , contractTable
   , contractRunField
   , contractRevisionField
@@ -47,7 +49,7 @@ import Lockstep.Data.Engineering qualified as Engineering
 import Lockstep.Data.Fleece (fleeceField)
 import Lockstep.Data.Identity (identityField)
 import Lockstep.Data.Roles (storedContractSchema)
-import Lockstep.Data.Schedule (roleConfigsField, roleOverridesField)
+import Lockstep.Data.Schedule (allocationFieldNamed, roleConfigsField, roleOverridesField)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
@@ -95,6 +97,7 @@ runTable =
       <*> O.marshallField Engineering.runWaiting runWaitingField
       <*> O.marshallField Engineering.runRoles roleConfigsField
       <*> O.marshallField Engineering.runRevalidates (O.nullableField (identityField "revalidates_run_id"))
+      <*> O.marshallField Engineering.runAllocation (allocationFieldNamed "allocation")
 
 runWaitingField :: O.FieldDefinition O.NotNull T.Text
 runWaitingField =
@@ -233,12 +236,24 @@ invocationTable =
       <*> O.marshallField Engineering.invocationAccount invocationAccountField
       <*> O.marshallField Engineering.invocationEffort (Engineering.effortField "effort")
       <*> O.marshallField Engineering.invocationSlot (O.nullableField (O.integerField "verifier_slot"))
+      <*> O.marshallField Engineering.invocationLease invocationLeaseField
+      <*> O.marshallField Engineering.invocationReported Engineering.usageReportField
+      <*> O.marshallField Engineering.invocationReserved (O.setDefaultValue (O.integerDefault 0) (O.integerField "reserved_tokens"))
+      <*> O.marshallField Engineering.invocationPlaceStopped (O.nullableField (O.utcTimestampField "place_stopped_at"))
  where
   tokens name = O.nullableField (O.integerField name)
 
 invocationAccountField :: O.FieldDefinition O.Nullable (Maybe ProviderAccountId)
 invocationAccountField =
   O.nullableField accountIdField
+
+invocationLeaseField :: O.FieldDefinition O.Nullable (Maybe T.Text)
+invocationLeaseField =
+  O.nullableField (O.boundedTextField "verifier_lease" 64)
+
+invocationFinishedField :: O.FieldDefinition O.Nullable (Maybe Time.UTCTime)
+invocationFinishedField =
+  finishedField
 
 invocationRunField :: O.FieldDefinition O.NotNull RunId
 invocationRunField =

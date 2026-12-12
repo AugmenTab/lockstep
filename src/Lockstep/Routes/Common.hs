@@ -238,6 +238,8 @@ data ProviderAction
   = CheckStatusAction
   | SignInAction
   | SendCodeAction
+  | -- | the person releases the account Lockstep holds after repeated limits
+    ReleaseHoldAction
   deriving (Bounded, Enum, Eq)
 
 providerActionText :: ProviderAction -> T.Text
@@ -246,6 +248,7 @@ providerActionText action =
     CheckStatusAction -> "status"
     SignInAction -> "sign-in"
     SendCodeAction -> "code"
+    ReleaseHoldAction -> "release-hold"
 
 enumParam :: (Bounded a, Enum a) => T.Text -> (a -> T.Text) -> R.ParameterDefinition a
 enumParam name toText =

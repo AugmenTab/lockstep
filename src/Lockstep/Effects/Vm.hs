@@ -219,9 +219,16 @@ data VmsAnswer
   -- ^ each VM named: started, or why not
   , answerStopFailures :: [(T.Text, T.Text)]
   -- ^ each VM it could not confirm stopped, and why
+  , answerStopped :: [T.Text]
+  {- ^ each VM not named that it confirmed is not running (stopped now, or
+  already): only these are known to be stopped
+  -}
   }
 
--- | The launcher's answer to the request, once it has answered it (Nothing until then).
+{- | The launcher's answer to the request, once it has answered it (Nothing
+until then): for each VM named, started or why not; for every other VM it
+has, stopped (now or already) or why it could not be.
+-}
 vmsAnswer :: FilePath -> T.Text -> IO (Maybe VmsAnswer)
 vmsAnswer stateDirectory request = do
   let
@@ -251,6 +258,12 @@ vmsAnswer stateDirectory request = do
                       | vm : name : state : detail <- rest
                       , vm == T.pack "vm"
                       , state == T.pack "stop-failed"
+                      ]
+                  , answerStopped =
+                      [ name
+                      | vm : name : state : _ <- rest
+                      , vm == T.pack "vm"
+                      , state == T.pack "stopped"
                       ]
                   }
         _ -> Nothing

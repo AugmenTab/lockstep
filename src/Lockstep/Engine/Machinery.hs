@@ -6,6 +6,7 @@ deterministic one, so every rule of the Supervisor runs the same either way.
 -}
 module Lockstep.Engine.Machinery
   ( Place (..)
+  , Settle (..)
   , RoleEnding (..)
   , RoleResult (..)
   , Ended (..)
@@ -126,18 +127,33 @@ data Ended
   -- ^ what its stream reported
   }
 
+{- | Where the processes of an invocation being ended after the fact may be:
+the project's development VM; the verifier slot's VM as started for one lease
+(its token), and never another lease's start of the slot; or nowhere any more
+(its verifier was confirmed stopped), so only the provider must confirm it.
+-}
+data Settle
+  = SettleDevelopment ProjectId
+  | SettleVerifier Int T.Text
+  | SettleProvider
+  deriving (Eq)
+
 data Machinery
   = Machinery
   { holdDevelopment :: ProjectId -> VmAllocation -> IO (Either T.Text ())
   -- ^ the project's development VM, of this size, started and reachable
-  , releaseDevelopment :: ProjectId -> IO ()
+  , releaseDevelopment :: ProjectId -> IO (Either T.Text ())
+  -- ^ stops the project's development VM (its disk is kept): once the launcher confirms it is not running
   , acquireVerifier :: Int -> T.Text -> IO (Either T.Text ())
   {- ^ the verifier slot, confirmed stopped and then newly started from the
   clean image for the lease (it holds the lease's token), for its holder alone
   (the lease is the database's, 'Lockstep.Capacity')
   -}
-  , releaseVerifier :: Int -> IO (Either T.Text ())
-  -- ^ stops the slot's VM (its disk is discarded), confirmed
+  , releaseVerifier :: Int -> T.Text -> IO (Either T.Text ())
+  {- ^ stops the slot's VM as started for this lease (its disk is discarded),
+  once the launcher confirms it is not running; a later lease's start of the
+  slot is never stopped by it
+  -}
   , restoreIn :: Place -> BS.ByteString -> IO (Either T.Text ())
   -- ^ every role process of the place ended, then exactly these files, as the baseline
   , collectFrom :: Place -> IO (Either T.Text BS.ByteString)
@@ -157,10 +173,11 @@ data Machinery
   (or its deadline); asked with the usage so far whether to cancel it. Every
   process of the role is ended before it returns, or it says RoleUnsettled.
   -}
-  , confirmEnded :: Place -> T.Text -> IO Ended
+  , confirmEnded :: Settle -> T.Text -> IO Ended
   {- ^ ends an invocation found running or unsettled (after a restart): the
   provider is told to cancel it and must say it ended, and every process of
-  the place's role accounts is ended
+  the role accounts is ended where it worked ('Settle'), or that VM is
+  confirmed stopped
   -}
   , reached :: Checkpoint -> IO ()
   {- ^ the Supervisor is at the checkpoint: nothing in production; a test may
@@ -247,34 +264,57 @@ liveMachinery allocation stateDirectory = do
               | n <= (0 :: Int) -> pure (Left (T.pack "The launcher did not answer. Is ./lockstep running?"))
               | otherwise -> threadDelay 1000000 >> loop (n - 1)
       loop 600
-    -- The launcher answered a request that does not want the VM, and did not fail to stop it.
+    {- The launcher answered a request that does not want the VM by saying it
+    is not running (stopped now, or already): its absence from the answer, or
+    a stop that failed, is no proof. -}
     confirmedStopped name = do
       answer <- answered
       pure $ case answer of
         Left reason -> Left reason
         Right a ->
-          case L.lookup (vmNameText name) (answerStopFailures a) of
-            Just reason -> Left (T.pack "The VM " <> vmNameText name <> T.pack " could not be stopped: " <> reason)
-            Nothing -> Right ()
-    verifierStopped slot = do
+          case (L.lookup (vmNameText name) (answerStopFailures a), vmNameText name `L.elem` answerStopped a) of
+            (Just reason, _) -> Left (T.pack "The VM " <> vmNameText name <> T.pack " could not be stopped: " <> reason)
+            (Nothing, True) -> Right ()
+            (Nothing, False) -> Left (T.pack "The launcher did not confirm that the VM " <> vmNameText name <> T.pack " is stopped.")
+    -- Whatever runs in the slot is stopped: only for the lease that holds it now, before its own start.
+    slotStopped slot = do
       publish (\w -> w {wantedVerifiers = Map.delete slot (wantedVerifiers w)})
       confirmedStopped (verifierVm slot)
-    {- Every process of the place's role accounts ended: ended by the guest, or
-    gone with the VM, which the launcher confirms is not running. -}
-    placeSettled place = do
-      settled <- settleAccounts (vmOf place) (placeAccounts place)
+    {- The lease's start of the slot is stopped. A later lease's start is never
+    touched: it was made only after the slot's earlier VM was confirmed stopped
+    ('acquireVerifier'), so this lease's is gone already. -}
+    leaseStopped slot token = do
+      w <- readMVar wanted
+      case Map.lookup slot (wantedVerifiers w) of
+        Just other | other /= token -> pure (Right ())
+        _ -> slotStopped slot
+    {- Every process of the development VM's role accounts ended: ended by the
+    guest, or gone with the VM, which the launcher confirms is not running. -}
+    developmentSettled project = do
+      settled <- settleAccounts (developmentVm project) (placeAccounts (DevelopmentOf project))
       case settled of
         Right () -> pure (Right ())
         Left reason -> do
           w <- readMVar wanted
-          let
-            stillWanted =
-              case place of
-                DevelopmentOf project -> Map.member project (wantedProjects w)
-                Verifier slot -> Map.member slot (wantedVerifiers w)
-          if stillWanted
+          if Map.member project (wantedProjects w)
             then pure (Left reason)
-            else confirmedStopped (vmOf place)
+            else confirmedStopped (developmentVm project)
+    {- The processes of the lease's start of the slot: ended there only once the
+    VM that answers says it is that start; when the slot is not wanted for the
+    lease, its VM must be confirmed stopped. Another lease's start is never
+    touched. -}
+    leaseSettled slot token = do
+      w <- readMVar wanted
+      case Map.lookup slot (wantedVerifiers w) of
+        Just current
+          | current /= token -> pure (Left (T.pack "The verifier slot holds another lease's VM now; nothing of it is ended."))
+          | otherwise -> do
+              said <- vmInstance (verifierVm slot)
+              case said of
+                Right t | t == token -> settleAccounts (verifierVm slot) (placeAccounts (Verifier slot))
+                Right _ -> pure (Left (T.pack "The VM that answers in the verifier slot is not this lease's; nothing of it is ended."))
+                Left reason -> pure (Left reason)
+        Nothing -> confirmedStopped (verifierVm slot)
     freshVerifier slot token = do
       publish (\w -> w {wantedVerifiers = Map.insert slot token (wantedVerifiers w)})
       reached <- started (verifierVm slot)
@@ -292,17 +332,16 @@ liveMachinery allocation stateDirectory = do
           publish (\w -> w {wantedProjects = Map.insert project size (wantedProjects w)})
           started (developmentVm project)
       , releaseDevelopment = \project -> do
-          w <- readMVar wanted
-          when (Map.member project (wantedProjects w)) $
-            publish (\current -> current {wantedProjects = Map.delete project (wantedProjects current)})
+          publish (\current -> current {wantedProjects = Map.delete project (wantedProjects current)})
+          confirmedStopped (developmentVm project)
       , acquireVerifier = \slot token -> do
           -- A verifier still running there from before is stopped first, confirmed: its disk is discarded.
-          result <- (verifierStopped slot >>= either (pure . Left) (const (freshVerifier slot token))) `onException` verifierStopped slot
+          result <- (slotStopped slot >>= either (pure . Left) (const (freshVerifier slot token))) `onException` slotStopped slot
           case result of
-            Left _ -> void (verifierStopped slot)
+            Left _ -> void (slotStopped slot)
             Right () -> pure ()
           pure result
-      , releaseVerifier = verifierStopped
+      , releaseVerifier = leaseStopped
       , restoreIn = \place -> restoreWorkspace (vmOf place) (workspaceOf place)
       , collectFrom = \place -> collectWorkspace (vmOf place) (workspaceOf place)
       , generatedIn = \place -> generatedOutputs (vmOf place) (workspaceOf place)
@@ -312,9 +351,13 @@ liveMachinery allocation stateDirectory = do
       , checkIn = runCheck . verifierVm
       , fetchFrom = fetchFile . verifierVm
       , invoke = invokeLive liveDeadlines
-      , confirmEnded = \place name -> do
+      , confirmEnded = \target name -> do
           provider <- confirmProviderEnded liveDeadlines name
-          guest <- placeSettled place
+          guest <-
+            case target of
+              SettleDevelopment project -> developmentSettled project
+              SettleVerifier slot token -> leaseSettled slot token
+              SettleProvider -> pure (Right ())
           stream <- readStream name
           pure (Ended (provider && isRight guest) (streamUsage stream))
       , reached = const (pure ())

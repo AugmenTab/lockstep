@@ -34,6 +34,7 @@ module Lockstep.Support.Service
   , launcherProcess
   , runLauncher
   , applyFolders
+  , measureHost
   , refuseSharing
   , slowDocker
   , dockerCalls
@@ -172,9 +173,9 @@ inertMachinery :: Machinery
 inertMachinery =
   Machinery
     { holdDevelopment = \_ _ -> pure (Left none)
-    , releaseDevelopment = const (pure ())
+    , releaseDevelopment = const (pure (Right ()))
     , acquireVerifier = \_ _ -> pure (Left none)
-    , releaseVerifier = const (pure (Right ()))
+    , releaseVerifier = \_ _ -> pure (Right ())
     , restoreIn = \_ _ -> pure (Left none)
     , collectFrom = const (pure (Left none))
     , generatedIn = const (pure [])
@@ -445,6 +446,13 @@ applyFolders service = do
   case code of
     ExitSuccess -> pure out
     ExitFailure n -> assertFailure ("./lockstep folders failed (" <> show n <> "): " <> T.unpack out)
+
+{- | Writes the launcher's measurement of this computer now (@vms.usage@), as
+its watcher does every second: a host of 64 CPUs, 128 GiB and 1000 GiB free.
+-}
+measureHost :: Service -> IO ()
+measureHost service =
+  BS.writeFile (serviceState service <> "/vms.usage") (TE.encodeUtf8 (T.pack "host\t64\t131072\t1000\n"))
 
 {- | From now on, Docker refuses to share any folder whose path contains the
 text (nothing, to share every folder again).

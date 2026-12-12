@@ -53,7 +53,7 @@ import Lockstep.Kernel.Schedule
   , waitingText
   )
 import Lockstep.Kernel.Schedule qualified as Schedule
-import Lockstep.Routes.Common (EngineeringAction (..), EveryoneAction (..), PriorityMove (..), SettingsSection (..))
+import Lockstep.Routes.Common (EngineeringAction (..), EveryoneAction (..), PriorityMove (..), ProviderAction (..), SettingsSection (..))
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.WorkQueue (Queue (..))
 
@@ -258,6 +258,18 @@ accountPanel now (entity, use) =
               <> utc (S.accountAllowanceSince account)
           )
       , if useUnknown use > 0 then E.p [classes "small"] [E.text (number (useUnknown use) <> " invocations ended without their whole usage being reported; what they used is unknown.")] else E.noElement
+      , if useReserved use > 0 then summaryRow "Reserved now" (number (useReserved use) <> " tokens, by the invocations running") else E.noElement
+      , case (S.accountAllowance account, S.accountHeldSince account) of
+          (Just allowance, _) | fromIntegral (useKnown use) > allowance -> summaryRow "Over the allowance by" (number (useKnown use - fromIntegral allowance) <> " tokens")
+          _ -> E.noElement
+      , case S.accountHeldSince account of
+          Nothing -> E.noElement
+          Just since ->
+            E.div
+              []
+              [ summaryRow "Held" ("since " <> utc since <> " \183 the provider kept saying the account reached a limit, so nothing is sent on it")
+              , postForm (Common.providerActionLink ReleaseHoldAction) [E.button [submitType, classes "outline"] [E.text "Release the hold"]]
+              ]
       , maybe E.noElement (summaryRow "Sign-in refused" . (<> " \183 sign in again above, then press Check again") . utc) (S.accountSignInNeeded account)
       , maybe E.noElement (summaryRow "Resting until" . utc) resting
       , if T.null (S.accountLastLimit account) then E.noElement else summaryRow "Last limit" (S.accountLastLimit account)
@@ -272,7 +284,7 @@ accountPanel now (entity, use) =
                   [ Choice
                       { choiceValue = "on"
                       , choiceTitle = "Start counting again from now"
-                      , choiceHint = "Earlier use, known or unknown, no longer counts against the allowance."
+                      , choiceHint = "Use that has ended, known or unknown, no longer counts against the allowance; invocations still running count in the new one."
                       , choiceSelected = False
                       , choiceAvailable = True
                       }

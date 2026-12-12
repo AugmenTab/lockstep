@@ -28,6 +28,7 @@ module Lockstep.Data.Schedule
   , RoleConfig (..)
   , roleConfigsField
   , allocationField
+  , allocationFieldNamed
   , intentField
   , modelSchema
   ) where
@@ -125,6 +126,11 @@ data ProviderAccount
   {- ^ when the provider refused its sign-in: nothing is sent until a person
   has signed in again (and says so: Settings' Check again)
   -}
+  , accountHeldSince :: Maybe Time.UTCTime
+  {- ^ when the provider had said it reached a limit
+  'Lockstep.Kernel.Schedule.strikesBeforePerson' times in a row: nothing is
+  sent on it, by any run, until a person releases it in Settings
+  -}
   }
 
 type instance Entity.EntityKey ProviderAccount = ProviderAccountId
@@ -157,6 +163,7 @@ newAccount name label now =
     , accountAllowance = Nothing
     , accountAllowanceSince = now
     , accountSignInNeeded = Nothing
+    , accountHeldSince = Nothing
     }
 
 data LeaseState
@@ -256,7 +263,12 @@ allocationSchema =
 -- | An Engineer's own development VM size; none: the installation's.
 allocationField :: O.FieldDefinition O.Nullable (Maybe Allocation)
 allocationField =
-  O.nullableField (fleeceField allocationSchema "allocation")
+  allocationFieldNamed "allocation"
+
+-- | A VM size, under this name; none where there is none.
+allocationFieldNamed :: String -> O.FieldDefinition O.Nullable (Maybe Allocation)
+allocationFieldNamed =
+  O.nullableField . fleeceField allocationSchema
 
 -- | Every Engineer that existed before R3 is Idle: installing R3 starts nothing.
 intentField :: O.FieldDefinition O.NotNull Intent

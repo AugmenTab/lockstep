@@ -111,17 +111,21 @@ import Text.Show (show)
 
 import Lockstep.Admission (Admitted (..), admit, admitMoved)
 import Lockstep.Capacity
-  ( EngineerState (..)
+  ( Authority (..)
+  , EngineerState (..)
   , ScheduleView (..)
   , activeStages
   , admitInvocation
   , claimLease
   , claimRefusal
   , clearProviderLimit
+  , developmentHeld
+  , developmentReleased
   , effectiveAllocation
   , effectiveRoles
   , engineerOf
   , engineersInOrder
+  , holdingDevelopment
   , installationLimit
   , leases
   , loadSchedule
@@ -170,7 +174,7 @@ import Lockstep.Effects.GitSupervisor
 import Lockstep.Effects.Process (RunResult (..))
 import Lockstep.Effects.Provider (RoleRequest (..))
 import Lockstep.Engine.Binding (currentBinding, runBindingProblem)
-import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..))
 import Lockstep.Engine.Prompts
   ( UnitBrief (..)
   , implementerPrompt
@@ -300,10 +304,16 @@ runEngine engine =
 {- | One round of scheduling: every Engineer's decision now, in priority
 order. A dispatch is claimed on its own thread (the claim asks the launcher
 about the project's folder first, which can take a moment), once at a time
-per project; the claim itself checks everything again with the rows it
-decides on locked, so a decision made here is never more than a proposal. A
-refused claim is recorded on its Engineer and not tried again for 15 seconds
-('recordRefusal'); meanwhile others may take the capacity.
+per project; the claim itself decides everything again with the rows it
+decides on locked, under the Engineer's authorization as it was when this
+round proposed it (its intent's revision: a Pause or Stop since refuses it),
+so a decision made here is never more than a proposal. A refused claim is
+recorded on its Engineer and not tried again for 15 seconds
+('recordRefusal'); meanwhile others may take the capacity. The development
+VM of an Engineer that neither works nor dispatches is released, also on a
+thread of its own and once at a time per project (no claim of the project is
+made meanwhile): it holds what it was started with until the launcher
+confirms it stopped.
 -}
 scheduleOnce :: Engine -> IO ()
 scheduleOnce engine = do
@@ -311,25 +321,32 @@ scheduleOnce engine = do
   for_ (maybe [] viewEngineers found) $ \s -> do
     let
       project = DB.entityKey (stateProject s)
+      engineer = DB.entity (stateEngineer s)
     case stateDecision s of
-      Dispatch work -> dispatch project work (Engineer.engineerIntentBy (DB.entity (stateEngineer s)))
-      _ | not (stateWriting s) -> releaseDevelopment (engineMachinery engine) project
+      Dispatch work -> once project (claim project work (Engineer.engineerIntentBy engineer) (Engineer.engineerIntentRevision engineer))
+      _ | not (stateWriting s) && isJust (Engineer.engineerHeld engineer) -> once project (release project)
       _ -> pure ()
  where
-  dispatch project work by =
+  once project action =
     modifyMVar_ (engineDispatching engine) $ \claiming ->
       if Set.member project claiming
         then pure claiming
         else do
-          _ <- forkIO (claim project work by `finally` modifyMVar_ (engineDispatching engine) (pure . Set.delete project))
+          _ <- forkIO (action `finally` modifyMVar_ (engineDispatching engine) (pure . Set.delete project))
           pure (Set.insert project claiming)
-  claim project work by = do
+  release project = do
+    result <- trySync (releaseHeldDevelopment engine project)
+    case result of
+      Left e -> engineLog engine ("engine: releasing the development VM of project " <> identityText project <> ": " <> T.pack (show e))
+      Right (Left reason) -> engineLog engine ("engine: the development VM of project " <> identityText project <> " is still held: " <> reason)
+      Right (Right ()) -> pure ()
+  claim project work by revision = do
     result <-
       trySync $ case (work, by) of
-        (ContinueRun key, _) -> db engine (continueRun (engineState engine) (engineVm engine) key)
+        (ContinueRun key, _) -> db engine (continueRun (engineState engine) (engineVm engine) (Scheduled revision) key)
         (StartUnit unit, Just human) -> do
           workspace <- db engine (fmap (Project.projectWorkspaceId . DB.entity) <$> O.findEntity DB.projectTable project)
-          maybe (pure (Left "The project is gone.")) (\w -> db engine (startRun (engineState engine) (engineVm engine) human w project unit)) workspace
+          maybe (pure (Left "The project is gone.")) (\w -> db engine (startRun (engineState engine) (engineVm engine) (Scheduled revision) human w project unit)) workspace
         (StartUnit _, Nothing) -> pure (Left "No person started this Engineer.")
     case result of
       Left e -> engineLog engine ("engine: claim for project " <> identityText project <> ": " <> T.pack (show e))
@@ -338,9 +355,19 @@ scheduleOnce engine = do
         db engine (recordRefusal project (Just reason))
       Right (Right _) -> db engine (recordRefusal project Nothing)
 
+{- | The project's development VM is stopped; once the launcher confirms it
+is not running, it holds nothing any more. Until then it stays reserved.
+-}
+releaseHeldDevelopment :: Engine -> ProjectId -> IO (Either T.Text ())
+releaseHeldDevelopment engine project = do
+  stopped <- releaseDevelopment (engineMachinery engine) project
+  for_ stopped (const (db engine (developmentReleased project)))
+  pure stopped
+
 {- | Every verifier slot left held or unconfirmed by a run no longer holding
 it (the service stopped while it verified, or its stop was not confirmed):
-its VM is stopped, confirmed, and only then is the slot free.
+its VM, as started for that lease, is stopped, confirmed, and only then is
+the slot free.
 -}
 settleLeases :: Engine -> IO ()
 settleLeases engine = do
@@ -356,7 +383,7 @@ settleLeases engine = do
         -- Unconfirmed first, only if it is still this lease: a slot its holder just gave back (and another run may hold now) is left alone.
         ours <- db engine (releaseLease (S.leaseSlot lease) token (Left "Its holder no longer uses it; its VM is being stopped."))
         when ours $ do
-          stopped <- releaseVerifier (engineMachinery engine) (fromIntegral (S.leaseSlot lease))
+          stopped <- releaseVerifier (engineMachinery engine) (fromIntegral (S.leaseSlot lease)) token
           void (db engine (releaseLease (S.leaseSlot lease) token stopped))
       _ -> pure ()
 
@@ -365,7 +392,10 @@ every invocation it left running is cancelled in the provider, which must
 confirm it ended, and every process of its role in the VM is ended (or the VM
 confirmed stopped); one whose end cannot be confirmed stays unsettled and
 blocks every new dispatch (R2-B6). Every verifier slot a run held is stopped,
-confirmed, before it is free again. Every active run but one accepting its
+confirmed, before it is free again. Every development VM recorded as held
+stays reserved until the launcher (which stopped every VM as the service
+started) confirms it stopped: the scheduler releases it as soon as its
+Engineer is not working. Every active run but one accepting its
 result stops where it was: a run of an Engineer its person left running, all
 of whose invocations were confirmed ended, is paused, and the scheduler
 continues it from there (its intent was authorized before the stop; nothing
@@ -414,18 +444,27 @@ settleOpen engine i = do
   case found of
     Nothing -> pure False
     Just r -> do
-      ended <- confirmEnded (engineMachinery engine) (placeOf (E.runProjectId (DB.entity r)) invocation) (E.invocationExchange invocation)
+      ended <- confirmEnded (engineMachinery engine) (settleOf (E.runProjectId (DB.entity r)) invocation) (E.invocationExchange invocation)
       now <- Time.getCurrentTime
       let
         recorded = E.invocationUsage invocation
         complete = reportedComplete (endedUsage ended)
         usage = laterUsage recorded (reportedUsage (endedUsage ended))
+        report
+          | complete = E.UsageFinal
+          | isJust usage = E.UsagePartial
+          | otherwise = E.UsageNone
         added = maybe 0 usageTotal usage - maybe 0 usageTotal recorded
         usageNote =
           case usage of
             _ | complete -> ""
             Nothing -> " Its usage is unknown: the provider reported none."
             Just _ -> " Its whole usage is unknown: the provider reported only part of it."
+        settledWhere =
+          case (E.invocationPlaceStopped invocation, E.invocationLease invocation) of
+            (Just stopped, _) -> " (by the provider; the verifier it worked in was confirmed stopped at " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M:%S UTC" stopped) <> ")"
+            (Nothing, Just _) -> " (by the provider, and in the verifier as started for its lease)"
+            _ -> ""
         {- What is not known stays unknown (R2-B6): the run sends nothing more
         until a person authorizes it. An invocation not yet confirmed ended
         (still running, or already unsettled) may still be spending, so every
@@ -440,25 +479,36 @@ settleOpen engine i = do
       if endedConfirmed ended
         then do
           db engine . O.withTransaction $ do
-            O.updateEntity DB.invocationTable (DB.entityKey i) $
-              (withUsage usage invocation)
+            withInvocation (DB.entityKey i) $ \current ->
+              (withUsage usage current)
                 { E.invocationState = E.InvocationSettled
-                , E.invocationOutcome = if E.invocationState invocation == E.InvocationRunning then E.OutcomeInterrupted else E.invocationOutcome invocation
-                , E.invocationDetail = E.invocationDetail invocation <> "\nLockstep cancelled it and confirmed it ended." <> usageNote
+                , E.invocationOutcome = if E.invocationState current == E.InvocationRunning then E.OutcomeInterrupted else E.invocationOutcome current
+                , E.invocationDetail = E.invocationDetail current <> "\nLockstep cancelled it and confirmed it ended" <> settledWhere <> "." <> usageNote
                 , E.invocationFinishedAt = Just now
+                , E.invocationReported = Just report
                 }
             withRun (DB.entityKey r) counted
           pure True
         else do
           db engine . O.withTransaction $ do
-            O.updateEntity DB.invocationTable (DB.entityKey i) $
-              (withUsage usage invocation)
+            withInvocation (DB.entityKey i) $ \current ->
+              (withUsage usage current)
                 { E.invocationState = E.InvocationUnsettled
                 , E.invocationOutcome = E.OutcomeUnsettled
                 , E.invocationDetail = "Lockstep could not confirm that this invocation, and every process it started, ended. Nothing new runs until it can."
+                , E.invocationReported = Just report
                 }
             withRun (DB.entityKey r) counted
           pure False
+
+-- | Changes the invocation as it is now, its row locked (what its lease's end recorded is kept).
+withInvocation :: O.MonadOrville m => E.InvocationId -> (E.Invocation -> E.Invocation) -> m ()
+withInvocation key change = do
+  found <-
+    O.findFirstEntityBy DB.invocationTable $
+      O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) key)
+        <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+  for_ found $ \current -> O.updateEntity DB.invocationTable key (change (DB.entity current))
 
 -- | The usage known now: the later report, never less than what was recorded.
 laterUsage :: Maybe Usage -> Maybe Usage -> Maybe Usage
@@ -477,13 +527,19 @@ withUsage usage invocation =
     , E.invocationCacheReadTokens = fmap (fromIntegral . usageCacheRead) usage
     }
 
--- | Where an invocation worked: a Reviewer in its verifier slot, every other role in the project's development VM.
-placeOf :: ProjectId -> E.Invocation -> Place
-placeOf project invocation =
-  case (E.invocationRole invocation, E.invocationSlot invocation) of
-    (Reviewer, Just slot) -> Verifier (fromIntegral slot)
-    (Reviewer, Nothing) -> Verifier 1
-    _ -> DevelopmentOf project
+{- | Where an invocation's processes may still be: a Reviewer's only in its
+verifier slot as started for its lease, and nowhere once that start was
+confirmed stopped (recorded with the invocation when its lease ended); every
+other role's in the project's development VM. A Reviewer recorded before
+leases were kept is bound to no lease's start: its slot's VM must be
+confirmed stopped.
+-}
+settleOf :: ProjectId -> E.Invocation -> Settle
+settleOf project invocation =
+  case (E.invocationRole invocation, E.invocationPlaceStopped invocation, E.invocationSlot invocation) of
+    (Reviewer, Just _, _) -> SettleProvider
+    (Reviewer, Nothing, slot) -> SettleVerifier (maybe 1 fromIntegral slot) (fromMaybe "" (E.invocationLease invocation))
+    _ -> SettleDevelopment project
 
 {- | Drives one run until it is no longer active: one step at a time, a
 person's Stop or Pause honoured between steps (never during acceptance). A
@@ -595,13 +651,17 @@ planningStep engine r = do
               contractSchema
           for_ heard (settleContract engine r binding (fmap DB.entity previous))
 
-{- | A revalidation (after a prerequisite of the unit was corrected and
-accepted again): no Planner. The Contract the unit's accepted run was last
-bound by is bound again, unchanged and recorded as such, and the current
-head itself is the candidate, so verification runs every one of its checks
-on it. If they pass, the result is accepted with no change; if not, the
-Implementer makes them pass ('verifyHeld'). A unit whose accepted run has no
-bound Contract is planned afresh.
+{- | A revalidation (after work it stands on was corrected and accepted
+again): no Planner. The Contract the unit's accepted run was last bound by is
+bound again, unchanged and recorded as such, and the current head itself is
+the candidate, so verification runs every one of its checks on it. If they
+pass, the result is accepted with no change; if not, the Implementer makes
+them pass ('verifyHeld'). It is only the same obligations while they are
+exactly as they were: its protected tests in the current head byte for byte
+as the Contract has them, and the project's own build and test commands (its
+mandatory checks) as they were. Otherwise, or when the accepted run has no
+bound Contract, the unit is planned afresh, the Planner told why: a new
+Contract, bound by the usual rules, is the governed way to change them.
 -}
 revalidationStep :: Engine -> DB.Entity E.Run -> RunId -> IO ()
 revalidationStep engine r accepted = do
@@ -609,29 +669,58 @@ revalidationStep engine r accepted = do
     key = DB.entityKey r
     run = DB.entity r
   bound <- boundContracts engine accepted
+  previous <- db engine (O.findEntity DB.runTable accepted)
+  repository <- repositoryPathOf engine (E.runProjectId run)
   now <- Time.getCurrentTime
+  let
+    configurationOf = fmap (\b -> (configBuildCommand (E.bindingConfiguration b), configTestCommand (E.bindingConfiguration b))) . E.runBinding
+    commandsChanged = (configurationOf . DB.entity =<< previous) /= configurationOf run
+    afresh reason =
+      transition engine key $ \current ->
+        current
+          { E.runRevalidates = Nothing
+          , E.runMessage = reason <> " It is planned afresh."
+          , E.runFeedback = reason <> " Plan this Work Unit afresh on the project as it is now; what it must do has not changed."
+          }
   case L.reverse bound of
-    [] -> transition engine key (\current -> current {E.runRevalidates = Nothing, E.runMessage = "Its accepted run has no Contract to check again, so it is planned afresh."})
-    contract : _ ->
-      db engine . O.withTransaction $ do
-        void . O.insertEntity DB.contractTable $
-          E.ContractRevision
-            { E.contractRunId = key
-            , E.contractRevision = 1
-            , E.contractBody = E.contractBody contract
-            , E.contractReason = "Revalidation: the Contract of the accepted run " <> identityText accepted <> " (revision " <> T.pack (show (E.contractRevision contract)) <> "), unchanged, checked again on the current development head after a prerequisite was corrected."
-            , E.contractTestFirst = E.contractTestFirst contract
-            , E.contractScrutiny = ""
-            , E.contractPending = False
-            , E.contractApprovedBy = E.contractApprovedBy contract
-            }
-        withRun key $ \current ->
-          current
-            { E.runStage = Verifying
-            , E.runStageSince = now
-            , E.runCandidate = Just (E.runBasis run)
-            , E.runMessage = "Revalidating the accepted work on the current development head."
-            }
+    [] -> afresh "Its accepted run has no Contract to check again."
+    contract : _
+      | commandsChanged -> afresh "The project's build or test command changed since this work was accepted, so its accepted Contract's mandatory checks are not the project's any more."
+      | otherwise -> do
+          frames <- maybe (pure (Left "the project's repository is missing")) (\path -> first framesProblemText <$> commitFrames path (E.runBasis run) []) repository
+          let
+            protected = [ProtectedFile (testPath t) (TE.encodeUtf8 (testContent t)) | t <- contractTests (E.contractBody contract)]
+          case frames of
+            Left reason -> toAttention engine key Planning ("The current development head could not be read to revalidate the accepted work: " <> reason)
+            Right files
+              | broken <- protectedIntact protected files
+              , not (L.null broken) ->
+                  afresh ("Protected tests of its accepted Contract changed or were removed in the current development head (" <> T.intercalate ", " broken <> "), so its obligations are not the ones it was accepted under.")
+              | otherwise -> bindAgain contract now
+ where
+  bindAgain contract now = do
+    let
+      key = DB.entityKey r
+      run = DB.entity r
+    db engine . O.withTransaction $ do
+      void . O.insertEntity DB.contractTable $
+        E.ContractRevision
+          { E.contractRunId = key
+          , E.contractRevision = 1
+          , E.contractBody = E.contractBody contract
+          , E.contractReason = "Revalidation: the Contract of the accepted run " <> identityText accepted <> " (revision " <> T.pack (show (E.contractRevision contract)) <> "), unchanged (its protected tests and the project's build and test commands as they were), checked again on the current development head after work it stands on was corrected."
+          , E.contractTestFirst = E.contractTestFirst contract
+          , E.contractScrutiny = ""
+          , E.contractPending = False
+          , E.contractApprovedBy = E.contractApprovedBy contract
+          }
+      withRun key $ \current ->
+        current
+          { E.runStage = Verifying
+          , E.runStageSince = now
+          , E.runCandidate = Just (E.runBasis run)
+          , E.runMessage = "Revalidating the accepted work on the current development head."
+          }
 
 {- | Whether the project's VM has every program its build and test commands
 run, checked before any model call: a missing one asks a person, saying how
@@ -1018,7 +1107,7 @@ withVerifier engine key interrupted action =
               Right () -> (Verified <$> action (fromIntegral slot)) `finally` release slot token
       _ -> VerifierInterrupted <$ setWaiting engine key ""
   release slot token = do
-    stopped <- releaseVerifier machinery (fromIntegral slot)
+    stopped <- releaseVerifier machinery (fromIntegral slot) token
     case stopped of
       Left reason -> engineLog engine ("engine: run " <> identityText key <> ": verifier slot " <> T.pack (show slot) <> " could not be confirmed stopped: " <> reason)
       Right () -> pure ()
@@ -1067,7 +1156,7 @@ verifyHeld engine r slot revision candidate = do
         code: the accepted work passed every check of its Contract again on
         top of what changed beneath it, and there is nothing new to review. -}
         Review | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
-          transition engine key $ \current ->
+          transition engine key . accepting $ \current ->
             current
               { E.runStage = Accepting
               , E.runStageSince = now
@@ -1299,7 +1388,7 @@ reviewWhileHeld engine slot key revision candidate checks outputs = do
               case next of
                 Accept -> do
                   now <- Time.getCurrentTime
-                  transition engine key $ \current ->
+                  transition engine key . accepting $ \current ->
                     current {E.runStage = Accepting, E.runStageSince = now, E.runMessage = reviewerSummary answer}
                 _ -> decide engine key Implementing (next, after) (reviewerSummary answer)
 
@@ -1384,6 +1473,15 @@ askedAgain engine project =
 {- | The branch holds the candidate: the run is technically accepted, the
 repository's development head is the candidate, and the Work Unit waits in
 In review for the person. In the caller's transaction.
+
+A Work Unit accepted again with a change (a correction, or a revalidation the
+Implementer had to change) replaces a result that later work was accepted on
+top of: the development branch is cumulative, so every result accepted after
+its earlier one stands on it, declared prerequisite or not. Each such Work
+Unit In review or Done goes back to Ready, unchanged, to be revalidated on
+the new head ('revalidationStep': its own Contract checked again, no model
+call while it holds). Graph dependents were reopened when it was corrected
+('correctWork'). A revalidation that changes nothing reopens nothing.
 -}
 recordAcceptance :: O.MonadOrville m => RunId -> CommitId -> m ()
 recordAcceptance key candidate = do
@@ -1392,11 +1490,33 @@ recordAcceptance key candidate = do
   for_ found $ \r -> do
     let
       run = DB.entity r
+    previous <- lastAccepted (E.runUnitId run)
     O.updateEntity DB.runTable key run {E.runStage = Accepted, E.runStageSince = now, E.runAccepted = Just candidate, E.runFinishedAt = Just now}
     repository <- repositoryOf (E.runProjectId run)
     for_ repository $ \rep ->
       O.updateEntity DB.repositoryTable (DB.entityKey rep) (DB.entity rep) {Repository.repositoryDevelopmentHead = Just candidate}
     engineeringMove (E.runUnitId run) InReview
+    for_ previous $ \p ->
+      when (candidate /= E.runBasis run) $
+        reopenLaterResults (E.runProjectId run) (E.runUnitId run) (E.runStageSince (DB.entity p))
+
+{- | Every other Work Unit of the project whose current result was accepted
+after this moment, In review or Done, goes back to Ready to be revalidated.
+-}
+reopenLaterResults :: O.MonadOrville m => ProjectId -> WorkUnitId -> Time.UTCTime -> m ()
+reopenLaterResults project unit since = do
+  later <-
+    O.findEntitiesBy DB.runTable . O.where_ $
+      O.andExpr
+        (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldEquals DB.runStageField Accepted))
+        (O.fieldGreaterThan DB.runStageSinceField since)
+  let
+    units = L.nub [E.runUnitId (DB.entity l) | l <- later, E.runUnitId (DB.entity l) /= unit]
+  for_ units $ \u -> do
+    current <- lastAccepted u
+    column <- fmap (WorkUnit.workUnitColumn . DB.entity) <$> O.findEntity DB.workUnitTable u
+    when (maybe False ((> since) . E.runStageSince . DB.entity) current && maybe False (`L.elem` [InReview, Done]) column) $
+      engineeringMove u Ready
 
 -- Roles --------------------------------------------------------------------------------
 
@@ -1462,6 +1582,13 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
     effort = maybe (E.runEffort run) S.configEffort config
   account <- maybe (fmap DB.entityKey <$> db engine mainAccount) (pure . Just . S.configAccount) config
   exchange <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString)
+  -- A Reviewer works in the verifier as started for the lease its run holds: its processes are only ever ended there.
+  lease <-
+    case place of
+      Verifier slot -> do
+        held <- fmap DB.entity <$> db engine leases
+        pure (listToMaybe [token | row <- held, S.leaseSlot row == fromIntegral slot, S.leaseRun row == Just key, Just token <- [S.leaseToken row]])
+      DevelopmentOf _ -> pure Nothing
   let
     record =
       E.Invocation
@@ -1487,18 +1614,22 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
             case place of
               Verifier slot -> Just (fromIntegral slot)
               DevelopmentOf _ -> Nothing
+        , E.invocationLease = lease
+        , E.invocationReported = Just E.UsageNone
+        , E.invocationReserved = 0
+        , E.invocationPlaceStopped = Nothing
         }
-    {- The account admits it (its concurrency, cooldown and allowance, its row
-    locked) or the run waits, saying why, until it does or its person stops
-    or pauses it. -}
+    {- The account admits it (the shared provider's state, its hold, concurrency,
+    cooldown and allowance, its row locked) or the run waits, saying why, until
+    it does or its person stops or pauses it. -}
     admitted = do
       flags <- db engine (O.findEntity DB.runTable key)
       case (flags, account) of
         (Just f, _) | E.runStopRequested (DB.entity f) || E.runPauseRequested (DB.entity f) -> Nothing <$ setWaiting engine key ""
         (Nothing, _) -> pure Nothing
         (_, Nothing) -> Just <$> db engine (O.insertAndReturnEntity DB.invocationTable record)
-        (_, Just a) -> do
-          result <- db engine (admitInvocation a record)
+        (Just f, Just a) -> do
+          result <- db engine (admitInvocation a (fromIntegral (E.runLimitTokens (DB.entity f) - E.runTokens (DB.entity f))) record)
           case result of
             Right inserted -> Just inserted <$ setWaiting engine key ""
             Left reason -> setWaiting engine key reason >> threadDelay 2000000 >> admitted
@@ -1538,17 +1669,21 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         , requestTimeoutSeconds = timeout
         }
     spent usage = fromIntegral (E.runTokens run) + maybe 0 usageTotal usage
+    -- What it reserved of its account's allowance (nothing without one): it is not let use more.
+    reserved = fromIntegral (E.invocationReserved (DB.entity invocation))
+    overReserved usage = reserved > 0 && maybe 0 usageTotal usage > reserved
     shouldCancel usage = do
       now <- db engine (O.findEntity DB.runTable key)
       pure $ case now of
         Nothing -> True
-        Just f -> E.runStopRequested (DB.entity f) || spent usage > fromIntegral (E.runLimitTokens run)
+        Just f -> E.runStopRequested (DB.entity f) || spent usage > fromIntegral (E.runLimitTokens run) || overReserved usage
   result <- invoke (engineMachinery engine) place request shouldCancel
   let
     usage = reportedUsage (roleUsage result)
     -- Only a final result reports the whole usage; otherwise what remains of the allowance is unknown.
     complete = reportedComplete (roleUsage result)
     overLimit = spent usage > fromIntegral (E.runLimitTokens run)
+    overAccount = overReserved usage
     decoded =
       case roleEnding result of
         RoleAnswered value -> Just (FA.decode decoder (Aeson.encode value))
@@ -1557,6 +1692,15 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
       case (roleEnding result, decoded) of
         (RoleUnsettled d, _) -> (E.OutcomeUnsettled, d)
         (_, _) | overLimit -> (E.OutcomeOverLimit, "The run's token allowance was reached.")
+        (_, _)
+          | overAccount ->
+              ( E.OutcomeOverLimit
+              , "It reported more usage ("
+                  <> T.pack (show (maybe 0 usageTotal usage))
+                  <> " tokens) than the "
+                  <> T.pack (show reserved)
+                  <> " it reserved of the account's allowance, so it was cancelled; what it used past that is recorded as reported."
+              )
         (RoleAnswered _, _) | not complete -> (E.OutcomeUsageUnknown, "The provider did not report the invocation's whole usage, so what remains of the run's allowance is unknown; the answer was not used.")
         (RoleAnswered _, Just (Right _)) -> (E.OutcomeAnswered, "")
         (RoleAnswered _, Just (Left problem)) -> (E.OutcomeMalformed, "The answer does not have the required shape: " <> T.pack problem)
@@ -1579,6 +1723,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         , E.invocationDetail = T.unlines (detail : "" : "Activity:" : roleActivity result)
         , E.invocationAnswer = answerText
         , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
+        , E.invocationReported = Just (E.usageReportOf (roleUsage result))
         }
     withRun key $ \current ->
       current
@@ -1592,24 +1737,25 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
   -- The account's limits in a row: one more, or none once an invocation ends otherwise.
   when signedOut $
     for_ account (db engine . recordSignInNeeded)
-  personAsked <-
-    case account of
-      Just _ | signedOut -> pure False
-      Just a | limited -> db engine (recordProviderLimit a detail)
-      Just a | outcome `L.elem` [E.OutcomeAnswered, E.OutcomeMalformed] -> False <$ db engine (clearProviderLimit a)
-      _ -> pure False
+  case account of
+    Just _ | signedOut -> pure ()
+    Just a | limited -> void (db engine (recordProviderLimit a detail))
+    Just a | outcome `L.elem` [E.OutcomeAnswered, E.OutcomeMalformed] -> db engine (clearProviderLimit a)
+    _ -> pure ()
   case (outcome, decoded) of
     (E.OutcomeUnsettled, _) ->
       Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> "'s invocation could not be confirmed ended: " <> detail <> " Nothing new runs until it is; Resume to try again.")
     {- A rate or usage limit of the account is not the work's failure: the
     account rests and the role is asked again after it (admission waits),
-    without a person, unless the limit keeps coming back. -}
+    without a person. When the limit keeps coming back, from whichever runs,
+    the account is held: every run on it waits, saying so, until a person
+    releases it in Settings ('recordProviderLimit'). -}
     _
       | signedOut -> pure Nothing -- as after a limit: the role is asked again once the account is signed in
-      | limited && personAsked ->
-          Nothing <$ toAttention engine key (E.runStage run) ("The provider keeps saying the account reached a limit (" <> T.take 300 detail <> "). Lockstep stopped asking; Resume once the account has capacity again.")
       | limited -> pure Nothing
-    (E.OutcomeOverLimit, _) -> Nothing <$ toAttention engine key (E.runStage run) (allowanceUsed run)
+    (E.OutcomeOverLimit, _)
+      | overAccount -> Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> "'s invocation: " <> detail <> " Raise or renew the account's allowance in Settings, AI providers, then Resume.")
+      | otherwise -> Nothing <$ toAttention engine key (E.runStage run) (allowanceUsed run)
     (E.OutcomeUsageUnknown, _) -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " " <> renewUsage)
     (E.OutcomeAnswered, Just (Right answer)) -> pure (Just answer)
     (E.OutcomeMalformed, _) -> Nothing <$ unreadable engine key role detail
@@ -1658,7 +1804,17 @@ decide engine key stage (next, after) summary = do
       toAttention engine key stage question
     Verify -> transition engine key (\current -> (setCounters after current) {E.runStage = Verifying, E.runStageSince = now})
     Review -> transition engine key (\current -> (setCounters after current) {E.runStage = Verifying, E.runStageSince = now})
-    Accept -> transition engine key (\current -> (setCounters after current) {E.runStage = Accepting, E.runStageSince = now})
+    Accept -> transition engine key (accepting (\current -> (setCounters after current) {E.runStage = Accepting, E.runStageSince = now}))
+
+{- | Into acceptance, unless a person's Stop (or a cancel of its Work Unit)
+came first: then the run stays where it is and its driver ends it at its next
+step. The run's row is locked for the change, as a Stop locks it, so exactly
+one of them wins; once a run is accepting, nothing preempts it (a cancel is
+refused, 'cancelUnit').
+-}
+accepting :: (E.Run -> E.Run) -> E.Run -> E.Run
+accepting change current =
+  if E.runStopRequested current then current else change current
 
 setCounters :: Counters -> E.Run -> E.Run
 setCounters counters run =
@@ -1779,8 +1935,24 @@ prepareDevelopment engine run restore = do
     machinery = engineMachinery engine
     project = E.runProjectId run
   engineer <- db engine (engineerOf project)
-  -- Its Engineer's own size, if it has one, else the installation's.
-  held <- holdDevelopment machinery project (toVmAllocation (maybe (engineVm engine) (effectiveAllocation (engineVm engine) . DB.entity) engineer))
+  let
+    -- The size fixed for the run as it was claimed (one recorded before sizes were kept: its Engineer's now).
+    size = fromMaybe (maybe (engineVm engine) (effectiveAllocation (engineVm engine) . DB.entity) engineer) (E.runAllocation run)
+  holding <- db engine (developmentHeld project)
+  {- A VM of another size still held (a run before this one was given
+  another) is stopped first, confirmed, and only then given back; the new
+  size is reserved before it is started, and stays so until its stop is
+  confirmed. -}
+  resized <-
+    case holding of
+      Just other | other /= size -> releaseHeldDevelopment engine project
+      _ -> pure (Right ())
+  held <-
+    case resized of
+      Left reason -> pure (Left ("its VM of another size could not be stopped: " <> reason))
+      Right () -> do
+        db engine (holdingDevelopment project size)
+        holdDevelopment machinery project (toVmAllocation size)
   case (held, restore) of
     (Left reason, _) -> pure (Left ("The project's development VM is not available: " <> reason))
     (Right (), Nothing) -> pure (Right ())
@@ -1957,20 +2129,20 @@ activity's model, effort and account, and its binding (what it works on,
 because a prerequisite was corrected, and that did not change itself, is
 revalidated ('revalidationStep') rather than engineered again.
 -}
-startRun :: O.MonadOrville m => FilePath -> Allocation -> HumanId -> WorkspaceId -> ProjectId -> WorkUnitId -> m (Either T.Text RunId)
-startRun stateDirectory vm human workspace project unit = do
+startRun :: O.MonadOrville m => FilePath -> Allocation -> Authority -> HumanId -> WorkspaceId -> ProjectId -> WorkUnitId -> m (Either T.Text RunId)
+startRun stateDirectory vm authority human workspace project unit = do
   -- The first write (the development branch) is bound to the folder as the launcher measures it now.
   askAboutFolderAgain stateDirectory project
   O.withTransaction $ do
     lockFolders
     lockProjectRow project
     queue <- loadQueue project
-    refusal <- claimRefusal stateDirectory vm project
+    refusal <- claimRefusal stateDirectory vm project authority (StartUnit unit)
     case (refusal, nextEligible queue) of
-      (Just reason, _) -> pure (Left reason)
       (_, Just eligible)
         | eligible /= unit -> pure (Left "Only the first Ready Work Unit whose prerequisites are met can be started. Move this one to the top of Ready, or finish what it depends on.")
       (_, Nothing) -> pure (Left "This Work Unit cannot be started: it is not Ready, or what it depends on is not finished.")
+      (Just reason, _) -> pure (Left reason)
       _ -> do
         -- Everything that may refuse comes before admission, which makes the branch on a first run.
         binding <- currentBinding project unit
@@ -1992,13 +2164,22 @@ startRun stateDirectory vm human workspace project unit = do
                 , E.bindingDescription was == E.bindingDescription bound
                 , E.bindingAcceptance was == E.bindingAcceptance bound
                 ]
-            run <- O.insertAndReturnEntity DB.runTable =<< newRun human setting configured project unit (admittedHead a) bound (listToMaybe revalidates)
+            size <- runSize vm project
+            run <- O.insertAndReturnEntity DB.runTable =<< newRun human setting configured size project unit (admittedHead a) bound (listToMaybe revalidates)
             engineeringMove unit InProgress
             pure (Right (DB.entityKey run))
 
--- | A new run, at Planning on the basis, its limits and each activity's configuration fixed now.
-newRun :: O.MonadOrville m => HumanId -> E.ProviderSetting -> [S.RoleConfig] -> ProjectId -> WorkUnitId -> CommitId -> E.RunBinding -> Maybe RunId -> m E.Run
-newRun human setting configured project unit basis bound revalidates = do
+{- | The size the project's run is given now and keeps ('E.runAllocation'):
+its Engineer's own, if it has one, else the installation's.
+-}
+runSize :: O.MonadOrville m => Allocation -> ProjectId -> m Allocation
+runSize vm project = maybe vm (effectiveAllocation vm . DB.entity) <$> engineerOf project
+
+{- | A new run, at Planning on the basis, its limits, its development VM's
+size and each activity's configuration fixed now.
+-}
+newRun :: O.MonadOrville m => HumanId -> E.ProviderSetting -> [S.RoleConfig] -> Allocation -> ProjectId -> WorkUnitId -> CommitId -> E.RunBinding -> Maybe RunId -> m E.Run
+newRun human setting configured size project unit basis bound revalidates = do
   now <- liftIO Time.getCurrentTime
   pure
     E.Run
@@ -2035,6 +2216,7 @@ newRun human setting configured project unit basis bound revalidates = do
       , E.runWaiting = ""
       , E.runRoles = Just configured
       , E.runRevalidates = revalidates
+      , E.runAllocation = Just size
       }
 
 {- | Each activity's configuration for a new run of the project's Engineer
@@ -2070,8 +2252,8 @@ can no longer be engineered as it stands (a prerequisite reopened), it ends
 and the unit waits in Ready. An interrupted acceptance goes on from the
 branch, whatever moved.
 -}
-continueRun :: O.MonadOrville m => FilePath -> Allocation -> RunId -> m (Either T.Text RunId)
-continueRun stateDirectory vm key = do
+continueRun :: O.MonadOrville m => FilePath -> Allocation -> Authority -> RunId -> m (Either T.Text RunId)
+continueRun stateDirectory vm authority key = do
   before <- O.findEntity DB.runTable key
   for_ before (askAboutFolderAgain stateDirectory . E.runProjectId . DB.entity)
   O.withTransaction $ do
@@ -2083,7 +2265,7 @@ continueRun stateDirectory vm key = do
           run = DB.entity r
           project = E.runProjectId run
         lockProjectRow project
-        refusal <- claimRefusal stateDirectory vm project
+        refusal <- claimRefusal stateDirectory vm project authority (ContinueRun key)
         problem <- runBindingProblem run
         admitted <- admit stateDirectory project
         now <- liftIO Time.getCurrentTime
@@ -2108,7 +2290,8 @@ continueRun stateDirectory vm key = do
                   why = fromMaybe "the project's development head moved (other work was accepted)" problem
                 case (binding, roles, setting) of
                   (Right bound, Right configured, Just s) | eligible -> do
-                    fresh <- newRun (E.runStartedBy run) s configured project (E.runUnitId run) (admittedHead a) bound Nothing
+                    size <- runSize vm project
+                    fresh <- newRun (E.runStartedBy run) s configured size project (E.runUnitId run) (admittedHead a) bound Nothing
                     created <-
                       O.insertAndReturnEntity
                         DB.runTable
@@ -2147,7 +2330,9 @@ lockProjectRow project =
 {- | Stop: an active run stops at its next step (an invocation is cancelled
 at once); a run waiting for a person, or paused, stops now. Either way
 nothing of it is accepted, its evidence is kept, and its Work Unit returns to
-Ready (or stays in Backlog, when its person cancelled it).
+Ready (or stays in Backlog, when its person cancelled it). A run already
+accepting its result is not stopped: its acceptance finishes, and its result
+waits In review for its person ('accepting').
 -}
 requestStop :: O.MonadOrville m => RunId -> m ()
 requestStop key =
@@ -2161,6 +2346,7 @@ requestStop key =
         stage | stage `L.elem` [Attention, Paused] -> do
           O.updateEntity DB.runTable key run {E.runStage = Stopped, E.runStageSince = now, E.runMessage = "Stopped by you. Nothing from this run was accepted.", E.runFinishedAt = Just now, E.runWaiting = ""}
           returnUnit (E.runUnitId run) Ready
+        Accepting -> pure ()
         stage | stageActive stage -> O.updateEntity DB.runTable key run {E.runStopRequested = True}
         _ -> pure ()
 
@@ -2178,12 +2364,25 @@ requestPause human key =
       when (stageActive (E.runStage (DB.entity r)) && E.runStage (DB.entity r) /= Accepting) $
         O.updateEntity DB.runTable key (DB.entity r) {E.runPauseRequested = True}
 
--- | Records what the person authorized the project's Engineer to do, and who.
+{- | Records what the person authorized the project's Engineer to do, and who,
+as a new revision of its authorization: a claim the scheduler proposed under
+an earlier one is refused ('claimRefusal'), wherever it waits (for the
+folder's answer, or a lock), so a Pause or Stop is never outlived by it.
+-}
 setIntent :: O.MonadOrville m => HumanId -> ProjectId -> Schedule.Intent -> m ()
 setIntent human project intent = do
   found <- engineerOf project
   for_ found $ \e ->
-    O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerIntent = intent, Engineer.engineerIntentBy = Just human, Engineer.engineerRefusal = "", Engineer.engineerRefusedUntil = Nothing}
+    O.updateEntity
+      DB.engineerTable
+      (DB.entityKey e)
+      (DB.entity e)
+        { Engineer.engineerIntent = intent
+        , Engineer.engineerIntentBy = Just human
+        , Engineer.engineerIntentRevision = Engineer.engineerIntentRevision (DB.entity e) + 1
+        , Engineer.engineerRefusal = ""
+        , Engineer.engineerRefusedUntil = Nothing
+        }
 
 {- | Resume a run waiting for a person, with their answer: it is Paused,
 to go on from where it stopped with a fresh allowance of attempts, unreadable
@@ -2372,22 +2571,34 @@ movePriority project up =
 
 {- | Cancel: the person takes the Work Unit out of the work: it goes to
 Backlog, and a run of it (executing, waiting or paused) is stopped, its
-evidence kept. Accepted work is corrected instead.
+evidence kept, in the same transaction, with the project and every run of it
+locked. A run that is accepting its result is not preempted: the cancel is
+refused, and once the result is In review it is corrected instead. A run
+that has not reached acceptance never does once it is stopped
+('accepting'), so whichever comes first wins, and the page says which.
+Accepted work is corrected instead.
 -}
 cancelUnit :: O.MonadOrville m => WorkUnitId -> m (Either T.Text ())
-cancelUnit unit = do
-  changed <-
-    O.withTransaction $ do
-      found <- lockedUnit unit
-      case fmap (WorkUnit.workUnitColumn . DB.entity) found of
-        Just column
-          | column `L.elem` [Ready, InProgress, NeedsAttention] -> Right () <$ engineeringMove unit Backlog
-          | otherwise -> pure (Left "Only work that is Ready, In progress or Needs attention can be cancelled; accepted work is corrected instead.")
-        Nothing -> pure (Left "The Work Unit no longer exists.")
-  when (isRight changed) $ do
-    held <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runUnitField unit) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused]))))
-    for_ held (requestStop . DB.entityKey)
-  pure changed
+cancelUnit unit =
+  O.withTransaction $ do
+    found <- lockedUnit unit
+    held <- unitRunsHeld unit
+    case fmap (WorkUnit.workUnitColumn . DB.entity) found of
+      Just column
+        | L.any ((== Accepting) . E.runStage . DB.entity) held ->
+            pure (Left "Its result is being accepted now, so it cannot be cancelled. Once it is In review, correct it instead.")
+        | column `L.elem` [Ready, InProgress, NeedsAttention] -> do
+            engineeringMove unit Backlog
+            Right () <$ for_ held (requestStop . DB.entityKey)
+        | otherwise -> pure (Left "Only work that is Ready, In progress or Needs attention can be cancelled; accepted work is corrected instead.")
+      Nothing -> pure (Left "The Work Unit no longer exists.")
+
+-- | The unit's runs executing, waiting for a person or paused, each row locked.
+unitRunsHeld :: O.MonadOrville m => WorkUnitId -> m [DB.Entity E.Run]
+unitRunsHeld unit =
+  O.findEntitiesBy DB.runTable $
+    O.where_ (O.andExpr (O.fieldEquals DB.runUnitField unit) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused])))
+      <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
 
 {- | Retry: a Work Unit that waits in Needs attention without a run waiting
 on it (its runs failed again and again) goes back to Ready, for the Engineer
@@ -2468,8 +2679,12 @@ correctWork unit decided correction
           Just u
             | WorkUnit.workUnitColumn (DB.entity u) `L.elem` [InReview, Done] -> do
                 stale <- decidedCurrent unit decided
+                dependents <- dependentsOf (WorkUnit.workUnitProjectId (DB.entity u)) unit
+                accepting' <- L.any (L.any ((== Accepting) . E.runStage . DB.entity)) <$> traverse (unitRunsHeld . DB.entityKey) dependents
                 case stale of
                   Just reason -> pure (Left reason)
+                  Nothing
+                    | accepting' -> pure (Left "Work that depends on it is having its result accepted now; correct it once that result is In review.")
                   Nothing -> do
                     now <- liftIO Time.getCurrentTime
                     let
@@ -2493,7 +2708,6 @@ correctWork unit decided correction
                     Implementer only if it no longer holds). A run of one under
                     way is stopped (its evidence kept): it builds on the result
                     being corrected. -}
-                    dependents <- dependentsOf (WorkUnit.workUnitProjectId current) unit
                     for_ dependents $ \d ->
                       case WorkUnit.workUnitColumn (DB.entity d) of
                         column

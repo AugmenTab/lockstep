@@ -58,7 +58,7 @@ import Text.Show (show)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), endingConfirmed, invocationEnding, prepareRun, readStream)
 import Lockstep.Effects.Vm (foundPrograms)
-import Lockstep.Engine.Machinery (Checkpoint (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), confirmProviderEnded, endingOf)
+import Lockstep.Engine.Machinery (Checkpoint (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Reported (..), Role (..), Usage (..), noUsage)
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -89,6 +89,14 @@ data Fixture
   {- ^ whether roles go through the real exchange to the real invoker
   ('throughExchange') instead of the script
   -}
+  , fixtureSlots :: IORef [(Int, T.Text)]
+  -- ^ each verifier slot's VM, by the lease token it was started for
+  , fixtureSettles :: IORef [Settle]
+  -- ^ where each invocation's end was confirmed ('confirmEnded'), in order
+  , fixtureDevelopmentStop :: IORef (Either T.Text ())
+  -- ^ what stopping a development VM answers (a launcher that could not stop it, or confirmed it)
+  , fixtureDevelopmentStops :: IORef Int
+  -- ^ how many development VM stops were asked for
   }
 
 {- | The fixture's VMs live under the directory, which is made traversable
@@ -99,7 +107,21 @@ newFixture root = do
   createDirectoryIfMissing True root
   setFileMode root 0o755
   guest <- makeAbsolute "runtime/vm/guest-exec"
-  Fixture root <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef 0 <*> newIORef [] <*> newIORef True <*> newIORef Nothing <*> newIORef False <*> pure guest <*> newIORef False
+  Fixture root
+    <$> newIORef []
+    <*> newIORef []
+    <*> newIORef []
+    <*> newIORef 0
+    <*> newIORef []
+    <*> newIORef True
+    <*> newIORef Nothing
+    <*> newIORef False
+    <*> pure guest
+    <*> newIORef False
+    <*> newIORef []
+    <*> newIORef []
+    <*> newIORef (Right ())
+    <*> newIORef 0
 
 {- | From now on every role goes through the real exchange
 ('Lockstep.Effects.Provider.exchangeRoot') to whatever invoker serves it, and
@@ -142,15 +164,24 @@ fixtureMachinery :: Fixture -> Machinery
 fixtureMachinery fixture =
   Machinery
     { holdDevelopment = \_ _ -> pure (Right ())
-    , releaseDevelopment = const (pure ())
-    , acquireVerifier = \slot _ -> do
+    , releaseDevelopment = \_ -> do
+        atomicModifyIORef' (fixtureDevelopmentStops fixture) (\n -> (n + 1, ()))
+        readIORef (fixtureDevelopmentStop fixture)
+    , acquireVerifier = \slot token -> do
         removePathForcibly (workspace fixture (Verifier slot))
         atomicModifyIORef' (fixtureVerifiers fixture) (\n -> (n + 1, ()))
+        atomicModifyIORef' (fixtureSlots fixture) (\s -> ((slot, token) : L.filter ((/= slot) . fst) s, ()))
         pure (Right ())
-    , releaseVerifier = \slot -> do
-        settled <- asRoot ["--settle", "check"] Nothing
-        removePathForcibly (workspace fixture (Verifier slot))
-        pure (() <$ settled)
+    , releaseVerifier = \slot token -> do
+        current <- L.lookup slot <$> readIORef (fixtureSlots fixture)
+        -- Only this lease's start of the slot is stopped: a later lease's VM is never touched.
+        if maybe False (/= token) current
+          then pure (Right ())
+          else do
+            settled <- asRoot ["--settle", "check"] Nothing
+            removePathForcibly (workspace fixture (Verifier slot))
+            atomicModifyIORef' (fixtureSlots fixture) (\s -> (L.filter ((/= slot) . fst) s, ()))
+            pure (() <$ settled)
     , restoreIn = \place frames -> do
         let
           directory = workspace fixture place
@@ -182,8 +213,9 @@ fixtureMachinery fixture =
     , invoke = \place request shouldCancel -> do
         live <- readIORef (fixtureExchange fixture)
         if live then exchanged request else scripted place request shouldCancel
-    , confirmEnded = \_ name -> do
+    , confirmEnded = \target name -> do
         atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [name], ()))
+        atomicModifyIORef' (fixtureSettles fixture) (\a -> (a <> [target], ()))
         live <- readIORef (fixtureExchange fixture)
         if live
           then (`Ended` ReportedNone) <$> confirmProviderEnded exchangeDeadlines name

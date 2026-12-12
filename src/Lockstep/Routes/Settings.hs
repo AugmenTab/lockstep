@@ -19,12 +19,13 @@ module Lockstep.Routes.Settings
 
 import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
+import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orb qualified
 
-import Lockstep.Capacity (Installation (..), ScheduleView (..), saveAccount, saveInstallationLimit)
+import Lockstep.Capacity (Installation (..), ScheduleView (..), releaseProviderHold, saveAccount, saveInstallationLimit)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (settingsPage)
 import Lockstep.Data.Engineering qualified as Eng
@@ -285,15 +286,18 @@ instance Orb.HasHandler ProviderActionPost where
   routeHandler =
     formHandler "Settings.Provider" (V.optionalText F.codeField) $ \req owner -> do
       directory <- stateDirectory
+      let
+        action = providerActionOf (Orb.reqRoute req)
       done <-
-        liftIO $ case providerActionOf (Orb.reqRoute req) of
-          CheckStatusAction -> checkStatus directory
-          SignInAction -> startSignIn directory
-          SendCodeAction -> sendSignInCode directory (Orb.reqBody req)
+        case action of
+          CheckStatusAction -> liftIO (checkStatus directory)
+          SignInAction -> liftIO (startSignIn directory)
+          SendCodeAction -> liftIO (sendSignInCode directory (Orb.reqBody req))
+          ReleaseHoldAction -> Right () <$ releaseProviderHold
       case done of
         Right () -> do
           -- A person checks the sign-in: what was held for it may be tried again (and is held again if it is still refused).
-          when (providerActionOf (Orb.reqRoute req) /= SignInAction) $
+          when (action `L.elem` [CheckStatusAction, SendCodeAction]) $
             saveAccount (\account -> account {S.accountSignInNeeded = Nothing})
           redirect (Common.settingsSectionLink Providers)
         Left problem -> settingsResponse Orb.return409 owner Providers (Just (True, problem))

@@ -34,6 +34,14 @@ data Engineer
   -- ^ why its last claim was refused
   , engineerRefusedUntil :: Maybe UTCTime
   -- ^ no claim is tried before then
+  , engineerIntentRevision :: Int32
+  {- ^ one more each time its person starts, pauses or stops it: a claim
+  proposed under an earlier one is refused
+  -}
+  , engineerHeld :: Maybe Allocation
+  {- ^ its development VM as it was asked for (starting, running or
+  stopping): reserved until the launcher confirms it stopped
+  -}
   }
 
 type instance Entity.EntityKey Engineer = EngineerId
@@ -50,4 +58,6 @@ newEngineer project priority =
     , engineerOverrides = Nothing
     , engineerRefusal = T.empty
     , engineerRefusedUntil = Nothing
+    , engineerIntentRevision = 0
+    , engineerHeld = Nothing
     }

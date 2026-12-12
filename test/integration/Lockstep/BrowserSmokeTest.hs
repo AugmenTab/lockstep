@@ -39,7 +39,7 @@ import Lockstep.Kernel.Identity (ProjectId (..), WorkUnitId (..), identityText, 
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Session (findOwner, mintLaunchGrant)
 import Lockstep.Support.Project (waitForSetup)
-import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, header, openSession, post, withService)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, header, measureHost, openSession, post, withService)
 
 tests :: TestTree
 tests =
@@ -121,8 +121,8 @@ capacityPages =
             | (name, path) <- [("engineers", "/engineers"), ("overview", projectPath), ("resources", "/settings/resources"), ("settings", projectPath <> "/settings")]
             ]
           <> [step "errors" [str "label" "page_error"]]
-    -- The launcher's watcher, as ./lockstep runs it: what the service asks about the folder is answered.
-    observed <- withAsync (forever (tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
+    -- The launcher's watcher, as ./lockstep runs it: what the service asks about the folder is answered, and this computer is measured.
+    observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
     [ key
       | key <-
           [ "home"

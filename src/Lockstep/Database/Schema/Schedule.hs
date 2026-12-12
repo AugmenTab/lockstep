@@ -50,6 +50,7 @@ providerAccountTable =
       <*> O.marshallField Schedule.accountAllowance (O.nullableField (O.bigIntegerField "allowance"))
       <*> O.marshallField Schedule.accountAllowanceSince (O.utcTimestampField "allowance_since")
       <*> O.marshallField Schedule.accountSignInNeeded (O.nullableField (O.utcTimestampField "sign_in_needed_at"))
+      <*> O.marshallField Schedule.accountHeldSince (O.nullableField (O.utcTimestampField "held_since"))
 
 -- | Its credentials' name: one account per sign-in.
 accountNameField :: O.FieldDefinition O.NotNull T.Text

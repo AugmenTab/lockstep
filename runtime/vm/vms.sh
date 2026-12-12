@@ -12,8 +12,11 @@
 # token keeps that start running). Every VM not named is stopped. The watcher
 # applies a new request (apply_vms) and answers in vms.status: "request TAB id", then "vm TAB name TAB started TAB port" or
 # "vm TAB name TAB failed TAB reason" for each VM named, and
-# "vm TAB name TAB stopped" or "vm TAB name TAB stop-failed TAB reason" for each
-# one it stopped. Started means QEMU runs; the service waits for the VM's SSH
+# "vm TAB name TAB stopped" (stopped now, or not running) or
+# "vm TAB name TAB stop-failed TAB reason" for every other VM it has: a VM is
+# known to be stopped only when the answer says so. While a VM could not be
+# stopped, no VM is started (what it holds is not given to another). Started
+# means QEMU runs; the service waits for the VM's SSH
 # itself. A VM's QEMU is only ever signalled after its identity is checked (the
 # process's command line names this VM's disk), never on a PID file alone.
 #
@@ -262,7 +265,12 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
       return
     fi
   fi
-  [ -n "$(vm_pid "$name")" ] && { echo ok; return; }
+  if [ -n "$(vm_pid "$name")" ]; then
+    # Running already: only as the size asked for (the service stops it before it asks for another).
+    [ "$(cat "$d/size" 2>/dev/null || true)" = "$(printf '%s\t%s\t%s' "$cpus" "$mem" "$disk")" ] && { echo ok; return; }
+    echo "it is running with another size"
+    return
+  fi
   command -v qemu-system-aarch64 > /dev/null 2>&1 || { echo "QEMU is not installed (qemu-system-aarch64)"; return; }
   accel=$(vm_accel) || { echo "this computer has no supported hypervisor"; return; }
   why=$(vm_image_ready)
@@ -369,7 +377,7 @@ vm_stop() { # NAME
 
 # Decides the current VM request: every VM named is started, every other stopped.
 apply_vms() {
-  local desired=$state_dir/vms.desired snapshot status request kind name cpus mem disk token why d
+  local desired=$state_dir/vms.desired snapshot status request kind name cpus mem disk token why d stuck=""
   local -a wanted=()
   snapshot=$(mktemp "$state_dir/vms.snapshot.XXXXXX")
   status=$(mktemp "$state_dir/vms.status.XXXXXX")
@@ -385,16 +393,21 @@ apply_vms() {
   done < <(sed 1d "$snapshot")
   for d in "$vm_dir"/*/; do
     name=$(basename "$d")
-    [ "$name" = access ] && continue
+    case "$name" in
+      dev-[0-9a-f]* | verify-[0-9]) ;;
+      *) continue ;;
+    esac
     case " ${wanted[*]-} " in
       *" $name "*) ;;
       *)
-        [ -f "$d/qemu.pid" ] || continue
-        why=$(vm_stop "$name")
+        # A VM without a PID file is not running: its file goes only once its QEMU is confirmed gone.
+        why=ok
+        [ -f "$d/qemu.pid" ] && why=$(vm_stop "$name")
         if [ "$why" = ok ]; then
           printf 'vm\t%s\tstopped\n' "$name" >> "$status"
         else
           printf 'vm\t%s\tstop-failed\t%s\n' "$name" "$why" >> "$status"
+          stuck="$stuck $name"
         fi
         ;;
     esac
@@ -409,7 +422,11 @@ apply_vms() {
     wanted+=("$name")
     mkdir -p "$vm_dir/$name"
     printf '%s\n' "$kind" > "$vm_dir/$name/kind"
-    why=$(vm_start "$kind" "$name" "$cpus" "$mem" "$disk" "$token")
+    if [ -n "$stuck" ] && [ -z "$(vm_pid "$name")" ]; then
+      why="no VM is started while another could not be stopped:$stuck"
+    else
+      why=$(vm_start "$kind" "$name" "$cpus" "$mem" "$disk" "$token")
+    fi
     if [ "$why" = ok ]; then
       printf 'vm\t%s\tstarted\t%s\n' "$name" "$(cat "$vm_dir/$name/port")" >> "$status"
     else

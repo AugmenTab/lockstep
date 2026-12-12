@@ -27,6 +27,11 @@ module Lockstep.Data.Engineering
   , checkOutcomeField
   , roleField
   , invocationUsage
+  , UsageReport (..)
+  , usageReportText
+  , usageReportField
+  , usageReportOf
+  , usageComplete
   , CheckResult (..)
   , CheckResultId (..)
   , Artifact (..)
@@ -41,6 +46,8 @@ module Lockstep.Data.Engineering
   , effortField
   ) where
 
+import Data.List qualified as L
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Fleece.Core ((#+))
@@ -57,7 +64,7 @@ import Lockstep.Data.Roles (Contract)
 import Lockstep.Data.Schedule (RoleConfig, RoleOverride)
 import Lockstep.Data.Text (enumField, enumFieldWithin)
 import Lockstep.Database.Entity qualified as Entity
-import Lockstep.Kernel.Engineering (Counters (..), Effort, Model, Policy (..), Role, Stage, Usage (..), effortText, modelText, parseModel, roleText, stageText)
+import Lockstep.Kernel.Engineering (Counters (..), Effort, Model, Policy (..), Reported (..), Role, Stage, Usage (..), effortText, modelText, parseModel, roleText, stageText)
 import Lockstep.Kernel.GitBasis (CommitId)
 import Lockstep.Kernel.Identity
   ( ArtifactId (..)
@@ -74,6 +81,7 @@ import Lockstep.Kernel.Identity
   , WorkspaceId
   )
 import Lockstep.Kernel.Queue (DependencyKind, dependencyKindText)
+import Lockstep.Kernel.Schedule (Allocation)
 
 {- | One run of one Work Unit, from its explicit Start to where it ends. The
 limits it runs under and the provider configuration are fixed when it starts.
@@ -132,6 +140,10 @@ data Run
   {- ^ a revalidation: the unit's accepted run whose Contract is checked again
   on the current head, after a prerequisite was corrected; nothing is
   implemented unless that fails
+  -}
+  , runAllocation :: Maybe Allocation
+  {- ^ its development VM's size, fixed when it was claimed (a change of its
+  Engineer's size applies to its next run); none: a run made before R3-B3
   -}
   }
 
@@ -301,9 +313,63 @@ data Invocation
   , invocationEffort :: Maybe Effort
   , invocationSlot :: Maybe Int32
   -- ^ the verifier slot a Reviewer worked in
+  , invocationLease :: Maybe T.Text
+  {- ^ the lease (its token) under which a Reviewer's verifier was started:
+  its processes are only ever ended in that start of the slot's VM
+  -}
+  , invocationReported :: Maybe UsageReport
+  {- ^ how much of its usage the provider reported, whatever its outcome;
+  none: recorded before this was kept
+  -}
+  , invocationReserved :: Int32
+  -- ^ tokens it reserved of its account's allowance while it ran
+  , invocationPlaceStopped :: Maybe Time.UTCTime
+  {- ^ when the verifier it worked in (its lease's start) was confirmed
+  stopped: no process of it can be left there
+  -}
   }
 
 type instance Entity.EntityKey Invocation = InvocationId
+
+-- | How much of an invocation's usage the provider reported.
+data UsageReport
+  = -- | its whole usage: the final result's
+    UsageFinal
+  | -- | only part of it (the stream so far)
+    UsagePartial
+  | UsageNone
+  deriving (Bounded, Enum, Eq, Show)
+
+usageReportText :: UsageReport -> T.Text
+usageReportText report =
+  T.pack $
+    case report of
+      UsageFinal -> "final"
+      UsagePartial -> "partial"
+      UsageNone -> "none"
+
+usageReportField :: O.FieldDefinition O.Nullable (Maybe UsageReport)
+usageReportField =
+  O.nullableField (enumFieldWithin 16 usageReportText "usage_report")
+
+-- | What the provider reported, as recorded.
+usageReportOf :: Reported -> UsageReport
+usageReportOf reported =
+  case reported of
+    ReportedFinal _ -> UsageFinal
+    ReportedPartial _ -> UsagePartial
+    ReportedNone -> UsageNone
+
+{- | Whether the invocation's whole usage is known: reported in full; for one
+recorded before reports were kept, judged from how it ended.
+-}
+usageComplete :: Invocation -> Bool
+usageComplete invocation =
+  case invocationReported invocation of
+    Just report -> report == UsageFinal
+    Nothing ->
+      isJust (invocationUsage invocation)
+        && invocationOutcome invocation `L.notElem` [OutcomeUsageUnknown, OutcomeUnsettled, OutcomeInterrupted, OutcomeCancelled]
 
 invocationUsage :: Invocation -> Maybe Usage
 invocationUsage invocation =

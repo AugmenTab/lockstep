@@ -22,7 +22,9 @@ module Lockstep.Capacity
   , openInvocations
   , writingProjects
   , gateNow
+  , Authority (..)
   , claimRefusal
+  , hostRefusal
   , EngineerState (..)
   , ScheduleView (..)
   , loadSchedule
@@ -36,8 +38,12 @@ module Lockstep.Capacity
   , AccountUse (..)
   , accountUse
   , recordProviderLimit
+  , releaseProviderHold
   , clearProviderLimit
   , recordSignInNeeded
+  , holdingDevelopment
+  , developmentReleased
+  , developmentHeld
   , effectiveRoles
   , roleOrigin
   , overridableRoles
@@ -53,6 +59,7 @@ import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -77,23 +84,31 @@ import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId)
 import Lockstep.Kernel.Queue (Edge, skippedAhead)
 import Lockstep.Kernel.Schedule
   ( Allocation (..)
+  , Allowance (..)
+  , AllowanceWait (..)
   , Candidate (..)
   , Decision (..)
   , Gate (..)
-  , Limits
+  , HostSize (..)
+  , Limits (..)
   , ProviderState (..)
   , ProviderWait (..)
   , Waiting (..)
   , Work (..)
   , addAllocation
-  , admits
+  , claimAdmits
   , cooldownAfter
+  , largerAllocation
+  , limitsProblem
+  , noAllocation
   , providerAdmits
+  , reserveAllowance
   , reservedForVerifiers
   , schedule
   , strikesBeforePerson
   , waitingText
   )
+import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (folderChangeWaiting)
 import Lockstep.WorkQueue (Queue (..), loadQueue, nextEligible, queueCards, queueEdges)
 
@@ -186,11 +201,46 @@ invocation of one of its runs not known to have ended (whatever its run's
 stage: a potentially live writer is never just a waiting card).
 -}
 writingProjects :: O.MonadOrville m => m (Set.Set ProjectId)
-writingProjects = do
+writingProjects =
+  Map.keysSet <$> writingRuns
+
+{- | Each project with a writer ('writingProjects'), and the development VM
+size of its writing run (as it was claimed; for a run claimed before sizes
+were fixed, Nothing).
+-}
+writingRuns :: O.MonadOrville m => m (Map.Map ProjectId (Maybe Allocation))
+writingRuns = do
   active <- O.findEntitiesBy DB.runTable (O.where_ activeStages)
   open <- O.findEntitiesBy DB.invocationTable (O.where_ openInvocations)
   owners <- traverse (O.findEntity DB.runTable . E.invocationRunId . DB.entity) open
-  pure (Set.fromList (fmap (E.runProjectId . DB.entity) active <> fmap (E.runProjectId . DB.entity) (catMaybes owners)))
+  pure (Map.fromListWith largerOf [(E.runProjectId r, E.runAllocation r) | r <- fmap DB.entity (active <> catMaybes owners)])
+ where
+  largerOf a b = (largerAllocation <$> a <*> b) <|> a <|> b
+
+{- | What the project holds now, dispatched or not: its development VM as it
+was asked for (until its stop is confirmed) and its writing run's size (the
+Engineer's size for a run claimed before sizes were fixed).
+-}
+heldBy :: Allocation -> Map.Map ProjectId (Maybe Allocation) -> Engineer.Engineer -> Allocation
+heldBy vm writing engineer =
+  largerAllocation
+    (fromMaybe noAllocation (Engineer.engineerHeld engineer))
+    ( case Map.lookup (Engineer.engineerProjectId engineer) writing of
+        Just size -> fromMaybe (effectiveAllocation vm engineer) size
+        Nothing -> noAllocation
+    )
+
+{- | The limits as admission applies them: the verifier slots reserved are
+those configured, or as many as are held or unconfirmed now if more (a slot
+taken away while in use still holds its VM until its stop is confirmed).
+-}
+heldLimits :: O.MonadOrville m => Allocation -> S.InstallationLimit -> m Limits
+heldLimits vm limit = do
+  rows <- leases
+  let
+    limits = S.limitsOf vm limit
+    busy = L.length [l | l <- rows, S.leaseState (DB.entity l) /= S.LeaseFree]
+  pure limits {limitVerifiers = max (limitVerifiers limits) busy}
 
 {- | What holds every new dispatch now: Pause all, an invocation whose end is
 not confirmed (the shared provider's state is uncertain), or a folder change
@@ -207,30 +257,70 @@ gateNow stateDirectory limit = do
       | draining -> Draining
       | otherwise -> Open
 
-{- | Why the project's Engineer may not start (or continue) a run now, or
-Nothing: in the caller's transaction, folders and the project already locked;
-it locks the installation's limits, so the answer holds until it commits. The
-project's own writer, the gate, and the Engineers allowed at once and the
-budget (the verifier slots reserved) beside every other writer.
+-- | Who authorizes a claim, as the claim's transaction checks it again.
+data Authority
+  = {- | the scheduler, which proposed it under this revision of the Engineer's
+    intent ('Engineer.engineerIntentRevision'): refused once its person has
+    started, paused or stopped it since
+    -}
+    Scheduled Int32
+  | {- | a person starting exactly this Work Unit themselves: authorized as if
+    the Engineer were running, for this one run
+    -}
+    Manual
+
+{- | Why the project's Engineer may not take this work now, or Nothing: in the
+caller's transaction, folders and the project already locked; it locks the
+installation's limits and the Engineer, so the answer holds until it commits.
+Its current authorization ('Authority'); this computer's capacity, measured
+by the launcher in the last 30 seconds, for the installation's limits; and
+the scheduler's decision made again on the state as it is now
+('claimAdmits'): the project's own writer, the gate, priority, the work it
+would take, and the Engineers allowed at once and the budget, counting what
+every development VM holds until its stop is confirmed and every verifier
+slot in use.
 -}
-claimRefusal :: O.MonadOrville m => FilePath -> Allocation -> ProjectId -> m (Maybe T.Text)
-claimRefusal stateDirectory vm project = do
+claimRefusal :: O.MonadOrville m => FilePath -> Allocation -> ProjectId -> Authority -> Work -> m (Maybe T.Text)
+claimRefusal stateDirectory vm project authority work = do
   found <- lockInstallationLimit
-  case found of
-    Nothing -> pure (Just (T.pack "The installation's limits are not set up yet; try again in a moment."))
-    Just row -> do
-      let
-        limit = DB.entity row
-      gate <- gateNow stateDirectory limit
-      writing <- writingProjects
-      engineers <- O.findEntitiesBy DB.engineerTable mempty
-      let
-        sizeOf p = maybe vm (effectiveAllocation vm . DB.entity) (L.find ((== p) . Engineer.engineerProjectId . DB.entity) engineers)
-        others = [sizeOf p | p <- Set.toList writing, p /= project]
-      pure $ case gate of
-        _ | Set.member project writing -> Just (T.pack "The Engineer is already working on a Work Unit of this project; one run writes in a repository at a time.")
-        Open -> waitingText <$> admits (S.limitsOf vm limit) others (sizeOf project)
-        closed -> Just (waitingText (GateClosed closed))
+  engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project) <> rowLock)
+  measured <- liftIO (Vm.readUsage stateDirectory)
+  now <- liftIO Time.getCurrentTime
+  case (found, engineer) of
+    (Nothing, _) -> pure (Just (T.pack "The installation's limits are not set up yet; try again in a moment."))
+    (_, Nothing) -> pure (Just (T.pack "The project has no Engineer."))
+    (Just row, Just e) ->
+      case authority of
+        Scheduled revision
+          | Engineer.engineerIntentRevision (DB.entity e) /= revision ->
+              pure (Just (T.pack "Its person started, paused or stopped it since this was proposed; it is decided again."))
+        _ -> do
+          view <- scheduleOf stateDirectory vm (Just (project, authority))
+          let
+            size = effectiveAllocation vm (DB.entity e)
+          pure $ case (hostRefusal measured now size (S.limitsOf vm (DB.entity row)), view) of
+            (Just reason, _) -> Just reason
+            (_, Nothing) -> Just (T.pack "The installation's limits are not set up yet; try again in a moment.")
+            (Nothing, Just v) -> claimText <$> claimAdmits (viewLimits v) (viewGate v) (viewCandidates v) project work
+ where
+  claimText waiting =
+    case waiting of
+      Working -> T.pack "The project's Engineer is already working on a run; one run at a time writes in its repository."
+      _ -> waitingText waiting
+
+{- | Why no new VM may be started on this computer now, or Nothing: its
+capacity was measured by the launcher in the last 30 seconds, and the
+installation's limits fit what it can give while staying usable (its free
+disk, measured now, already counts every development VM's disk that is kept).
+-}
+hostRefusal :: Maybe Vm.Measured -> Time.UTCTime -> Allocation -> Limits -> Maybe T.Text
+hostRefusal measured now development limits =
+  case (measured >>= recent, measured >>= hostOf) of
+    (Just _, Just host) -> fmap (T.pack "Waiting: " <>) (limitsProblem (Just host) development limits)
+    _ -> Just (T.pack "Waiting: this computer's capacity was not measured in the last 30 seconds, so no VM is started (is ./lockstep running?).")
+ where
+  recent m = L.find (\t -> Time.diffUTCTime now t < 30) (Vm.measuredAt m)
+  hostOf m = HostSize <$> Vm.measuredCpus m <*> Vm.measuredMemoryMib m <*> Vm.measuredFreeDiskGib m
 
 -- The schedule ------------------------------------------------------------------------
 
@@ -248,6 +338,8 @@ data EngineerState
   , stateSkipped :: [(DB.Entity WorkUnit.WorkUnit, [Edge])]
   -- ^ Ready work ahead of it, skipped because a prerequisite is not satisfied
   , stateAllocation :: Allocation
+  , stateHeld :: Allocation
+  -- ^ what it holds now: its development VM until its stop is confirmed, and its working run's size
   , stateDecision :: Decision
   }
 
@@ -255,11 +347,14 @@ data ScheduleView
   = ScheduleView
   { viewLimit :: S.InstallationLimit
   , viewLimits :: Limits
+  -- ^ as admission applies them ('heldLimits')
   , viewGate :: Gate
   , viewEngineers :: [EngineerState]
   -- ^ in priority order
+  , viewCandidates :: [Candidate]
+  -- ^ as the scheduler decided on them, in the same order
   , viewReserved :: Allocation
-  -- ^ what the writers' development VMs and the verifier slots reserve
+  -- ^ what the development VMs and the verifier slots hold now
   , viewWorking :: Int
   }
 
@@ -268,16 +363,26 @@ waits, as the scheduler decides now ('schedule'). Nothing when the
 installation is not set up yet.
 -}
 loadSchedule :: O.MonadOrville m => FilePath -> Allocation -> m (Maybe ScheduleView)
-loadSchedule stateDirectory vm = do
+loadSchedule stateDirectory vm =
+  scheduleOf stateDirectory vm Nothing
+
+{- | 'loadSchedule', as a claim of the project decides it: its own last
+refusal does not hold it back, and a person's own Start ('Manual') authorizes
+it as running.
+-}
+scheduleOf :: O.MonadOrville m => FilePath -> Allocation -> Maybe (ProjectId, Authority) -> m (Maybe ScheduleView)
+scheduleOf stateDirectory vm claimant = do
   found <- installationLimit
   case found of
     Nothing -> pure Nothing
     Just row -> do
       let
         limit = DB.entity row
-        limits = S.limitsOf vm limit
+      limits <- heldLimits vm limit
       gate <- gateNow stateDirectory limit
-      writing <- writingProjects
+      writingSizes <- writingRuns
+      let
+        writing = Map.keysSet writingSizes
       engineers <- engineersInOrder
       now <- liftIO Time.getCurrentTime
       held <-
@@ -309,25 +414,32 @@ loadSchedule stateDirectory vm = do
                   , stateNext = next
                   , stateSkipped = skipped
                   , stateAllocation = effectiveAllocation vm (DB.entity e)
+                  , stateHeld = heldBy vm writingSizes (DB.entity e)
                   , stateDecision = Wait Working
                   }
             )
             p
       let
+        claiming s = fmap fst claimant == Just (DB.entityKey (stateProject s))
         candidate s =
           Candidate
             { candidateProject = DB.entityKey (stateProject s)
-            , candidateIntent = Engineer.engineerIntent (DB.entity (stateEngineer s))
+            , candidateIntent =
+                case claimant of
+                  Just (_, Manual) | claiming s -> Schedule.Running
+                  _ -> Engineer.engineerIntent (DB.entity (stateEngineer s))
             , candidateWriting = stateWriting s
             , candidateWork =
                 case [r | r <- stateRuns s, E.runStage (DB.entity r) == Paused] of
                   -- What was just refused is not proposed again at once, so it takes no capacity from others.
-                  _ | isJust (refusedNow s) -> Nothing
+                  _ | isJust (refusedNow s) && not (claiming s) -> Nothing
                   r : _ -> Just (ContinueRun (DB.entityKey r))
                   [] -> StartUnit . DB.entityKey <$> stateNext s
             , candidateAllocation = stateAllocation s
+            , candidateHeld = stateHeld s
             }
-        decisions = schedule limits gate (fmap candidate states)
+        candidates = fmap candidate states
+        decisions = schedule limits gate candidates
         refusedNow s =
           let
             engineer = DB.entity (stateEngineer s)
@@ -343,15 +455,15 @@ loadSchedule stateDirectory vm = do
                     (Wait NoEligibleWork, Just reason) -> Wait (Refused reason)
                     _ -> decision
               }
-        writers = [stateAllocation s | s <- states, stateWriting s]
       pure . Just $
         ScheduleView
           { viewLimit = limit
           , viewLimits = limits
           , viewGate = gate
           , viewEngineers = fmap decided states
-          , viewReserved = L.foldl' addAllocation (reservedForVerifiers limits) writers
-          , viewWorking = L.length writers
+          , viewCandidates = candidates
+          , viewReserved = L.foldl' addAllocation (reservedForVerifiers limits) (fmap stateHeld states)
+          , viewWorking = L.length (L.filter stateWriting states)
           }
 
 {- | Why the Engineer's last claim was refused (shown for, and not tried again
@@ -424,7 +536,10 @@ claimLease slots run =
 {- | Ends the lease, if it is still this one (its slot and token): free once
 its VM was confirmed stopped, otherwise unconfirmed, so nothing uses the slot
 until it is. An older holder never releases a newer lease. Whether it was this
-one.
+one. A confirmed stop is recorded on every invocation that worked under the
+lease, as the proof that none of its processes is left in that VM: an
+invocation still to be settled is then settled with the provider alone, and
+nothing is ever ended in the slot's next VM, another lease's.
 -}
 releaseLease :: O.MonadOrville m => Int32 -> T.Text -> Either T.Text () -> m Bool
 releaseLease slot token stopped =
@@ -433,6 +548,11 @@ releaseLease slot token stopped =
     case found of
       Just row | S.leaseToken (DB.entity row) == Just token -> do
         now <- liftIO Time.getCurrentTime
+        when (isRight stopped) $ do
+          worked <- O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationLeaseField (Just token)) <> rowLock)
+          for_ worked $ \i ->
+            when (isNothing (E.invocationPlaceStopped (DB.entity i))) $
+              O.updateEntity DB.invocationTable (DB.entityKey i) (DB.entity i) {E.invocationPlaceStopped = Just now}
         fmap (const True) . O.updateEntity DB.verifierLeaseTable (DB.entityKey row) $
           (DB.entity row)
             { S.leaseRun = either (const (S.leaseRun (DB.entity row))) (const Nothing) stopped
@@ -459,44 +579,51 @@ data AccountUse
   , useUnknown :: Int
   -- ^ its invocations since then whose whole usage is unknown
   , useInvocations :: Int
+  , useReserved :: Int
+  -- ^ tokens its running invocations reserved of its allowance
   }
 
 {- | The account's ledger since its allowance began: only its own
 invocations (each records the account it was sent on), the usage reported,
 and how many ended without the provider reporting their whole usage (never
-counted as zero: the ledger then says "at least").
+counted as zero: the ledger then says "at least"). An invocation counts in
+the allowance during which it ended, so one still open when the allowance was
+renewed is counted in the new one; one not known to have ended counts until
+it is. Whether its whole usage is known is what was recorded of the report,
+whatever its outcome ('E.usageComplete').
 -}
 accountUse :: O.MonadOrville m => DB.Entity S.ProviderAccount -> m AccountUse
 accountUse account = do
+  let
+    since = S.accountAllowanceSince (DB.entity account)
+    ours = O.fieldEquals DB.invocationAccountField (Just (DB.entityKey account))
   invocations <-
     O.findEntitiesBy DB.invocationTable $
-      O.where_
-        ( O.andExpr
-            (O.fieldEquals DB.invocationAccountField (Just (DB.entityKey account)))
-            (O.fieldGreaterThanOrEqualTo DB.insertedAtField (S.accountAllowanceSince (DB.entity account)))
-        )
-  running <-
-    O.findEntitiesBy DB.invocationTable $
-      O.where_ (O.andExpr (O.fieldEquals DB.invocationAccountField (Just (DB.entityKey account))) openInvocations)
+      O.where_ (O.andExpr ours (O.orExpr (O.fieldGreaterThanOrEqualTo DB.invocationFinishedField (Just since)) (O.fieldIsNull DB.invocationFinishedField)))
+  running <- O.findEntitiesBy DB.invocationTable (O.where_ (O.andExpr ours openInvocations))
   let
     usages = fmap (E.invocationUsage . DB.entity) invocations
-    incomplete i = E.invocationOutcome (DB.entity i) `L.elem` [E.OutcomeUsageUnknown, E.OutcomeUnsettled, E.OutcomeInterrupted, E.OutcomeCancelled] || isNothing (E.invocationUsage (DB.entity i))
   pure
     AccountUse
       { useRunning = L.length running
       , useKnown = L.sum (fmap usageTotal (catMaybes usages))
-      , useUnknown = L.length [i | i <- invocations, E.invocationState (DB.entity i) /= E.InvocationRunning, incomplete i]
+      , useUnknown = L.length [i | i <- invocations, E.invocationState (DB.entity i) /= E.InvocationRunning, not (E.usageComplete (DB.entity i))]
       , useInvocations = L.length invocations
+      , useReserved = L.sum [fromIntegral (E.invocationReserved (DB.entity i)) | i <- running, E.invocationState (DB.entity i) == E.InvocationRunning]
       }
 
 {- | Admits one invocation on the account, in one transaction with its row
-locked: refused while its cooldown lasts, while as many of its invocations
-run as it allows, or once its allowance (if the person set one) is used or
-cannot be known; otherwise the invocation is recorded as running, so the next
-admission counts it. Its key, or why it waits.
+locked: refused while any invocation's end is not confirmed (the shared
+provider's state is uncertain), while the account is held after repeated
+limits, while its cooldown lasts, while as many of its invocations run as it
+allows, or when its allowance (if the person set one) cannot be established
+or is used or reserved by the invocations running now
+('reserveAllowance'); otherwise the invocation is recorded as running with
+what it reserves, so the next admission counts both. It is given at most
+what its run may still use (@runRemaining@). Its key, or why it waits.
 -}
-admitInvocation :: O.MonadOrville m => ProviderAccountId -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
-admitInvocation account invocation =
+admitInvocation :: O.MonadOrville m => ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
+admitInvocation account runRemaining invocation =
   O.withTransaction $ do
     found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
     case found of
@@ -504,6 +631,7 @@ admitInvocation account invocation =
       Just row -> do
         now <- liftIO Time.getCurrentTime
         use <- accountUse row
+        unsettled <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.fieldEquals E.invocationStateField E.InvocationUnsettled))
         let
           a = DB.entity row
           state =
@@ -512,27 +640,36 @@ admitInvocation account invocation =
               , providerRunning = useRunning use
               , providerCooldownUntil = S.accountCooldownUntil a
               , providerSignInNeeded = isJust (S.accountSignInNeeded a)
+              , providerHeld = isJust (S.accountHeldSince a)
+              , providerUncertain = isJust unsettled
               }
-          overAllowance =
-            case S.accountAllowance a of
-              Just _ | useUnknown use > 0 -> Just (T.pack "Waiting: some of the account's usage is unknown, so what remains of its allowance cannot be established. Renew the allowance in Settings.")
-              Just allowance | fromIntegral (useKnown use) >= allowance -> Just (T.pack "Waiting: the account's token allowance is used. Raise or renew it in Settings.")
-              _ -> Nothing
-        case (providerAdmits now state, overAllowance) of
+          allowance =
+            Allowance
+              { allowanceTokens = fromIntegral <$> S.accountAllowance a
+              , allowanceKnown = useKnown use
+              , allowanceReserved = useReserved use
+              , allowanceUnknown = useUnknown use
+              }
+        case (providerAdmits now state, reserveAllowance allowance runRemaining) of
           _ | not (S.accountConnected a) -> pure (Left (T.pack "Waiting: the account " <> S.accountLabel a <> T.pack " is not connected, so nothing is sent on it. Stop the run and choose a connected account in Settings."))
+          (Left ProviderUnsettled, _) -> pure (Left (waitingText (GateClosed ProviderUncertain)))
+          (Left ProviderHeld, _) -> pure (Left (T.pack "Waiting: the provider kept saying the account reached a limit, so Lockstep holds it. Release it in Settings, AI providers, once it has capacity again."))
           (Left ProviderSignedOut, _) -> pure (Left (T.pack "Waiting: Claude's sign-in has expired. Sign in again in Settings, AI providers, then press Check again."))
           (Left (ProviderBusy n), _) -> pure (Left (T.pack ("Waiting for the provider: " <> show n <> " invocations of the account may run at once.")))
           (Left (ProviderCoolingDown until'), _) -> pure (Left (T.pack "Waiting: the provider said the account reached a limit; it is asked again after " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M UTC" until') <> T.pack "."))
-          (_, Just reason) -> pure (Left reason)
-          (Right (), Nothing) -> Right <$> O.insertAndReturnEntity DB.invocationTable invocation {E.invocationAccount = Just account}
+          (_, Left AllowanceUnknown) -> pure (Left (T.pack "Waiting: some of the account's usage is unknown, so what remains of its allowance cannot be established. Renew the allowance in Settings."))
+          (_, Left AllowanceUsed) -> pure (Left (T.pack "Waiting: the account's token allowance is used, or reserved by its invocations running now. Raise or renew it in Settings."))
+          (Right (), Right reserved) -> Right <$> O.insertAndReturnEntity DB.invocationTable invocation {E.invocationAccount = Just account, E.invocationReserved = fromIntegral reserved}
 
 accountKeyField :: O.FieldDefinition O.NotNull ProviderAccountId
 accountKeyField =
   O.coerceField DB.entityIdField
 
 {- | The provider said the account reached a rate or usage limit: it rests
-(5, 15, then 60 minutes) before anything is sent on it again. Whether a
-person must now be asked (that many limits in a row).
+(5, 15, then 60 minutes) before anything is sent on it again; after that many
+limits in a row, from whichever runs ('strikesBeforePerson'), it is held:
+nothing is sent on it by any run, already running or not, until a person
+releases it ('releaseProviderHold'). Whether it is held now.
 -}
 recordProviderLimit :: O.MonadOrville m => ProviderAccountId -> T.Text -> m Bool
 recordProviderLimit account said =
@@ -545,10 +682,26 @@ recordProviderLimit account said =
         let
           a = DB.entity row
           strikes = S.accountStrikes a + 1
-        O.updateEntity DB.providerAccountTable (DB.entityKey row) a {S.accountStrikes = strikes, S.accountCooldownUntil = Just (cooldownAfter (fromIntegral strikes) now), S.accountLastLimit = T.take 600 said}
-        pure (fromIntegral strikes >= strikesBeforePerson)
+          held = fromIntegral strikes >= strikesBeforePerson
+        O.updateEntity DB.providerAccountTable (DB.entityKey row) $
+          a
+            { S.accountStrikes = strikes
+            , S.accountCooldownUntil = Just (cooldownAfter (fromIntegral strikes) now)
+            , S.accountLastLimit = T.take 600 said
+            , S.accountHeldSince = S.accountHeldSince a <|> (if held then Just now else Nothing)
+            }
+        pure held
 
--- | An invocation on the account ended otherwise: the limits in a row start again.
+{- | A person releases the account held after repeated limits: it may be asked
+again at once, its limits in a row counted afresh.
+-}
+releaseProviderHold :: O.MonadOrville m => m ()
+releaseProviderHold =
+  saveAccount (\a -> a {S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
+
+{- | An invocation on the account ended otherwise: the limits in a row start
+again (a hold stays until a person releases it).
+-}
 clearProviderLimit :: O.MonadOrville m => ProviderAccountId -> m ()
 clearProviderLimit account =
   O.withTransaction $ do
@@ -573,6 +726,30 @@ saveAccount change =
     found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals DB.accountNameField S.mainAccountName) <> rowLock)
     for_ found $ \row ->
       O.updateEntity DB.providerAccountTable (DB.entityKey row) (change (DB.entity row))
+
+{- | The project's development VM is being asked for at this size: reserved
+from now (before it starts) until 'developmentReleased'. While a VM held at
+another size is still there, the larger of the two is reserved.
+-}
+holdingDevelopment :: O.MonadOrville m => ProjectId -> Allocation -> m ()
+holdingDevelopment project size =
+  O.withTransaction $ do
+    found <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project) <> rowLock)
+    for_ found $ \e ->
+      O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerHeld = Just (maybe size (largerAllocation size) (Engineer.engineerHeld (DB.entity e)))}
+
+-- | The launcher confirmed the project's development VM stopped: it holds nothing now.
+developmentReleased :: O.MonadOrville m => ProjectId -> m ()
+developmentReleased project =
+  O.withTransaction $ do
+    found <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project) <> rowLock)
+    for_ found $ \e ->
+      O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerHeld = Nothing}
+
+-- | The development VM held now for the project, at the size it was asked for.
+developmentHeld :: O.MonadOrville m => ProjectId -> m (Maybe Allocation)
+developmentHeld project =
+  (>>= Engineer.engineerHeld . DB.entity) <$> engineerOf project
 
 -- | One Engineer's own models and development VM size, its row locked; its next run uses them.
 configureEngineer :: O.MonadOrville m => ProjectId -> Maybe [S.RoleOverride] -> Maybe Allocation -> m ()

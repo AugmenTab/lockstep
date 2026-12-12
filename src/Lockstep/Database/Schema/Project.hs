@@ -25,7 +25,7 @@ import Lockstep.Data.HostPath (HostPath, hostPathField)
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration, configurationField)
 import Lockstep.Data.Repository qualified as Repository
-import Lockstep.Data.Schedule (allocationField, intentField, roleOverridesField)
+import Lockstep.Data.Schedule (allocationField, allocationFieldNamed, intentField, roleOverridesField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
 import Lockstep.Kernel.Identity (HumanId)
@@ -62,6 +62,8 @@ engineerTable =
       <*> O.marshallField Engineer.engineerOverrides (roleOverridesField "overrides")
       <*> O.marshallField Engineer.engineerRefusal engineerRefusalField
       <*> O.marshallField Engineer.engineerRefusedUntil (O.nullableField (O.utcTimestampField "refused_until"))
+      <*> O.marshallField Engineer.engineerIntentRevision (O.setDefaultValue (O.integerDefault 0) (O.integerField "intent_revision"))
+      <*> O.marshallField Engineer.engineerHeld (allocationFieldNamed "held_allocation")
 
 engineerRefusalField :: O.FieldDefinition O.NotNull T.Text
 engineerRefusalField =

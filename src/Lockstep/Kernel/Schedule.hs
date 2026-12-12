@@ -9,11 +9,13 @@ nothing.
 
 'schedule' decides, for every Engineer in the installation's priority order,
 whether it dispatches its next work now or why it waits. At most one run
-writes in a project's repository at a time; the active Engineers' development
-VMs and the reserved verifier slots never exceed the installation's budget,
-nor the number of Engineers allowed at once. Priority is strict: once an
-Engineer waits for capacity, no Engineer below it takes capacity before it.
-A running Engineer is never preempted.
+writes in a project's repository at a time; what the development VMs hold
+(each VM as it was started, until its stop is confirmed, and each working
+run's own size) and the verifier slots never exceed the installation's
+budget, nor the number of Engineers allowed at once. Priority is strict:
+once an Engineer waits for capacity, no Engineer below it takes capacity
+before it. A running Engineer is never preempted. A claim decides again with
+the same rules ('claimAdmits'), on the state its transaction locked.
 -}
 module Lockstep.Kernel.Schedule
   ( Intent (..)
@@ -22,6 +24,7 @@ module Lockstep.Kernel.Schedule
   , Allocation (..)
   , noAllocation
   , addAllocation
+  , largerAllocation
   , scaleAllocation
   , fitsWithin
   , shortfall
@@ -38,11 +41,14 @@ module Lockstep.Kernel.Schedule
   , Waiting (..)
   , Decision (..)
   , schedule
-  , admits
+  , claimAdmits
   , waitingText
   , ProviderState (..)
   , ProviderWait (..)
   , providerAdmits
+  , Allowance (..)
+  , AllowanceWait (..)
+  , reserveAllowance
   , cooldownAfter
   , strikesBeforePerson
   , rateLimited
@@ -103,6 +109,19 @@ addAllocation a b =
     (allocationCpus a + allocationCpus b)
     (allocationMemoryMib a + allocationMemoryMib b)
     (allocationDiskGib a + allocationDiskGib b)
+
+-- | The larger of the two in each resource: what holds both, one after the other.
+largerAllocation :: Allocation -> Allocation -> Allocation
+largerAllocation a b =
+  Allocation
+    (max (allocationCpus a) (allocationCpus b))
+    (max (allocationMemoryMib a) (allocationMemoryMib b))
+    (max (allocationDiskGib a) (allocationDiskGib b))
+
+-- | What the second adds to the first in each resource (zero where it is not larger).
+growth :: Allocation -> Allocation -> Allocation
+growth held wanted =
+  shortfall held (largerAllocation held wanted)
 
 scaleAllocation :: Int -> Allocation -> Allocation
 scaleAllocation n a =
@@ -225,6 +244,11 @@ data Candidate
   -}
   , candidateWork :: Maybe Work
   , candidateAllocation :: Allocation
+  -- ^ the development VM its next run would have
+  , candidateHeld :: Allocation
+  {- ^ what it holds now, dispatched or not: its development VM as it was
+  started (until its stop is confirmed) and its working run's own size
+  -}
   }
   deriving (Eq, Show)
 
@@ -270,16 +294,16 @@ schedule :: Limits -> Gate -> [Candidate] -> [(ProjectId, Decision)]
 schedule limits gate candidates =
   L.reverse (go initialCount initialReserved Nothing candidates [])
  where
-  writing = L.filter candidateWriting candidates
-  initialCount = L.length writing
-  initialReserved = L.foldl' addAllocation (reservedForVerifiers limits) (fmap candidateAllocation writing)
+  initialCount = L.length (L.filter candidateWriting candidates)
+  initialReserved = L.foldl' addAllocation (reservedForVerifiers limits) (fmap candidateHeld candidates)
   go count reserved held remaining decided =
     case remaining of
       [] -> decided
       c : rest ->
         let
           decide d = go count reserved held rest ((candidateProject c, d) : decided)
-          wanted = addAllocation reserved (candidateAllocation c)
+          -- What it holds already (a VM still running or stopping) is counted once: only the growth is added.
+          wanted = addAllocation reserved (growth (candidateHeld c) (candidateAllocation c))
           admissible work =
             case held of
               Just higher -> decide (Wait (BehindHigherPriority higher))
@@ -303,17 +327,21 @@ schedule limits gate candidates =
             (_, _, Nothing) -> decide (Wait NoEligibleWork)
             (_, _, Just work) -> admissible work
 
-{- | Whether one more Engineer of this size may start now beside those
-working (their development VMs' sizes), the verifier slots reserved: why not,
-or Nothing. The check a claim makes, with the installation's limits locked.
+{- | Whether the project's Engineer may take this work now: the check a claim
+makes, with the installation's limits, the project and the Engineer locked,
+deciding again exactly as 'schedule' does on the state as it is then (so
+priority holds at the claim too: an Engineer above it that waits for
+capacity keeps it). Why not, or Nothing. Work other than the one its
+Engineer would take now (the queue changed meanwhile) is refused.
 -}
-admits :: Limits -> [Allocation] -> Allocation -> Maybe Waiting
-admits limits working own
-  | L.length working >= limitEngineers limits = Just (NoSlot (limitEngineers limits))
-  | not (fitsWithin (limitBudget limits) wanted) = Just (NoCapacity (shortfall (limitBudget limits) wanted))
-  | otherwise = Nothing
- where
-  wanted = L.foldl' addAllocation (reservedForVerifiers limits) (own : working)
+claimAdmits :: Limits -> Gate -> [Candidate] -> ProjectId -> Work -> Maybe Waiting
+claimAdmits limits gate candidates project work =
+  case L.lookup project (schedule limits gate candidates) of
+    Just (Dispatch decided)
+      | decided == work -> Nothing
+      | otherwise -> Just (Refused (T.pack "Other work comes first now; it is taken next."))
+    Just (Wait waiting) -> Just waiting
+    Nothing -> Just (Refused (T.pack "The project has no Engineer."))
 
 -- | Why an Engineer waits, for a person.
 waitingText :: Waiting -> T.Text
@@ -343,11 +371,23 @@ data ProviderState
   -- ^ after a rate or usage limit: nothing is sent before then
   , providerSignInNeeded :: Bool
   -- ^ the provider refused its sign-in: nothing is sent until a person has signed in again
+  , providerHeld :: Bool
+  {- ^ the provider said the account reached a limit 'strikesBeforePerson'
+  times in a row: nothing is sent on it, by any run, until a person releases it
+  -}
+  , providerUncertain :: Bool
+  {- ^ an invocation's end is not confirmed: the shared provider's state is
+  uncertain, so nothing new is sent, by any run
+  -}
   }
   deriving (Eq, Show)
 
 data ProviderWait
-  = -- | the provider refused the account's sign-in
+  = -- | an invocation's end is not confirmed
+    ProviderUnsettled
+  | -- | the account is held after repeated limits, until a person releases it
+    ProviderHeld
+  | -- | the provider refused the account's sign-in
     ProviderSignedOut
   | -- | the account's invocations allowed at once are all running
     ProviderBusy Int
@@ -355,10 +395,52 @@ data ProviderWait
     ProviderCoolingDown UTCTime
   deriving (Eq, Show)
 
+-- | An account's allowance as admission sees it, its row locked.
+data Allowance
+  = Allowance
+  { allowanceTokens :: Maybe Int
+  -- ^ what the person allows since its renewal (none: only each run's own allowance applies)
+  , allowanceKnown :: Int
+  -- ^ reported by its invocations that ended since then (or are still open)
+  , allowanceReserved :: Int
+  -- ^ reserved by its invocations running now
+  , allowanceUnknown :: Int
+  -- ^ its invocations since then whose whole usage was not reported
+  }
+  deriving (Eq, Show)
+
+data AllowanceWait
+  = -- | some usage is unknown: what remains cannot be established
+    AllowanceUnknown
+  | -- | what remains is used or reserved by invocations running now
+    AllowanceUsed
+  deriving (Eq, Show)
+
+{- | What one more invocation reserves of the account's allowance, or why it
+waits: at most what its run may still use, and never more than is neither
+used nor reserved by the account's invocations running now, so invocations
+at once cannot together spend more than remains. An invocation is cancelled
+once it reports more than it reserved; what it used past that (the provider
+reports usage as it goes, not before) is recorded as it is. Nothing (0) is
+reserved without an allowance.
+-}
+reserveAllowance :: Allowance -> Int -> Either AllowanceWait Int
+reserveAllowance allowance runRemaining =
+  case allowanceTokens allowance of
+    Nothing -> Right 0
+    Just total
+      | allowanceUnknown allowance > 0 -> Left AllowanceUnknown
+      | remaining total <= 0 -> Left AllowanceUsed
+      | otherwise -> Right (max 1 (min (remaining total) runRemaining))
+ where
+  remaining total = total - allowanceKnown allowance - allowanceReserved allowance
+
 -- | Whether one more invocation may be sent on the account now.
 providerAdmits :: UTCTime -> ProviderState -> Either ProviderWait ()
 providerAdmits now state =
   case providerCooldownUntil state of
+    _ | providerUncertain state -> Left ProviderUnsettled
+    _ | providerHeld state -> Left ProviderHeld
     _ | providerSignInNeeded state -> Left ProviderSignedOut
     Just until' | until' > now -> Left (ProviderCoolingDown until')
     _
@@ -378,7 +460,9 @@ cooldownAfter strikes =
     | strikes == 2 = 15
     | otherwise = 60
 
--- | Limits in a row after which a person is asked instead of waiting again.
+{- | Limits in a row (from any run on the account) after which the account is
+held for a person instead of resting again.
+-}
 strikesBeforePerson :: Int
 strikesBeforePerson =
   4
