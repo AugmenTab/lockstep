@@ -158,6 +158,7 @@ tests =
     , testCase "B3: a continuation is admitted at the size it goes on with, not its Engineer's new one" continuationCapacity
     , testCase "B4: revalidation keeps only unchanged obligations, and a correction reopens what was accepted after it without a declared edge" revalidationObligations
     , testCase "B4: a correction that changes an earlier result's files reopens it, whenever it was accepted, and holds its dependents" earlierResultReopened
+    , testCase "B4: what depends on a reopened earlier result is reopened with it, and nothing starts on the chain until it is valid" reopenedChainHeld
     , testCase "B5: the account's allowance is reserved under its lock; partial usage is recorded; a renewal counts what still runs" allowanceReservation
     , testCase "B5: limits from competing runs hold the account until its person releases it" holdAfterLimits
     , testCase "B5: settlement, its usage and a fourth limit's hold wait for the account's lock and are recorded together" settlementUnderAccountLock
@@ -2412,10 +2413,13 @@ continuationCapacity =
 
 {- | B4: Base, then Upper (which declares Base its prerequisite), then Later
 (which declares nothing) are accepted. Base is corrected, and its correction
-replaces Upper's protected test: Upper is planned afresh, told why. Later,
-accepted on top of Base, is reopened once the correction is accepted and
-revalidated without a model call. A changed project test command makes a
-revalidation plan afresh too.
+replaces Upper's protected test: Upper is planned afresh, told why, against
+the Contract it was accepted under. Its widening waits for a person; while it
+does, independent Side moves the head, so the person's answer goes on in a
+linked fresh run, which still revises that Contract (B4.1). Later, accepted
+on top of Base, is reopened once the correction is accepted and revalidated
+without a model call; Upper, depending on the reopened base, waits for it
+(B4.2). A changed project test command makes a revalidation plan afresh too.
 -}
 revalidationObligations :: Assertion
 revalidationObligations =
@@ -2494,23 +2498,57 @@ revalidationObligations =
     planner <- L.drop asked <$> promptsTo fixture Planner
     assertBool "the Planner was shown the Contract it was accepted under" (L.any ("# protected test of upper" `T.isInfixOf`) planner)
     assertBool "dropping the protected test without a word was refused" (L.any ("without a recorded justification" `T.isInfixOf`) planner)
-    -- The person does not approve it; the Planner replaces the test the correction broke instead, justified: it binds without a person.
+    -- B4.1: while Upper waits for the person, independent work moves the development head.
+    side <- addUnit setup project "Side"
+    work "side"
+    toTopOfReady setup side
+    sideRun <- started setup project side
+    _ <- reaches setup sideRun Accepted
+    -- The person does not approve the widening. Upper goes on in a fresh run linked to it, on the moved head, still
+    -- revising the Contract it was accepted under (its own pending revision never bound): the same drop is refused,
+    -- the same widening waits for a person.
+    asked' <- L.length <$> promptsTo fixture Planner
+    script
+      fixture
+      [ (Planner, answering (contractJson revised {specTests = []}))
+      , (Planner, answering (contractJson revised {specScope = ["upper.txt", "base.txt"], specSupersessions = [("upper", "it must say upper2 now"), ("scope", "it must change the base too")]}))
+      ]
+    resume setup upperAgain "Keep its scope; replace its test instead."
+    _ <- reaches setup upperAgain Stopped
+    linkedRun <-
+      runsOf setup upper >>= \runs -> case L.reverse runs of
+        newest : _ -> pure (DB.entityKey newest)
+        [] -> assertFailure "Upper has no runs"
+    linkedWaiting <- reaches setup linkedRun Attention
+    assertEqual "it continues the run the person answered" (Just upperAgain) (E.runContinues linkedWaiting)
+    assertEqual "its baseline is still the accepted run" (Just upperRun) (E.runBaseline linkedWaiting)
+    assertEqual "the widening waits for a person's approval, as revision 1" (Just 1) (E.runPendingRevision linkedWaiting)
+    planner' <- L.drop asked' <$> promptsTo fixture Planner
+    assertBool "the Planner was shown the Contract it was accepted under" (L.any ("# protected test of upper" `T.isInfixOf`) planner')
+    assertBool "the person's answer reached it" (L.any ("Keep its scope; replace its test instead." `T.isInfixOf`) planner')
+    assertBool "dropping the protected test without a word was refused" (L.any ("without a recorded justification" `T.isInfixOf`) planner')
+    -- Not approved again; the Planner replaces the test the correction broke instead, justified: it binds without a person.
     script
       fixture
       [ (Planner, answering (contractJson revised {specTests = [("tests/upper.sh", "# protected test of upper, revised\n")], specSupersessions = [("upper", "it must say upper2 now"), ("tests/upper.sh", "the correction of the base replaced it; this one encodes the same cases")]}))
       , (Implementer, candidate [("upper.txt", "upper2")])
       , (Reviewer, answering (ruledJson [(1, True, "the same intent"), (2, True, "the same cases")]))
       ]
-    resume setup upperAgain "Keep its scope; replace its test instead."
-    _ <- reaches setup upperAgain Accepted
-    contracts <- contractsOf setup upperAgain
+    resume setup linkedRun "Keep its scope; replace its test instead."
+    _ <- reaches setup linkedRun Accepted
+    assertEqual "the earlier run's widening never bound" [(1, True)] . fmap (\c -> (E.contractRevision c, E.contractPending c)) =<< contractsOf setup upperAgain
+    contracts <- contractsOf setup linkedRun
     assertEqual "the widened revision only waited; the replacement bound" [(1, True), (2, False)] [(E.contractRevision c, E.contractPending c) | c <- contracts]
     case L.find ((== 2) . E.contractRevision) contracts of
       Just bound -> assertBool ("its refinements are kept for scrutiny: " <> T.unpack (E.contractScrutiny bound)) ("its content changes" `T.isInfixOf` E.contractScrutiny bound && "its command changes" `T.isInfixOf` E.contractScrutiny bound)
       Nothing -> assertFailure "no revision 2"
     -- The base was accepted again after Upper's earlier result, on a head with it: Upper's changed result reopens it too.
     assertEqual "the base, accepted after Upper's earlier result, is reopened" Ready =<< columnOf setup base
+    assertEqual "so is Side" Ready =<< columnOf setup side
+    -- B4.2: Upper declares the reopened base its prerequisite, so its result stands on one not valid until revalidated.
+    assertEqual "Upper waits for the base again" Ready =<< columnOf setup upper
     -- Later's obligations are unchanged: revalidated, no model call.
+    toTopOfReady setup later
     laterAgain <- started setup project later
     revalidated <- reaches setup laterAgain Accepted
     assertEqual "it revalidates Later's accepted run" (Just laterRun) (E.runRevalidates revalidated)
@@ -2532,6 +2570,7 @@ revalidationObligations =
       , (Implementer, candidate [("base.txt", "most")])
       , (Reviewer, answering (ruledJson [(1, True, "the same intent, saying more"), (2, True, "Upper's test")]))
       ]
+    toTopOfReady setup base
     third <- started setup project base
     replanned <- reaches setup third Accepted
     assertEqual "it is not a revalidation" Nothing (E.runRevalidates replanned)
@@ -2596,6 +2635,81 @@ earlierResultReopened =
         revalidated <- reaches setup aAgain Accepted
         assertEqual "A is revalidated" (Just keyA) (E.runRevalidates revalidated)
         assertEqual "no role was invoked" 0 . L.length =<< invocationsIn setup aAgain
+      _ -> assertFailure "three results were expected"
+
+{- | B4.2: A, then X (which declares A its prerequisite), then independent B
+are accepted; Y declares X its prerequisite and waits in Ready. B is
+corrected, and its correction changes a file of A's scope (B's own checks
+pass). A is reopened; X, accepted before B and none of whose own files
+changed, stands on it, so it goes back to Ready too, and Y cannot start on
+it. Once A and then X are revalidated (no model call), Y starts.
+-}
+reopenedChainHeld :: Assertion
+reopenedChainHeld =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      work name =
+        script
+          fixture
+          [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
+          , (Implementer, candidate [(T.unpack name <> ".txt", name)])
+          , (Reviewer, accept)
+          ]
+      edge unit prerequisite = do
+        linked <- addDependency service (setupCookie setup) unit prerequisite
+        assertEqual "the dependency is added" 303 (replyStatus linked)
+    (project, path) <- readyProject setup "Chain"
+    unitA <- addUnit setup project "A"
+    unitX <- addUnit setup project "X"
+    unitB <- addUnit setup project "B"
+    unitY <- addUnit setup project "Y"
+    edge unitX unitA
+    edge unitY unitX
+    accepted <- for [("a", unitA), ("x", unitX), ("b", unitB)] $ \(name, unit) -> do
+      work name
+      toTopOfReady setup unit
+      key <- started setup project unit
+      result <- acceptedOf =<< reaches setup key Accepted
+      pure (key, result)
+    case accepted of
+      [(keyA, _), (keyX, _), (keyB, resultB)] -> do
+        assertEqual "B is corrected" (Right ()) =<< orville setup (correctWork unitB (Decided keyB resultB) "It must change a.txt too.")
+        assertEqual "nothing depends on B" [Ready, InReview, InReview, Ready] =<< traverse (columnOf setup) [unitB, unitA, unitX, unitY]
+        script
+          fixture
+          [ (Planner, answering (contractJson (contract [("b2", "test \"$(cat a.txt)\" = changed")] [("tests/b2.sh", "# protected test of b2\n")] ["b.txt", "a.txt"])))
+          , (Implementer, candidate [("a.txt", "changed")])
+          , (Reviewer, accept)
+          ]
+        toTopOfReady setup unitB
+        bAgain <- started setup project unitB
+        _ <- reaches setup bAgain Accepted
+        assertEqual "B's correction changed a.txt" "changed" =<< git path ["show", "refs/heads/lockstep/development:a.txt"]
+        assertEqual "A is reopened" Ready =<< columnOf setup unitA
+        assertEqual "X, accepted on A and before B, is reopened with it" Ready =<< columnOf setup unitX
+        assertEqual "B keeps its new result" InReview =<< columnOf setup unitB
+        -- Y waits for X, X for A.
+        toTopOfReady setup unitY
+        refusedY <- start setup project unitY
+        assertBool ("Y cannot start on X's old result: " <> show refusedY) (either (const True) (const False) refusedY)
+        toTopOfReady setup unitX
+        refusedX <- start setup project unitX
+        assertBool ("X cannot start before A is valid: " <> show refusedX) (either (const True) (const False) refusedX)
+        toTopOfReady setup unitA
+        aAgain <- started setup project unitA
+        assertEqual "A is revalidated" (Just keyA) . E.runRevalidates =<< reaches setup aAgain Accepted
+        refusedY' <- start setup project unitY
+        assertBool ("Y still cannot start before X is valid: " <> show refusedY') (either (const True) (const False) refusedY')
+        toTopOfReady setup unitX
+        xAgain <- started setup project unitX
+        assertEqual "X is revalidated" (Just keyX) . E.runRevalidates =<< reaches setup xAgain Accepted
+        assertEqual "no role was invoked for either" 0 . L.length . L.concat =<< traverse (invocationsIn setup) [aAgain, xAgain]
+        work "y"
+        toTopOfReady setup unitY
+        yRun <- started setup project unitY
+        void (reaches setup yRun Accepted)
       _ -> assertFailure "three results were expected"
 
 {- | B5: an allowance of 1,500 tokens. A's Planner reserves all of it, so B

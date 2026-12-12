@@ -80,7 +80,7 @@ module Lockstep.Engine
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar_, readMVar)
 import Control.Exception (SomeAsyncException, SomeException, finally, fromException, throwIO, try)
-import Control.Monad (unless)
+import Control.Monad (unless, (<=<))
 import Crypto.Random (getRandomBytes)
 import Data.Aeson qualified as Aeson
 import Data.Bifunctor (first)
@@ -91,13 +91,14 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time qualified as Time
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Traversable (for)
 import Fleece.Aeson qualified as FA
 import Fleece.Core qualified as FC
 import Flipstone.Prelude
@@ -640,28 +641,35 @@ planningStep engine r = do
       case ready of
         Left reason -> toAttention engine key Planning reason
         Right programs -> do
-          brief <- unitBrief engine run binding
           own <- latestContract engine key
-          -- A revalidation planned afresh revises the Contract its unit was accepted under ('E.runBaseline').
+          {- A run with no Contract of its own yet revises the one its
+          baseline was bound by ('E.runBaseline'): the Contract a revalidation
+          planned afresh was accepted under, or the one an earlier run it
+          continues was bound by. One that cannot be found is not treated as
+          absent: nothing is planned. -}
           baseline <-
             case (own, E.runBaseline run) of
-              (Nothing, Just accepted) -> listToMaybe . L.reverse <$> boundContracts engine accepted
-              _ -> pure Nothing
-          let
-            previous = maybe baseline (Just . DB.entity) own
-          heard <-
-            askRole
-              engine
-              r
-              Planner
-              (DevelopmentOf project)
-              (fmap (E.contractRevision . DB.entity) own)
-              (jsonSchema contractSchema)
-              plannerSystem
-              (plannerPrompt brief programs (fmap E.contractBody previous) (E.runFeedback run))
-              1800
-              contractSchema
-          for_ heard (settleContract engine r binding previous)
+              (Nothing, Just authority) -> maybe (Left authority) (Right . Just) . listToMaybe . L.reverse <$> boundContracts engine authority
+              _ -> pure (Right Nothing)
+          case baseline of
+            Left authority -> toAttention engine key Planning ("The Contract this run must revise (the one run " <> identityText authority <> " was bound by) could not be found, so a new Contract could not be checked against it. Nothing was sent to the model.")
+            Right revised -> do
+              brief <- unitBrief engine run binding
+              let
+                previous = maybe revised (Just . DB.entity) own
+              heard <-
+                askRole
+                  engine
+                  r
+                  Planner
+                  (DevelopmentOf project)
+                  (fmap (E.contractRevision . DB.entity) own)
+                  (jsonSchema contractSchema)
+                  plannerSystem
+                  (plannerPrompt brief programs (fmap E.contractBody previous) (E.runFeedback run))
+                  1800
+                  contractSchema
+              for_ heard (settleContract engine r binding previous)
 
 {- | A revalidation (after work it stands on was corrected and accepted
 again): no Planner. The Contract the unit's accepted run was last bound by is
@@ -687,18 +695,19 @@ revalidationStep engine r accepted = do
   let
     configurationOf = fmap (\b -> (configBuildCommand (E.bindingConfiguration b), configTestCommand (E.bindingConfiguration b))) . E.runBinding
     commandsChanged = (configurationOf . DB.entity =<< previous) /= configurationOf run
-    afresh reason =
+    afresh baseline reason =
       transition engine key $ \current ->
         current
           { E.runRevalidates = Nothing
-          , E.runBaseline = Just accepted
+          , E.runBaseline = baseline
           , E.runMessage = reason <> " It is planned afresh, as a revision of the Contract it was accepted under."
           , E.runFeedback = reason <> " Plan this Work Unit afresh on the project as it is now, revising the Contract it was accepted under: what it must do has not changed, and any obligation you drop or weaken must be justified."
           }
   case L.reverse bound of
-    [] -> afresh "Its accepted run has no Contract to check again."
+    -- With no Contract at all, there is none to revise.
+    [] -> afresh Nothing "Its accepted run has no Contract to check again."
     contract : _
-      | commandsChanged -> afresh "The project's build or test command changed since this work was accepted, so its accepted Contract's mandatory checks are not the project's any more."
+      | commandsChanged -> afresh (Just accepted) "The project's build or test command changed since this work was accepted, so its accepted Contract's mandatory checks are not the project's any more."
       | otherwise -> do
           frames <- maybe (pure (Left "the project's repository is missing")) (\path -> first framesProblemText <$> commitFrames path (E.runBasis run) []) repository
           let
@@ -708,7 +717,7 @@ revalidationStep engine r accepted = do
             Right files
               | broken <- protectedIntact protected files
               , not (L.null broken) ->
-                  afresh ("Protected tests of its accepted Contract changed or were removed in the current development head (" <> T.intercalate ", " broken <> "), so its obligations are not the ones it was accepted under.")
+                  afresh (Just accepted) ("Protected tests of its accepted Contract changed or were removed in the current development head (" <> T.intercalate ", " broken <> "), so its obligations are not the ones it was accepted under.")
               | otherwise -> bindAgain contract now
  where
   bindAgain contract now = do
@@ -1494,7 +1503,9 @@ its earlier one stands on it, declared prerequisite or not. Each such Work
 Unit In review or Done goes back to Ready, unchanged, to be revalidated on
 the new head ('revalidationStep': its own Contract checked again, no model
 call while it holds). Graph dependents were reopened when it was corrected
-('correctWork'). A revalidation that changes nothing reopens nothing.
+('correctWork'); those of every result reopened now are too
+('invalidateDependents'), so nothing is dispatched or stands on one until it
+is valid again. A revalidation that changes nothing reopens nothing.
 -}
 recordAcceptance :: O.MonadOrville m => RunId -> CommitId -> Maybe [T.Text] -> m ()
 recordAcceptance key candidate changed = do
@@ -1511,8 +1522,10 @@ recordAcceptance key candidate changed = do
     engineeringMove (E.runUnitId run) InReview
     for_ previous $ \p ->
       when (candidate /= E.runBasis run) $ do
-        reopenLaterResults (E.runProjectId run) (E.runUnitId run) (E.runStageSince (DB.entity p))
-        reopenAffected (E.runProjectId run) (E.runUnitId run) changed
+        later <- reopenLaterResults (E.runProjectId run) (E.runUnitId run) (E.runStageSince (DB.entity p))
+        affected <- reopenAffected (E.runProjectId run) (E.runUnitId run) changed
+        -- What depends on a reopened result no longer stands on a valid one, as when it is corrected ('correctWork').
+        for_ (L.nub (later <> affected)) (invalidateDependents <=< dependentsOf (E.runProjectId run))
 
 {- | The paths that differ between two commits (added, removed, or with other
 content or mode), or Nothing when either tree could not be read.
@@ -1542,35 +1555,41 @@ back to Ready, to be revalidated on the new head (its obligations checked
 again; planned afresh if its protected tests changed), and work that depends
 on it waits until it is valid again. A result none of whose files changed is
 kept. When the change could not be read, every accepted result is reopened.
+The units reopened.
 -}
-reopenAffected :: O.MonadOrville m => ProjectId -> WorkUnitId -> Maybe [T.Text] -> m ()
+reopenAffected :: O.MonadOrville m => ProjectId -> WorkUnitId -> Maybe [T.Text] -> m [WorkUnitId]
 reopenAffected project unit changed = do
   units <- O.findEntitiesBy DB.workUnitTable (O.where_ (O.fieldEquals DB.workUnitProjectField project))
-  for_ units $ \u ->
-    when (DB.entityKey u /= unit && WorkUnit.workUnitColumn (DB.entity u) `L.elem` [InReview, Done]) $ do
-      current <- lastAccepted (DB.entityKey u)
-      bound <-
-        maybe
-          (pure Nothing)
-          ( \r ->
-              O.findFirstEntityBy DB.contractTable $
-                O.where_ (O.andExpr (O.fieldEquals DB.contractRunField (DB.entityKey r)) (O.fieldEquals DB.contractPendingField False))
-                  <> O.orderBy (O.orderByField DB.contractRevisionField O.descendingOrder)
-          )
-          current
-      let
-        affected =
-          case (changed, fmap (contractObligations . E.contractBody . DB.entity) bound) of
-            (Nothing, _) -> True
-            (_, Nothing) -> False
-            (Just paths, Just obligations) ->
-              L.any (\path -> inScope (obligationScope obligations) path || path `L.elem` fmap testPath (obligationTests obligations)) paths
-      when affected (engineeringMove (DB.entityKey u) Ready)
+  fmap catMaybes . for units $ \u ->
+    if DB.entityKey u == unit || WorkUnit.workUnitColumn (DB.entity u) `L.notElem` [InReview, Done]
+      then pure Nothing
+      else do
+        current <- lastAccepted (DB.entityKey u)
+        bound <-
+          maybe
+            (pure Nothing)
+            ( \r ->
+                O.findFirstEntityBy DB.contractTable $
+                  O.where_ (O.andExpr (O.fieldEquals DB.contractRunField (DB.entityKey r)) (O.fieldEquals DB.contractPendingField False))
+                    <> O.orderBy (O.orderByField DB.contractRevisionField O.descendingOrder)
+            )
+            current
+        let
+          affected =
+            case (changed, fmap (contractObligations . E.contractBody . DB.entity) bound) of
+              (Nothing, _) -> True
+              (_, Nothing) -> False
+              (Just paths, Just obligations) ->
+                L.any (\path -> inScope (obligationScope obligations) path || path `L.elem` fmap testPath (obligationTests obligations)) paths
+        if affected
+          then Just (DB.entityKey u) <$ engineeringMove (DB.entityKey u) Ready
+          else pure Nothing
 
 {- | Every other Work Unit of the project whose current result was accepted
 after this moment, In review or Done, goes back to Ready to be revalidated.
+The units reopened.
 -}
-reopenLaterResults :: O.MonadOrville m => ProjectId -> WorkUnitId -> Time.UTCTime -> m ()
+reopenLaterResults :: O.MonadOrville m => ProjectId -> WorkUnitId -> Time.UTCTime -> m [WorkUnitId]
 reopenLaterResults project unit since = do
   later <-
     O.findEntitiesBy DB.runTable . O.where_ $
@@ -1579,11 +1598,12 @@ reopenLaterResults project unit since = do
         (O.fieldGreaterThan DB.runStageSinceField since)
   let
     units = L.nub [E.runUnitId (DB.entity l) | l <- later, E.runUnitId (DB.entity l) /= unit]
-  for_ units $ \u -> do
+  fmap catMaybes . for units $ \u -> do
     current <- lastAccepted u
     column <- fmap (WorkUnit.workUnitColumn . DB.entity) <$> O.findEntity DB.workUnitTable u
-    when (maybe False ((> since) . E.runStageSince . DB.entity) current && maybe False (`L.elem` [InReview, Done]) column) $
-      engineeringMove u Ready
+    if maybe False ((> since) . E.runStageSince . DB.entity) current && maybe False (`L.elem` [InReview, Done]) column
+      then Just u <$ engineeringMove u Ready
+      else pure Nothing
 
 -- Roles --------------------------------------------------------------------------------
 
@@ -2387,15 +2407,25 @@ continueRun stateDirectory vm authority key = do
                   (Right bound, Right configured, Just s) | eligible -> do
                     -- It goes on at the size admitted for the continuation ('continuationSize').
                     size <- maybe vm (\e -> continuationSize vm (DB.entity e) run) <$> engineerOf project
-                    fresh <- newRun (E.runStartedBy run) s configured size project (E.runUnitId run) (admittedHead a) bound Nothing
+                    {- What it is planned against goes on with it: the Contract
+                    the earlier run was bound by, if one was (a revision waiting
+                    for approval never is), else the one that run was to revise;
+                    and a revalidation stays one. -}
+                    own <-
+                      O.findFirstEntityBy DB.contractTable $
+                        O.where_ (O.andExpr (O.fieldEquals DB.contractRunField key) (O.fieldEquals DB.contractPendingField False))
+                    fresh <- newRun (E.runStartedBy run) s configured size project (E.runUnitId run) (admittedHead a) bound (E.runRevalidates run)
+                    let
+                      baseline = if isJust own then Just key else E.runBaseline run
                     created <-
                       O.insertAndReturnEntity
                         DB.runTable
                         fresh
                           { E.runContinues = Just key
+                          , E.runBaseline = baseline
                           , E.runFeedback =
                               T.unlines
-                                ( ["This continues an earlier run of this Work Unit, which waited while " <> why <> ". Plan it afresh on the project as it is now."]
+                                ( ["This continues an earlier run of this Work Unit, which waited while " <> why <> ". Plan it afresh on the project as it is now" <> (if isJust baseline then ", revising the Contract shown: any obligation you drop or weaken must be justified." else ".")]
                                     <> ["What the earlier run was told: " <> E.runFeedback run | not (T.null (E.runFeedback run))]
                                 )
                           , E.runMessage = "Continues run " <> identityText key <> " on the current development head."
@@ -2816,17 +2846,27 @@ correctWork unit decided correction
                     Implementer only if it no longer holds). A run of one under
                     way is stopped (its evidence kept): it builds on the result
                     being corrected. -}
-                    for_ dependents $ \d ->
-                      case WorkUnit.workUnitColumn (DB.entity d) of
-                        column
-                          | column `L.elem` [InReview, Done] -> engineeringMove (DB.entityKey d) Ready
-                          | column `L.elem` [InProgress, NeedsAttention] -> do
-                              held <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runUnitField (DB.entityKey d)) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused]))))
-                              for_ held (requestStop . DB.entityKey)
-                              when (L.null held) (engineeringMove (DB.entityKey d) Ready)
-                          | otherwise -> pure ()
+                    invalidateDependents dependents
                     pure (Right ())
           _ -> pure (Left "Only accepted work can be corrected.")
+
+{- | Work that depends on a result no longer valid (corrected, or reopened to
+be revalidated): each accepted one goes back to Ready, unchanged, and cannot
+start until what it depends on is accepted again; then it is revalidated. A
+run of one under way, or waiting (for a person, or paused), is stopped, its
+evidence kept, so it never goes on on what is no longer valid.
+-}
+invalidateDependents :: O.MonadOrville m => [DB.Entity WorkUnit.WorkUnit] -> m ()
+invalidateDependents dependents =
+  for_ dependents $ \d ->
+    case WorkUnit.workUnitColumn (DB.entity d) of
+      column
+        | column `L.elem` [InReview, Done] -> engineeringMove (DB.entityKey d) Ready
+        | column `L.elem` [InProgress, NeedsAttention] -> do
+            held <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runUnitField (DB.entityKey d)) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused]))))
+            for_ held (requestStop . DB.entityKey)
+            when (L.null held) (engineeringMove (DB.entityKey d) Ready)
+        | otherwise -> pure ()
 
 -- | Every unit of the project that depends on the unit, directly or through others.
 dependentsOf :: O.MonadOrville m => ProjectId -> WorkUnitId -> m [DB.Entity WorkUnit.WorkUnit]
