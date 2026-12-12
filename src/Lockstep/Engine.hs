@@ -679,9 +679,11 @@ pass, the result is accepted with no change; if not, the Implementer makes
 them pass ('verifyHeld'). It is only the same obligations while they are
 exactly as they were: its protected tests in the current head byte for byte
 as the Contract has them, and the project's own build and test commands (its
-mandatory checks) as they were. Otherwise, or when the accepted run has no
-bound Contract, the unit is planned afresh, the Planner told why: a new
-Contract, bound by the usual rules, is the governed way to change them.
+mandatory checks) as they were. Otherwise the unit is planned afresh, the
+Planner told why: a new Contract, bound by the usual rules against the
+accepted one, is the governed way to change them. When the accepted run's
+Contract cannot be found, nothing is planned: the run waits for a person.
+Once a revision binds, the run is no longer a revalidation ('settleContract').
 -}
 revalidationStep :: Engine -> DB.Entity E.Run -> RunId -> IO ()
 revalidationStep engine r accepted = do
@@ -695,19 +697,19 @@ revalidationStep engine r accepted = do
   let
     configurationOf = fmap (\b -> (configBuildCommand (E.bindingConfiguration b), configTestCommand (E.bindingConfiguration b))) . E.runBinding
     commandsChanged = (configurationOf . DB.entity =<< previous) /= configurationOf run
-    afresh baseline reason =
+    afresh reason =
       transition engine key $ \current ->
         current
           { E.runRevalidates = Nothing
-          , E.runBaseline = baseline
+          , E.runBaseline = Just accepted
           , E.runMessage = reason <> " It is planned afresh, as a revision of the Contract it was accepted under."
           , E.runFeedback = reason <> " Plan this Work Unit afresh on the project as it is now, revising the Contract it was accepted under: what it must do has not changed, and any obligation you drop or weaken must be justified."
           }
   case L.reverse bound of
-    -- With no Contract at all, there is none to revise.
-    [] -> afresh Nothing "Its accepted run has no Contract to check again."
+    -- Its accepted Contract is the authority for what it must do: missing, nothing is planned as if there were none.
+    [] -> toAttention engine key Planning ("The Contract the accepted run " <> identityText accepted <> " was bound by could not be found, so its work cannot be revalidated or revised against it. Nothing was sent to the model. Stop this run; its Work Unit waits in Ready.")
     contract : _
-      | commandsChanged -> afresh (Just accepted) "The project's build or test command changed since this work was accepted, so its accepted Contract's mandatory checks are not the project's any more."
+      | commandsChanged -> afresh "The project's build or test command changed since this work was accepted, so its accepted Contract's mandatory checks are not the project's any more."
       | otherwise -> do
           frames <- maybe (pure (Left "the project's repository is missing")) (\path -> first framesProblemText <$> commitFrames path (E.runBasis run) []) repository
           let
@@ -717,7 +719,7 @@ revalidationStep engine r accepted = do
             Right files
               | broken <- protectedIntact protected files
               , not (L.null broken) ->
-                  afresh (Just accepted) ("Protected tests of its accepted Contract changed or were removed in the current development head (" <> T.intercalate ", " broken <> "), so its obligations are not the ones it was accepted under.")
+                  afresh ("Protected tests of its accepted Contract changed or were removed in the current development head (" <> T.intercalate ", " broken <> "), so its obligations are not the ones it was accepted under.")
               | otherwise -> bindAgain contract now
  where
   bindAgain contract now = do
@@ -827,6 +829,8 @@ settleContract engine r binding previous answer = do
                     , E.runFeedback = ""
                     , E.runMessage = contractSummary effective
                     , E.runPendingRevision = Nothing
+                    , -- A revalidation whose Contract is revised is not one any more ('E.runRevalidates'): its new obligations are verified and reviewed, here or in a run that continues it.
+                      E.runRevalidates = Nothing
                     }
           when pending $
             toAttention engine key Planning $
@@ -2410,7 +2414,11 @@ continueRun stateDirectory vm authority key = do
                     {- What it is planned against goes on with it: the Contract
                     the earlier run was bound by, if one was (a revision waiting
                     for approval never is), else the one that run was to revise;
-                    and a revalidation stays one. -}
+                    and a revalidation stays one only while its accepted
+                    Contract is unchanged: once a revision bound, the earlier
+                    run is no longer one ('settleContract'), so this run is
+                    planned against that latest revision, not the older
+                    accepted Contract. -}
                     own <-
                       O.findFirstEntityBy DB.contractTable $
                         O.where_ (O.andExpr (O.fieldEquals DB.contractRunField key) (O.fieldEquals DB.contractPendingField False))
@@ -2562,6 +2570,7 @@ approveRevision workspace human key shown consent =
               run
                 { E.runStage = Implementing
                 , E.runPendingRevision = Nothing
+                , E.runRevalidates = Nothing
                 , E.runFeedback = ""
                 , E.runMessage = "Contract revision " <> T.pack (show numbered) <> " approved by you."
                 }

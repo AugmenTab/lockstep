@@ -159,6 +159,7 @@ tests =
     , testCase "B4: revalidation keeps only unchanged obligations, and a correction reopens what was accepted after it without a declared edge" revalidationObligations
     , testCase "B4: a correction that changes an earlier result's files reopens it, whenever it was accepted, and holds its dependents" earlierResultReopened
     , testCase "B4: what depends on a reopened earlier result is reopened with it, and nothing starts on the chain until it is valid" reopenedChainHeld
+    , testCase "B4: a revalidation whose Contract was revised goes on, on a moved head, against that revision, never the older accepted one" revisedRevalidationContinued
     , testCase "B5: the account's allowance is reserved under its lock; partial usage is recorded; a renewal counts what still runs" allowanceReservation
     , testCase "B5: limits from competing runs hold the account until its person releases it" holdAfterLimits
     , testCase "B5: settlement, its usage and a fourth limit's hold wait for the account's lock and are recorded together" settlementUnderAccountLock
@@ -2711,6 +2712,90 @@ reopenedChainHeld =
         yRun <- started setup project unitY
         void (reaches setup yRun Accepted)
       _ -> assertFailure "three results were expected"
+
+{- | B4.1: A is accepted under C1. B's correction breaks what C1 checks (its
+protected tests and the project's commands intact), so A is revalidated, and
+its check fails. The Implementer reports a Contract defect; the Planner adds
+an obligation, and C2 binds: the run is no longer a revalidation. The
+Implementer then asks a person. Meanwhile D moves the head and makes C1's
+check pass again, but not C2's. Answered, A goes on in a linked run, which is
+planned against C2, never revalidated (no-call accepted) against C1.
+-}
+revisedRevalidationContinued :: Assertion
+revisedRevalidationContinued =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      sayA = "test \"$(cat a.txt)\" = a"
+      c1 = contract [("a", sayA)] [("tests/a.sh", "# protected test of a\n")] ["a.txt"]
+      c2 = c1 {specChecks = [("a", sayA), ("c2", "test -f c2.txt")]}
+    (project, path) <- readyProject setup "Lineage"
+    unitA <- addUnit setup project "A"
+    unitB <- addUnit setup project "B"
+    script fixture [(Planner, answering (contractJson c1)), (Implementer, candidate [("a.txt", "a")]), (Reviewer, accept)]
+    keyA <- started setup project unitA
+    _ <- reaches setup keyA Accepted
+    script fixture [(Planner, simpleContract "b" "test -f b.txt" "tests/b.sh" ["b.txt"]), (Implementer, candidate [("b.txt", "b")]), (Reviewer, accept)]
+    keyB <- started setup project unitB
+    resultB <- acceptedOf =<< reaches setup keyB Accepted
+    assertEqual "B is corrected" (Right ()) =<< orville setup (correctWork unitB (Decided keyB resultB) "It must break a.txt.")
+    script
+      fixture
+      [ (Planner, answering (contractJson (contract [("b2", "test \"$(cat a.txt)\" = broken")] [("tests/b2.sh", "# protected test of b2\n")] ["b.txt", "a.txt"])))
+      , (Implementer, candidate [("a.txt", "broken")])
+      , (Reviewer, accept)
+      ]
+    toTopOfReady setup unitB
+    bAgain <- started setup project unitB
+    _ <- reaches setup bAgain Accepted
+    assertEqual "A is reopened" Ready =<< columnOf setup unitA
+    -- A's revalidation: C1's check fails; a Contract defect; C2 adds an obligation and binds; then a question.
+    asked <- L.length <$> promptsTo fixture Planner
+    script
+      fixture
+      [ (Implementer, answering (implementerJson "contract-defect" "a.txt is meant to change: A must also leave c2.txt"))
+      , (Planner, answering (contractJson c2))
+      , (Implementer, answering (implementerJson "decision-needed" "Must a.txt say a again?"))
+      ]
+    toTopOfReady setup unitA
+    revalidating <- started setup project unitA
+    waiting <- reaches setup revalidating Attention
+    assertEqual "it began as A's revalidation, and C2 bound" [(1, False), (2, False)] . fmap (\c -> (E.contractRevision c, E.contractPending c)) =<< contractsOf setup revalidating
+    assertEqual "with its Contract revised, it is no longer a revalidation" Nothing (E.runRevalidates waiting)
+    assertEqual "the Planner was asked once, for C2" (asked + 1) . L.length =<< promptsTo fixture Planner
+    -- D moves the head and makes C1's check pass again, but not C2's.
+    unitD <- addUnit setup project "D"
+    script
+      fixture
+      [ (Planner, answering (contractJson (contract [("d", sayA)] [("tests/d.sh", "# protected test of d\n")] ["d.txt", "a.txt"])))
+      , (Implementer, candidate [("a.txt", "a"), ("d.txt", "d")])
+      , (Reviewer, accept)
+      ]
+    toTopOfReady setup unitD
+    keyD <- started setup project unitD
+    _ <- reaches setup keyD Accepted
+    assertEqual "a.txt says a again" "a" =<< git path ["show", "refs/heads/lockstep/development:a.txt"]
+    -- Answered, A goes on in a linked run on the moved head, planned against C2.
+    planning <- newIORef False
+    script fixture [(Planner, waitingForCancel planning)]
+    resume setup revalidating "It must; and keep the new obligation."
+    _ <- reaches setup revalidating Stopped
+    linkedRun <-
+      runsOf setup unitA >>= \runs -> case L.reverse runs of
+        newest : _ -> pure (DB.entityKey newest)
+        [] -> assertFailure "A has no runs"
+    until' "the linked run's Planner to be invoked" (readIORef planning)
+    linked <- runOf setup linkedRun
+    assertEqual "it continues the answered run" (Just revalidating) (E.runContinues linked)
+    assertEqual "it is not a revalidation of C1" Nothing (E.runRevalidates linked)
+    assertEqual "its baseline is the run C2 bound in" (Just revalidating) (E.runBaseline linked)
+    planner <- promptsTo fixture Planner
+    case L.reverse planner of
+      latest : _ -> assertBool "the Planner is shown C2 to revise" ("test -f c2.txt" `T.isInfixOf` latest)
+      [] -> assertFailure "no Planner prompt"
+    assertEqual "nothing of A was accepted since its first result" [keyA] . fmap DB.entityKey . L.filter ((== Accepted) . E.runStage . DB.entity) =<< runsOf setup unitA
+    orville setup (requestStop linkedRun)
+    void (reaches setup linkedRun Stopped)
 
 {- | B5: an allowance of 1,500 tokens. A's Planner reserves all of it, so B
 waits; A's answer uses 1,200; B is given the 300 that remain and is
