@@ -32,6 +32,10 @@ module Lockstep.Routes.Common
   , inboxPath
   , engineersPath
   , engineeringPath
+  , everyonePath
+  , priorityPath
+  , engineerConfigurationPath
+  , unitActionPath
   , projectReviewPath
   , runPath
   , runArtifactPath
@@ -68,6 +72,10 @@ module Lockstep.Routes.Common
   , inboxLink
   , engineersLink
   , engineeringLink
+  , everyoneLink
+  , priorityLink
+  , engineerConfigurationLink
+  , unitActionLink
   , projectReviewLink
   , runLink
   , runArtifactLink
@@ -83,6 +91,9 @@ module Lockstep.Routes.Common
   , allSettingsSections
   , EngineeringAction (..)
   , engineeringActionText
+  , EveryoneAction (..)
+  , PriorityMove (..)
+  , UnitAction (..)
   , WorkDecision (..)
   , workDecisionText
   , ProviderAction (..)
@@ -157,6 +168,10 @@ data EngineeringAction
   | ResumeAction
   | -- | approve the Contract revision the run waits on, and resume
     ApproveAction
+  | -- | lift the Engineer's pause
+    ContinueAction
+  | -- | stop one run that waits for an answer; the Engineer goes on
+    StopRunAction
   deriving (Bounded, Enum, Eq)
 
 engineeringActionText :: EngineeringAction -> T.Text
@@ -167,6 +182,44 @@ engineeringActionText action =
     PauseAction -> "pause"
     ResumeAction -> "resume"
     ApproveAction -> "approve"
+    ContinueAction -> "continue"
+    StopRunAction -> "stop-run"
+
+-- | What a person does to every Engineer at once.
+data EveryoneAction
+  = PauseAllAction
+  | ResumeAllAction
+  deriving (Bounded, Enum, Eq)
+
+everyoneActionText :: EveryoneAction -> T.Text
+everyoneActionText action =
+  case action of
+    PauseAllAction -> "pause"
+    ResumeAllAction -> "resume"
+
+-- | Which way an Engineer moves in the installation's priority order.
+data PriorityMove
+  = PriorityUp
+  | PriorityDown
+  deriving (Bounded, Enum, Eq)
+
+priorityMoveText :: PriorityMove -> T.Text
+priorityMoveText move =
+  case move of
+    PriorityUp -> "up"
+    PriorityDown -> "down"
+
+-- | What a person does to a Work Unit's engineering.
+data UnitAction
+  = CancelUnitAction
+  | RetryUnitAction
+  deriving (Bounded, Enum, Eq)
+
+unitActionText :: UnitAction -> T.Text
+unitActionText action =
+  case action of
+    CancelUnitAction -> "cancel"
+    RetryUnitAction -> "retry"
 
 -- | What a person decides about technically accepted work.
 data WorkDecision
@@ -185,6 +238,8 @@ data ProviderAction
   = CheckStatusAction
   | SignInAction
   | SendCodeAction
+  | -- | the person releases the account Lockstep holds after repeated limits
+    ReleaseHoldAction
   deriving (Bounded, Enum, Eq)
 
 providerActionText :: ProviderAction -> T.Text
@@ -193,6 +248,7 @@ providerActionText action =
     CheckStatusAction -> "status"
     SignInAction -> "sign-in"
     SendCodeAction -> "code"
+    ReleaseHoldAction -> "release-hold"
 
 enumParam :: (Bounded a, Enum a) => T.Text -> (a -> T.Text) -> R.ParameterDefinition a
 enumParam name toText =
@@ -334,6 +390,30 @@ engineeringPath constructor projectOf actionOf =
     /+ R.Param (identityParam "project") projectOf
     /- "engineering"
     /+ R.Param (enumParam "action" engineeringActionText) actionOf
+
+everyonePath :: R.Router r => (EveryoneAction -> route) -> (route -> EveryoneAction) -> R.Builder r route route
+everyonePath constructor accessor =
+  R.make constructor /- "engineers" /- "all" /+ R.Param (enumParam "action" everyoneActionText) accessor
+
+priorityPath :: R.Router r => (ProjectId -> PriorityMove -> route) -> (route -> ProjectId) -> (route -> PriorityMove) -> R.Builder r route route
+priorityPath constructor projectOf moveOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "priority"
+    /+ R.Param (enumParam "move" priorityMoveText) moveOf
+
+engineerConfigurationPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+engineerConfigurationPath =
+  projectSubPath "engineer"
+
+unitActionPath :: R.Router r => (WorkUnitId -> UnitAction -> route) -> (route -> WorkUnitId) -> (route -> UnitAction) -> R.Builder r route route
+unitActionPath constructor unitOf actionOf =
+  R.make constructor
+    /- "work"
+    /+ R.Param (identityParam "unit") unitOf
+    /- "engineering"
+    /+ R.Param (enumParam "action" unitActionText) actionOf
 
 projectReviewPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
 projectReviewPath =
@@ -506,6 +586,35 @@ engineeringLink project action =
   B.post
     (ByAction project action)
     (engineeringPath ByAction (\(ByAction p _) -> p) (\(ByAction _ a) -> a))
+
+newtype ByEveryone
+  = ByEveryone {byEveryone :: EveryoneAction}
+
+everyoneLink :: EveryoneAction -> B.RelativeURL B.Post
+everyoneLink action =
+  B.post (ByEveryone action) (everyonePath ByEveryone byEveryone)
+
+data ByPriority
+  = ByPriority ProjectId PriorityMove
+
+priorityLink :: ProjectId -> PriorityMove -> B.RelativeURL B.Post
+priorityLink project move =
+  B.post
+    (ByPriority project move)
+    (priorityPath ByPriority (\(ByPriority p _) -> p) (\(ByPriority _ m) -> m))
+
+engineerConfigurationLink :: ProjectId -> B.RelativeURL B.Post
+engineerConfigurationLink project =
+  B.post (ByProject project) (engineerConfigurationPath ByProject byProject)
+
+data ByUnitAction
+  = ByUnitAction WorkUnitId UnitAction
+
+unitActionLink :: WorkUnitId -> UnitAction -> B.RelativeURL B.Post
+unitActionLink unit action =
+  B.post
+    (ByUnitAction unit action)
+    (unitActionPath ByUnitAction (\(ByUnitAction u _) -> u) (\(ByUnitAction _ a) -> a))
 
 projectReviewLink :: ProjectId -> B.RelativeURL B.Get
 projectReviewLink project =

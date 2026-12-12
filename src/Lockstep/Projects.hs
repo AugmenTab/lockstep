@@ -54,7 +54,8 @@ module Lockstep.Projects
   , reconcile
   , sameRepository
   , activeRunExists
-  , activeRunExistsBesides
+  , folderChangeWaiting
+  , engineeringEngaged
   , setRepositoryWrite
   , lockFolders
   ) where
@@ -93,7 +94,7 @@ import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, publishStag
 import Lockstep.Effects.Sync (SyncPoint (..), syncPoint)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Engineering (Stage (..))
-import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, RunId, WorkspaceId, identityText)
+import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, WorkspaceId, identityText)
 import Lockstep.Kernel.Repository
   ( OwnedRepository (..)
   , Ownership (..)
@@ -103,6 +104,7 @@ import Lockstep.Kernel.Repository
   , decideRegistration
   , renderRefusal
   )
+import Lockstep.Kernel.Schedule (Intent)
 import Lockstep.Mounts (Decisions (..), MountIntent (..), MountRequest (..), MountStatus (..), Staged (..), publishDesired, readDecisions, readDesired, reaskCurrent, renderFolders)
 import Lockstep.Runs (RunSummary, latestRun)
 import Lockstep.Setup (ValidSetup (..))
@@ -135,20 +137,23 @@ loadProject workspace project = do
           pure (fmap (\repository -> ProjectView p engineer repository queue run) mbRepository)
     _ -> pure Nothing
 
--- | What navigation needs of a project: the project and its repository's setup.
+-- | What navigation needs of a project: the project, its repository's setup and what its Engineer does.
 data ProjectSummary
   = ProjectSummary
   { summaryProject :: DB.Entity Project.Project
   , summarySetup :: Repository.SetupState
+  , summaryIntent :: Intent
+  , summaryStages :: [Stage]
+  -- ^ where its unfinished runs are (working, paused or waiting for a person)
   }
 
--- | The workspace's projects, oldest first, in three queries whatever their number.
+-- | The workspace's projects, oldest first, in a fixed number of queries.
 listProjectSummaries :: O.MonadOrville m => WorkspaceId -> m [ProjectSummary]
 listProjectSummaries workspace = do
   projects <- workspaceProjects workspace
   catMaybes <$> Plan.execute (Plan.planList summaryPlan) projects
 
--- | The summaries with each project's queue, for Home, in five queries.
+-- | The summaries with each project's queue, for Home, in a fixed number of queries.
 listProjectQueues :: O.MonadOrville m => WorkspaceId -> m [(ProjectSummary, Queue)]
 listProjectQueues workspace = do
   projects <- workspaceProjects workspace
@@ -163,11 +168,21 @@ workspaceProjects workspace =
 summaryPlan :: Plan.Plan scope (DB.Entity Project.Project) (Maybe ProjectSummary)
 summaryPlan =
   let
-    repositoryOfProject =
+    engineerOfProject =
       Plan.focusParam DB.entityKey (Plan.findMaybeOne DB.engineerTable DB.engineerProjectField)
+    repositoryOfProject =
+      engineerOfProject
         `Plan.chainMaybe` Plan.focusParam DB.entityKey (Plan.findMaybeOne DB.repositoryTable DB.repositoryEngineerField)
+    unfinishedRuns =
+      Plan.focusParam DB.entityKey $
+        Plan.findAllWhere DB.runTable DB.runProjectField (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused]))
+    summarize p engineer repository runs =
+      ProjectSummary p
+        <$> fmap (Repository.repositorySetup . DB.entity) repository
+        <*> fmap (Engineer.engineerIntent . DB.entity) engineer
+        <*> pure (fmap (E.runStage . DB.entity) runs)
   in
-    (\p r -> ProjectSummary p . Repository.repositorySetup . DB.entity <$> r) <$> Plan.askParam <*> repositoryOfProject
+    summarize <$> Plan.askParam <*> engineerOfProject <*> repositoryOfProject <*> unfinishedRuns
 
 queuePlan :: Plan.Plan scope (DB.Entity Project.Project) Queue
 queuePlan =
@@ -212,7 +227,11 @@ authorizeProject human workspace setup =
               , Project.projectConfiguration = validConfiguration setup
               , Project.projectQueueRevision = Project.initialQueueRevision
               }
-        engineer <- O.insertAndReturnEntity DB.engineerTable (Engineer.Engineer (DB.entityKey project))
+        -- Last in the installation's priority order; not authorized to engineer until its person starts it.
+        others <- O.findEntitiesBy DB.engineerTable mempty
+        let
+          lowest = L.foldl' max 0 (fmap ((+ 1) . Engineer.engineerPriority . DB.entity) others)
+        engineer <- O.insertAndReturnEntity DB.engineerTable (Engineer.newEngineer (DB.entityKey project) lowest)
         request <- newRequest
         O.insertEntity DB.repositoryTable $
           Repository.Repository
@@ -522,7 +541,7 @@ setRepositoryWrite stateDirectory human repository allowed = do
   when (isRight changed) (publishFolders stateDirectory)
   pure changed
 
--- | Whether the project has a run working or waiting for a person.
+-- | Whether the project has a run working, waiting for a person or paused.
 engineeringEngaged :: O.MonadOrville m => ProjectId -> m Bool
 engineeringEngaged project =
   isJust
@@ -531,9 +550,20 @@ engineeringEngaged project =
       ( O.where_
           ( O.andExpr
               (O.fieldEquals DB.runProjectField project)
-              (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention]))
+              (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused]))
           )
       )
+
+{- | Whether the folders the committed repositories need differ from the
+ones last published: a change of folders waits ('publishFolders' defers it
+while anything executes), and applying it restarts the service. The scheduler
+drains for it: nothing new starts until it is applied.
+-}
+folderChangeWaiting :: O.MonadOrville m => FilePath -> m Bool
+folderChangeWaiting stateDirectory = do
+  repositories <- O.findEntitiesBy DB.repositoryTable mempty
+  current <- liftIO (readDesired stateDirectory)
+  pure (fmap snd current /= Just (renderFolders (fmap folderRequest repositories)))
 
 {- | Whether anything may still be executing: a run in an active stage (it
 holds its project's repository), or an invocation not known to have ended
@@ -543,16 +573,6 @@ activeRunExists :: O.MonadOrville m => m Bool
 activeRunExists = do
   run <- O.findFirstEntityBy DB.runTable (O.where_ (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting])))
   invocation <- O.findFirstEntityBy DB.invocationTable (O.where_ openInvocation)
-  pure (isJust run || isJust invocation)
-
-{- | 'activeRunExists', but for the run being resumed: its own invocations
-not known to have ended do not count, since its first step confirms their
-end before anything else runs, and waits for a person again if it cannot.
--}
-activeRunExistsBesides :: O.MonadOrville m => RunId -> m Bool
-activeRunExistsBesides key = do
-  run <- O.findFirstEntityBy DB.runTable (O.where_ (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting])))
-  invocation <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.andExpr openInvocation (O.fieldNotEquals DB.invocationRunField key)))
   pure (isJust run || isJust invocation)
 
 openInvocation :: Expr.BooleanExpr

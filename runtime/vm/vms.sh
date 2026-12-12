@@ -4,15 +4,22 @@
 # for folders: a first line "request TAB id", then one line per VM it needs
 # running, "dev TAB name TAB cpus TAB memory-mib TAB disk-gib" (a project's
 # development VM, whose disk persists while the project exists) or
-# "verify TAB name TAB cpus TAB memory-mib TAB disk-gib TAB token" (the shared
-# verifier, whose disk is made fresh from the base image every time it starts
-# and thrown away when it stops; the token, new for each start, is written
-# into it so the service can confirm it reached this start's VM). Every VM not
-# named is stopped. The watcher applies a new request (apply_vms) and answers
+# "verify TAB name TAB cpus TAB memory-mib TAB disk-gib TAB token" (a shared
+# verifier slot, verify-1 or verify-2, whose disk is made fresh from the base
+# image every time it starts and thrown away when it stops; the token, the
+# slot's lease, new for each start, is written into it so the service can
+# confirm it reached this start's VM, and a later request naming the same
+# token keeps that start running), and "stop TAB name" for each VM the service
+# needs confirmed stopped, whether or not it was ever made. Every VM not named
+# to run is stopped. The watcher applies a new request (apply_vms) and answers
 # in vms.status: "request TAB id", then "vm TAB name TAB started TAB port" or
-# "vm TAB name TAB failed TAB reason" for each VM named, and
-# "vm TAB name TAB stopped" or "vm TAB name TAB stop-failed TAB reason" for each
-# one it stopped. Started means QEMU runs; the service waits for the VM's SSH
+# "vm TAB name TAB failed TAB reason" for each VM named to run, and
+# "vm TAB name TAB stopped" (stopped now, or not running: also for a VM named
+# in a stop line that was never made) or "vm TAB name TAB stop-failed TAB
+# reason" for every other VM it has: a VM is known to be stopped only when the
+# answer says so. While a VM could not be
+# stopped, no VM is started (what it holds is not given to another). Started
+# means QEMU runs; the service waits for the VM's SSH
 # itself. A VM's QEMU is only ever signalled after its identity is checked (the
 # process's command line names this VM's disk), never on a PID file alone.
 #
@@ -247,15 +254,26 @@ vm_pid() { # NAME
 }
 
 # Starts the VM (its disk made first if it has none). Prints ok or a reason. A
-# verifier is only ever started fresh: one still running is refused, not reused.
+# verifier slot is only ever started fresh for a lease: the one running is
+# this lease's start (the same token, as a later request naming it again
+# says), or it is refused, never reused for another lease.
 vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel backing key
   [[ $cpus =~ ^[0-9]{1,2}$ ]] && [[ $mem =~ ^[0-9]{3,6}$ ]] && [[ $disk =~ ^[0-9]{1,4}$ ]] || { echo "the VM's resources are invalid"; return; }
   if [ "$kind" = verify ]; then
     [[ $token =~ ^[0-9a-f]{16,64}$ ]] || { echo "the verifier's token is invalid"; return; }
-    [ -z "$(vm_pid "$name")" ] || { echo "a previous verifier is still running"; return; }
+    if [ -n "$(vm_pid "$name")" ]; then
+      [ "$(cat "$d/token" 2>/dev/null || true)" = "$token" ] && { echo ok; return; }
+      echo "a previous verifier is still running"
+      return
+    fi
   fi
-  [ -n "$(vm_pid "$name")" ] && { echo ok; return; }
+  if [ -n "$(vm_pid "$name")" ]; then
+    # Running already: only as the size asked for (the service stops it before it asks for another).
+    [ "$(cat "$d/size" 2>/dev/null || true)" = "$(printf '%s\t%s\t%s' "$cpus" "$mem" "$disk")" ] && { echo ok; return; }
+    echo "it is running with another size"
+    return
+  fi
   command -v qemu-system-aarch64 > /dev/null 2>&1 || { echo "QEMU is not installed (qemu-system-aarch64)"; return; }
   accel=$(vm_accel) || { echo "this computer has no supported hypervisor"; return; }
   why=$(vm_image_ready)
@@ -264,12 +282,15 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   [ -f "$backing" ] || { echo "$backing"; return; }
   key="$backing $vm_image_digest"
   [ "$backing" = "$vm_dir/base.img" ] || key="$backing $(cat "$vm_dir/provisioned.sha256")"
+  # The disk's size is part of what it was made as: asked for at another size, it is made again at that size.
+  key="$key ${disk}G"
   vm_prepare "$name"
   vm_write_access
   vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
   # A verifier always starts from the clean image; a development VM's disk is
-  # made again when the image changed (it holds nothing a run needs: each
-  # step restores its workspace).
+  # made again when the image or its size changed (it holds nothing a run
+  # needs: each step restores its workspace), so the size recorded is the
+  # disk's own.
   [ "$kind" = verify ] && rm -f "$d/disk.qcow2"
   [ "$(cat "$d/backing" 2>/dev/null || true)" = "$key" ] || rm -f "$d/disk.qcow2"
   if [ ! -f "$d/disk.qcow2" ]; then
@@ -286,7 +307,47 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
     -device virtio-net-pci,netdev=n -device virtio-balloon-pci,free-page-reporting=on \
     -daemonize -pidfile "$d/qemu.pid" > "$d/qemu.log" 2>&1 8>&- 9>&- ||
     { echo "QEMU did not start (see $d/qemu.log)"; return; }
+  printf '%s\t%s\t%s\n' "$cpus" "$mem" "$disk" > "$d/size"
+  if [ "$kind" = verify ]; then printf '%s\n' "$token" > "$d/token"; else rm -f "$d/token"; fi
   echo ok
+}
+
+# What Lockstep's VMs use of this computer, measured now, in vms.usage (the
+# service shows it beside what it reserved): "host TAB cpus TAB memory-mib TAB
+# free-disk-gib", then for each running VM "vm TAB name TAB cpus TAB
+# memory-mib TAB disk-gib TAB resident-kib TAB cpu-percent TAB disk-used-kib"
+# (its reservation, then its QEMU process's resident memory and CPU, and what
+# its disk holds). A value that could not be measured is "-".
+measure_vms() {
+  local usage cpus mem free d name pid size rss cpu used
+  [ -d "$vm_dir" ] || return 0
+  usage=$(mktemp "$state_dir/vms.usage.XXXXXX")
+  case $(uname -s) in
+    Darwin)
+      cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo -)
+      mem=$(sysctl -n hw.memsize 2>/dev/null || echo -)
+      [ "$mem" = - ] || mem=$((mem / 1048576))
+      ;;
+    *)
+      cpus=$(nproc 2>/dev/null || echo -)
+      mem=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo -)
+      ;;
+  esac
+  free=$(df -Pk "$vm_dir" 2>/dev/null | awk 'NR == 2 {print int($4 / 1048576)}' || true)
+  printf 'host\t%s\t%s\t%s\n' "${cpus:--}" "${mem:--}" "${free:--}" > "$usage"
+  for d in "$vm_dir"/*/; do
+    name=$(basename "$d")
+    pid=$(vm_pid "$name")
+    [ -n "$pid" ] || continue
+    size=$(cat "$d/size" 2>/dev/null || printf -- '-\t-\t-')
+    # The VM may end while it is measured: that is an unknown value, never a failed look.
+    rss=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+    cpu=$(ps -o %cpu= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+    used=$(du -k "$d/disk.qcow2" 2>/dev/null | cut -f 1 || true)
+    printf 'vm\t%s\t%s\t%s\t%s\t%s\n' "$name" "$size" "${rss:--}" "${cpu:--}" "${used:--}" >> "$usage"
+  done
+  chmod 644 "$usage"
+  mv "$usage" "$state_dir/vms.usage"
 }
 
 # Stops the VM: a development VM is asked to power off first (its disk is
@@ -313,7 +374,7 @@ vm_stop() { # NAME
       return
     fi
   fi
-  rm -f "$d/qemu.pid"
+  rm -f "$d/qemu.pid" "$d/token"
   if [ -f "$d/kind" ] && [ "$(cat "$d/kind")" = verify ]; then
     rm -f "$d/disk.qcow2"
   fi
@@ -322,8 +383,8 @@ vm_stop() { # NAME
 
 # Decides the current VM request: every VM named is started, every other stopped.
 apply_vms() {
-  local desired=$state_dir/vms.desired snapshot status request kind name cpus mem disk token why d
-  local -a wanted=()
+  local desired=$state_dir/vms.desired snapshot status request kind name cpus mem disk token why d stuck=""
+  local -a wanted=() confirm=()
   snapshot=$(mktemp "$state_dir/vms.snapshot.XXXXXX")
   status=$(mktemp "$state_dir/vms.status.XXXXXX")
   cp "$desired" "$snapshot"
@@ -333,36 +394,55 @@ apply_vms() {
   # Every VM not wanted is stopped first, so a verifier's new start never meets the old one.
   while IFS="$tab" read -r kind name _; do
     case "$kind:$name" in
-      dev:dev-[0-9a-f]* | verify:verify) wanted+=("$name") ;;
+      dev:dev-[0-9a-f]* | verify:verify-[0-9]) wanted+=("$name") ;;
+      stop:dev-[0-9a-f]* | stop:verify-[0-9])
+        [[ $name =~ ^[a-z0-9-]{1,48}$ ]] && confirm+=("$name")
+        ;;
     esac
   done < <(sed 1d "$snapshot")
   for d in "$vm_dir"/*/; do
     name=$(basename "$d")
-    [ "$name" = access ] && continue
+    case "$name" in
+      dev-[0-9a-f]* | verify-[0-9]) ;;
+      *) continue ;;
+    esac
     case " ${wanted[*]-} " in
       *" $name "*) ;;
       *)
-        [ -f "$d/qemu.pid" ] || continue
-        why=$(vm_stop "$name")
+        # A VM without a PID file is not running: its file goes only once its QEMU is confirmed gone.
+        why=ok
+        [ -f "$d/qemu.pid" ] && why=$(vm_stop "$name")
         if [ "$why" = ok ]; then
           printf 'vm\t%s\tstopped\n' "$name" >> "$status"
         else
           printf 'vm\t%s\tstop-failed\t%s\n' "$name" "$why" >> "$status"
+          stuck="$stuck $name"
         fi
         ;;
     esac
   done
+  # A VM the service asks about that was never made (no folder, so no QEMU of it) is not running.
+  for name in ${confirm[@]+"${confirm[@]}"}; do
+    case " ${wanted[*]-} " in
+      *" $name "*) continue ;;
+    esac
+    [ -d "$vm_dir/$name" ] || printf 'vm\t%s\tstopped\n' "$name" >> "$status"
+  done
   wanted=()
   while IFS="$tab" read -r kind name cpus mem disk token; do
     case "$kind:$name" in
-      dev:dev-[0-9a-f]* | verify:verify) ;;
+      dev:dev-[0-9a-f]* | verify:verify-[0-9]) ;;
       *) continue ;;
     esac
     [[ $name =~ ^[a-z0-9-]{1,48}$ ]] || continue
     wanted+=("$name")
     mkdir -p "$vm_dir/$name"
     printf '%s\n' "$kind" > "$vm_dir/$name/kind"
-    why=$(vm_start "$kind" "$name" "$cpus" "$mem" "$disk" "$token")
+    if [ -n "$stuck" ] && [ -z "$(vm_pid "$name")" ]; then
+      why="no VM is started while another could not be stopped:$stuck"
+    else
+      why=$(vm_start "$kind" "$name" "$cpus" "$mem" "$disk" "$token")
+    fi
     if [ "$why" = ok ]; then
       printf 'vm\t%s\tstarted\t%s\n' "$name" "$(cat "$vm_dir/$name/port")" >> "$status"
     else

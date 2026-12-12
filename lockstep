@@ -478,6 +478,12 @@ wait_healthy() {
     if [ "$(curl -fsS "$address/health" 2>/dev/null || true)" = ok ]; then
       return 0
     fi
+    # A starting service settles the verifier VMs its runs held before it
+    # answers, by asking for them stopped: that request is answered here, as
+    # the watcher (which starts later) would.
+    if vms_changed; then
+      apply_vms
+    fi
     if ! running && [ "$i" -gt 3 ]; then
       docker logs "$app" > "$log_dir/app.log" 2>&1 || true
       fail "The Lockstep service stopped while starting; see $log_dir/app.log"
@@ -723,6 +729,7 @@ cmd_tick() {
     say "$(date -u +%FT%TZ) applying VM request $(request_of "$state_dir/vms.desired")"
     apply_vms
   fi
+  measure_vms
 }
 
 # ---------------------------------------------------------------- commands

@@ -83,7 +83,12 @@ import Text.Show (Show, show)
 
 import Lockstep.Kernel.GitBasis (protectedPathValid)
 
--- | Where a run is. The first five are active; the rest are where a run ends.
+{- | Where a run is. The first five are active. Attention waits for a
+person's answer; Paused waits only to go on (its person paused it, answered it
+while its project's Engineer was busy, or the service stopped and every
+invocation of it was confirmed ended), and goes on when its Engineer runs and
+capacity allows. The rest are where a run ends.
+-}
 data Stage
   = Planning
   | Implementing
@@ -94,6 +99,7 @@ data Stage
   | Attention
   | Stopped
   | Failed
+  | Paused
   deriving (Bounded, Enum, Eq, Ord, Show)
 
 stageText :: Stage -> T.Text
@@ -109,6 +115,7 @@ stageText stage =
       Attention -> "attention"
       Stopped -> "stopped"
       Failed -> "failed"
+      Paused -> "paused"
 
 stageLabel :: Stage -> T.Text
 stageLabel stage =
@@ -123,6 +130,7 @@ stageLabel stage =
       Attention -> "Needs attention"
       Stopped -> "Stopped"
       Failed -> "Failed"
+      Paused -> "Paused"
 
 -- | A run in an active stage holds the project's repository: no other run may start.
 stageActive :: Stage -> Bool

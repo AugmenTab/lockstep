@@ -19,6 +19,7 @@ module Lockstep.ProviderAccount
   , sendSignInCode
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
 import Crypto.Random (getRandomBytes)
 import Data.Aeson qualified as Aeson
@@ -132,8 +133,20 @@ sendSignInCode stateDirectory code
         Just name -> do
           ending <- invocationEnding name
           case ending of
-            Nothing -> Right () <$ sendLoginCode name code
+            Nothing -> do
+              sendLoginCode name code
+              -- The page answers with the result: the sign-in ends moments after its code, and then whether Claude Code is signed in is checked.
+              ended <- awaitEnding (60 :: Int) name
+              if ended then checkStatus stateDirectory else pure (Right ())
             Just _ -> pure (Left (T.pack "That sign-in has ended. Start signing in again."))
+ where
+  awaitEnding tries name
+    | tries <= 0 = pure False
+    | otherwise = do
+        ending <- invocationEnding name
+        case ending of
+          Just _ -> pure True
+          Nothing -> threadDelay 500000 >> awaitEnding (tries - 1) name
 
 {- | The invocation recorded in the file is given up: cancelled while it runs
 (the provider removes nothing; its directory stays until it has ended and the

@@ -9,6 +9,7 @@ module Lockstep.EngineTest
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (forever, unless)
 import Data.Aeson ((.:))
 import Data.Aeson qualified as Aeson
@@ -17,39 +18,70 @@ import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List qualified as L
-import Data.Maybe (isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Time qualified as Time
 import Data.Traversable (for)
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
+import Orville.PostgreSQL.Expr qualified as Expr
 import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
+import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createSymbolicLink, setFileMode)
 import System.Posix.Signals (nullSignal, signalProcessGroup)
+import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
 import Text.Show (show)
-import UnliftIO.Async (concurrently, withAsync)
+import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (finally, tryAny)
 
+import Lockstep.Capacity
+  ( AccountUse (..)
+  , Authority (..)
+  , ScheduleView (..)
+  , accountUse
+  , claimLease
+  , configureEngineer
+  , developmentHeld
+  , engineerOf
+  , engineersInOrder
+  , fromVmAllocation
+  , leases
+  , loadSchedule
+  , lockAccount
+  , mainAccount
+  , releaseLease
+  , releaseProviderHold
+  , saveAccount
+  , saveInstallationLimit
+  , saveLimits
+  )
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Roles qualified as Roles
+import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
 import Lockstep.Effects.Provider (exchangeRoot)
-import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, correctWork, effectiveSetting, requestStop, resumeRun, saveSetting, startRun)
-import Lockstep.Engine.Machinery (Checkpoint (..))
-import Lockstep.Kernel.Engineering (ContractCheck (..), Role (..), Stage (..), stageText)
+import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
+import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
+import Lockstep.Engine.Machinery qualified as M
+import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..), Stage (..), Usage (..), noUsage, stageText)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
-import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId, identityText)
+import Lockstep.Kernel.Identity (ProjectId (..), RunId, WorkUnitId, identityText, uuidFromWords)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
+import Lockstep.Kernel.Schedule (Allocation (..))
+import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Runs (artifactPath, sha256Hex)
 import Lockstep.Session (Owner (..), findOwner)
@@ -75,11 +107,12 @@ import Lockstep.Support.Engine
   , unreadableAnswer
   , unsettledEnd
   , waitingForCancel
+  , workspace
   , writing
   )
 import Lockstep.Support.Project (addDependency, createProject, loadView, projectPath, setupForm, setupState, unitNamed, waitForSetup)
-import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, desiredFolders, get, git, openSession, post, withServiceUsing)
-import Lockstep.WorkQueue (Outcome (..), UnitEdit (..), saveUnit)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, desiredFolders, get, git, measureHost, openSession, post, runLauncher, withService, withServiceUsing)
+import Lockstep.WorkQueue (Outcome (..), UnitEdit (..), moveUnit, saveUnit)
 
 tests :: TestTree
 tests =
@@ -92,7 +125,11 @@ tests =
     , testCase "a check that can never fail, a behavior check that already passes before the work or fails for another reason than the missing behavior, and a skipped project check are refused; the project's own checks bind" contractRules
     , testCase "a check cannot change the candidate it verifies; generated files are listed, never committed, and the artifact is kept by its digest" generatedFiles
     , testCase "Stop cancels the running invocation; nothing is accepted and the Work Unit is Ready again" stopRun
-    , testCase "only the project's first eligible Ready Work Unit starts, and one run at a time in the whole installation" startRules
+    , testCase "two Engineers work at the same time and go on by themselves; blocked work is skipped and keeps its place" continuous
+    , testCase "a question does not hold up its Engineer; answered, its work goes on in a fresh run on the head as it is" questionsAside
+    , testCase "the provider account's concurrency and its limits hold invocations back, visibly, without asking a person" providerSlots
+    , testCase "an expired sign-in holds every Engineer, spending no Work Unit, until a person has signed in again" signInExpires
+    , testCase "only the project's first eligible Ready Work Unit starts, one run at a time in a project, and no more projects than Engineers allowed at once" startRules
     , testCase "a provider failure, the token allowance and an answer without usage ask a person" attention
     , testCase "an invocation whose end cannot be confirmed blocks every dispatch until it is" quarantine
     , testCase "a run whose Work Unit changes while it works ends without writing" bindingChanges
@@ -100,14 +137,32 @@ tests =
     , testCase "the first write: a repository replaced before the first Start, or a branch of Lockstep's name it did not make, is never written or taken over" firstWrite
     , testCase "a protected test beneath a basis link is refused before anything is written; what one check leaves does not reach the next, but what it declares does" treeAndLeftovers
     , testCase "while a run works, its project's settings, its Work Unit and its prerequisites cannot change; the name can" guardedChanges
-    , testCase "simultaneous Starts in two projects and a Start racing a folder change: one wins, never both; Resume waits while another runs" startRaces
+    , testCase "simultaneous Starts in two projects and a Start racing a folder change: one wins, never both; an answered run waits while another has the only place" startRaces
     , testCase "after a restart an interrupted run waits for a person and resumes; an interrupted acceptance is finished from the branch" recovery
+    , testCase "after a restart a running Engineer goes on by itself from where it was, and no verifier slot stays held" restartContinues
     , testCase "the service stops while an invocation really runs: once it starts again, the invocation is cancelled through the provider, its processes end, and the run waits for a person" liveInterruption
+    , testCase "cancelling one of two invocations at once ends every process of it and none of the other's" invocationsApart
     , testCase "a receipt that does not say every process ended, or cannot be read, keeps the invocation quarantined and its usage unknown" receiptsAreProof
     , testCase "a project whose commands run a program its VM lacks asks a person before any model call; the Planner is told what the VMs have" readinessCheck
     , testCase "through the pages: Start, the live run, Pause and the answer that resumes it, the evidence, the artifact, correcting and accepting" throughThePages
-    , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it" decisions
+    , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it, which is then revalidated without a model call" decisions
     , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
+    , testCase "B1: a claim proposed before a Pause or a Stop is refused once its folder answer comes: no run, no Git write, no model call" staleClaims
+    , testCase "B1: a priority move half done when a Stop commits never undoes the Stop" priorityVersusStop
+    , testCase "B1: a cancel made during the last allowed check stands when the check then fails" cancelThenLateFailure
+    , testCase "B1: two claims race for the only place: the higher-priority Engineer's wins, whichever was proposed first" priorityClaims
+    , testCase "B1: cancelling work and accepting its result: whichever comes first wins, and the other is refused" cancelVersusAcceptance
+    , testCase "B2: a Reviewer settled after its verifier slot was given to another lease settles with the provider alone; the new lease's VM, check and outputs are untouched" slotReuse
+    , testCase "B2: with the real launcher, from empty state: a slot's first lease, a second slot and a VM reserved before a restart are confirmed stopped" launcherFirstUse
+    , testCase "B3: a run keeps the size it was claimed with; a VM is reserved until its stop is confirmed; slots in use and settings edits are counted at the claim; an unmeasured host refuses" heldCapacity
+    , testCase "B3: a continuation is admitted at the size it goes on with, not its Engineer's new one" continuationCapacity
+    , testCase "B4: revalidation keeps only unchanged obligations, and a correction reopens what was accepted after it without a declared edge" revalidationObligations
+    , testCase "B4: a correction that changes an earlier result's files reopens it, whenever it was accepted, and holds its dependents" earlierResultReopened
+    , testCase "B5: the account's allowance is reserved under its lock; partial usage is recorded; a renewal counts what still runs" allowanceReservation
+    , testCase "B5: limits from competing runs hold the account until its person releases it" holdAfterLimits
+    , testCase "B5: settlement, its usage and a fourth limit's hold wait for the account's lock and are recorded together" settlementUnderAccountLock
+    , testCase "B5: an allowance set while an uncapped call runs: no other call is admitted until that call's usage is counted" capSetWhileRunning
+    , testCase "B5: while an invocation's end is not confirmed, other active runs still verify but send nothing" uncertaintyGate
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -117,6 +172,8 @@ data Setup
   { setupService :: Service
   , setupFixture :: Fixture
   , setupCookie :: BS.ByteString
+  , setupFoldersHeld :: IORef Bool
+  , setupMeasuring :: IORef Bool
   }
 
 withEngine :: (Setup -> Assertion) -> Assertion
@@ -125,11 +182,32 @@ withEngine action =
     -- The role accounts must reach their workspaces through it, as through /srv/lockstep in a VM.
     setFileMode root 0o755
     fixture <- newFixture (root <> "/vms")
+    held <- newIORef False
+    measuring <- newIORef True
     withServiceUsing (const (pure (fixtureMachinery fixture))) $ \service ->
-      -- The launcher's watcher, as ./lockstep runs it: each new request about the folders is answered.
-      withAsync (forever (tryAny (applyFolders service) >> threadDelay 300000)) $ \_ -> do
+      {- The launcher's watcher, as ./lockstep runs it: each new request about
+      the folders is answered (unless the test holds the answers back), and
+      this computer is measured (unless the test stops that). -}
+      withAsync (forever (watch service held measuring)) $ \_ -> do
         cookie <- openSession service
-        action (Setup service fixture cookie)
+        action (Setup service fixture cookie held measuring)
+ where
+  watch service held measuring = do
+    measures <- readIORef measuring
+    when measures (measureHost service)
+    holding <- readIORef held
+    unless holding (void (tryAny (applyFolders service)))
+    threadDelay 300000
+
+-- | From now on the launcher's answers about folders are held back (False: answered again).
+holdFolderAnswers :: Setup -> Bool -> IO ()
+holdFolderAnswers setup holding =
+  atomicModifyIORef' (setupFoldersHeld setup) (const (holding, ()))
+
+-- | The answer about the project's folder its repository waits for now (a new one once a claim asks again).
+awaiting :: Setup -> ProjectId -> IO Repository.MountGeneration
+awaiting setup project =
+  Repository.repositoryAwaits . DB.entity . viewRepository <$> loadView (setupService setup) project
 
 -- | A new project with a ready repository, and its folder.
 readyProject :: Setup -> String -> IO (ProjectId, FilePath)
@@ -174,11 +252,23 @@ start :: Setup -> ProjectId -> WorkUnitId -> IO (Either T.Text RunId)
 start setup project unit = do
   o <- owner setup
   orville setup $
-    startRun (serviceState (setupService setup)) (DB.entityKey (ownerHuman o)) (DB.entityKey (ownerWorkspace o)) project unit
+    startRun (serviceState (setupService setup)) (fromVmAllocation defaultAllocation) Manual (DB.entityKey (ownerHuman o)) (DB.entityKey (ownerWorkspace o)) project unit
 
 started :: Setup -> ProjectId -> WorkUnitId -> IO RunId
 started setup project unit =
   start setup project unit >>= either (assertFailure . ("the run did not start: " <>) . T.unpack) pure
+
+-- | Moves the unit to the top of Ready, as its person would before starting it.
+toTopOfReady :: Setup -> WorkUnitId -> Assertion
+toTopOfReady setup unit = do
+  found <- orville setup (O.findEntity DB.workUnitTable unit) >>= maybe (assertFailure "no such Work Unit") (pure . DB.entity)
+  project <- orville setup (O.findEntity DB.projectTable (WorkUnit.workUnitProjectId found)) >>= maybe (assertFailure "no such project") (pure . DB.entity)
+  moved <- orville setup (moveUnit unit (WorkUnit.workUnitRevision found) (Project.projectQueueRevision project) Ready 0)
+  case moved of
+    Applied -> pure ()
+    Stale -> assertFailure "the move was stale"
+    Refused reason -> assertFailure ("the move was refused: " <> T.unpack reason)
+    Missing -> assertFailure "the Work Unit is missing"
 
 -- | Starts the run once admission allows it (the launcher's answer about a changed folder may still be coming), waiting up to 10 s.
 startedWhenAdmitted :: Setup -> ProjectId -> WorkUnitId -> IO RunId
@@ -198,10 +288,26 @@ refusedReadOnly :: Either T.Text RunId -> Bool
 refusedReadOnly =
   either ("may only read" `T.isInfixOf`) (const False)
 
--- | Whether the refusal is the installation-wide one (another run, or an unconfirmed invocation).
-refusedElsewhere :: Either T.Text a -> Bool
-refusedElsewhere =
-  either ("One run works at a time" `T.isInfixOf`) (const False)
+-- | Whether the refusal is the installation's limit of Engineers working at once.
+refusedForSlot :: Either T.Text a -> Bool
+refusedForSlot =
+  either ("Waiting for an Engineer slot" `T.isInfixOf`) (const False)
+
+-- | From now on this many Engineers may work at once.
+engineersAtOnce :: Setup -> Int32 -> IO ()
+engineersAtOnce setup n =
+  orville setup (saveInstallationLimit (\l -> l {S.limitEngineers = n}))
+
+-- | The person starts the project's Engineer, from its page.
+startsEngineer :: Setup -> ProjectId -> Assertion
+startsEngineer setup project = do
+  begun <- post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/engineering/start") []
+  assertEqual "Start is answered with the Overview" 303 (replyStatus begun)
+
+-- | The unit's runs, oldest first.
+runsOf :: Setup -> WorkUnitId -> IO [DB.Entity E.Run]
+runsOf setup unit =
+  orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runUnitField unit) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
 
 resumeWith :: Setup -> RunId -> T.Text -> IO (Either T.Text ())
 resumeWith setup key answer =
@@ -210,7 +316,7 @@ resumeWith setup key answer =
 resumeConsenting :: Setup -> RunId -> T.Text -> UsageConsent -> IO (Either T.Text ())
 resumeConsenting setup key answer consent = do
   o <- owner setup
-  orville setup (resumeRun (serviceState (setupService setup)) (DB.entityKey (ownerWorkspace o)) key answer consent)
+  orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) key answer consent)
 
 {- | Resumes the run, trying again for up to 10 s while the folder's answer is
 still coming (as a person told to wait a moment would).
@@ -259,15 +365,25 @@ reaches setup key stage =
 
 -- | Waits (up to 10 s) for the condition.
 until' :: String -> IO Bool -> Assertion
-until' description check =
-  go (100 :: Int)
+until' =
+  untilWithin 10
+
+-- | Waits (up to this many seconds) for the condition.
+untilWithin :: Int -> String -> IO Bool -> Assertion
+untilWithin seconds description =
+  untilWithinShowing seconds description (pure "")
+
+-- | As 'untilWithin'; on a timeout, what the state is then is reported too.
+untilWithinShowing :: Int -> String -> IO String -> IO Bool -> Assertion
+untilWithinShowing seconds description state check =
+  go (seconds * 10)
  where
   go remaining = do
     ok <- check
     case () of
       _
         | ok -> pure ()
-        | remaining <= 0 -> assertFailure ("timed out waiting for: " <> description)
+        | remaining <= 0 -> state >>= \now -> assertFailure ("timed out waiting for: " <> description <> now)
         | otherwise -> threadDelay 100000 >> go (remaining - 1)
 
 columnOf :: Setup -> WorkUnitId -> IO Column
@@ -646,6 +762,9 @@ startRules =
     first <- addUnit setup project "First"
     second <- addUnit setup project "Second"
     elsewhere <- addUnit setup other "Elsewhere"
+    -- A folder is only added while nothing executes, so the third project comes first.
+    (third, _) <- readyProject setup "Third"
+    thirdUnit <- addUnit setup third "Waiting"
     notFirst <- start setup project second
     assertBool "a unit behind another Ready unit is refused" (either ("first Ready" `T.isInfixOf`) (const False) notFirst)
     planning <- newIORef False
@@ -654,17 +773,16 @@ startRules =
     until' "the Planner to be invoked" (readIORef planning)
     again <- start setup project second
     assertBool "a second run of the project is refused" (either ("already working" `T.isInfixOf`) (const False) again)
-    otherProject <- start setup other elsewhere
-    assertBool "a run of another project is refused while one works" (refusedElsewhere otherProject)
-    orville setup (requestStop key)
-    _ <- reaches setup key Stopped
     planningOther <- newIORef False
     script (setupFixture setup) [(Planner, waitingForCancel planningOther)]
     otherKey <- started setup other elsewhere
-    until' "the other Planner to be invoked" (readIORef planningOther)
-    orville setup (requestStop otherKey)
-    _ <- reaches setup otherKey Stopped
-    pure ()
+    until' "the other project's Planner to work beside it" (readIORef planningOther)
+    assertEqual "the first still works" Planning . E.runStage =<< runOf setup key
+    full <- start setup third thirdUnit
+    assertBool ("a third is refused: two Engineers may work at once: " <> show full) (refusedForSlot full)
+    for_ [key, otherKey] $ \k -> do
+      orville setup (requestStop k)
+      reaches setup k Stopped
 
 attention :: Assertion
 attention =
@@ -740,7 +858,7 @@ quarantine =
     assertBool "the invocation is quarantined" (fmap E.invocationState invocations == [E.InvocationUnsettled])
     assertBool "it has no end time" (L.all (isNothing . E.invocationFinishedAt) invocations)
     blocked <- start setup other elsewhere
-    assertBool "no run starts anywhere while it is unconfirmed" (refusedElsewhere blocked)
+    assertBool "no run starts anywhere while it is unconfirmed" (either ("could not be confirmed ended" `T.isInfixOf`) (const False) blocked)
     -- Another project's folder may be changed, but the change (which restarts the service) is not applied meanwhile.
     let
       service = setupService setup
@@ -752,19 +870,16 @@ quarantine =
     assertEqual "the folders are not changed while the invocation is unconfirmed" published =<< desiredFolders service
     -- Its usage is unknown too: without the person's authorization it does not even resume.
     assertBool "a plain Resume is refused" . either ("usage is unknown" `T.isInfixOf`) (const False) =<< resumeWith setup key ""
-    -- Resumed while the end still cannot be confirmed: nothing is dispatched, a person is asked again.
+    -- Resumed while the end still cannot be confirmed: the run is held, and nothing is dispatched.
     resumeAuthorized setup key ""
-    again <- reaches setup key Attention
-    assertBool "still waiting for the end" ("could not be confirmed ended" `T.isInfixOf` E.runMessage again)
+    untilWithin 40 "its end to be asked for again" (not . L.null <$> readIORef (fixtureEnded fixture))
+    assertEqual "the run still waits for the end" Paused . E.runStage =<< runOf setup key
     assertEqual "the Planner was invoked once" 1 . L.length =<< promptsTo fixture Planner
     ended <- readIORef (fixtureEnded fixture)
-    assertBool "its end was asked for" (not (L.null ended) && L.all (`L.elem` fmap E.invocationExchange invocations) ended)
-    -- Once the end is confirmed, the run goes on.
+    assertBool "only that invocation's end" (L.all (`L.elem` fmap E.invocationExchange invocations) ended)
     -- Once the end is confirmed it is settled; what it used since the last authorization is not known, so the person authorizes again.
-    confirming True
     script fixture [(Planner, providerFailure "a later failure")]
-    assertBool "a plain Resume is still refused" . either ("usage is unknown" `T.isInfixOf`) (const False) =<< resumeWith setup key ""
-    resumeAuthorized setup key ""
+    confirming True
     confirmed <- reaches setup key Attention
     settled <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
     assertBool "the quarantined invocation is settled" (L.all ((== E.InvocationSettled) . E.invocationState) settled)
@@ -1050,14 +1165,15 @@ startRaces =
     (b, _) <- readyProject setup "Racer"
     unitA <- addUnit setup a "A"
     unitB <- addUnit setup b "B"
-    -- Simultaneous Starts in two projects: exactly one run.
+    -- Simultaneous Starts in two projects, for the one place there is: exactly one run.
+    engineersAtOnce setup 1
     for_ [1 :: Int .. 3] $ \_ -> do
       planning <- newIORef False
       script (setupFixture setup) [(Planner, waitingForCancel planning)]
       (left, right) <- concurrently (start setup a unitA) (start setup b unitB)
       case (left, right) of
-        (Right key, Left _) -> assertBool "the other is refused as one run at a time" (refusedElsewhere right) >> stopped setup planning key
-        (Left _, Right key) -> assertBool "the other is refused as one run at a time" (refusedElsewhere left) >> stopped setup planning key
+        (Right key, Left _) -> assertBool "the other is refused for want of a place" (refusedForSlot right) >> stopped setup planning key
+        (Left _, Right key) -> assertBool "the other is refused for want of a place" (refusedForSlot left) >> stopped setup planning key
         _ -> assertFailure ("exactly one Start must win: " <> show (fmap identityText left, fmap identityText right))
     -- A Start racing a change of the project's folder: one of them, never both.
     for_ [1 :: Int .. 3] $ \i -> do
@@ -1076,7 +1192,7 @@ startRaces =
           assertReady "the moved repository is set up" =<< waitForSetup service a
           -- The Planner step was not used: take it back.
           atomicModifyIORef' (fixtureSteps (setupFixture setup)) (\s -> (L.drop 1 s, ()))
-    -- Resume while another project's run works: refused until it ends.
+    -- An answered run waits, Paused, while another project's run has the only place; then it goes on by itself.
     script (setupFixture setup) [(Planner, providerFailure "not now")]
     waiting <- startedWhenAdmitted setup a unitA
     _ <- reaches setup waiting Attention
@@ -1084,11 +1200,12 @@ startRaces =
     script (setupFixture setup) [(Planner, waitingForCancel planning)]
     working <- started setup b unitB
     until' "the other Planner to be invoked" (readIORef planning)
-    assertBool "Resume waits while another run works" . refusedElsewhere =<< resumeWith setup waiting ""
+    resume setup waiting ""
+    threadDelay 3000000
+    assertEqual "it waits while the other works" Paused . E.runStage =<< runOf setup waiting
+    script (setupFixture setup) [(Planner, providerFailure "again")]
     orville setup (requestStop working)
     _ <- reaches setup working Stopped
-    script (setupFixture setup) [(Planner, providerFailure "again")]
-    resume setup waiting ""
     _ <- reaches setup waiting Attention
     orville setup (requestStop waiting)
     _ <- reaches setup waiting Stopped
@@ -1112,42 +1229,63 @@ throughThePages =
       unitPage = "/work/" <> T.unpack (identityText unit)
       shows' reply text = assertBool ("the page shows " <> show text) (text `T.isInfixOf` replyBody reply)
     planning <- newIORef False
-    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    release <- newIORef False
+    script
+      (setupFixture setup)
+      [ (Planner, heldUntil planning release (answering (contractJson (contract [("build", "mkdir -p build && cp hello.txt build/hello.out && grep -q packaged build/hello.out")] [("tests/hello.sh", "# protected\n")] ["hello.txt", ".gitignore"]) {specArtifact = Just "build/hello.out"})))
+      , -- The provider reports none of its usage, so a person must authorize more.
+        (Implementer, answeringUnmetered (implementerJson "candidate" ""))
+      ]
     idle <- get service cookie page
     shows' idle "Start the Engineer"
-    begun <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
-    assertEqual "Start is answered with the Overview" 303 (replyStatus begun)
-    runs <- orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runProjectField project)))
+    startsEngineer setup project
+    until' "the Planner to be invoked" (readIORef planning)
+    runs <- runsOf setup unit
     key <- case runs of
       [r] -> pure (DB.entityKey r)
       _ -> assertFailure ("one run was expected, not " <> show (L.length runs))
-    until' "the Planner to be invoked" (readIORef planning)
     working <- get service cookie page
     for_ ["Planning for", "Running for", "Pause", "Stop", "every 2s"] (shows' working)
-    again <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
-    assertEqual "a second Start is refused" 409 (replyStatus again)
-    shows' again "already working"
+    -- Starting a working Engineer again changes nothing.
+    startsEngineer setup project
+    assertEqual "still one run" 1 . L.length =<< runsOf setup unit
+    -- Pause lets the invocation under way finish, and the run waits there.
     paused <- post service cookie (page <> "/engineering/pause") []
     assertEqual "Pause is answered with the Overview" 303 (replyStatus paused)
-    _ <- reaches setup key Attention
+    pausing <- get service cookie page
+    shows' pausing "Pausing once what it is doing now ends"
+    atomicModifyIORef' release (const (True, ()))
+    held <- reaches setup key Paused
+    assertBool "its usage stays known" (not (E.runUsageUnknown held))
+    waitingToGoOn <- get service cookie page
+    for_ ["Paused", "Continue"] (shows' waitingToGoOn)
+    threadDelay 2500000
+    assertEqual "it goes nowhere while it is paused" Paused . E.runStage =<< runOf setup key
+    continued <- post service cookie (page <> "/engineering/continue") []
+    assertEqual "Continue is answered with the Overview" 303 (replyStatus continued)
+    unknown <- reaches setup key Attention
+    assertBool ("its usage is unknown: " <> T.unpack (E.runMessage unknown)) (E.runUsageUnknown unknown)
     waiting <- get service cookie page
-    -- The paused invocation reported only part of its usage: the page asks for the person's authorization.
-    for_ ["Paused", "Answer and resume", "Needs your attention", "Authorize a new allowance although some usage is unknown"] (shows' waiting)
+    for_ ["Answer and resume", "Needs your attention", "Authorize a new allowance although some usage is unknown"] (shows' waiting)
     unauthorized <- post service cookie (page <> "/engineering/resume") [("answer", "Go on")]
     assertEqual "Resume without the authorization is refused" 409 (replyStatus unauthorized)
     shows' unauthorized "usage is unknown"
     script
       (setupFixture setup)
-      [ (Planner, answering (contractJson (contract [("build", "mkdir -p build && cp hello.txt build/hello.out && grep -q packaged build/hello.out")] [("tests/hello.sh", "# protected\n")] ["hello.txt", ".gitignore"]) {specArtifact = Just "build/hello.out"}))
-      , (Implementer, candidate [("hello.txt", "packaged"), (".gitignore", "build/\n")])
+      [ (Implementer, candidate [("hello.txt", "packaged"), (".gitignore", "build/\n")])
       , (Reviewer, accept)
       ]
-    resumed <- post service cookie (page <> "/engineering/resume") [("answer", "Package hello.txt as hello.out"), ("renew_usage", "on")]
+    resumed <- post service cookie (page <> "/engineering/resume") [("run", T.unpack (identityText key)), ("answer", "Package hello.txt as hello.out"), ("renew_usage", "on")]
     assertEqual "Resume is answered with the Overview" 303 (replyStatus resumed)
     accepted <- reaches setup key Accepted
     result <- acceptedOf accepted
-    told <- promptsTo (setupFixture setup) Planner
-    assertBool "the Planner is told the person's answer" (L.any ("Package hello.txt as hello.out" `T.isInfixOf`) told)
+    told <- promptsTo (setupFixture setup) Implementer
+    assertBool "the Implementer is told the person's answer" (L.any ("Package hello.txt as hello.out" `T.isInfixOf`) told)
+    -- Every page of continuous engineering, as the owner sees it.
+    for_ [("/", "Engineers working"), ("/engineers", "Pages Engineer"), ("/settings/resources", "Shared resource limits"), ("/settings/providers", "limits and use"), ("/settings/models", "For one activity"), (page <> "/settings", "Save Engineer configuration")] $ \(at, text) -> do
+      reply <- get service cookie at
+      assertEqual at 200 (replyStatus reply)
+      shows' reply text
     review <- get service cookie (page <> "/review")
     for_ ["Revision 1", "tests/hello.sh", "passed", "build/", "Download hello.out", "+packaged", "Accept: move to Done", "Planner", "Reviewer", commitIdText result] (shows' review)
     artifact <- get service cookie (page <> "/runs/" <> T.unpack (identityText key) <> "/artifact")
@@ -1155,19 +1293,19 @@ throughThePages =
     assertEqual "the artifact is what the check built" "packaged" (replyBody artifact)
     other <- get service cookie (page <> "/runs/" <> T.unpack (identityText unit) <> "/artifact")
     assertEqual "no other run's artifact" 404 (replyStatus other)
-    corrected <- post service cookie (unitPage <> "/decision/correct") (decision key result <> [("correction", "Say hello louder")])
-    assertEqual "the correction is answered with the queue" 303 (replyStatus corrected)
-    assertEqual "corrected work is Ready again" Ready =<< columnOf setup unit
-    refused <- post service cookie (unitPage <> "/decision/accept") (decision key result)
-    assertEqual "work that is not In review cannot be accepted" 409 (replyStatus refused)
     script
       (setupFixture setup)
       [ (Planner, answering (contractJson (contract [("loud", "grep -q HELLO hello.txt")] [("tests/loud.sh", "# loud\n")] ["hello.txt"])))
       , (Implementer, candidate [("hello.txt", "HELLO")])
       , (Reviewer, accept)
       ]
-    _ <- post service cookie (page <> "/engineering/start") [("unit", T.unpack (identityText unit))]
-    second <- orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runProjectField project)))
+    corrected <- post service cookie (unitPage <> "/decision/correct") (decision key result <> [("correction", "Say hello louder")])
+    assertEqual "the correction is answered with the queue" 303 (replyStatus corrected)
+    refused <- post service cookie (unitPage <> "/decision/accept") (decision key result)
+    assertEqual "work that is not In review cannot be accepted" 409 (replyStatus refused)
+    -- The Engineer is running: it takes the corrected work by itself.
+    untilWithin 30 "the Engineer to take the corrected work" ((== 2) . L.length <$> runsOf setup unit)
+    second <- runsOf setup unit
     secondKey <- case L.filter ((/= key) . DB.entityKey) second of
       [r] -> DB.entityKey r <$ reaches setup (DB.entityKey r) Accepted
       _ -> assertFailure "the corrected unit did not start again"
@@ -1216,10 +1354,206 @@ decisions =
     assertEqual "the prerequisite is corrected" (Right ()) corrected
     assertEqual "it is Ready again" Ready =<< columnOf setup base
     assertEqual "what was accepted on top of it is reopened" Ready =<< columnOf setup upper
-    reopened <- orville setup (O.findEntity DB.workUnitTable upper)
-    assertBool "with a note saying why" (maybe False (("which was corrected" `T.isInfixOf`) . WorkUnit.workUnitDescription . DB.entity) reopened)
     twice <- orville setup (correctWork base (Decided baseRun baseResult) "Again.")
     assertBool "a second correction of the same result is refused" (either (const True) (const False) twice)
+    -- The prerequisite accepted again, what stands on it is revalidated: its own checks, on the new head, and no model call.
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "base" "test \"$(cat base.txt)\" = more" "tests/more.sh" ["base.txt"])
+      , (Implementer, candidate [("base.txt", "more")])
+      , (Reviewer, accept)
+      ]
+    baseAgain <- started setup project base
+    newHead <- acceptedOf =<< reaches setup baseAgain Accepted
+    upperAgain <- started setup project upper
+    revalidated <- reaches setup upperAgain Accepted
+    assertEqual "it revalidates the accepted run" (Just upperRun) (E.runRevalidates revalidated)
+    assertEqual "nothing changed: the head is its result" (Just newHead) (E.runAccepted revalidated)
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField upperAgain)))
+    assertEqual "no role was invoked" 0 (L.length invocations)
+    assertBool "its checks ran again" . L.any (\c -> E.checkName c == "upper" && E.checkOutcome c == E.CheckPassed) =<< checksOf setup upperAgain
+    assertEqual "it waits for the person again" InReview =<< columnOf setup upper
+
+{- | Two Engineers, started once, work at the same time and go on by
+themselves: each role waits until the other project's is working too, so the
+test passes only if they overlap. Work whose prerequisite is not finished is
+skipped, keeping its place, and the page says so.
+-}
+continuous :: Assertion
+continuous =
+  withEngine $ \setup -> do
+    (left, leftPath) <- readyProject setup "Left"
+    (right, rightPath) <- readyProject setup "Right"
+    blocked <- addUnit setup left "Blocked"
+    first <- addUnit setup left "First"
+    second <- addUnit setup left "Second"
+    only <- addUnit setup right "Only"
+    _ <- post (setupService setup) (Just (setupCookie setup)) (projectPath left <> "/work") [("title", "Later"), ("column", "backlog")]
+    later <- unitNamed (setupService setup) left "Later"
+    linked <- addDependency (setupService setup) (setupCookie setup) blocked later
+    assertEqual "the dependency is added" 303 (replyStatus linked)
+    working <- newIORef (0 :: Int)
+    let
+      -- Each unit adds the next file its project lacks.
+      next directory = do
+        present <- doesFileExist (directory <> "/one.txt")
+        pure (if present then "two" else "one" :: T.Text)
+      plan directory cancel = do
+        atomicModifyIORef' working (\n -> (n + 1, ()))
+        untilWithin 30 "the other Engineer to work at the same time" ((>= 2) <$> readIORef working)
+        name <- next directory
+        simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"] directory cancel
+      implement directory cancel = do
+        name <- next directory
+        candidate [(T.unpack name <> ".txt", name)] directory cancel
+    script (setupFixture setup) (L.concat (L.replicate 3 [(Planner, plan), (Implementer, implement), (Reviewer, accept)]))
+    startsEngineer setup left
+    startsEngineer setup right
+    let
+      described unit = do
+        column <- columnOf setup unit
+        runs <- runsOf setup unit
+        pure $ case L.reverse runs of
+          r : _ -> "\n  " <> show column <> ", its last run " <> T.unpack (stageText (E.runStage (DB.entity r))) <> ": " <> T.unpack (E.runMessage (DB.entity r)) <> " (waiting: " <> T.unpack (E.runWaiting (DB.entity r)) <> ")"
+          [] -> "\n  " <> show column <> ", no run"
+      -- What each Implementer was told: a retry carries what the attempt before it came to.
+      told = L.concatMap (\p -> "\n  Implementer told: …" <> T.unpack (T.takeEnd 700 p)) <$> promptsTo (setupFixture setup) Implementer
+      state = do
+        units <- traverse described [first, second, only]
+        prompts <- told
+        pure (L.concat units <> prompts)
+    untilWithinShowing 120 "all the eligible work to be accepted" state $
+      L.all (== InReview) <$> traverse (columnOf setup) [first, second, only]
+    assertEqual "the blocked work keeps its place" Ready =<< columnOf setup blocked
+    page <- get (setupService setup) (Just (setupCookie setup)) (projectPath left)
+    assertBool "the page says it is skipped, and for what" ("Blocked is skipped until Later is finished" `T.isInfixOf` replyBody page)
+    for_ [(leftPath, "two"), (rightPath, "one")] $ \(path, name) ->
+      assertEqual "each project's work is on its own branch" name =<< git path ["show", "refs/heads/lockstep/development:" <> T.unpack name <> ".txt"]
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable mempty)
+    assertBool "every invocation is attributed to the account" (L.all (isJust . E.invocationAccount . DB.entity) invocations)
+
+{- | A run that waits for a person's answer does not hold up its Engineer: it
+takes the next work. Answered, the first work goes on in a fresh run on the
+head as it is by then, told the answer; the run that asked is kept.
+-}
+questionsAside :: Assertion
+questionsAside =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Questions"
+    asking <- addUnit setup project "Asking"
+    going <- addUnit setup project "Going"
+    let
+      work name =
+        [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
+        , (Implementer, candidate [(T.unpack name <> ".txt", name)])
+        , (Reviewer, accept)
+        ]
+    script (setupFixture setup) ((Planner, providerFailure "Which words?") : work "going")
+    startsEngineer setup project
+    untilWithin 60 "the next work to be accepted meanwhile" ((== InReview) <$> columnOf setup going)
+    assertEqual "the question still waits" NeedsAttention =<< columnOf setup asking
+    asked <- runsOf setup asking
+    key <- case asked of
+      [r] -> pure (DB.entityKey r)
+      _ -> assertFailure ("one run was expected, not " <> show (L.length asked))
+    script (setupFixture setup) (work "asking")
+    resume setup key "Use plain words."
+    untilWithin 60 "the answered work to be accepted" ((== InReview) <$> columnOf setup asking)
+    runs <- runsOf setup asking
+    assertEqual "a fresh run continues the one that asked" [(Stopped, Nothing), (Accepted, Just key)] (fmap ((\r -> (E.runStage r, E.runContinues r)) . DB.entity) runs)
+    assertBool "its Planner is told the answer" . L.any ("Use plain words." `T.isInfixOf`) =<< promptsTo (setupFixture setup) Planner
+    tree <- git path ["ls-tree", "-r", "--name-only", "refs/heads/lockstep/development"]
+    assertBool "both results are there" (L.all (`T.isInfixOf` tree) ["going.txt", "asking.txt"])
+
+{- | The account's own limits: with one invocation at once, a second run says
+it waits for the provider; after the provider says a limit was reached,
+nothing more is sent and the run says so, without asking a person.
+-}
+providerSlots :: Assertion
+providerSlots =
+  withEngine $ \setup -> do
+    (a, _) <- readyProject setup "One"
+    (b, _) <- readyProject setup "Two"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    orville setup (saveAccount (\account -> account {S.accountConcurrency = 1}))
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning), (Planner, providerFailure "You have hit your usage limit.")]
+    first <- started setup a unitA
+    until' "the first Planner to be invoked" (readIORef planning)
+    second <- started setup b unitB
+    until' "the second to wait for the provider" (("Waiting for the provider" `T.isInfixOf`) . E.runWaiting <$> runOf setup second)
+    assertEqual "only one was invoked" 1 . L.length =<< promptsTo (setupFixture setup) Planner
+    orville setup (requestStop first)
+    _ <- reaches setup first Stopped
+    until' "the second to rest after the limit" (("reached a limit" `T.isInfixOf`) . E.runWaiting <$> runOf setup second)
+    threadDelay 3000000
+    assertEqual "nothing more was sent" 2 . L.length =<< promptsTo (setupFixture setup) Planner
+    assertEqual "no person is asked" Planning . E.runStage =<< runOf setup second
+    orville setup (requestStop second)
+    void (reaches setup second Stopped)
+
+{- | The provider refuses the sign-in: the run waits (saying so) instead of
+asking about its Work Unit, the Engineer's other work stays in Ready, and
+once its person has signed in and pressed Check again the run goes on.
+-}
+signInExpires :: Assertion
+signInExpires =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Signed out"
+    first <- addUnit setup project "First"
+    second <- addUnit setup project "Second"
+    script (setupFixture setup) [(Planner, providerFailure "It said: Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.")]
+    startsEngineer setup project
+    until' "the run to wait for the sign-in" (L.any (("sign-in has expired" `T.isInfixOf`) . E.runWaiting . DB.entity) <$> runsOf setup first)
+    threadDelay 3000000
+    assertEqual "nothing more was sent" 1 . L.length =<< promptsTo (setupFixture setup) Planner
+    assertEqual "no person is asked about the work" InProgress =<< columnOf setup first
+    assertEqual "the next Work Unit is not spent" Ready =<< columnOf setup second
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    orville setup (saveAccount (\account -> account {S.accountSignInNeeded = Nothing}))
+    until' "the Planner to be asked again" (readIORef planning)
+    runs <- runsOf setup first
+    for_ runs $ \r -> do
+      orville setup (requestStop (DB.entityKey r))
+      void (reaches setup (DB.entityKey r) Stopped)
+
+{- | The service stops while a running Engineer's candidate is being verified:
+started again, it finishes the work by itself (its person started it before),
+and the verifier slot its run held is free again.
+-}
+restartContinues :: Assertion
+restartContinues =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Restarted"
+    unit <- addUnit setup project "Slow"
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "slow" "sleep 4; test -f slow.txt" "tests/slow.sh" ["slow.txt"])
+      , (Implementer, candidate [("slow.txt", "slow")])
+      , (Reviewer, accept)
+      ]
+    startsEngineer setup project
+    untilWithin 10 "the run to start" (not . L.null <$> runsOf setup unit)
+    key <-
+      runsOf setup unit >>= \found -> case found of
+        [r] -> pure (DB.entityKey r)
+        _ -> assertFailure "one run was expected"
+    untilWithin 30 "the candidate to be verified" ((== Verifying) . E.runStage <$> runOf setup key)
+    threadDelay 1500000
+    serviceRestart (setupService setup)
+    untilWithin 60 "the run to go on by itself" ((== Accepted) . E.runStage <$> runOf setup key)
+    assertEqual "each role worked once" [1, 1, 1] =<< for [Planner, Implementer, Reviewer] (fmap L.length . promptsTo (setupFixture setup))
+    assertEqual "the Work Unit waits for the person" InReview =<< columnOf setup unit
+    until' "every verifier slot to be free" (L.all ((== S.LeaseFree) . S.leaseState . DB.entity) <$> orville setup leases)
+
+-- | Says it is working, then waits until it is released, before taking the step.
+heldUntil :: IORef Bool -> IORef Bool -> Step -> Step
+heldUntil working release next directory cancel = do
+  atomicModifyIORef' working (const (True, ()))
+  untilWithin 30 "the role to be released" (readIORef release)
+  next directory cancel
 
 recovery :: Assertion
 recovery =
@@ -1435,7 +1769,7 @@ process of its group ends, and the run waits for a person.
 -}
 liveInterruption :: Assertion
 liveInterruption =
-  withEngine $ \setup -> withInvoker $ do
+  withEngine $ \setup -> withInvoker "#!/bin/sh\nsleep 300 &\nsleep 301\n" $ do
     (project, _) <- readyProject setup "Live"
     unit <- addUnit setup project "Feature"
     throughExchange (setupFixture setup)
@@ -1454,12 +1788,42 @@ liveInterruption =
     assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
     assertEqual "it is the one that ran" [T.pack name] (fmap (E.invocationExchange . DB.entity) invocations)
 
+{- | Two invocations at once, each of whose CLI starts a process in a session
+of its own (it leaves the CLI's process group): cancelling one ends all of
+it, and nothing of the other.
+-}
+invocationsApart :: Assertion
+invocationsApart =
+  withInvoker "#!/bin/sh\nsetsid sleep 300 &\necho $! > escaped\nsleep 301\n" $ do
+    for_ ["one", "two"] $ \name -> do
+      createDirectory (exchangeRoot <> "/" <> name)
+      BS.writeFile (exchangeRoot <> "/" <> name <> "/request.json") "{\"v\": 1, \"kind\": \"status\", \"timeout_seconds\": 300}"
+    one <- escapedFrom "one"
+    two <- escapedFrom "two"
+    BS.writeFile (exchangeRoot <> "/one/cancel") ""
+    untilWithin 30 "the first to be settled" (doesFileExist (exchangeRoot <> "/one/exit.json"))
+    assertBool "nothing of the first is left" . not =<< alive one
+    threadDelay 1000000
+    assertBool "the other's process still runs" =<< alive two
+    assertBool "the other did not end" . not =<< doesFileExist (exchangeRoot <> "/two/exit.json")
+    BS.writeFile (exchangeRoot <> "/two/cancel") ""
+    untilWithin 30 "the other to be settled" (doesFileExist (exchangeRoot <> "/two/exit.json"))
+    assertBool "nothing of the other is left" . not =<< alive two
+ where
+  alive pid = doesFileExist ("/proc/" <> pid <> "/stat")
+  escapedFrom name = do
+    let
+      file = "/tmp/work/" <> name <> "/escaped"
+      recorded = either (const "") (T.strip . TE.decodeUtf8) <$> tryAny (BS.readFile file)
+    until' ("the process of " <> name) (not . T.null <$> recorded)
+    T.unpack <$> recorded
+
 {- | Only a settled receipt confirms an invocation ended (R2-B6). Here the test
 plays the provider by hand: its receipt says the CLI exited but not that its
 processes are gone, then it is unreadable. Either way the invocation stays
 quarantined, its usage unknown, and a Resume dispatches nothing. Once the
-receipt says it settled, the next Resume confirms the end and the run goes
-on.
+receipt says it settled, the Supervisor confirms the end by itself and the
+run goes on.
 -}
 receiptsAreProof :: Assertion
 receiptsAreProof =
@@ -1481,10 +1845,10 @@ receiptsAreProof =
     quarantined "a receipt that does not say it settled"
     receipt first "{\"outcome\": "
     resumeAuthorized setup key ""
-    quarantined "an unreadable receipt"
-    assertEqual "nothing more was dispatched" 1 . L.length =<< invocationsOf
+    threadDelay 5000000
+    assertEqual "an unreadable receipt: the run is held" Paused . E.runStage =<< runOf setup key
+    assertBool "an unreadable receipt: the invocation stays quarantined" . (== [E.InvocationUnsettled]) . fmap E.invocationState =<< invocationsOf
     receipt first "{\"outcome\": \"cancelled\", \"settled\": true}"
-    resumeAuthorized setup key ""
     -- Settled now, but it reported no usage: what it used since the last authorization is not known.
     renewed <- reaches setup key Attention
     assertBool ("settled without usage, it asks for authorization again: " <> T.unpack (E.runMessage renewed)) ("authorize usage again" `T.isInfixOf` E.runMessage renewed)
@@ -1586,14 +1950,14 @@ withExchange action = do
 the CLI's path (this test's own container has no real CLI; the test refuses
 to replace one).
 -}
-withInvoker :: IO a -> IO a
-withInvoker action = do
+withInvoker :: BS.ByteString -> IO a -> IO a
+withInvoker cliScript action = do
   let
     cli = "/usr/local/bin/claude"
   present <- doesFileExist cli
   standIn <- if present then BS.isPrefixOf "#!/bin/sh\n" <$> BS.readFile cli else pure True
   unless standIn (assertFailure "this container has a real CLI at the invoker's path; the test will not replace it")
-  BS.writeFile cli "#!/bin/sh\nsleep 300 &\nsleep 301\n"
+  BS.writeFile cli cliScript
   setFileMode cli 0o755
   removePathForcibly exchangeRoot
   createDirectoryIfMissing True exchangeRoot
@@ -1609,3 +1973,883 @@ withInvoker action = do
         }
   withAsync (runDirect cancel spec) $ \_ ->
     action `finally` (cancelRun cancel >> removeFile cli >> removePathForcibly exchangeRoot)
+
+-- R3 review regressions --------------------------------------------------------------------
+
+-- | The Engineer's last refusal, as its page shows it.
+refusalOf :: Setup -> ProjectId -> IO T.Text
+refusalOf setup project =
+  orville setup (engineerOf project) >>= maybe (assertFailure "the project has no Engineer") (pure . Engineer.engineerRefusal . DB.entity)
+
+-- | The run's invocations, oldest first.
+invocationsIn :: Setup -> RunId -> IO [E.Invocation]
+invocationsIn setup key =
+  fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
+
+-- | The main provider account, as it is now.
+theAccount :: Setup -> IO (DB.Entity S.ProviderAccount)
+theAccount setup =
+  orville setup mainAccount >>= maybe (assertFailure "no provider account") pure
+
+{- | B1: the scheduler proposes the Engineer's claim, which waits for the
+launcher's answer about the folder; meanwhile its person pauses it (and in a
+second round stops it). When the answer comes, the claim is refused: no run,
+no Git write, no model call. The person's own Start of the unit still works.
+-}
+staleClaims :: Assertion
+staleClaims =
+  withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Stale"
+    unit <- addUnit setup project "Held"
+    o <- owner setup
+    let
+      human = DB.entityKey (ownerHuman o)
+    for_ [("Pause", pauseEngineer), ("Stop", stopEngineer)] $ \(what, withdraw) -> do
+      holdFolderAnswers setup True
+      asked <- awaiting setup project
+      startsEngineer setup project
+      until' "the claim to wait for the folder's answer" ((/= asked) <$> awaiting setup project)
+      orville setup (withdraw human project)
+      holdFolderAnswers setup False
+      until' ("the claim to be refused after the " <> what) (("since this was proposed" `T.isInfixOf`) <$> refusalOf setup project)
+      assertEqual "no run was made" [] . fmap DB.entityKey =<< runsOf setup unit
+      assertEqual "no role was invoked" [] =<< promptsTo (setupFixture setup) Planner
+      assertEqual "the Work Unit is still Ready" Ready =<< columnOf setup unit
+      assertEqual "Lockstep wrote nothing in the repository" "" =<< git path ["for-each-ref", "refs/heads/lockstep/"]
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    key <- startedWhenAdmitted setup project unit
+    until' "the person's own Start to be planned" (readIORef planning)
+    orville setup (requestStop key)
+    void (reaches setup key Stopped)
+
+{- | B1: A is running (with no work yet, so nothing is claimed). B's row is
+held by another transaction while B is moved above A, so the move waits half
+done, having read A as running; A is stopped meanwhile. Once the move
+finishes, A stays stopped (the move wrote only priorities), and work added for
+A afterwards is never claimed: no run, no Git ref, no model call. (A claim
+proposed before a Stop is refused: 'staleClaims'.)
+-}
+priorityVersusStop :: Assertion
+priorityVersusStop =
+  withEngine $ \setup -> do
+    (first, path) <- readyProject setup "Stopped first"
+    (second, _) <- readyProject setup "Moved up"
+    o <- owner setup
+    locked <- newEmptyMVar
+    release <- newEmptyMVar
+    let
+      human = DB.entityKey (ownerHuman o)
+      holdRow =
+        orville setup . O.withTransaction $ do
+          void . O.findFirstEntityBy DB.engineerTable $
+            O.where_ (O.fieldEquals DB.engineerProjectField second)
+              <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+          liftIO (putMVar locked () >> takeMVar release)
+    startsEngineer setup first
+    -- The holder lets go after a while whatever else waits: a transaction
+    -- holding the row never waits on the Stop.
+    finished <- timeout 60000000 . withAsync holdRow $ \holder -> do
+      takeMVar locked
+      withAsync (orville setup (movePriority second True)) $ \move -> do
+        threadDelay 500000
+        withAsync (orville setup (stopEngineer human first)) $ \stop -> do
+          threadDelay 2000000
+          putMVar release ()
+          wait holder
+          wait stop
+          wait move
+    assertBool "the move and the Stop both finish within a minute" (isJust finished)
+    order <- fmap (Engineer.engineerProjectId . DB.entity) <$> orville setup engineersInOrder
+    assertEqual "B was moved above A" (L.take 2 (L.filter (`L.elem` [first, second]) order)) [second, first]
+    assertEqual "A is still stopped after the move" (Just Schedule.Idle) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf first)
+    -- The scheduler goes on deciding: a stopped Engineer's work is never claimed.
+    unit <- addUnit setup first "Never claimed"
+    threadDelay 4000000
+    assertEqual "no run was made" [] . fmap DB.entityKey =<< runsOf setup unit
+    assertEqual "no role was invoked" [] =<< promptsTo (setupFixture setup) Planner
+    assertEqual "Lockstep wrote nothing in the repository" "" =<< git path ["for-each-ref", "refs/heads/lockstep/"]
+
+{- | B1: the unit is cancelled while its last allowed check runs; the check
+then fails, which would ask a person. The cancel stands: the run is Stopped,
+the unit stays in Backlog, and the failed check is kept as evidence.
+-}
+cancelThenLateFailure :: Assertion
+cancelThenLateFailure =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Late failure"
+    unit <- addUnit setup project "Cancelled while checked"
+    let
+      check = "sleep 4; test \"$(cat answer.txt)\" = 42"
+      wrong = (Implementer, candidate [("answer.txt", "41")])
+    script (setupFixture setup) [(Planner, simpleContract "answer" check "tests/answer.sh" ["answer.txt"]), wrong, wrong, wrong]
+    key <- started setup project unit
+    untilWithin 60 "the last allowed attempt's check to run" $ do
+      attempts <- L.length <$> promptsTo (setupFixture setup) Implementer
+      stage <- E.runStage <$> runOf setup key
+      pure (attempts == 3 && stage == Verifying)
+    assertEqual "the cancel is taken" (Right ()) =<< orville setup (cancelUnit unit)
+    stopped <- reaches setup key Stopped
+    assertBool ("what its last step came to is kept: " <> T.unpack (E.runMessage stopped)) ("every attempt allowed" `T.isInfixOf` E.runMessage stopped)
+    assertEqual "the Work Unit stays in Backlog" Backlog =<< columnOf setup unit
+    checks <- checksOf setup key
+    assertEqual "every failed check is kept" 3 (L.length [c | c <- checks, E.checkOutcome c == E.CheckFailed])
+    threadDelay 2000000
+    assertEqual "it is still Stopped" Stopped . E.runStage =<< runOf setup key
+    assertEqual "and still in Backlog" Backlog =<< columnOf setup unit
+
+{- | B1: one place, two Engineers. The lower one's claim is proposed first and
+waits for its folder's answer; then the higher one starts and its claim waits
+too. Both answers come at once: only the higher one's claim wins.
+-}
+priorityClaims :: Assertion
+priorityClaims =
+  withEngine $ \setup -> do
+    (high, _) <- readyProject setup "Higher"
+    (low, _) <- readyProject setup "Lower"
+    highUnit <- addUnit setup high "First"
+    lowUnit <- addUnit setup low "Second"
+    engineersAtOnce setup 1
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    holdFolderAnswers setup True
+    lowAsked <- awaiting setup low
+    startsEngineer setup low
+    until' "the lower Engineer's claim to wait for its answer" ((/= lowAsked) <$> awaiting setup low)
+    highAsked <- awaiting setup high
+    startsEngineer setup high
+    until' "the higher Engineer's claim to wait for its answer" ((/= highAsked) <$> awaiting setup high)
+    holdFolderAnswers setup False
+    until' "the higher Engineer's Planner to be invoked" (readIORef planning)
+    until' "the lower Engineer's claim to be refused" (not . T.null <$> refusalOf setup low)
+    assertEqual "the lower Engineer made no run" [] . fmap DB.entityKey =<< runsOf setup lowUnit
+    assertBool "it waits for the place" . ("Engineer slot" `T.isInfixOf`) =<< refusalOf setup low
+    assertEqual "the higher Engineer works" 1 . L.length =<< runsOf setup highUnit
+    o <- owner setup
+    for_ [low, high] (orville setup . stopEngineer (DB.entityKey (ownerHuman o)))
+    for_ [highUnit, lowUnit] $ \u -> do
+      runs <- runsOf setup u
+      for_ runs (\r -> reaches setup (DB.entityKey r) Stopped)
+
+{- | B1: a cancel made while the Reviewer works wins (the run stops, nothing is
+accepted); a cancel made while the result is being accepted is refused, and
+the acceptance finishes.
+-}
+cancelVersusAcceptance :: Assertion
+cancelVersusAcceptance =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      work name =
+        [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
+        , (Implementer, candidate [(T.unpack name <> ".txt", name)])
+        ]
+    (project, path) <- readyProject setup "Cancelled"
+    first <- addUnit setup project "Cancelled first"
+    second <- addUnit setup project "Accepted first"
+    cancelled <- newIORef (Left "the Reviewer did not run")
+    script fixture (work "one" <> [(Reviewer, meanwhile (orville setup (cancelUnit first) >>= \r -> atomicModifyIORef' cancelled (const (r, ()))) accept)])
+    key <- started setup project first
+    stopped <- reaches setup key Stopped
+    assertEqual "the cancel was taken" (Right ()) =<< readIORef cancelled
+    assertEqual "nothing was accepted" Nothing (E.runAccepted stopped)
+    assertEqual "the development branch did not move" (commitIdText (E.runBasis stopped)) =<< developmentHead path
+    assertEqual "the Work Unit is in Backlog" Backlog =<< columnOf setup first
+    script fixture (work "two" <> [(Reviewer, accept)])
+    holdAt fixture AfterBranchMove
+    secondKey <- started setup project second
+    untilWithin 60 "the acceptance to be under way" (readIORef (fixtureHeld fixture))
+    assertEqual "it is accepting" Accepting . E.runStage =<< runOf setup secondKey
+    (refused, ()) <-
+      concurrently (orville setup (cancelUnit second)) $ do
+        threadDelay 500000
+        serviceRestart service
+        void (applyFolders service)
+    done <- reaches setup secondKey Accepted
+    assertBool ("the cancel is refused: " <> show refused) (either ("cancel" `T.isInfixOf`) (const False) refused)
+    assertEqual "the result waits for the person" InReview =<< columnOf setup second
+    assertEqual "the branch holds it" (fmap commitIdText (E.runAccepted done)) . Just =<< developmentHead path
+
+{- | B2, the live machinery with the real launcher (@./lockstep vms@, as its
+watcher runs it) from empty state, with no VM ever made (this container has
+no QEMU, so a start fails, as a start may): a VM reserved just before the
+service stopped, never made, is confirmed stopped after the restart; a slot's
+first lease, and a second slot never used, get their stop proof and go on to
+the start; every release is confirmed.
+-}
+launcherFirstUse :: Assertion
+launcherFirstUse =
+  withService $ \service -> do
+    let
+      state = serviceState service
+      project = ProjectId (uuidFromWords 0xab12 1)
+      tokens = [(1, T.pack "aaaaaaaaaaaaaaaa1111111111111111"), (2, T.pack "bbbbbbbbbbbbbbbb2222222222222222")]
+      apply = do
+        (code, out) <- runLauncher service ["vms"]
+        unless (code == ExitSuccess) (assertFailure ("./lockstep vms failed: " <> T.unpack out))
+    -- The service reserved the project's VM and stopped before the launcher made it.
+    void (requestVms state [developmentSpec defaultAllocation project] [])
+    machinery <- M.liveMachinery defaultAllocation state
+    -- Fails at once, not by the machinery's timeout, if the launcher cannot answer here.
+    apply
+    withAsync (forever (apply >> threadDelay 200000)) $ \_ -> do
+      released <- M.releaseDevelopment machinery project
+      assertEqual "a VM reserved but never made is confirmed stopped" (Right ()) released
+      for_ tokens $ \(slot, token) -> do
+        acquired <- M.acquireVerifier machinery slot token
+        assertBool
+          ("verifier " <> show slot <> " gets its stop proof and goes on to its start: " <> show acquired)
+          (either (\reason -> "could not be started" `T.isInfixOf` reason && not ("confirm" `T.isInfixOf` reason)) (const False) acquired)
+      for_ tokens $ \(slot, token) ->
+        assertEqual ("verifier " <> show slot <> "'s release is confirmed") (Right ()) =<< M.releaseVerifier machinery slot token
+      desired <- TE.decodeUtf8 <$> BS.readFile (state <> "/vms.desired")
+      for_ ["stop\tverify-1", "stop\tverify-2", "stop\t" <> vmNameText (developmentVm project)] $ \line ->
+        assertBool ("the request names " <> T.unpack line <> " to confirm") (line `T.isInfixOf` desired)
+
+{- | B2: run A's Reviewer ends unsettled; its verifier slot is stopped,
+confirmed, and given to run B's lease, whose check runs there. A's end is
+then confirmed: with the provider alone, since its VM is known to be gone. B's
+lease, VM and check are untouched, and a stale release of A's lease does
+nothing.
+-}
+slotReuse :: Assertion
+slotReuse =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      confirming yes = atomicModifyIORef' (fixtureConfirms fixture) (const (yes, ()))
+      leaseOf key = L.find ((== Just key) . S.leaseRun) . fmap DB.entity <$> orville setup leases
+    (a, _) <- readyProject setup "Unsettled reviewer"
+    (b, _) <- readyProject setup "Next in the slot"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    orville setup (saveAccount (\account -> account {S.accountConcurrency = 2}))
+    working <- newIORef False
+    release <- newIORef False
+    -- B plans first and is held there; A goes all the way to an unsettled Reviewer.
+    script fixture [(Planner, heldUntil working release (simpleContract "b" "sleep 24; test -f b.txt" "tests/b.sh" ["b.txt"]))]
+    keyB <- started setup b unitB
+    until' "B's Planner to work" (readIORef working)
+    confirming False
+    script
+      fixture
+      [ (Planner, simpleContract "a" "test -f a.txt" "tests/a.sh" ["a.txt"])
+      , (Implementer, candidate [("a.txt", "a")])
+      , (Reviewer, unsettledEnd)
+      ]
+    keyA <- started setup a unitA
+    _ <- reaches setup keyA Attention
+    reviewer <- maybe (assertFailure "A's Reviewer was not recorded") pure . L.find ((== Reviewer) . E.invocationRole) =<< invocationsIn setup keyA
+    assertBool "A's Reviewer is unsettled" (E.invocationState reviewer == E.InvocationUnsettled)
+    tokenA <- maybe (assertFailure "A's Reviewer has no lease") pure (E.invocationLease reviewer)
+    until' "its lease's VM to be confirmed stopped, and that kept" (L.any (\i -> E.invocationRole i == Reviewer && isJust (E.invocationPlaceStopped i)) <$> invocationsIn setup keyA)
+    -- B's test-first check takes the slot under a new lease.
+    atomicModifyIORef' release (const (True, ()))
+    until' "B to hold the verifier slot" (isJust <$> leaseOf keyB)
+    leaseB <- maybe (assertFailure "B holds no lease") pure =<< leaseOf keyB
+    tokenB <- maybe (assertFailure "B's lease has no token") pure (S.leaseToken leaseB)
+    assertEqual "the same slot" 1 (S.leaseSlot leaseB)
+    assertBool "a new lease" (tokenB /= tokenA)
+    until' "B's workspace to be restored in the slot" (doesFileExist (workspace fixture (Verifier 1) <> "/tests/b.sh"))
+    BS.writeFile (workspace fixture (Verifier 1) <> "/b-output.txt") "B's"
+    -- A's end is confirmed now (the next 15-second round), while B's check runs.
+    confirming True
+    untilWithin 25 "A's Reviewer to be settled" (L.any (\i -> E.invocationRole i == Reviewer && E.invocationState i == E.InvocationSettled) <$> invocationsIn setup keyA)
+    settles <- readIORef (fixtureSettles fixture)
+    assertBool ("A's Reviewer was settled with the provider alone: " <> show (L.length settles)) (M.SettleProvider `L.elem` settles)
+    assertBool "nothing was ended in the slot's VM" (L.all (\t -> t `L.notElem` [M.SettleVerifier 1 tokenA, M.SettleVerifier 1 tokenB]) settles)
+    stillB <- leaseOf keyB
+    assertEqual "B's lease is untouched" (Just (Just tokenB, S.LeaseHeld)) (fmap (\l -> (S.leaseToken l, S.leaseState l)) stillB)
+    assertEqual "B's VM is the slot's" (Just tokenB) . L.lookup 1 =<< readIORef (fixtureSlots fixture)
+    assertBool "B's outputs are there" =<< doesFileExist (workspace fixture (Verifier 1) <> "/b-output.txt")
+    -- A stale release of A's lease changes nothing.
+    assertEqual "the database refuses it" False =<< orville setup (releaseLease 1 tokenA (Right ()))
+    assertEqual "the machinery stops nothing" (Right ()) =<< M.releaseVerifier (fixtureMachinery fixture) 1 tokenA
+    assertEqual "B's VM is still the slot's" (Just tokenB) . L.lookup 1 =<< readIORef (fixtureSlots fixture)
+    assertBool "B's outputs are still there" =<< doesFileExist (workspace fixture (Verifier 1) <> "/b-output.txt")
+    -- B's check was not interrupted: it failed first, as a test-first check must.
+    untilWithin 30 "B's test-first check to end" (not . L.null <$> checksOf setup keyB)
+    assertEqual "it failed for the missing work" [E.CheckFailedFirst] . fmap E.checkOutcome =<< checksOf setup keyB
+    for_ [keyA, keyB] $ \k -> do
+      orville setup (requestStop k)
+      void (reaches setup k Stopped)
+
+{- | B3: what is held is what was started, until its stop is confirmed; a
+claim counts it, and the verifier slots in use, and decides on the settings
+as they are when it commits; it is refused while the host is not measured.
+-}
+heldCapacity :: Assertion
+heldCapacity =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      vm = fromVmAllocation defaultAllocation
+      big = Allocation 4 4096 16
+      heldBy p = orville setup (developmentHeld p)
+      view = orville setup (loadSchedule (serviceState service) vm) >>= maybe (assertFailure "no schedule") pure
+      forCapacity = either ("Waiting for capacity" `T.isInfixOf`) (const False)
+    (a, _) <- readyProject setup "Shrinking"
+    (b, _) <- readyProject setup "Bigger"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    orville setup (configureEngineer b Nothing (Just big))
+    planning <- newIORef False
+    script fixture [(Planner, waitingForCancel planning)]
+    key <- started setup a unitA
+    until' "A's Planner to be invoked" (readIORef planning)
+    assertEqual "the run keeps the size it was claimed with" (Just vm) . E.runAllocation =<< runOf setup key
+    assertEqual "its VM was reserved before it started" (Just vm) =<< heldBy a
+    -- Its Engineer's size shrinks: only its next run's.
+    orville setup (configureEngineer a Nothing (Just (Allocation 1 1024 8)))
+    assertEqual "the verifier and A's VM as started are reserved" (Allocation 4 4096 32) . viewReserved =<< view
+    refused <- start setup b unitB
+    assertBool ("B does not fit beside it: " <> show refused) (forCapacity refused)
+    -- A stops; its VM's stop fails: it stays reserved.
+    atomicModifyIORef' (fixtureDevelopmentStop fixture) (const (Left "the launcher could not stop it", ()))
+    orville setup (requestStop key)
+    _ <- reaches setup key Stopped
+    until' "its VM's stop to be asked for" ((> 0) <$> readIORef (fixtureDevelopmentStops fixture))
+    assertEqual "a VM whose stop failed stays reserved" (Just vm) =<< heldBy a
+    stillRefused <- start setup b unitB
+    assertBool ("B still does not fit: " <> show stillRefused) (forCapacity stillRefused)
+    -- Confirmed stopped, it holds nothing; B fits.
+    atomicModifyIORef' (fixtureDevelopmentStop fixture) (const (Right (), ()))
+    until' "its stop to be confirmed" (isNothing <$> heldBy a)
+    -- A claim waiting for its folder's answer meets a budget edited meanwhile: it decides on the edit.
+    holdFolderAnswers setup True
+    asked <- awaiting setup b
+    (edited, ()) <-
+      concurrently (start setup b unitB) $ do
+        until' "B's claim to wait for its answer" ((/= asked) <$> awaiting setup b)
+        orville setup (saveInstallationLimit (\l -> l {S.limitCpus = 4}))
+        holdFolderAnswers setup False
+    assertBool ("the claim is refused under the edited budget: " <> show edited) (either (const True) (const False) edited)
+    orville setup (saveInstallationLimit (\l -> l {S.limitCpus = 6}))
+    -- Not measured: refused.
+    atomicModifyIORef' (setupMeasuring setup) (const (False, ()))
+    threadDelay 500000
+    removeFile (serviceState service <> "/vms.usage")
+    unmeasured <- start setup b unitB
+    assertBool ("refused while the host is not measured: " <> show unmeasured) (either ("not measured" `T.isInfixOf`) (const False) unmeasured)
+    atomicModifyIORef' (setupMeasuring setup) (const (True, ()))
+    planningB <- newIORef False
+    script fixture [(Planner, waitingForCancel planningB)]
+    keyB <- startedWhenAdmitted setup b unitB
+    until' "B's Planner to be invoked" (readIORef planningB)
+    assertEqual "B's run has its Engineer's size" (Just big) . E.runAllocation =<< runOf setup keyB
+    -- A second verifier slot while B writes at 4 CPUs under a 6-CPU budget with one 2-CPU slot: refused, nothing changes.
+    raised <- orville setup (saveLimits vm Nothing (\l -> l {S.limitVerifierSlots = 2}))
+    assertBool ("a second slot the budget cannot hold is refused: " <> show raised) (either ("does not hold" `T.isInfixOf`) (const False) raised)
+    assertEqual "one slot is still configured" 1 . Schedule.limitVerifiers . viewLimits =<< view
+    -- Fewer verifier slots while two are in use (set directly, as before the change): both still count until they are given back.
+    orville setup (saveInstallationLimit (\l -> l {S.limitVerifierSlots = 2, S.limitCpus = 8}))
+    one <- orville setup (claimLease key)
+    two <- orville setup (claimLease keyB)
+    assertEqual "both slots are given" [1, 2] (fmap fst (catMaybes [one, two]))
+    orville setup (saveInstallationLimit (\l -> l {S.limitVerifierSlots = 1}))
+    assertEqual "both slots in use are reserved" 2 . Schedule.limitVerifiers . viewLimits =<< view
+    let
+      release (slot, token) = void (orville setup (releaseLease slot token (Right ())))
+    -- Slot 1 is given back first: slot 2, still in use, holds the one slot configured, so slot 1 is not given again.
+    for_ one release
+    assertEqual "no slot is given while slot 2 is in use beyond the setting" Nothing . fmap fst =<< orville setup (claimLease key)
+    for_ two release
+    assertEqual "then one again" 1 . Schedule.limitVerifiers . viewLimits =<< view
+    again <- orville setup (claimLease key)
+    assertEqual "once it is given back, slot 1 is" (Just 1) (fmap fst again)
+    for_ again release
+    orville setup (requestStop keyB)
+    void (reaches setup keyB Stopped)
+
+{- | B3: a run claimed at 4 CPUs is paused and its VM released; its Engineer
+is then set to 1 CPU. Its continuation is admitted at the 4 CPUs it goes on
+with: beside a 2-CPU writer and a 2-CPU verifier slot under a 6-CPU budget it
+waits, and once the writer stops it goes on at 4.
+-}
+continuationCapacity :: Assertion
+continuationCapacity =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      big = Allocation 4 4096 16
+    (paused, _) <- readyProject setup "Paused big"
+    (writer, _) <- readyProject setup "Writer"
+    unitP <- addUnit setup paused "Continued"
+    unitW <- addUnit setup writer "Writing"
+    orville setup (configureEngineer paused Nothing (Just big))
+    orville setup (saveInstallationLimit (\l -> l {S.limitCpus = 6, S.limitVerifierSlots = 1}))
+    o <- owner setup
+    let
+      human = DB.entityKey (ownerHuman o)
+    implementing <- newIORef False
+    script
+      fixture
+      [ (Planner, meanwhile (orville setup (pauseEngineer human paused)) (simpleContract "big" "test -f big.txt" "tests/big.sh" ["big.txt"]))
+      , (Implementer, waitingForCancel implementing)
+      ]
+    key <- started setup paused unitP
+    _ <- reaches setup key Paused
+    until' "its VM's stop to be confirmed" (isNothing <$> orville setup (developmentHeld paused))
+    orville setup (configureEngineer paused Nothing (Just (Allocation 1 1024 8)))
+    writerPlanning <- newIORef False
+    script fixture [(Planner, waitingForCancel writerPlanning)]
+    keyW <- started setup writer unitW
+    until' "the writer's Planner to be invoked" (readIORef writerPlanning)
+    startsEngineer setup paused
+    threadDelay 4000000
+    assertEqual "the continuation at 4 CPUs does not fit beside the writer and the verifier" Paused . E.runStage =<< runOf setup key
+    assertEqual "nothing more was held for it" Nothing =<< orville setup (developmentHeld paused)
+    orville setup (requestStop keyW)
+    _ <- reaches setup keyW Stopped
+    until' "the continuation's Implementer to be invoked" (readIORef implementing)
+    continued <- runOf setup key
+    assertEqual "it goes on at the size it was claimed with" (Just big) (E.runAllocation continued)
+    assertEqual "and holds that" (Just big) =<< orville setup (developmentHeld paused)
+    orville setup (requestStop key)
+    void (reaches setup key Stopped)
+
+{- | B4: Base, then Upper (which declares Base its prerequisite), then Later
+(which declares nothing) are accepted. Base is corrected, and its correction
+replaces Upper's protected test: Upper is planned afresh, told why. Later,
+accepted on top of Base, is reopened once the correction is accepted and
+revalidated without a model call. A changed project test command makes a
+revalidation plan afresh too.
+-}
+revalidationObligations :: Assertion
+revalidationObligations =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      work name =
+        script
+          fixture
+          [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
+          , (Implementer, candidate [(T.unpack name <> ".txt", name)])
+          , (Reviewer, accept)
+          ]
+      correction content protected =
+        script
+          fixture
+          [ (Planner, answering (contractJson (contract [("more", "test \"$(cat base.txt)\" = " <> content)] protected ["base.txt"])))
+          , (Implementer, candidate [("base.txt", content)])
+          , (Reviewer, accept)
+          ]
+      plannedAfresh project unit why = do
+        planning <- newIORef False
+        script fixture [(Planner, waitingForCancel planning)]
+        toTopOfReady setup unit
+        key <- started setup project unit
+        until' "the Planner to be invoked" (readIORef planning)
+        run <- runOf setup key
+        assertEqual "it is not a revalidation" Nothing (E.runRevalidates run)
+        assertBool ("told why: " <> T.unpack (E.runMessage run)) (why `T.isInfixOf` E.runMessage run)
+        assertBool "the Planner is told why" . L.any (why `T.isInfixOf`) =<< promptsTo fixture Planner
+        orville setup (requestStop key)
+        void (reaches setup key Stopped)
+    (project, location) <- readyProject setup "Obligations"
+    base <- addUnit setup project "Base"
+    upper <- addUnit setup project "Upper"
+    later <- addUnit setup project "Later"
+    linked <- addDependency service (setupCookie setup) upper base
+    assertEqual "the dependency is added" 303 (replyStatus linked)
+    work "base"
+    baseRun <- started setup project base
+    baseResult <- acceptedOf =<< reaches setup baseRun Accepted
+    work "upper"
+    upperRun <- started setup project upper
+    _ <- reaches setup upperRun Accepted
+    work "later"
+    laterRun <- started setup project later
+    _ <- reaches setup laterRun Accepted
+    corrected <- orville setup (correctWork base (Decided baseRun baseResult) "It must say more.")
+    assertEqual "the base is corrected" (Right ()) corrected
+    assertEqual "what declares it a prerequisite is reopened at once" Ready =<< columnOf setup upper
+    assertEqual "what was only accepted after it waits for the correction" InReview =<< columnOf setup later
+    -- The correction replaces Upper's protected test.
+    correction "more" [("tests/upper.sh", "# replaced by the correction of the base\n")]
+    baseAgain <- started setup project base
+    _ <- reaches setup baseAgain Accepted
+    assertEqual "a result accepted after the corrected one, with no declared edge, is reopened" Ready =<< columnOf setup later
+    plannedAfresh project upper "Protected tests of its accepted Contract changed"
+    -- Planned afresh, Upper's new Contract is a revision of the one it was accepted under.
+    let
+      upperCheck = "test \"$(cat upper.txt)\" = upper2"
+      revised = contract [("upper", upperCheck)] [("tests/upper.sh", "# protected test of upper\n")] ["upper.txt"]
+    asked <- L.length <$> promptsTo fixture Planner
+    script
+      fixture
+      [ -- It drops the protected test without a word: refused.
+        (Planner, answering (contractJson revised {specTests = []}))
+      , -- It widens the scope, justified: only a person may approve that.
+        (Planner, answering (contractJson revised {specScope = ["upper.txt", "base.txt"], specSupersessions = [("upper", "it must say upper2 now"), ("scope", "it must change the base too")]}))
+      ]
+    toTopOfReady setup upper
+    upperAgain <- started setup project upper
+    waiting <- reaches setup upperAgain Attention
+    assertEqual "it waits for a person's approval of revision 1" (Just 1) (E.runPendingRevision waiting)
+    assertEqual "its baseline is the accepted run" (Just upperRun) (E.runBaseline waiting)
+    planner <- L.drop asked <$> promptsTo fixture Planner
+    assertBool "the Planner was shown the Contract it was accepted under" (L.any ("# protected test of upper" `T.isInfixOf`) planner)
+    assertBool "dropping the protected test without a word was refused" (L.any ("without a recorded justification" `T.isInfixOf`) planner)
+    -- The person does not approve it; the Planner replaces the test the correction broke instead, justified: it binds without a person.
+    script
+      fixture
+      [ (Planner, answering (contractJson revised {specTests = [("tests/upper.sh", "# protected test of upper, revised\n")], specSupersessions = [("upper", "it must say upper2 now"), ("tests/upper.sh", "the correction of the base replaced it; this one encodes the same cases")]}))
+      , (Implementer, candidate [("upper.txt", "upper2")])
+      , (Reviewer, answering (ruledJson [(1, True, "the same intent"), (2, True, "the same cases")]))
+      ]
+    resume setup upperAgain "Keep its scope; replace its test instead."
+    _ <- reaches setup upperAgain Accepted
+    contracts <- contractsOf setup upperAgain
+    assertEqual "the widened revision only waited; the replacement bound" [(1, True), (2, False)] [(E.contractRevision c, E.contractPending c) | c <- contracts]
+    case L.find ((== 2) . E.contractRevision) contracts of
+      Just bound -> assertBool ("its refinements are kept for scrutiny: " <> T.unpack (E.contractScrutiny bound)) ("its content changes" `T.isInfixOf` E.contractScrutiny bound && "its command changes" `T.isInfixOf` E.contractScrutiny bound)
+      Nothing -> assertFailure "no revision 2"
+    -- The base was accepted again after Upper's earlier result, on a head with it: Upper's changed result reopens it too.
+    assertEqual "the base, accepted after Upper's earlier result, is reopened" Ready =<< columnOf setup base
+    -- Later's obligations are unchanged: revalidated, no model call.
+    laterAgain <- started setup project later
+    revalidated <- reaches setup laterAgain Accepted
+    assertEqual "it revalidates Later's accepted run" (Just laterRun) (E.runRevalidates revalidated)
+    assertEqual "no role was invoked" 0 . L.length =<< invocationsIn setup laterAgain
+    -- The base's correction made tests/upper.sh one of its protected tests, and Upper's revision replaced it: the
+    -- base's obligations changed too, so it is planned afresh from the Contract it was accepted under. Its revision
+    -- adopts Upper's test and goes on to say more, both justified; it binds without a person.
+    script
+      fixture
+      [
+        ( Planner
+        , answering
+            ( contractJson
+                (contract [("more", "test \"$(cat base.txt)\" = most")] [("tests/upper.sh", "# protected test of upper, revised\n"), ("tests/most.sh", "# protected test of most\n")] ["base.txt"])
+                  { specSupersessions = [("more", "it must say even more"), ("tests/upper.sh", "Upper's revision replaced it; the base keeps that one")]
+                  }
+            )
+        )
+      , (Implementer, candidate [("base.txt", "most")])
+      , (Reviewer, answering (ruledJson [(1, True, "the same intent, saying more"), (2, True, "Upper's test")]))
+      ]
+    third <- started setup project base
+    replanned <- reaches setup third Accepted
+    assertEqual "it is not a revalidation" Nothing (E.runRevalidates replanned)
+    assertEqual "its baseline is the base's accepted run" (Just baseAgain) (E.runBaseline replanned)
+    -- The project's test command changes meanwhile: Later's obligations are not the same any more.
+    assertEqual "Later is reopened again" Ready =<< columnOf setup later
+    changed <- post service (Just (setupCookie setup)) (projectPath project <> "/configuration") (setupForm [("name", "Obligations"), ("kind", "new"), ("repository", "create"), ("location", location), ("test", "python3 -c pass")])
+    assertEqual "the test command is changed" 303 (replyStatus changed)
+    plannedAfresh project later "build or test command changed"
+
+{- | B4: A, D and B (each independent of the others) are accepted, in that
+order; C declares A its prerequisite. B is corrected, and its correction
+changes a file of A's scope. A, accepted before B, is reopened, and C cannot
+start on it meanwhile; D, also accepted before B but none of whose files
+changed, keeps its result. A is revalidated on the new
+head without a model call.
+-}
+earlierResultReopened :: Assertion
+earlierResultReopened =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      work name =
+        script
+          fixture
+          [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
+          , (Implementer, candidate [(T.unpack name <> ".txt", name)])
+          , (Reviewer, accept)
+          ]
+    (project, path) <- readyProject setup "Earlier"
+    unitA <- addUnit setup project "A"
+    unitB <- addUnit setup project "B"
+    unitD <- addUnit setup project "D"
+    unitC <- addUnit setup project "C"
+    linked <- addDependency service (setupCookie setup) unitC unitA
+    assertEqual "the dependency is added" 303 (replyStatus linked)
+    accepted <- for [("a", unitA), ("d", unitD), ("b", unitB)] $ \(name, unit) -> do
+      work name
+      toTopOfReady setup unit
+      key <- started setup project unit
+      result <- acceptedOf =<< reaches setup key Accepted
+      pure (key, result)
+    case accepted of
+      [(keyA, _), _, (keyB, resultB)] -> do
+        assertEqual "B is corrected" (Right ()) =<< orville setup (correctWork unitB (Decided keyB resultB) "It must change a.txt too.")
+        script
+          fixture
+          [ (Planner, answering (contractJson (contract [("b2", "test \"$(cat a.txt)\" = changed")] [("tests/b2.sh", "# protected test of b2\n")] ["b.txt", "a.txt"])))
+          , (Implementer, candidate [("a.txt", "changed")])
+          , (Reviewer, accept)
+          ]
+        toTopOfReady setup unitB
+        bAgain <- started setup project unitB
+        _ <- reaches setup bAgain Accepted
+        assertEqual "B's correction changed a.txt" "changed" =<< git path ["show", "refs/heads/lockstep/development:a.txt"]
+        assertEqual "A, accepted before B, is reopened" Ready =<< columnOf setup unitA
+        assertEqual "D, none of whose files changed, keeps its result" InReview =<< columnOf setup unitD
+        refusedC <- start setup project unitC
+        assertBool ("C cannot start on A until A is valid again: " <> show refusedC) (either (const True) (const False) refusedC)
+        aAgain <- started setup project unitA
+        revalidated <- reaches setup aAgain Accepted
+        assertEqual "A is revalidated" (Just keyA) (E.runRevalidates revalidated)
+        assertEqual "no role was invoked" 0 . L.length =<< invocationsIn setup aAgain
+      _ -> assertFailure "three results were expected"
+
+{- | B5: an allowance of 1,500 tokens. A's Planner reserves all of it, so B
+waits; A's answer uses 1,200; B is given the 300 that remain and is
+cancelled once it reports more. A call that fails having reported part of its
+usage is recorded as partial, and nothing more is sent while that is
+unknown. Renewed while an invocation runs, the allowance counts it, and its
+usage once it ends.
+-}
+allowanceReservation :: Assertion
+allowanceReservation =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      planned name = contractJson (contract [(name, "test -f " <> name <> ".txt")] [] [name <> ".txt"])
+      renew allowance = do
+        now <- Time.getCurrentTime
+        orville setup (saveAccount (\account -> account {S.accountConcurrency = 2, S.accountAllowance = Just allowance, S.accountAllowanceSince = now}))
+      use = theAccount setup >>= orville setup . accountUse
+      waitingFor text key = until' ("the run to wait: " <> T.unpack text) ((text `T.isInfixOf`) . E.runWaiting <$> runOf setup key)
+    (a, _) <- readyProject setup "Spender"
+    (b, _) <- readyProject setup "Waiter"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    renew 1500
+    working <- newIORef False
+    release <- newIORef False
+    script fixture [(Planner, heldUntil working release (answeringCostly 1200 (planned "a"))), (Planner, answeringCostly 1000 (planned "b"))]
+    keyA <- started setup a unitA
+    until' "A's Planner to work" (readIORef working)
+    assertEqual "A reserved what remained of the allowance" [1500] . fmap E.invocationReserved =<< invocationsIn setup keyA
+    keyB <- started setup b unitB
+    waitingFor "token allowance is used, or reserved" keyB
+    assertEqual "only A was sent" 1 . L.length =<< promptsTo fixture Planner
+    orville setup (requestStop keyA)
+    atomicModifyIORef' release (const (True, ()))
+    _ <- reaches setup keyA Stopped
+    over <- reaches setup keyB Attention
+    assertBool ("B was given what remained and stopped past it: " <> T.unpack (E.runMessage over)) ("than the 300 it reserved" `T.isInfixOf` E.runMessage over)
+    assertEqual "B reserved 300" [300] . fmap E.invocationReserved =<< invocationsIn setup keyB
+    assertEqual "the ledger has both" 2200 . useKnown =<< use
+    orville setup (requestStop keyB)
+    _ <- reaches setup keyB Stopped
+    -- A failed call that reported part of its usage.
+    renew 1000000
+    script fixture [(Planner, \_ _ -> pure (M.RoleResult (M.RoleFailed "the call timed out") (ReportedPartial (Usage 300 0 0 0)) []))]
+    partial <- started setup a unitA
+    _ <- reaches setup partial Attention
+    assertEqual "its usage is recorded as partial, whatever its outcome" [Just E.UsagePartial] . fmap E.invocationReported =<< invocationsIn setup partial
+    assertEqual "the ledger says so" 1 . useUnknown =<< use
+    orville setup (requestStop partial)
+    _ <- reaches setup partial Stopped
+    planning <- newIORef False
+    script fixture [(Planner, waitingForCancel planning)]
+    open <- started setup b unitB
+    waitingFor "some of the account's usage is unknown" open
+    -- Renewed: the run goes on; renewed again while it runs, the new allowance counts it.
+    renew 1000000
+    until' "the Planner to be invoked" (readIORef planning)
+    renew 1000000
+    running <- use
+    assertEqual "the running invocation counts" (1, 1) (useRunning running, useInvocations running)
+    assertBool "with what it reserved" (useReserved running > 0)
+    orville setup (requestStop open)
+    _ <- reaches setup open Stopped
+    ended <- use
+    assertEqual "once it ended, its reported usage counts in the new allowance, and that it is partial" (1200, 1) (useKnown ended, useUnknown ended)
+
+{- | B5: the account has had two limits; two runs' Planners are both sent, and
+both meet a limit: the fourth in a row holds the account. Both runs wait,
+saying so, without asking a person, until the person releases the hold in
+Settings.
+-}
+holdAfterLimits :: Assertion
+holdAfterLimits =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (a, _) <- readyProject setup "Limited"
+    (b, _) <- readyProject setup "Limited too"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    orville setup (saveAccount (\account -> account {S.accountConcurrency = 2, S.accountStrikes = 2, S.accountCooldownUntil = Nothing}))
+    sent <- newIORef (0 :: Int)
+    let
+      limited _ _ = do
+        atomicModifyIORef' sent (\n -> (n + 1, ()))
+        untilWithin 30 "both Planners to be sent" ((>= 2) <$> readIORef sent)
+        pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") (ReportedFinal noUsage) [])
+    script fixture [(Planner, limited), (Planner, limited)]
+    keys <- for [(a, unitA), (b, unitB)] (uncurry (started setup))
+    until' "the account to be held" (isJust . S.accountHeldSince . DB.entity <$> theAccount setup)
+    until' "both runs to say so" (L.all (("Lockstep holds it" `T.isInfixOf`) . E.runWaiting) <$> traverse (runOf setup) keys)
+    threadDelay 2000000
+    assertEqual "no person is asked about the work" [Planning, Planning] . fmap E.runStage =<< traverse (runOf setup) keys
+    assertEqual "nothing more was sent" 2 . L.length =<< promptsTo fixture Planner
+    page <- get (setupService setup) (Just (setupCookie setup)) "/settings/providers"
+    assertBool "Settings says it is held, and offers to release it" ("Release the hold" `T.isInfixOf` replyBody page)
+    script fixture [(Planner, providerFailure "after the release"), (Planner, providerFailure "after the release")]
+    released <- post (setupService setup) (Just (setupCookie setup)) "/settings/provider/release-hold" []
+    assertEqual "the person releases it" 303 (replyStatus released)
+    for_ keys $ \k -> do
+      after <- reaches setup k Attention
+      assertBool "each run went on" ("after the release" `T.isInfixOf` E.runMessage after)
+    account <- DB.entity <$> theAccount setup
+    assertEqual "the hold is gone, its limits counted afresh" (Nothing, 0) (S.accountHeldSince account, S.accountStrikes account)
+    for_ keys $ \k -> do
+      orville setup (requestStop k)
+      void (reaches setup k Stopped)
+
+{- | B5: an admission holds the account's lock (as 'admitInvocation' does) when
+A's Planner ends, first with partial usage, then with the account's fourth
+limit in a row. Its settlement waits for the lock; an admission meanwhile
+sees A running with its reservation. Once the lock is free, A's ending, its
+usage and (for the limit) the account's hold are recorded together: A is never
+seen ended while the account is not yet held.
+-}
+settlementUnderAccountLock :: Assertion
+settlementUnderAccountLock =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      use = theAccount setup >>= orville setup . accountUse
+      stateOf key = fmap E.invocationState <$> invocationsIn setup key
+      waitsForLock key = assertBool "its settlement waits for the account's lock" . (== [E.InvocationRunning]) =<< stateOf key
+      -- An admission in progress: the account's row locked until it is let go.
+      admitting action = do
+        account <- DB.entityKey <$> theAccount setup
+        locked <- newEmptyMVar
+        letGo <- newEmptyMVar
+        withAsync (orville setup (O.withTransaction (lockAccount account >> liftIO (putMVar locked () >> takeMVar letGo)))) $ \holder -> do
+          takeMVar locked
+          void action
+          putMVar letGo ()
+          wait holder
+    (project, _) <- readyProject setup "Settled"
+    unit <- addUnit setup project "Settled"
+    now <- Time.getCurrentTime
+    orville setup (saveAccount (\account -> account {S.accountConcurrency = 2, S.accountAllowance = Just 100000, S.accountAllowanceSince = now, S.accountStrikes = 3, S.accountCooldownUntil = Nothing}))
+    -- A partial ending.
+    working <- newIORef False
+    release <- newIORef False
+    script fixture [(Planner, heldUntil working release (\_ _ -> pure (M.RoleResult (M.RoleFailed "the call timed out") (ReportedPartial (Usage 300 0 0 0)) [])))]
+    partial <- started setup project unit
+    until' "A's Planner to work" (readIORef working)
+    admitting $ do
+      atomicModifyIORef' release (const (True, ()))
+      threadDelay 2000000
+      waitsForLock partial
+    until' "it to be settled" ((== [E.InvocationSettled]) <$> stateOf partial)
+    ledger <- use
+    assertEqual "its partial usage and that it is partial are counted together" (300, 1, 0) (useKnown ledger, useUnknown ledger, useRunning ledger)
+    _ <- reaches setup partial Attention
+    orville setup (requestStop partial)
+    _ <- reaches setup partial Stopped
+    -- The fourth limit in a row.
+    renewed <- Time.getCurrentTime
+    orville setup (saveAccount (\account -> account {S.accountAllowanceSince = renewed}))
+    working' <- newIORef False
+    release' <- newIORef False
+    script fixture [(Planner, heldUntil working' release' (\_ _ -> pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") (ReportedFinal noUsage) [])))]
+    limited <- started setup project unit
+    until' "A's Planner to work" (readIORef working')
+    admitting $ do
+      atomicModifyIORef' release' (const (True, ()))
+      threadDelay 2000000
+      waitsForLock limited
+      assertEqual "the account is not held yet" Nothing . S.accountHeldSince . DB.entity =<< theAccount setup
+    let
+      consistent = do
+        states <- stateOf limited
+        held <- isJust . S.accountHeldSince . DB.entity <$> theAccount setup
+        assertBool "A is never seen ended while the account is not held" (states /= [E.InvocationSettled] || held)
+        pure (states == [E.InvocationSettled])
+    until' "its settlement and the hold to be recorded" consistent
+    orville setup (requestStop limited)
+    void (reaches setup limited Stopped)
+    orville setup releaseProviderHold
+
+{- | B5: a call admitted while the account had no allowance reserved nothing.
+An allowance set while it runs does not let another call reserve all of it:
+that call waits until the first has ended, its usage counted.
+-}
+capSetWhileRunning :: Assertion
+capSetWhileRunning =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      planned name = contractJson (contract [(name, "test -f " <> name <> ".txt")] [] [name <> ".txt"])
+    (a, _) <- readyProject setup "Uncapped"
+    (b, _) <- readyProject setup "Capped"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    orville setup (saveAccount (\account -> account {S.accountConcurrency = 2, S.accountAllowance = Nothing}))
+    working <- newIORef False
+    release <- newIORef False
+    script fixture [(Planner, heldUntil working release (answeringCostly 4000 (planned "a"))), (Planner, answeringCostly 100 (planned "b"))]
+    keyA <- started setup a unitA
+    until' "A's Planner to work" (readIORef working)
+    assertEqual "it reserved nothing: there was no allowance" [0] . fmap E.invocationReserved =<< invocationsIn setup keyA
+    now <- Time.getCurrentTime
+    orville setup (saveAccount (\account -> account {S.accountAllowance = Just 10000, S.accountAllowanceSince = now}))
+    keyB <- started setup b unitB
+    until' "B to wait for A's uncovered usage" (("admitted before the account's token allowance was set" `T.isInfixOf`) . E.runWaiting <$> runOf setup keyB)
+    assertEqual "only A was sent" 1 . L.length =<< promptsTo fixture Planner
+    atomicModifyIORef' release (const (True, ()))
+    until' "B's Planner to be sent" ((== 2) . L.length <$> promptsTo fixture Planner)
+    assertEqual "B's Planner reserved what remained after A's 4,000" [6000] . fmap E.invocationReserved . L.take 1 =<< invocationsIn setup keyB
+    for_ [keyA, keyB] $ \k -> do
+      orville setup (requestStop k)
+      void (reaches setup k Stopped)
+
+{- | B5: B's candidate is being verified when A's Planner ends unsettled. B's
+checks finish (they ask no provider), but its Reviewer is not sent until A's
+end is confirmed; then B goes on.
+-}
+uncertaintyGate :: Assertion
+uncertaintyGate =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      confirming yes = atomicModifyIORef' (fixtureConfirms fixture) (const (yes, ()))
+    (a, _) <- readyProject setup "Unsettled planner"
+    (b, _) <- readyProject setup "Verifying meanwhile"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    orville setup (saveAccount (\account -> account {S.accountConcurrency = 2}))
+    {- A starts first (the fixture's "VMs" share one machine: preparing A's
+    workspace ends every role account's processes there, as it would in A's
+    own VM), and its Planner is held until B verifies. -}
+    working <- newIORef False
+    release <- newIORef False
+    confirming False
+    script
+      fixture
+      [ (Planner, heldUntil working release unsettledEnd)
+      , (Planner, simpleContract "b" "sleep 6; test -f b.txt" "tests/b.sh" ["b.txt"])
+      , (Implementer, candidate [("b.txt", "b")])
+      ]
+    keyA <- started setup a unitA
+    until' "A's Planner to work" (readIORef working)
+    keyB <- started setup b unitB
+    _ <- reaches setup keyB Verifying
+    atomicModifyIORef' release (const (True, ()))
+    _ <- reaches setup keyA Attention
+    until' "B's Reviewer to wait for the provider's state" (("could not be confirmed ended" `T.isInfixOf`) . E.runWaiting <$> runOf setup keyB)
+    checksB <- checksOf setup keyB
+    runB <- runOf setup keyB
+    assertBool
+      ("B's checks ran: " <> show [(E.checkName c, E.checkExit c, E.checkAttempt c, E.checkMillis c, E.checkStdout c, E.checkStderr c) | c <- checksB] <> " at " <> T.unpack (stageText (E.runStage runB)) <> ": " <> T.unpack (E.runFeedback runB))
+      (L.any (\c -> E.checkOutcome c == E.CheckPassed && E.checkAttempt c == 1) checksB)
+    assertEqual "B's Reviewer was not sent" [] =<< promptsTo fixture Reviewer
+    script fixture [(Reviewer, accept)]
+    confirming True
+    _ <- reaches setup keyB Accepted
+    orville setup (requestStop keyA)
+    void (reaches setup keyA Stopped)

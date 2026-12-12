@@ -38,8 +38,10 @@ source-repository head
 library
   exposed-modules:
       Lockstep.Admission
+      Lockstep.Capacity
       Lockstep.Components.Attributes
       Lockstep.Components.Board
+      Lockstep.Components.Capacity
       Lockstep.Components.Common
       Lockstep.Components.Engineering
       Lockstep.Components.Icon
@@ -61,6 +63,7 @@ library
       Lockstep.Data.ProjectConfiguration
       Lockstep.Data.Repository
       Lockstep.Data.Roles
+      Lockstep.Data.Schedule
       Lockstep.Data.Session
       Lockstep.Data.Text
       Lockstep.Data.Workspace
@@ -73,6 +76,7 @@ library
       Lockstep.Database.Schema.Engineering
       Lockstep.Database.Schema.Human
       Lockstep.Database.Schema.Project
+      Lockstep.Database.Schema.Schedule
       Lockstep.Database.Schema.Session
       Lockstep.Database.Schema.WorkUnit
       Lockstep.Database.Triggers
@@ -97,6 +101,7 @@ library
       Lockstep.Kernel.Queue
       Lockstep.Kernel.Repository
       Lockstep.Kernel.Runner
+      Lockstep.Kernel.Schedule
       Lockstep.Mounts
       Lockstep.Projects
       Lockstep.ProviderAccount
@@ -104,6 +109,7 @@ library
       Lockstep.Routes.Common
       Lockstep.Routes.Engineering
       Lockstep.Routes.Home
+      Lockstep.Routes.Overrides
       Lockstep.Routes.Projects
       Lockstep.Routes.Respond
       Lockstep.Routes.Session
@@ -267,6 +273,8 @@ test-suite lockstep-unit
       Lockstep.Kernel.RemoteTest
       Lockstep.Kernel.RepositoryTest
       Lockstep.Kernel.RunnerTest
+      Lockstep.Kernel.ScheduleTest
+      Lockstep.ProviderPanelTest
       Lockstep.SetupTest
   hs-source-dirs:
       test/unit
@@ -277,6 +285,7 @@ test-suite lockstep-unit
       QuickCheck
     , aeson
     , base
+    , brigid
     , bytestring
     , containers
     , flipstone-prelude
@@ -286,4 +295,5 @@ test-suite lockstep-unit
     , tasty-hunit
     , tasty-quickcheck
     , text
+    , time
   default-language: GHC2021

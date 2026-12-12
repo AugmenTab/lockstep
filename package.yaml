@@ -109,6 +109,7 @@ tests:
     dependencies:
       - lockstep
       - aeson
+      - brigid
       - bytestring
       - containers
       - QuickCheck
@@ -116,6 +117,7 @@ tests:
       - tasty-hunit
       - tasty-quickcheck
       - text
+      - time
     ghc-options:
       - -threaded
       - -rtsopts

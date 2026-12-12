@@ -21,6 +21,8 @@ module Lockstep.Routes.Respond
   , ownerPage
   , notFound
   , stateDirectory
+  , installation
+  , engineerSettings
   , hostHome
   ) where
 
@@ -38,12 +40,15 @@ import Orb qualified
 import Shrubbery qualified
 import System.IO (FilePath)
 
+import Lockstep.Capacity (Installation, fromVmAllocation, loadInstallation)
 import Lockstep.Components.Attributes (classes)
+import Lockstep.Components.Capacity (Inherited (..))
 import Lockstep.Components.Common (shellFor)
 import Lockstep.Components.Page (Active (..), Drawer, bareDocument, page)
 import Lockstep.Config qualified as Config
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Database qualified as DB
+import Lockstep.Engine (effectiveSetting)
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Projects (ProjectView (..), listProjectSummaries, loadProject)
@@ -190,6 +195,20 @@ notFound owner =
 stateDirectory :: Lockstep FilePath
 stateDirectory =
   getConfig (Config.stateDirectory . Config.serverConfig)
+
+-- | Every Engineer and the capacity they share, as the scheduler sees them now.
+installation :: Lockstep (Maybe Installation)
+installation = do
+  directory <- stateDirectory
+  vm <- getConfig (Config.vmAllocation . Config.serverConfig)
+  loadInstallation directory (fromVmAllocation vm)
+
+-- | What a project's Engineer inherits from the installation.
+engineerSettings :: Owner -> Lockstep Inherited
+engineerSettings owner = do
+  setting <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
+  vm <- getConfig (Config.vmAllocation . Config.serverConfig)
+  pure (Inherited setting (fromVmAllocation vm))
 
 -- | The owner's home directory on the host, for paths written with @~@.
 hostHome :: Lockstep (Maybe T.Text)
