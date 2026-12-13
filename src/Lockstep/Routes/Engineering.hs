@@ -116,6 +116,8 @@ data EngineeringForm
   , formRenewUsage :: Bool
   , formEpisode :: Maybe Time.UTCTime
   -- ^ when the question answered began, as the page showed it
+  , formFromInbox :: Bool
+  -- ^ answered from the Inbox, which is shown again after
   }
 
 instance Orb.HasHandler EngineeringPost where
@@ -133,6 +135,7 @@ instance Orb.HasHandler EngineeringPost where
           <*> V.optional F.contractRevisionField V.integral
           <*> V.checkbox F.renewUsageField
           <*> V.optional F.episodeField (V.text `V.chain` V.eitherValidator episodeFromText)
+          <*> fmap (== T.pack "inbox") (V.optionalText F.returnField)
       )
       $ \req owner -> do
         let
@@ -168,7 +171,7 @@ instance Orb.HasHandler EngineeringPost where
                   (Just _, Just shown, Just episode) -> waiting (\run -> approveRevision workspace human run episode shown consent)
                   _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
           case outcome of
-            Right () -> redirect (Common.projectLink project)
+            Right () -> redirect (if formFromInbox body then Common.inboxLink else Common.projectLink project)
             Left reason -> overviewWith Orb.return409 owner view reason
 
 overviewWith :: (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond

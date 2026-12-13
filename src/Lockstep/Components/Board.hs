@@ -215,6 +215,7 @@ workEditor projectName queue unit message =
             [classes "origin-line"]
             [ E.span [classes "small"] [E.text (T.pack "Source")]
             , E.details [] [E.summary [] [E.text (WorkUnit.workSourceLabel source)], E.p [classes "small"] [E.text (WorkUnit.workSourceDetail source)]]
+            , E.a [classes "outline", A.href (Common.unitTalkLink key)] [E.text (T.pack "Discuss with Engineer")]
             ]
         , E.form
             [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.saveWorkUnitLink key), A.id (elementId 'w' "ork-form")]

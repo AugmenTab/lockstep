@@ -12,7 +12,6 @@ module Lockstep.Components.Pages
   , projectPage
   , repositoryPanel
   , settingsPage
-  , inboxPage
   , engineersPage
   , sessionOpeningPage
   , sessionEndedPage
@@ -570,16 +569,6 @@ settingsBody owner account setting found section =
       _ ->
         [ unavailablePanel (settingsSectionLabel section) (T.pack "This part of Lockstep is not available in this release. Nothing here can be changed yet.")
         ]
-
-inboxPage :: Content
-inboxPage =
-  [ E.div
-      [classes "head"]
-      [E.div [] [E.h1 [] [E.text (T.pack "Inbox")], E.p [] [E.text (T.pack "Questions, updates and briefings from your Engineers.")]]]
-  , E.div
-      [classes "panel setup-no-work"]
-      [E.p [] [E.text (T.pack "No messages. When an Engineer needs you, its project shows Needs your attention and its Overview asks the question.")]]
-  ]
 
 engineersPage :: Eng.ProviderSetting -> Maybe Installation -> Content
 engineersPage setting found =

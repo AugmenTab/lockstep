@@ -16,12 +16,14 @@ import Flipstone.Prelude
 import Orb qualified
 
 import Lockstep.Components.Page (Active (..))
-import Lockstep.Components.Pages (engineersPage, homePage, inboxPage)
+import Lockstep.Components.Pages (engineersPage, homePage)
 import Lockstep.Database qualified as DB
 import Lockstep.Engine (effectiveSetting)
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Projects (listProjectQueues)
+import Lockstep.Routes.Common (InboxFilter (..), InboxScope (..))
 import Lockstep.Routes.Common qualified as Common
+import Lockstep.Routes.Inbox (inboxResponse)
 import Lockstep.Routes.Respond (PageResponses, installation, ownerHandler, ownerPage)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
@@ -56,7 +58,7 @@ instance Orb.HasHandler Inbox where
 
   routeHandler =
     ownerHandler "Inbox" $ \_ owner ->
-      Orb.return200 =<< ownerPage owner ActiveInbox (T.pack "Inbox") [T.pack "Inbox"] Nothing inboxPage
+      inboxResponse Orb.return200 owner NeedsResponseFilter AllProjects Nothing
 
 data Engineers = Engineers
 

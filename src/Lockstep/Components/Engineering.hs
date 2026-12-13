@@ -353,7 +353,11 @@ evidence view found =
     unit = L.find ((== Eng.runUnitId run) . DB.entityKey) (queueUnits (viewQueue view))
     column = fmap (WorkUnit.workUnitColumn . DB.entity) unit
   in
-    [ E.div [classes "section", A.id (elementId 'e' "vidence")] [E.h2 [] [E.text ("Evidence: " <> unitTitle (viewQueue view) r)]]
+    [ E.div
+        [classes "section", A.id (elementId 'e' "vidence")]
+        [ E.h2 [] [E.text ("Evidence: " <> unitTitle (viewQueue view) r)]
+        , E.a [classes "outline", A.href (Common.reviewTalkLink (projectKey view) key)] [E.text "Discuss this result"]
+        ]
     , E.div
         [classes "panel"]
         [ summaryRow "Stage" (stageLabel (Eng.runStage run))

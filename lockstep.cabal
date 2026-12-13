@@ -43,8 +43,10 @@ library
       Lockstep.Components.Board
       Lockstep.Components.Capacity
       Lockstep.Components.Common
+      Lockstep.Components.Conversation
       Lockstep.Components.Engineering
       Lockstep.Components.Icon
+      Lockstep.Components.Inbox
       Lockstep.Components.Page
       Lockstep.Components.Pages
       Lockstep.Components.Planning
@@ -117,8 +119,10 @@ library
       Lockstep.ProviderAccount
       Lockstep.Routes
       Lockstep.Routes.Common
+      Lockstep.Routes.Conversation
       Lockstep.Routes.Engineering
       Lockstep.Routes.Home
+      Lockstep.Routes.Inbox
       Lockstep.Routes.Overrides
       Lockstep.Routes.Planning
       Lockstep.Routes.Projects
