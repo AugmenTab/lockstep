@@ -270,7 +270,12 @@ wrongFolder =
     commitIn right "readme"
     project <- createProject service cookie (adoptForm "App" wrong)
     _ <- applyFolders service
-    failedWith service project (T.pack "Git repository")
+    -- R4: a folder without Git waits for its owner's review; nothing is written to it.
+    eventually "the folder's review to be shown" $ do
+      state <- setupState service project
+      pure $ case state of
+        Repository.NeedsVersionControl _ -> True
+        _ -> False
     -- Corrected in the configuration editor.
     corrected <- post service (Just cookie) (projectPath project <> "/configuration") (adoptForm "App" right)
     replyStatus corrected @?= 303

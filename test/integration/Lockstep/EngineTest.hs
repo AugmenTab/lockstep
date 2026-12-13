@@ -178,6 +178,8 @@ tests =
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
     , testCase "R4: a remote repository is cloned only from a public HTTPS address; a clone that fails leaves its folder empty and says why" cloneIntake
+    , testCase "R4: Approve & start puts the plan's work in Ready and the one scheduler starts its first unit" approveAndStart
+    , testCase "R4: a reply in progress when the service restarts is interrupted, never resent by itself; the thread is kept" conversationRestart
     , testCase "R4: an adopted folder without Git is reviewed before anything is written; version control starts only as allowed, with what was reviewed" nonGitAdoption
     ]
 
@@ -3326,6 +3328,82 @@ plansIntoTheQueue =
       (L.any (\d -> Dependency.dependencyUnitId d == printing && Dependency.dependencyPrerequisiteId d == add && Dependency.dependencyKind d == HumanApproval) edges)
     plans <- documentsPlans <$> documentsOf setup project
     assertEqual "two approved revisions" [Just 2, Just 1] (fmap (planNumber . DB.entity) plans)
+
+approveAndStart :: Assertion
+approveAndStart =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+    (project, _) <- readyProject setup "Started"
+    approvesRequirements setup project "# Calculator\n\nIt adds two numbers given on the command line."
+    script
+      fixture
+      [ (Conversation, answering (Aeson.object ["summary" Aeson..= ("Parse, then add." :: T.Text), "units" Aeson..= [planUnitJson "parse" "1" "Parse input" [], planUnitJson "add" "2" "Add numbers" [("parse", "technical")]]]))
+      , (Planner, simpleContract "parse" "test -f parse.txt" "tests/parse.sh" ["parse.txt"])
+      , (Implementer, candidate [("parse.txt", "parsed")])
+      , (Reviewer, accept)
+      ]
+    asked <- talkTo setup project "ask-plan" [("submission", "plan-1")]
+    assertEqual "a plan is asked for" 303 (replyStatus asked)
+    _ <- replied setup project ProjectThread
+    draft <- maybe (assertFailure "no plan draft") pure . documentsPlanDraft =<< documentsOf setup project
+    approved <- planningDo setup project "approve-and-start" [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (planEdits (DB.entity draft)))]
+    assertEqual "the plan is approved and the Engineer started" 303 (replyStatus approved)
+    parse <- unitNamed service project "Parse input"
+    add <- unitNamed service project "Add numbers"
+    -- The one scheduler takes the plan's work in its order: the prerequisite first, the dependent unit waits.
+    untilWithin 30 "the first unit's run to start" (not . L.null <$> runsOf setup parse)
+    assertBool "the dependent unit has no run while its prerequisite is not done" . L.null =<< runsOf setup add
+    key <-
+      runsOf setup parse >>= \found -> case found of
+        [r] -> pure (DB.entityKey r)
+        _ -> assertFailure "one run was expected"
+    untilWithin 60 "the run to finish its work" ((== Accepted) . E.runStage <$> runOf setup key)
+    assertBool "the dependent unit still waits: its prerequisite awaits the person" . L.null =<< runsOf setup add
+    o <- owner setup
+    entries <- orville setup (loadInbox (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)))
+    assertEqual
+      "the plan's entry says the Engineer was started"
+      ["Approved, and the Engineer started"]
+      [noticeResolution (DB.entity (entryNotice e)) | e <- entries, noticeKind (DB.entity (entryNotice e)) == NoticePlan]
+
+{- | A reply being answered when the service stops is interrupted, never sent
+again by itself; the thread before it is kept, and the person can send it again.
+-}
+conversationRestart :: Assertion
+conversationRestart =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Remembers"
+    script fixture [(Conversation, answering (engineerAnswer "Start with the parser." []))]
+    first <- talkTo setup project "send" [("body", "Where do we start?"), ("submission", "one")]
+    assertEqual "the first message is sent" 303 (replyStatus first)
+    _ <- replied setup project ProjectThread
+    working <- newIORef False
+    release <- newIORef False
+    script fixture [(Conversation, heldUntil working release (answering (engineerAnswer "This answer is never recorded." [])))]
+    second <- talkTo setup project "send" [("body", "And then?"), ("submission", "two")]
+    assertEqual "the second message is sent" 303 (replyStatus second)
+    untilWithin 30 "the reply to be in progress" (readIORef working)
+    serviceRestart (setupService setup)
+    atomicModifyIORef' release (const (True, ()))
+    thread <- replied setup project ProjectThread
+    assertEqual "both messages and both replies are kept" 4 (L.length thread)
+    assertEqual
+      "the first reply is answered, the one in progress interrupted"
+      [Nothing, replyText ReplyAnswered, Nothing, replyText ReplyInterrupted]
+      (fmap stateIn thread)
+    interrupted <- lastReply thread
+    script fixture [(Conversation, answering (engineerAnswer "Then the evaluator." []))]
+    again <- talkTo setup project "send-again" [("message", T.unpack (identityText (DB.entityKey interrupted)))]
+    assertEqual "it is sent again" 303 (replyStatus again)
+    final <- replied setup project ProjectThread
+    answered <- lastReply final
+    assertEqual "the new reply is answered" (replyText ReplyAnswered) (stateIn answered)
+    assertEqual "with the Engineer's answer" "Then the evaluator." (messageBody (DB.entity answered))
+    assertEqual "the Engineer was asked three times in all" 3 . L.length =<< promptsTo fixture Conversation
 
 inboxAnswers :: Assertion
 inboxAnswers =
