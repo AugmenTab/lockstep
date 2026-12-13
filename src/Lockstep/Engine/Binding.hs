@@ -110,7 +110,7 @@ bindingProblem recorded now =
     [ (same E.bindingRepository && same E.bindingFolder && same E.bindingGrant, "the project's folder was changed or authorized again")
     , (same E.bindingGitIdentity, "the folder holds another Git directory")
     , (same E.bindingWriter, "the permission to write in the repository was changed")
-    , (same (configBaseBranch . config) && same (configKind . config) && same (configRepository . config), "the project's repository settings changed")
+    , (same (configBaseBranch . config) && same (configKind . config) && same (configRepository . config) && same (configCloneSource . config), "the project's repository settings changed")
     , (same (configBuildCommand . config) && same (configTestCommand . config), "the project's build or test command changed")
     , (same (configConstraints . config), "the project's constraints changed")
     , (same (configEnvironment . config) && same (configProvider . config) && same (configDelivery . config), "the project's Engineer settings changed")

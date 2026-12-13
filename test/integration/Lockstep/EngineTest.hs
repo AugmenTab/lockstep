@@ -61,6 +61,7 @@ import Lockstep.Capacity
   , saveLimits
   )
 import Lockstep.Conversation (ThreadView (..), loadThread)
+import Lockstep.Data.CloneSource (cloneSourceToText)
 import Lockstep.Data.Conversation (Message (..), Proposal (..), ReplyState (..), Thread (..), replyOpen, replyStateText)
 import Lockstep.Data.Dependency qualified as Dependency
 import Lockstep.Data.Engineer qualified as Engineer
@@ -175,6 +176,7 @@ tests =
     , testCase "R4: the Engineer answers a conversation from the project's commit, read-only, with no run; its proposals are recorded only by the person; a reply is cancelled and sent again" talksAndRecords
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
+    , testCase "R4: a remote repository is cloned only from a public HTTPS address; a clone that fails leaves its folder empty and says why" cloneIntake
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -3373,3 +3375,31 @@ inboxAnswers =
       (fmap (noticeEpisode . DB.entity . entryNotice) asking)
     orville setup (requestStop key)
     void (reaches setup key Stopped)
+
+cloneIntake :: Assertion
+cloneIntake =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = Just (setupCookie setup)
+      remote name address = setupForm [("name", name), ("kind", "new"), ("repository", "remote"), ("clone_from", address), ("location", serviceHome service <> "/" <> name)]
+    -- Unsafe or unsupported addresses are refused before any folder is asked for.
+    for_
+      ["http://github.com/o/p.git", "ssh://git@github.com/o/p.git", "file:///srv/repo", "https://user:secret@github.com/o/p.git", "https://localhost/o/p.git", "https://10.0.0.5/o/p.git", ""]
+      $ \address -> do
+        refused <- post service cookie "/projects/setup" (remote "Refused" address)
+        assertBool ("refused, with the setup shown again: " <> address) (replyStatus refused /= 303)
+    assertEqual "no project was made" [] . fmap (Project.projectNameToText . Project.projectName . DB.entity) =<< orville setup (O.findEntitiesBy DB.projectTable mempty)
+    -- A public address this offline test cannot reach: the clone fails honestly and leaves nothing.
+    project <- createProject service (setupCookie setup) (remote "Unreachable" "https://github.com/lockstep-test/absent.git")
+    state <- waitForSetup service project
+    case state of
+      Repository.SetupFailed reason -> assertBool ("the failure says the clone failed: " <> T.unpack reason) ("could not clone the repository" `T.isInfixOf` reason)
+      _ -> assertFailure "the clone of an unreachable repository did not fail"
+    left <- listDirectory (serviceHome service <> "/Unreachable")
+    assertEqual "nothing is left in the folder: no repository, no unfinished clone" [] left
+    view <- loadView service project
+    assertEqual
+      "the project records where it would be cloned from"
+      (Just "https://github.com/lockstep-test/absent.git")
+      (cloneSourceToText <$> configCloneSource (Project.projectConfiguration (DB.entity (viewProject view))))

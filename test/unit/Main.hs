@@ -6,6 +6,7 @@ import Flipstone.Prelude
 import Test.Tasty (defaultMain, testGroup)
 
 import Lockstep.ConfigTest qualified as ConfigTest
+import Lockstep.Data.CloneSourceTest qualified as CloneSourceTest
 import Lockstep.Engine.EndingTest qualified as EndingTest
 import Lockstep.Kernel.CandidateTest qualified as CandidateTest
 import Lockstep.Kernel.EngineeringTest qualified as EngineeringTest
@@ -30,6 +31,7 @@ main =
       , SetupTest.tests
       , RepositoryTest.tests
       , RemoteTest.tests
+      , CloneSourceTest.tests
       , GitBasisTest.tests
       , RunnerTest.tests
       , EngineeringTest.tests

@@ -34,6 +34,7 @@ import Flipstone.Prelude
 import Orb qualified
 
 import Lockstep.Data.BranchName (BranchName, branchNameFromText, branchNameToText)
+import Lockstep.Data.CloneSource (cloneSourceFromText, cloneSourceToText)
 import Lockstep.Data.HostPath (HostPath, authorizableDirectory, hostPathChild, hostPathFromText, hostPathToText)
 import Lockstep.Data.Project (ProjectName, projectNameFromText)
 import Lockstep.Data.ProjectConfiguration
@@ -77,6 +78,7 @@ data SetupDraft
   , draftRepository :: RepositoryChoice
   , draftLocation :: T.Text
   , draftBranch :: T.Text
+  , draftCloneSource :: T.Text
   , draftSources :: [WorkSourceKind]
   , draftProvider :: ProviderChoice
   , draftEnvironment :: EnvironmentChoice
@@ -96,6 +98,7 @@ emptyDraft =
     , draftRepository = CreateFolder
     , draftLocation = T.empty
     , draftBranch = T.empty
+    , draftCloneSource = T.empty
     , draftSources = [DirectRequests]
     , draftProvider = InstallationDefault
     , draftEnvironment = EngineerPrepares
@@ -116,6 +119,7 @@ draftFromProject name description path config =
     , draftRepository = configRepository config
     , draftLocation = hostPathToText path
     , draftBranch = maybe T.empty branchNameToText (configBaseBranch config)
+    , draftCloneSource = maybe T.empty cloneSourceToText (configCloneSource config)
     , draftSources = configSources config
     , draftProvider = configProvider config
     , draftEnvironment = configEnvironment config
@@ -178,6 +182,7 @@ setupSubmissionValidator =
         <*> enumOr F.repositoryField repositoryChoiceToText CreateFolder
         <*> V.optionalText F.locationField
         <*> V.optionalText F.branchField
+        <*> V.optionalText F.cloneSourceField
         <*> V.withDefault [] (V.optional F.sourcesField (V.list (V.boundedEnum workSourceKindToText)))
         <*> enumOr F.providerField providerChoiceToText InstallationDefault
         <*> enumOr F.environmentField environmentChoiceToText EngineerPrepares
@@ -227,6 +232,7 @@ repositoryProblem home draft =
     Just (1, problem) -> Just problem
     _ ->
       case (draftRepository draft, T.null (T.strip (draftLocation draft))) of
+        (RemoteRepository, _) | Left problem <- cloneSourceFromText (draftCloneSource draft) -> Just (T.pack problem)
         (LocalFolder, True) -> Just (T.pack "Enter the existing folder's full path.")
         (_, True) -> branchProblem (draftBranch draft)
         _ ->
@@ -266,6 +272,11 @@ draftConfiguration draft =
     , configBuildCommand = T.strip (draftBuild draft)
     , configTestCommand = T.strip (draftTest draft)
     , configDelivery = draftDelivery draft
+    , -- Only a remote repository has one; a problem with it is reported by 'repositoryProblem'.
+      configCloneSource =
+        if draftRepository draft == RemoteRepository
+          then either (const Nothing) Just (cloneSourceFromText (draftCloneSource draft))
+          else Nothing
     }
 
 -- | A draft that can become a project.
@@ -299,10 +310,12 @@ completeSetup home projectsDirectory draft =
           , validDescription = T.strip (draftDescription draft)
           , validConfiguration = draftConfiguration draft
           , validFolder = folder
-          , validOrigin =
-              case draftKind draft of
-                NewProject -> CreatedByLockstep
-                ExistingProject -> AdoptedExisting
+          , -- A clone is made by Lockstep in a new folder, whichever kind of project it is.
+            validOrigin =
+              case (draftKind draft, draftRepository draft) of
+                (_, RemoteRepository) -> CreatedByLockstep
+                (NewProject, _) -> CreatedByLockstep
+                (ExistingProject, _) -> AdoptedExisting
           }
 
 -- | A folder name for a project: lowercase letters, digits and dashes.

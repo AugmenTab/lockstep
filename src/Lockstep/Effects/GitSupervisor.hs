@@ -40,7 +40,9 @@ module Lockstep.Effects.GitSupervisor
   , commitChanges
   , initializeRepository
   , stageRepository
+  , cloneRepository
   , publishStaged
+  , checkOutPublished
   , startingDirectory
   , startingName
   , startedBy
@@ -173,7 +175,12 @@ git extra repo args = do
 stdout and stderr when Git exited, a refusal code when it did not.
 -}
 gitExit :: [(T.Text, T.Text)] -> FilePath -> [String] -> IO (Either T.Text (Int, BS.ByteString, BS.ByteString))
-gitExit extra repo args = do
+gitExit =
+  gitExitWithin 60000
+
+-- | 'gitExit' with its own wall clock limit, in milliseconds.
+gitExitWithin :: Int -> [(T.Text, T.Text)] -> FilePath -> [String] -> IO (Either T.Text (Int, BS.ByteString, BS.ByteString))
+gitExitWithin millis extra repo args = do
   home <- fromMaybe "/tmp" <$> lookupEnv "HOME"
   cancel <- newCancel
   let
@@ -192,7 +199,7 @@ gitExit extra repo args = do
         { runArgv = fmap T.pack ("git" : "--no-pager" : "-C" : repo : safety <> args)
         , runDirectory = T.pack "/"
         , runEnvironment = env
-        , runLimits = Limits {limitWallMillis = 60000, limitStdoutBytes = 33554432, limitStderrBytes = 65536}
+        , runLimits = Limits {limitWallMillis = millis, limitStdoutBytes = 33554432, limitStderrBytes = 65536}
         }
   pure $ case result of
     Left code -> Left (T.pack "git-unavailable " <> code)
@@ -813,6 +820,78 @@ publishStaged repo token = do
     (False, Left (_ :: IOException), _) -> pure (Left (T.pack "not-staged"))
     (False, _, Left (_ :: IOException)) -> pure (Left (T.pack "not-staged"))
     _ -> pure (Left (T.pack "not-staged"))
+
+{- | 'stageRepository' for a remote repository (R4): an anonymous clone of
+the address into 'startingDirectory', over HTTPS only (every other protocol is
+refused, even in a redirect or a submodule), with no hooks or templates, every
+object checked, and within ten minutes; on the given branch, or the remote's
+default one. It is marked for the token and left unpublished, like a built
+repository, and an unfinished clone leaves nothing behind. The working tree is
+untouched: once published, 'checkOutPublished' fills it. Nothing is pushed,
+and no credential is used or kept.
+-}
+cloneRepository :: FilePath -> T.Text -> T.Text -> Maybe T.Text -> IO (Either T.Text ())
+cloneRepository repo token address branch = do
+  let
+    staging = startingDirectory repo token
+    removeQuietly dir =
+      void (try (removeDirectoryRecursive dir) :: IO (Either IOException ()))
+    https =
+      [ (T.pack "GIT_ALLOW_PROTOCOL", T.pack "https")
+      , (T.pack "GIT_ASKPASS", T.pack "/bin/false")
+      ]
+    options =
+      L.concatMap
+        (\o -> ["-c", o])
+        ["protocol.https.allow=always", "transfer.fsckObjects=true", "submodule.recurse=false", "http.followRedirects=initial"]
+    clone =
+      options
+        <> ["clone", "--bare", "--quiet", "--template=", "--no-recurse-submodules"]
+        <> maybe [] (\b -> ["--branch", T.unpack b]) branch
+        <> ["--", T.unpack address, staging]
+    steps = do
+      cloned <- gitExitWithin 600000 https repo clone
+      case cloned of
+        Left code -> pure (Left code)
+        Right (code, _, err)
+          | code /= 0 -> pure (Left (T.pack "clone-failed: " <> T.take 300 (T.strip (TE.decodeUtf8With lenientDecode err))))
+          | otherwise -> do
+              worktree <- git [] staging ["config", "core.bare", "false"]
+              taken <- doesPathExist (repo <> "/.git")
+              case worktree of
+                Left code' -> pure (Left code')
+                Right _
+                  | taken -> pure (Left (T.pack "git-exists"))
+                  | otherwise -> Right () <$ BS.writeFile (startedMarker staging) (TE.encodeUtf8 token)
+  made <-
+    try $ do
+      -- An earlier clone for this token that was interrupted was never published: begin again.
+      leftover <- try (getSymbolicLinkStatus staging)
+      case leftover of
+        Right s | isDirectory s -> removeQuietly staging
+        Right _ -> pure ()
+        Left (_ :: IOException) -> pure ()
+      result <- steps
+      either (const (removeQuietly staging)) (const (pure ())) result
+      pure result
+  pure $ case made of
+    Right result -> result
+    Left (e :: IOException) -> Left (T.pack "clone-failed: " <> T.take 200 (T.pack (show e)))
+
+{- | Fills the working tree of a published clone from its @HEAD@, once: only
+while it has no index yet, and never over a file already there (Git refuses
+to overwrite one). The repository's own programs stay switched off.
+-}
+checkOutPublished :: FilePath -> IO (Either T.Text ())
+checkOutPublished repo = do
+  indexed <- doesPathExist (repo <> "/.git/index")
+  if indexed
+    then pure (Right ())
+    else do
+      read' <- git [] repo ["read-tree", "HEAD"]
+      case read' of
+        Left code -> pure (Left code)
+        Right _ -> void <$> git [] repo ["checkout-index", "--all"]
 
 -- | Where 'stageRepository' builds the repository for the token, inside the directory.
 startingDirectory :: FilePath -> T.Text -> FilePath

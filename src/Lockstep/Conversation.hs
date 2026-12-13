@@ -38,7 +38,7 @@ module Lockstep.Conversation
   , newSubmissionKey
   ) where
 
-import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
 import Control.Exception (finally)
 import Control.Monad (unless)
@@ -62,6 +62,7 @@ import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
 import System.IO (FilePath)
 import Text.Show (show)
+import UnliftIO.Async qualified as Async
 
 import Lockstep.Capacity
   ( admitInvocation
@@ -344,11 +345,12 @@ runConversations engine = do
         if Map.member key running
           then pure running
           else do
-            thread <- forkIO (answerOnce engine key `finally` modifyMVar_ answering (pure . Map.delete key))
-            pure (Map.insert key (thread :: ThreadId) running)
+            thread <- Async.async (answerOnce engine key `finally` modifyMVar_ answering (pure . Map.delete key))
+            pure (Map.insert key thread running)
+    -- Each thread is ended and waited for: none outlives the service's database pool.
     stopAll = do
       running <- readMVar answering
-      for_ (Map.elems running) killThread
+      for_ (Map.elems running) Async.cancel
   loop 0 `finally` stopAll
  where
   waitingReplies =

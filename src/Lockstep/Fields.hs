@@ -12,6 +12,7 @@ module Lockstep.Fields
   , repositoryField
   , locationField
   , branchField
+  , cloneSourceField
   , sourcesField
   , providerField
   , environmentField
@@ -123,6 +124,9 @@ locationField = name 'l' "ocation"
 
 branchField :: B.Name
 branchField = name 'b' "ranch"
+
+cloneSourceField :: B.Name
+cloneSourceField = name 'c' "lone_from"
 
 sourcesField :: B.Name
 sourcesField = name 's' "ources"

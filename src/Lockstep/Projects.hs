@@ -69,7 +69,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isJust, mapMaybe)
+import Data.Maybe (catMaybes, isJust, isNothing, mapMaybe)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
@@ -81,16 +81,17 @@ import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import System.Directory (doesDirectoryExist, doesPathExist, listDirectory)
 import System.IO (FilePath)
 
-import Lockstep.Data.BranchName (branchNameToText)
+import Lockstep.Data.BranchName (BranchName, branchNameToText)
+import Lockstep.Data.CloneSource (CloneSource, cloneSourceToText)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (HostPath, hostPathToFilePath, hostPathToText, hostPathsOverlap)
 import Lockstep.Data.Project qualified as Project
-import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
+import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..), RepositoryChoice (..))
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorktreeState)
-import Lockstep.Effects.GitSupervisor (CommitMeta (..), holdsCommit, publishStaged, stageRepository, startedBy, startingDirectory, startingName)
+import Lockstep.Effects.GitSupervisor (CommitMeta (..), checkOutPublished, cloneRepository, holdsCommit, publishStaged, stageRepository, startedBy, startingDirectory, startingName)
 import Lockstep.Effects.Sync (SyncPoint (..), syncPoint)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Engineering (Stage (..))
@@ -297,6 +298,7 @@ saveConfiguration project name description config =
               { configKind = configKind saved
               , configRepository = configRepository saved
               , configBaseBranch = configBaseBranch saved
+              , configCloneSource = configCloneSource saved
               }
         if engaged && kept /= saved
           then pure (Left (T.pack "The Engineer is working on this project, or waiting for your answer about it, with these settings. Stop that run before changing them (the name and description can still be changed)."))
@@ -353,6 +355,7 @@ authorizeChange project repository setup =
                   { configKind = configKind chosen
                   , configRepository = configRepository chosen
                   , configBaseBranch = configBaseBranch chosen
+                  , configCloneSource = configCloneSource chosen
                   }
                 :| []
             )
@@ -647,18 +650,11 @@ settleSetup seen answer = do
           let
             repository = DB.entity r
             path = Repository.repositoryPath repository
-            attempt x =
-              ( Repository.repositoryPath x
-              , Repository.repositoryOrigin x
-              , Repository.repositoryGrant x
-              , Repository.repositoryAwaits x
-              , Repository.setupStatus (Repository.repositorySetup x)
-              )
             decision =
               case answer of
                 Just (Answer generation status) | generation >= Repository.repositoryAwaits repository -> Just status
                 _ -> Nothing
-          if attempt (DB.entity seen) /= attempt repository
+          if setupAttempt (DB.entity seen) /= setupAttempt repository
             then pure NothingMore
             else case Repository.repositorySetup repository of
               Repository.AwaitingAccess -> do
@@ -681,15 +677,56 @@ settleSetup seen answer = do
               Repository.SetupFailed _ -> pure NothingMore
   case followUp of
     NothingMore -> pure ()
-    PublishStaged path token -> void (liftIO (publishStaged path token))
+    PublishStaged path token cloned -> do
+      published <- liftIO (publishStaged path token)
+      when (cloned && isRight published) (void (liftIO (checkOutPublished path)))
+    CloneInto r path token source branch -> do
+      cloned <- liftIO (cloneRepository path token (cloneSourceToText source) (branchNameToText <$> branch))
+      O.withTransaction $ do
+        lockFolders
+        current <- lockRepository (DB.entityKey r)
+        for_ current $ \now ->
+          -- Recorded only for the same setup attempt, not yet built: a change or retry meanwhile begins again.
+          when
+            ( setupAttempt (DB.entity now) == setupAttempt (DB.entity r)
+                && isNothing (Repository.repositoryStaged (DB.entity now))
+                && isNothing (Repository.repositoryGitIdentity (DB.entity now))
+            )
+            $ case cloned of
+              Left reason ->
+                recordFailure now (T.pack "Lockstep could not clone the repository (" <> reason <> T.pack "). Check that the address is a public repository reachable over HTTPS, then choose Try again.")
+              Right () -> do
+                made <- liftIO (directoryIdentity (startingDirectory path token))
+                case made of
+                  Nothing -> recordFailure now (T.pack "Lockstep could not prepare the cloned repository in the folder. Choose Try again.")
+                  Just identity -> waitForAnswer now (DB.entity now) {Repository.repositoryStaged = Just (Repository.StagedDirectory identity)}
+
+-- | What identifies one attempt at setting a repository up: a change or retry makes another.
+setupAttempt :: Repository.Repository -> (HostPath, Repository.RepositoryOrigin, Repository.FolderGrant, Repository.MountGeneration, Repository.SetupStatus)
+setupAttempt x =
+  ( Repository.repositoryPath x
+  , Repository.repositoryOrigin x
+  , Repository.repositoryGrant x
+  , Repository.repositoryAwaits x
+  , Repository.setupStatus (Repository.repositorySetup x)
+  )
+
+-- | Records the repository as changed, waiting for the launcher's answer to a new request.
+waitForAnswer :: O.MonadOrville m => DB.Entity Repository.Repository -> Repository.Repository -> m ()
+waitForAnswer r changed = do
+  request <- newRequest
+  O.updateEntity DB.repositoryTable (DB.entityKey r) changed {Repository.repositoryAwaits = request}
 
 {- | What a settled setup leaves to do once its transaction is committed:
 publishing the repository Lockstep built, now that its directory's host
-identity is recorded (so a crash between the two finds the binding).
+identity is recorded (so a crash between the two finds the binding), and
+checking a published clone out; or cloning a remote repository, which can take
+minutes and so is never done while the folders are locked.
 -}
 data FollowUp
   = NothingMore
-  | PublishStaged FilePath T.Text
+  | PublishStaged FilePath T.Text Bool
+  | CloneInto (DB.Entity Repository.Repository) FilePath T.Text CloneSource (Maybe BranchName)
 
 differentRepository :: T.Text
 differentRepository =
@@ -736,37 +773,48 @@ startRepository r git staged = do
     token = identityText (DB.entityKey r)
     starting = startingDirectory path token
     ours (Staged name _) = name == T.pack (startingName token)
-    askAgain changed = do
-      request <- newRequest
-      O.updateEntity DB.repositoryTable (DB.entityKey r) changed {Repository.repositoryAwaits = request}
+    askAgain = waitForAnswer r
+  project <- projectOfRepository repository
+  let
+    config = Project.projectConfiguration . DB.entity <$> project
+    -- A remote repository's clone, rather than a new repository.
+    cloneFrom = config >>= \c -> if configRepository c == RemoteRepository then configCloneSource c else Nothing
+    cloned = isJust cloneFrom
   published <- liftIO (doesPathExist (path <> "/.git"))
   case (Repository.repositoryGitIdentity repository, published) of
     (Just bound, True) ->
       case git of
-        Just seenNow | seenNow == bound -> NothingMore <$ inspect r git
+        Just seenNow | seenNow == bound -> do
+          -- A clone published before an interruption is checked out now, if it was not yet.
+          when cloned (void (liftIO (checkOutPublished path)))
+          NothingMore <$ inspect r git
         Just _ -> NothingMore <$ recordFailure r replacedWhileStarting
         Nothing -> NothingMore <$ askAgain repository
     (Just bound, False) ->
       case staged of
-        Just s@(Staged _ identity) | ours s && identity == bound -> PublishStaged path token <$ askAgain repository
+        Just s@(Staged _ identity) | ours s && identity == bound -> PublishStaged path token cloned <$ askAgain repository
         _ -> NothingMore <$ recordFailure r replacedWhileStarting
     (Nothing, _) -> do
       seenHere <- liftIO (directoryIdentity starting)
       case (Repository.repositoryStaged repository, staged) of
         (Just (Repository.StagedDirectory recorded), Just s@(Staged _ identity))
           | ours s && seenHere == Just recorded && not published ->
-              PublishStaged path token
+              PublishStaged path token cloned
                 <$ askAgain repository {Repository.repositoryGitIdentity = Just identity, Repository.repositoryStaged = Nothing}
         _ -> do
-          project <- projectOfRepository repository
-          built <- liftIO (createRepository path token project)
-          case built of
-            Left reason -> NothingMore <$ recordFailure r reason
-            Right () -> do
-              made <- liftIO (directoryIdentity starting)
-              case made of
-                Nothing -> NothingMore <$ recordFailure r (T.pack "Lockstep could not prepare the repository in the folder. Choose Try again.")
-                Just identity -> NothingMore <$ askAgain repository {Repository.repositoryStaged = Just (Repository.StagedDirectory identity)}
+          ready <- liftIO (startable path token)
+          case (ready, cloneFrom) of
+            (Left reason, _) -> NothingMore <$ recordFailure r reason
+            (Right (), Just source) -> pure (CloneInto r path token source (config >>= configBaseBranch))
+            (Right (), Nothing) -> do
+              built <- liftIO (createRepository path token project)
+              case built of
+                Left reason -> NothingMore <$ recordFailure r reason
+                Right () -> do
+                  made <- liftIO (directoryIdentity starting)
+                  case made of
+                    Nothing -> NothingMore <$ recordFailure r (T.pack "Lockstep could not prepare the repository in the folder. Choose Try again.")
+                    Just identity -> NothingMore <$ askAgain repository {Repository.repositoryStaged = Just (Repository.StagedDirectory identity)}
 
 replacedWhileStarting :: T.Text
 replacedWhileStarting =
@@ -856,22 +904,11 @@ written to.
 -}
 createRepository :: FilePath -> T.Text -> Maybe (DB.Entity Project.Project) -> IO (Either T.Text ())
 createRepository path token project = do
-  contents <- try (listDirectory path)
   let
     config = Project.projectConfiguration . DB.entity <$> project
     branch = maybe (T.pack "main") branchNameToText (config >>= configBaseBranch)
-    notEmpty = Left (T.pack "The folder is not empty. Choose a new or empty folder, or adopt it as an existing project instead.")
-  case contents of
-    Left (_ :: IOException) -> pure (Left (T.pack "Lockstep cannot read the project folder."))
-    Right [] -> start branch
-    Right [entry] | entry == startingName token -> start branch
-    Right [entry] | entry == ".git" -> do
-      ours <- startedBy path token
-      pure $
-        if ours
-          then Left (T.pack "This folder holds a repository Lockstep began but could not confirm as the one it built, so it is not used. Empty the folder or choose another, then save the project's configuration again.")
-          else notEmpty
-    Right _ -> pure notEmpty
+  ready <- startable path token
+  either (pure . Left) (const (start branch)) ready
  where
   gitProblem code =
     T.pack "Git could not create the repository (" <> code <> T.pack ")."
@@ -886,6 +923,28 @@ createRepository path token project = do
           }
     made <- stageRepository path token branch meta
     pure (either (Left . gitProblem) (const (Right ())) made)
+
+{- | Whether a new repository (built or cloned) may be started in the folder:
+it is empty, or holds only this start's unfinished build. Anything else,
+including any other repository and one this start published but never bound,
+is refused and never written to.
+-}
+startable :: FilePath -> T.Text -> IO (Either T.Text ())
+startable path token = do
+  contents <- try (listDirectory path)
+  let
+    notEmpty = Left (T.pack "The folder is not empty. Choose a new or empty folder, or adopt it as an existing project instead.")
+  case contents of
+    Left (_ :: IOException) -> pure (Left (T.pack "Lockstep cannot read the project folder."))
+    Right [] -> pure (Right ())
+    Right [entry] | entry == startingName token -> pure (Right ())
+    Right [entry] | entry == ".git" -> do
+      ours <- startedBy path token
+      pure $
+        if ours
+          then Left (T.pack "This folder holds a repository Lockstep began but could not confirm as the one it built, so it is not used. Empty the folder or choose another, then save the project's configuration again.")
+          else notEmpty
+    Right _ -> pure notEmpty
 
 recordFailure :: O.MonadOrville m => DB.Entity Repository.Repository -> T.Text -> m ()
 recordFailure r reason =

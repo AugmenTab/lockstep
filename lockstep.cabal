@@ -54,6 +54,7 @@ library
       Lockstep.Config
       Lockstep.Conversation
       Lockstep.Data.BranchName
+      Lockstep.Data.CloneSource
       Lockstep.Data.Commit
       Lockstep.Data.Conversation
       Lockstep.Data.Dependency
@@ -170,6 +171,7 @@ library
     , json-fleece-core
     , memory
     , mtl
+    , network-uri
     , non-empty-text
     , orb
     , orville-postgresql
@@ -280,6 +282,7 @@ test-suite lockstep-unit
   main-is: Main.hs
   other-modules:
       Lockstep.ConfigTest
+      Lockstep.Data.CloneSourceTest
       Lockstep.Engine.EndingTest
       Lockstep.Kernel.CandidateTest
       Lockstep.Kernel.EngineeringTest
