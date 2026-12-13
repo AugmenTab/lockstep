@@ -114,7 +114,7 @@ configurationProblem config
   | L.null (configSources config) =
       Just (2, T.pack "Choose at least one work source.")
   | not (L.all workSourceKindAvailable (configSources config)) =
-      Just (2, T.pack "Only direct requests are available as a work source today.")
+      Just (2, T.pack "Only an implementation plan and direct requests are available as work sources today.")
   | not (providerChoiceAvailable (configProvider config)) =
       Just (3, T.pack "Provider accounts are not connected yet; use the installation default.")
   | not (deliveryAvailable (configDelivery config)) =
@@ -191,7 +191,7 @@ workSourceKindHint kind =
 
 workSourceKindAvailable :: WorkSourceKind -> Bool
 workSourceKindAvailable =
-  (== DirectRequests)
+  (`L.elem` [ImplementationPlan, DirectRequests])
 
 data ProviderChoice
   = InstallationDefault

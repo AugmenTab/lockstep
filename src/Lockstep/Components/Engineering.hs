@@ -601,5 +601,5 @@ modelSettings setting =
           , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text "Save"]]
           ]
       ]
-  , unavailablePanel "Conversation and Bard" "Talking to Engineers and the Bard are not part of this release, so they have no model to choose."
+  , unavailablePanel "Bard" "The Bard is not part of this release, so it has no model to choose. Talking to your Engineer uses the Conversation model above."
   ]

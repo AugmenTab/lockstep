@@ -104,9 +104,9 @@ board returnTo project queue message =
             [ E.input [A.type_ HTML.InputSearch, A.id (elementId 'q' "ueue-search"), ariaLabel (T.pack "Search work"), placeholderText (T.pack "Find work\8230")]
             , E.select
                 [A.id (elementId 'q' "ueue-source"), ariaLabel (T.pack "Filter by work source")]
-                [ E.option [valueText (T.pack "all")] [E.text (T.pack "All sources")]
-                , E.option [valueText (T.pack "Direct request")] [E.text (T.pack "Direct request")]
-                ]
+                ( E.option [valueText (T.pack "all")] [E.text (T.pack "All sources")]
+                    : [E.option [valueText label] [E.text label] | label <- WorkUnit.workSourceLabels]
+                )
             ]
         , E.div
             [classes "actions"]

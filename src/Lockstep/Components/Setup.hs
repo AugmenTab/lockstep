@@ -281,7 +281,7 @@ section advanced step draft =
               case draftRepository draft of
                 CreateFolder -> "Lockstep will establish version control for you, with a first commit. No remote publication is enabled."
                 RemoteRepository -> "Lockstep clones the repository into a new, empty folder over HTTPS, with Git hooks and other transports switched off, and checks out its branch. Nothing is pushed."
-                LocalFolder -> "Existing files, uncommitted changes and the current branch are kept as they are. Lockstep only inspects the folder."
+                LocalFolder -> "Existing files, uncommitted changes and the current branch are kept as they are. Lockstep only inspects the folder. If it is not a Git repository yet, you review what it holds before Lockstep starts version control there."
           ]
       ]
     2 ->
@@ -336,7 +336,7 @@ repositoryChoices draft =
         , choice RemoteRepository "Use a remote repository" "Clone an existing remote repository with your permission."
         ]
       ExistingProject ->
-        [ choice LocalFolder "Use a folder on my computer" "Use an existing Git repository in any folder you choose."
+        [ choice LocalFolder "Use a folder on my computer" "Use an existing Git repository, or files not yet in Git, in any folder you choose."
         , choice RemoteRepository "Use a remote repository" "Bring in an existing repository from GitHub or another Git host."
         ]
 

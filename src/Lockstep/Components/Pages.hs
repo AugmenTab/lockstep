@@ -50,6 +50,7 @@ import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Components.Inventory (inventoryReview)
 import Lockstep.Components.Planning (planningTab)
 import Lockstep.Data.BranchName (branchNameToText)
+import Lockstep.Data.CloneSource (cloneSourceToText)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.HostPath (hostPathToText)
@@ -330,7 +331,10 @@ repositoryPanel view =
         setup -> statusBadge (setupState setup)
     origin =
       case Repository.repositoryOrigin repository of
-        Repository.CreatedByLockstep -> T.pack "Created by Lockstep"
+        Repository.CreatedByLockstep ->
+          case configCloneSource (Project.projectConfiguration (DB.entity (viewProject view))) of
+            Just source -> T.pack "Cloned by Lockstep from " <> cloneSourceToText source
+            Nothing -> T.pack "Created by Lockstep"
         Repository.AdoptedExisting -> T.pack "Existing folder, adopted as it was"
     common =
       [ E.div [classes "run-top"] [E.span [classes "label"] [E.text (T.pack "Repository")], badge]

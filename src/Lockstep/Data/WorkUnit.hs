@@ -21,6 +21,7 @@ module Lockstep.Data.WorkUnit
   , revisionValidator
   , WorkSource (..)
   , workSourceLabel
+  , workSourceLabels
   , workSourceDetail
   , workSourceHuman
   , columnField
@@ -122,6 +123,11 @@ workSourceLabel source =
     DirectRequest _ -> T.pack "Direct request"
     PlanSource {} -> T.pack "Plan"
     ConversationSource _ _ -> T.pack "Conversation"
+
+-- | Every source's label, in the order the queue's filter offers them.
+workSourceLabels :: [T.Text]
+workSourceLabels =
+  fmap T.pack ["Direct request", "Plan", "Conversation"]
 
 workSourceDetail :: WorkSource -> T.Text
 workSourceDetail source =
