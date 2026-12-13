@@ -241,7 +241,7 @@ import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
-import Lockstep.Notices (recordAttention, recordReview, resolveRun)
+import Lockstep.Notices (Receipt (..), recordAttention, recordReview, resolveRun)
 import Lockstep.Projects (askAboutFolderAgain, lockFolders)
 import Lockstep.Runs (artifactPath, changeDiff, plainName, sha256Hex)
 import Lockstep.WorkQueue (Queue (..), engineeringMove, loadQueue, nextEligible, queueCards, queueEdges)
@@ -2564,7 +2564,7 @@ start); a later question of the same run is not answered by it (R4).
 -}
 resumeRun :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> T.Text -> UsageConsent -> m (Either T.Text ())
 resumeRun workspace human key episode answer consent =
-  resumeWithEffect workspace key episode consent (\_ -> resolveRun key [NoticeQuestion, NoticeApproval] human (if T.null (T.strip answer) then "Resumed without an answer." else "Answered: " <> T.strip answer)) $ \run ->
+  resumeWithEffect workspace key episode consent (\run -> resolveRun (receiptOf key run) human (answeredText <> consentText consent run)) $ \run ->
     let
       said = T.strip answer
     in
@@ -2580,6 +2580,28 @@ resumeRun workspace human key episode answer consent =
                 )
           , E.runMessage = "Resumed by you."
           }
+ where
+  answeredText =
+    if T.null (T.strip answer) then "Resumed without an answer." else "Answered: " <> T.strip answer
+
+{- | The Inbox's receipt of a person's decision on the run as it waits: the
+question or approval of exactly this moment, and the revision waiting then.
+-}
+receiptOf :: RunId -> E.Run -> Receipt
+receiptOf key run =
+  Receipt
+    { receiptRun = key
+    , receiptKinds = [NoticeQuestion, NoticeApproval]
+    , receiptEpisode = E.runStageSince run
+    , receiptRevision = E.runPendingRevision run
+    }
+
+-- | What the receipt says of a new allowance authorized although some of the run's usage was unknown.
+consentText :: UsageConsent -> E.Run -> T.Text
+consentText consent run =
+  if E.runUsageUnknown run && consent == AuthorizeDespiteUnknown
+    then " A new allowance was authorized although some of the run's usage was unknown."
+    else ""
 
 {- | The person approves the Contract revision the run waits on (one that
 changes what was agreed, R2-B5), exactly as their page showed it: that run's
@@ -2589,7 +2611,7 @@ Otherwise as 'resumeRun'.
 -}
 approveRevision :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> Int32 -> UsageConsent -> m (Either T.Text ())
 approveRevision workspace human key episode shown consent =
-  resumeWithEffect workspace key episode consent (\run -> record run >> resolveRun key [NoticeApproval, NoticeQuestion] human ("Approved Contract revision " <> T.pack (show shown) <> ".")) approve
+  resumeWithEffect workspace key episode consent (\run -> record run >> resolveRun (receiptOf key run) human ("Approved Contract revision " <> T.pack (show shown) <> "." <> consentText consent run)) approve
  where
   approve run =
     case E.runPendingRevision run of
@@ -2818,30 +2840,33 @@ lastAccepted unit =
     O.where_ (O.andExpr (O.fieldEquals DB.runUnitField unit) (O.fieldEquals DB.runStageField Accepted))
       <> O.orderBy (O.orderByField DB.runStageSinceField O.descendingOrder)
 
--- | Whether the decision is about the unit's current result; why not, otherwise.
-decidedCurrent :: O.MonadOrville m => WorkUnitId -> Decided -> m (Maybe T.Text)
+{- | The decision's receipt, if it is about the unit's current result (the
+result reviewed, accepted at that moment); why not, otherwise.
+-}
+decidedCurrent :: O.MonadOrville m => WorkUnitId -> Decided -> m (Either T.Text Receipt)
 decidedCurrent unit (Decided run result) = do
   latest <- lastAccepted unit
   pure $ case latest of
     Just r
-      | DB.entityKey r == run && E.runAccepted (DB.entity r) == Just result -> Nothing
-    _ -> Just "This decision was about a result that is no longer the one waiting for you (the page was out of date). Look at the work again."
+      | DB.entityKey r == run && E.runAccepted (DB.entity r) == Just result ->
+          Right Receipt {receiptRun = run, receiptKinds = [NoticeReview], receiptEpisode = E.runStageSince (DB.entity r), receiptRevision = Nothing}
+    _ -> Left "This decision was about a result that is no longer the one waiting for you (the page was out of date). Look at the work again."
 
 {- | The person accepts the technically accepted result they were shown: the
 Work Unit is Done. Refused when the unit or its result changed since.
 -}
 acceptWork :: O.MonadOrville m => HumanId -> WorkUnitId -> Decided -> m (Either T.Text ())
-acceptWork human unit decided@(Decided run _) =
+acceptWork human unit decided =
   O.withTransaction $ do
     found <- lockedUnit unit
     case fmap (WorkUnit.workUnitColumn . DB.entity) found of
       Just InReview -> do
-        stale <- decidedCurrent unit decided
-        case stale of
-          Just reason -> pure (Left reason)
-          Nothing -> do
+        current <- decidedCurrent unit decided
+        case current of
+          Left reason -> pure (Left reason)
+          Right receipt -> do
             engineeringMove unit Done
-            resolveRun run [NoticeReview] human "Accepted."
+            resolveRun receipt human "Accepted."
             pure (Right ())
       _ -> pure (Left "Only work in In review can be accepted.")
 
@@ -2853,7 +2878,7 @@ to Ready too, unchanged, to be revalidated (R2-B8); a run of such work that
 is still going is stopped.
 -}
 correctWork :: O.MonadOrville m => HumanId -> WorkUnitId -> Decided -> T.Text -> m (Either T.Text ())
-correctWork human unit decided@(Decided decidedRun _) correction
+correctWork human unit decided correction
   | T.null (T.strip correction) = pure (Left "Say what must change.")
   | otherwise =
       O.withTransaction $ do
@@ -2861,14 +2886,14 @@ correctWork human unit decided@(Decided decidedRun _) correction
         case found of
           Just u
             | WorkUnit.workUnitColumn (DB.entity u) `L.elem` [InReview, Done] -> do
-                stale <- decidedCurrent unit decided
+                current' <- decidedCurrent unit decided
                 dependents <- dependentsOf (WorkUnit.workUnitProjectId (DB.entity u)) unit
                 accepting' <- L.any (L.any ((== Accepting) . E.runStage . DB.entity)) <$> traverse (unitRunsHeld . DB.entityKey) dependents
-                case stale of
-                  Just reason -> pure (Left reason)
-                  Nothing
+                case current' of
+                  Left reason -> pure (Left reason)
+                  Right _
                     | accepting' -> pure (Left "Work that depends on it is having its result accepted now; correct it once that result is In review.")
-                  Nothing -> do
+                  Right receipt -> do
                     now <- liftIO Time.getCurrentTime
                     let
                       current = DB.entity u
@@ -2883,7 +2908,7 @@ correctWork human unit decided@(Decided decidedRun _) correction
                               <> T.strip correction
                         }
                     engineeringMove unit Ready
-                    resolveRun decidedRun [NoticeReview] human ("Correction asked: " <> T.strip correction)
+                    resolveRun receipt human ("Correction asked: " <> T.strip correction)
                     {- What was accepted on top of it, directly or through others,
                     no longer stands as a prerequisite: each goes back to Ready,
                     unchanged, and cannot start until the corrected unit is

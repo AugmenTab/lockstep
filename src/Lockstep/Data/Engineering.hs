@@ -74,6 +74,7 @@ import Lockstep.Kernel.Identity
   , HumanId (..)
   , InvocationId (..)
   , MessageId
+  , PlanId (..)
   , ProjectId
   , ProviderAccountId
   , ProviderSettingId (..)
@@ -448,12 +449,16 @@ data RunBinding
   , bindingAcceptance :: T.Text
   , bindingPrerequisites :: [Prerequisite]
   , bindingRequirements :: Maybe Int32
-  {- ^ the project's approved requirements revision when the run started
-  (R4), which its Planner is given; a later revision does not change what an
+  {- ^ the approved requirements revision the work is authorized under (R4),
+  which its Planner is given: for a plan's unit, the one its governing plan
+  revision was planned from ('bindingPlan'); for other work, the project's
+  latest when the run started. A later revision does not change what an
   authorized run works to, so it is not checked again
   -}
   , bindingDecisions :: [DecisionId]
-  -- ^ the project's agreed decisions when the run started, likewise
+  -- ^ the agreed decisions it is authorized under, likewise
+  , bindingPlan :: Maybe PlanId
+  -- ^ a plan's unit: the approved plan revision that governs it ('Lockstep.Data.WorkUnit.governingPlan')
   }
   deriving (Eq)
 
@@ -485,6 +490,7 @@ bindingSchema =
       #+ FC.required "prerequisites" bindingPrerequisites (FC.list prerequisiteSchema)
       #+ FC.optional "requirements" bindingRequirements FC.int32
       #+ FC.optional "decisions" (\b -> if L.null (bindingDecisions b) then Nothing else Just (bindingDecisions b)) (FC.list identitySchema)
+      #+ FC.optional "plan" bindingPlan identitySchema
  where
   binding repository folder grant git writer configuration title description acceptance prerequisites requirements decisions =
     RunBinding repository folder grant git writer configuration title description acceptance prerequisites requirements (fromMaybe [] decisions)

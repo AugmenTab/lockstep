@@ -27,6 +27,8 @@ module Lockstep.Data.Conversation
   , Message (..)
   , MessageId (..)
   , Basis (..)
+  , DraftSeen (..)
+  , emptyBasis
   , basisSchema
   , Proposal (..)
   , ProposalKind (..)
@@ -41,6 +43,7 @@ module Lockstep.Data.Conversation
   ) where
 
 import Data.List qualified as L
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Fleece.Core ((#+))
@@ -48,9 +51,10 @@ import Fleece.Core qualified as FC
 import Flipstone.Prelude
 
 import Lockstep.Data.Commit (commitIdSchema)
+import Lockstep.Data.Identity (identitySchema)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Kernel.GitBasis (CommitId)
-import Lockstep.Kernel.Identity (HumanId, MessageId (..), PlanId, ProjectId, RunId, WorkUnitId)
+import Lockstep.Kernel.Identity (DecisionId (..), HumanId, MessageId (..), PlanId (..), ProjectId, RunId, WorkUnitId)
 
 -- | What a conversation is about.
 data Thread
@@ -141,28 +145,61 @@ replyOpen :: ReplyState -> Bool
 replyOpen state =
   state `L.elem` [ReplyWaiting, ReplyAnswering]
 
--- | What a reply was answered against, for a person to see what changed since.
+{- | What a reply was answered against, for a person to see what changed
+since, and for a proposed plan, what it is planned from.
+-}
 data Basis
   = Basis
   { basisCommit :: Maybe CommitId
-  -- ^ the repository commit its read-only view held (the development head)
+  -- ^ the repository commit its read-only view held
   , basisRequirements :: Maybe Int32
   -- ^ the approved requirements revision
   , basisPlan :: Maybe Int32
   -- ^ the approved plan revision
   , basisUnitRevision :: Maybe Int32
   -- ^ in a Work Unit's thread: the unit's revision
+  , basisDecisions :: [DecisionId]
+  -- ^ the agreed decisions
+  , basisDraft :: Maybe DraftSeen
+  {- ^ a plan reply: the plan draft as the person's request found it, recorded
+  when they asked (before anything was sent)
+  -}
   }
   deriving (Eq)
+
+-- | The plan draft as a request found it: none, or this draft at this edit count.
+data DraftSeen
+  = DraftSeen
+  { seenDraft :: Maybe PlanId
+  , seenEdits :: Int32
+  }
+  deriving (Eq)
+
+-- | Nothing recorded yet: a reply waiting to be sent.
+emptyBasis :: Basis
+emptyBasis =
+  Basis Nothing Nothing Nothing Nothing [] Nothing
 
 basisSchema :: FC.Fleece t => FC.Schema t Basis
 basisSchema =
   FC.object $
-    FC.constructor Basis
+    FC.constructor basis
       #+ FC.optional "commit" basisCommit commitIdSchema
       #+ FC.optional "requirements" basisRequirements FC.int32
       #+ FC.optional "plan" basisPlan FC.int32
       #+ FC.optional "unit_revision" basisUnitRevision FC.int32
+      #+ FC.optional "decisions" (\b -> if L.null (basisDecisions b) then Nothing else Just (basisDecisions b)) (FC.list identitySchema)
+      #+ FC.optional "draft" basisDraft draftSeenSchema
+ where
+  basis commit requirements plan unit decisions =
+    Basis commit requirements plan unit (fromMaybe [] decisions)
+
+draftSeenSchema :: FC.Fleece t => FC.Schema t DraftSeen
+draftSeenSchema =
+  FC.object $
+    FC.constructor DraftSeen
+      #+ FC.optional "plan" seenDraft identitySchema
+      #+ FC.required "edits" seenEdits FC.int32
 
 data ProposalKind
   = ProposeRequirement

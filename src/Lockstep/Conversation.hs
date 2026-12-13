@@ -7,12 +7,20 @@ waiting to be sent ('sendMessage'); nothing is sent from the request itself. A
 worker ('runConversations') answers waiting replies, each on its own thread:
 it waits while every Engineer is paused (Pause all), while any invocation's
 end is unconfirmed or a folder change drains, and while the provider account
-does not admit it ('admitInvocation', as the engineering roles do, under the
-same account lock, concurrency, cooldown, hold and allowance). The model call
-is an ordinary invocation bound to the reply instead of a run: it is settled,
-and recovered after a stop, as theirs are ('settleOpen'), and it is never a
-writer. Its tools read one commit's files on the host ('CommitView'), so the
-conversation cannot change the project.
+does not admit it ('admitGated': the gate is decided at the claim itself,
+under the same account lock, concurrency, cooldown, hold and allowance the
+engineering roles have). The model call is an ordinary invocation bound to the
+reply instead of a run: it is settled, and recovered after a stop, as theirs
+are ('settleOpen'), and it is never a writer. Its tools read one commit's
+files on the host ('CommitView'), and only while the repository is still the
+one authorized and recognized ('readAuthorized'), so the conversation cannot
+change the project nor read another.
+
+Once its call is settled (its usage recorded whatever follows), a reply is
+published in one transaction with the project's row and its own locked: a
+cancellation requested before then wins (the reply is cancelled, even if the
+provider answered or refused it), and a proposed plan, its notice and the
+reply are recorded together.
 
 What the Engineer is told is assembled from Lockstep's records each time
 (the approved requirements, agreed decisions, approved plan, queue, the
@@ -38,6 +46,7 @@ module Lockstep.Conversation
   , newSubmissionKey
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
 import Control.Exception (finally)
@@ -51,7 +60,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -65,7 +74,7 @@ import Text.Show (show)
 import UnliftIO.Async qualified as Async
 
 import Lockstep.Capacity
-  ( admitInvocation
+  ( admitGated
   , clearProviderLimit
   , effectiveRoles
   , engineerOf
@@ -81,11 +90,13 @@ import Lockstep.Data.Conversation
   ( Asked (..)
   , Author (..)
   , Basis (..)
+  , DraftSeen (..)
   , EngineerAnswer (..)
   , Message (..)
   , ReplyState (..)
   , Thread (..)
   , boundedProposals
+  , emptyBasis
   , engineerAnswerSchema
   , maxMessageLength
   , replyOpen
@@ -104,18 +115,19 @@ import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (..))
-import Lockstep.Effects.GitSupervisor (branchCommit)
+import Lockstep.Effects.GitSupervisor (branchCommit, holdsCommit)
 import Lockstep.Effects.Provider (RoleRequest (..))
 import Lockstep.Engine (Engine (..), effectiveSetting, settleOpen, trySync, withUsage)
-import Lockstep.Engine.Machinery (Machinery (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Engine.Machinery (Checkpoint (..), Machinery (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conversationSystem, planPrompt, planSystem)
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText, commitIdText)
-import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), RunId, WorkUnitId)
+import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId)
 import Lockstep.Kernel.Queue (columnLabel)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
 import Lockstep.Notices (recordPlanNotice)
-import Lockstep.Planning (agreedDecisions, approvedPlan, approvedRequirements, recordProposedPlan)
+import Lockstep.Planning (PlanBasis (..), agreedDecisions, approvedPlan, approvedRequirements, basisChanges, currentBasis, draftSeen, recordProposedPlan)
+import Lockstep.Projects (seenGitDirectory)
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), runEvidence)
 import Lockstep.WorkQueue (Queue (..), loadQueue)
 
@@ -190,8 +202,7 @@ sendMessage human project thread asked body submission
   | T.null submission || T.length submission > 64 = pure (Left "The form is out of date. Reload the page and send it again.")
   | otherwise =
       O.withTransaction $ do
-        -- The project's row is the lock for its conversation too: one change at a time.
-        _ <- O.findFirstEntityBy DB.projectTable (O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) project) <> O.forRowLock rowLock)
+        lockProjectRow project
         already <- O.findFirstEntityBy DB.messageTable (O.where_ (O.fieldEquals DB.messageSubmissionField (Just submission)))
         existing <- threadMessages <$> loadThread project thread
         requirements <- approvedRequirements project
@@ -225,12 +236,22 @@ sendMessage human project thread asked body submission
                       }
                 waitingReply project thread asked (DB.entityKey sent)
                 pure (Right (DB.entityKey sent))
- where
-  rowLock =
-    Expr.rowLockingClause Expr.updateStrength Nothing Nothing
 
+-- | The project's row, locked: the lock for its conversation too, one change at a time.
+lockProjectRow :: O.MonadOrville m => ProjectId -> m ()
+lockProjectRow project =
+  void . O.findFirstEntityBy DB.projectTable $
+    O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) project)
+      <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+{- | A new reply, waiting to be sent (the project locked). A plan reply
+records the plan draft as the request finds it, before anything is sent: the
+plan it proposes never replaces a draft the person changed since
+('recordProposedPlan').
+-}
 waitingReply :: O.MonadOrville m => ProjectId -> Thread -> Asked -> MessageId -> m ()
-waitingReply project thread asked to =
+waitingReply project thread asked to = do
+  seen <- draftSeen project
   O.insertEntity DB.messageTable $
     Message
       { messageProjectId = project
@@ -241,7 +262,10 @@ waitingReply project thread asked to =
       , messageReplyTo = Just to
       , messageState = Just ReplyWaiting
       , messageDetail = ""
-      , messageBasis = Nothing
+      , messageBasis =
+          if asked == AskedPlan
+            then Just emptyBasis {basisDraft = Just (maybe (DraftSeen Nothing 0) (\(plan, edits) -> DraftSeen (Just plan) edits) seen)}
+            else Nothing
       , messageProposals = []
       , messageSubmission = Nothing
       , messageCancelRequested = False
@@ -271,10 +295,14 @@ cancelReply project key =
 
 {- | Asks again, for the thread's last reply that ended without an answer
 (failed, cancelled or interrupted): a new reply to the same message.
+Serialized with every other change of the project's conversation, as
+'sendMessage' is (the project's row, then the reply's): a new message and a
+retry never both find the thread free and both leave a reply open.
 -}
 sendAgain :: O.MonadOrville m => ProjectId -> MessageId -> m (Either T.Text ())
 sendAgain project key =
   O.withTransaction $ do
+    lockProjectRow project
     found <- lockedMessage key
     case found of
       Just m
@@ -285,6 +313,8 @@ sendAgain project key =
             existing <- threadMessages <$> loadThread project (messageThread (DB.entity m))
             case L.reverse existing of
               lastOne : _
+                | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
+                    pure (Left "The Engineer has not finished answering the last message. Wait for it, or cancel it.")
                 | DB.entityKey lastOne == key -> do
                     waitingReply project (messageThread (DB.entity m)) (messageAsked (DB.entity m)) to
                     pure (Right ())
@@ -414,8 +444,59 @@ data Prepared
   , preparedAsker :: HumanId
   }
 
+-- | How a reply's admission ended.
+data Admission
+  = -- | admitted: the reply is being answered, against this basis
+    Admitted (DB.Entity E.Invocation) Basis
+  | -- | not admitted (nothing recorded or reserved): why it waits
+    Waits T.Text
+  | -- | cancelled or ended meanwhile: nothing is sent
+    NoLongerWaiting
+
+{- | Admits a waiting reply, in one transaction: the reply's row first (a
+cancellation is decided before admission or after it, never in between), then
+the account and the installation's gate at the claim itself
+('admitGated'): a reply that waited for the account while Pause all was
+pressed is not sent. Admitted, it is being answered, with the basis of its
+brief (and, for a plan, the plan draft its request found).
+-}
+admitReply :: O.MonadOrville m => FilePath -> MessageId -> Basis -> ProviderAccountId -> Int -> E.Invocation -> m Admission
+admitReply stateDirectory key basis account allowance record =
+  O.withTransaction $ do
+    current <- lockedMessage key
+    case current of
+      Just m
+        | messageState (DB.entity m) == Just ReplyWaiting && not (messageCancelRequested (DB.entity m)) -> do
+            admitted <- admitGated stateDirectory account allowance record
+            case admitted of
+              Left reason -> pure (Waits reason)
+              Right invocation -> do
+                let
+                  stored = basis {basisDraft = basisDraft =<< messageBasis (DB.entity m)}
+                O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyAnswering, messageDetail = "", messageBasis = Just stored}
+                pure (Admitted invocation stored)
+      _ -> pure NoLongerWaiting
+
 prepare :: Engine -> MessageId -> Message -> IO ()
 prepare engine key reply = do
+  repository <- db engine (repositoryOf (messageProjectId reply))
+  if maybe False (awaitsFolderCheck . DB.entity) repository
+    then waitingBecause engine key "Waiting for Lockstep to check the project's folder again (as it does after a restart) before the Engineer reads it."
+    else prepareChecked engine key reply
+
+{- | A repository set up and recognized, whose Git directory Lockstep has not
+confirmed since its folders were last asked about (after a restart): a reply
+waits for that answer rather than failing. One whose directory was confirmed
+and has changed since is refused by 'readAuthorized'.
+-}
+awaitsFolderCheck :: Repository.Repository -> Bool
+awaitsFolderCheck repository =
+  Repository.repositorySetup repository == Repository.SetupReady
+    && isJust (Repository.repositoryGitIdentity repository)
+    && isNothing (Repository.repositorySeenGitDirectory repository)
+
+prepareChecked :: Engine -> MessageId -> Message -> IO ()
+prepareChecked engine key reply = do
   prepared <- briefFor engine reply
   case prepared of
     Left reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
@@ -461,36 +542,11 @@ prepare engine key reply = do
                 , E.invocationPlaceStopped = Nothing
                 , E.invocationMessage = Just key
                 }
-          admitted <- db engine (admitInvocation accountKey allowance record)
+          admitted <- db engine (admitReply (engineState engine) key (preparedBasis p) accountKey allowance record)
           case admitted of
-            Left reason -> waitingBecause engine key reason
-            Right invocation -> do
-              -- Only a reply still waiting is sent: one cancelled meanwhile is not.
-              proceed <-
-                db engine . O.withTransaction $ do
-                  current <- lockedMessage key
-                  case current of
-                    Just m
-                      | messageState (DB.entity m) == Just ReplyWaiting && not (messageCancelRequested (DB.entity m)) -> do
-                          O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyAnswering, messageDetail = "", messageBasis = Just (preparedBasis p)}
-                          pure True
-                    _ -> pure False
-              if proceed
-                then invokeReply engine key reply p allowance (model, effort) invocation
-                else do
-                  now <- Time.getCurrentTime
-                  db engine . O.withTransaction $ do
-                    lockAccount accountKey
-                    O.updateEntity DB.invocationTable (DB.entityKey invocation) $
-                      (DB.entity invocation)
-                        { E.invocationState = E.InvocationSettled
-                        , E.invocationOutcome = E.OutcomeCancelled
-                        , E.invocationDetail = "Cancelled before it was sent: nothing reached the provider."
-                        , E.invocationReported = Just E.UsageFinal
-                        , E.invocationInputTokens = Just 0
-                        , E.invocationOutputTokens = Just 0
-                        , E.invocationFinishedAt = Just now
-                        }
+            Waits reason -> waitingBecause engine key reason
+            NoLongerWaiting -> pure ()
+            Admitted invocation stored -> invokeReply engine key reply p {preparedBasis = stored} allowance (model, effort) invocation
         _ -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = "The project or its provider account no longer exists."})
 
 -- | The model call and how it ended, recorded on the invocation and the reply.
@@ -518,7 +574,6 @@ invokeReply engine key reply p allowance (model, effort) invocation = do
       pure (maybe True (messageCancelRequested . DB.entity) now || over usage)
   result <- converse (engineMachinery engine) (preparedView p) request shouldCancel
   now <- Time.getCurrentTime
-  cancelled <- maybe True (messageCancelRequested . DB.entity) <$> db engine (O.findEntity DB.messageTable key)
   let
     usage = reportedUsage (roleUsage result)
     complete = reportedComplete (roleUsage result)
@@ -534,12 +589,13 @@ invokeReply engine key reply p allowance (model, effort) invocation = do
         RoleAnswered _ | not complete -> (E.OutcomeUsageUnknown, "The provider did not report the reply's whole usage, so its answer was not used.")
         RoleAnswered _ -> (E.OutcomeAnswered, "")
         RoleMalformed d -> (E.OutcomeMalformed, d)
-        RoleCancelled -> (E.OutcomeCancelled, if cancelled then "Cancelled by you." else "Cancelled.")
+        RoleCancelled -> (E.OutcomeCancelled, "Cancelled.")
         RoleTimedOut -> (E.OutcomeTimedOut, "The Engineer did not answer within " <> T.pack (show (timeout `div` 60)) <> " minutes.")
         RoleUncertain d -> (E.OutcomeUncertain, d)
         RoleFailed d -> (E.OutcomeFailed, d)
     limited = outcome == E.OutcomeFailed && rateLimited detail
     signedOut = outcome == E.OutcomeFailed && signInRequired detail
+    cancelledDetail = cancelledOf outcome detail (limited || signedOut)
   db engine . O.withTransaction $ do
     for_ account lockAccount
     O.updateEntity DB.invocationTable (DB.entityKey invocation) $
@@ -557,40 +613,74 @@ invokeReply engine key reply p allowance (model, effort) invocation = do
       Just a | limited -> void (recordProviderLimit a detail)
       Just a | outcome `L.elem` [E.OutcomeAnswered, E.OutcomeMalformed] -> clearProviderLimit a
       _ -> pure ()
-  case (outcome, raw) of
-    -- The account's limit, or its sign-in: the reply waits and is sent again once the account admits it.
-    _
-      | limited || signedOut ->
-          db engine . O.withTransaction $ do
-            current <- lockedMessage key
-            for_ current $ \m ->
-              when (messageState (DB.entity m) == Just ReplyAnswering && not (messageCancelRequested (DB.entity m))) $
-                O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyWaiting, messageDetail = "Waiting: " <> T.take 300 detail}
-    (E.OutcomeAnswered, Just value)
-      | plan -> answeredPlan engine key reply p value
-      | otherwise ->
-          case FA.decode engineerAnswerSchema (Aeson.encode value) of
-            Left problem -> failed ("The answer does not have the required shape: " <> T.pack problem)
-            Right answer ->
-              finishReply engine key $ \m ->
-                m
-                  { messageState = Just ReplyAnswered
-                  , messageBody = T.strip (answerReply answer)
-                  , messageProposals = boundedProposals (answerProposals answer)
-                  , messageDetail = ""
-                  }
-    (E.OutcomeCancelled, _) | cancelled -> finishReply engine key (\m -> m {messageState = Just ReplyCancelled, messageDetail = detail})
-    (E.OutcomeUnsettled, _) -> failed ("Lockstep could not confirm that the model call ended: " <> detail <> " Nothing new is sent to the provider until it can.")
-    _ -> failed detail
+  -- Settled, with its usage, whatever is published next.
+  reached (engineMachinery engine) ReplySettled
+  published <- Time.getCurrentTime
+  {- Published in one transaction, the project's row then the reply's, as every
+  change of the conversation takes them: a cancellation is decided before
+  publication or after it, never in between, and a proposed plan, its notice
+  and the reply that says so are recorded together or not at all. -}
+  db engine . O.withTransaction $ do
+    lockProjectRow (messageProjectId reply)
+    current <- lockedMessage key
+    for_ current $ \m ->
+      when (messageState (DB.entity m) == Just ReplyAnswering) $
+        let
+          finish change =
+            O.updateEntity DB.messageTable key ((change (DB.entity m)) {messageFinishedAt = Just published})
+          failed reason =
+            finish (\x -> x {messageState = Just ReplyFailed, messageDetail = if T.null reason then "The Engineer could not answer." else reason})
+        in
+          case (outcome, raw) of
+            -- Cancelled by the person: it ends, whatever the provider answered or refused.
+            _
+              | messageCancelRequested (DB.entity m) ->
+                  finish (\x -> x {messageState = Just ReplyCancelled, messageDetail = cancelledDetail})
+            -- The account's limit, or its sign-in: the reply waits and is sent again once the account admits it.
+            _
+              | limited || signedOut ->
+                  O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyWaiting, messageDetail = "Waiting: " <> T.take 300 detail}
+            (E.OutcomeAnswered, Just value)
+              | plan -> publishPlan (preparedAsker p) (messageProjectId reply) key (preparedBasis p) value finish failed
+              | otherwise ->
+                  case FA.decode engineerAnswerSchema (Aeson.encode value) of
+                    Left problem -> failed ("The answer does not have the required shape: " <> T.pack problem)
+                    Right answer ->
+                      finish $ \x ->
+                        x
+                          { messageState = Just ReplyAnswered
+                          , messageBody = T.strip (answerReply answer)
+                          , messageProposals = boundedProposals (answerProposals answer)
+                          , messageDetail = ""
+                          }
+            (E.OutcomeUnsettled, _) -> failed ("Lockstep could not confirm that the model call ended: " <> detail <> " Nothing new is sent to the provider until it can.")
+            _ -> failed detail
  where
-  failed reason =
-    finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = if T.null reason then "The Engineer could not answer." else reason})
+  cancelledOf outcome detail limitedOrSignedOut =
+    case outcome of
+      E.OutcomeAnswered -> "Cancelled by you. The answer arrived as it was cancelled and was not used; what it used is recorded."
+      E.OutcomeUnsettled -> "Cancelled by you. Lockstep could not confirm that the model call ended: " <> detail
+      _ | limitedOrSignedOut -> "Cancelled by you. The provider refused it (" <> T.take 300 detail <> "); it is not sent again."
+      _ -> "Cancelled by you."
 
--- | A proposed plan: kept as the project's plan draft, and the reply says so.
-answeredPlan :: Engine -> MessageId -> Message -> Prepared -> Aeson.Value -> IO ()
-answeredPlan engine key reply p value =
+{- | A proposed plan, in the publication's transaction: kept as the project's
+plan draft with the basis it was generated against and a notice, unless the
+plan draft changed after it was asked for; the reply says which, and whether
+the requirements or decisions changed while it was written.
+-}
+publishPlan ::
+  O.MonadOrville m =>
+  HumanId ->
+  ProjectId ->
+  MessageId ->
+  Basis ->
+  Aeson.Value ->
+  ((Message -> Message) -> m ()) ->
+  (T.Text -> m ()) ->
+  m ()
+publishPlan asker project key basis value finish failed =
   case FA.decode planDocumentSchema (Aeson.encode value) of
-    Left problem -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = "The plan does not have the required shape: " <> T.pack problem})
+    Left problem -> failed ("The plan does not have the required shape: " <> T.pack problem)
     Right document -> do
       let
         units = documentUnits document
@@ -602,15 +692,37 @@ answeredPlan engine key reply p value =
             <> " Work Units in "
             <> T.pack (show phases)
             <> (if phases == 1 then " phase" else " phases")
-            <> ". It is a draft: review and edit it under Requirements & plan, then approve it to put its work in the queue."
-      recorded <-
-        db engine . O.withTransaction $ do
-          made <- recordProposedPlan (preparedAsker p) (messageProjectId reply) key document
-          for_ made $ \plan -> recordPlanNotice (messageProjectId reply) plan (T.strip (fromMaybe "" (documentSummary document)))
-          pure made
+            <> "."
+        seen =
+          case basisDraft basis of
+            Just (DraftSeen (Just draft) edits) -> Just (draft, edits)
+            _ -> Nothing
+        generated =
+          PlanBasis
+            { basisRequirementsRevision = basisRequirements basis
+            , basisPlanRevision = basisPlan basis
+            , basisDecisionIds = basisDecisions basis
+            }
+      recorded <- recordProposedPlan asker project key seen generated document
       case recorded of
-        Left reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
-        Right plan -> finishReply engine key (\m -> m {messageState = Just ReplyAnswered, messageBody = T.strip summary, messagePlan = Just plan, messageDetail = ""})
+        Left reason ->
+          finish $ \x ->
+            x
+              { messageState = Just ReplyAnswered
+              , messageBody = summary <> " It was not kept as the plan draft: " <> reason <> ". Ask again for a plan from the draft as it is now, or keep editing yours."
+              , messageDetail = ""
+              }
+        Right made -> do
+          stored <- O.findEntity DB.planTable made
+          now <- currentBasis project
+          let
+            revised = maybe [] (\d -> basisChanges (DB.entity d) now {basisPlanRevision = planExtends (DB.entity d)}) stored
+            staleText =
+              if L.null revised
+                then " It is a draft: review and edit it under Requirements & plan, then approve it to put its work in the queue."
+                else " It is a draft planned from the project as it was when you asked, and " <> T.intercalate "; " revised <> ": confirm it against them under Requirements & plan before it can be approved."
+          recordPlanNotice project made (T.strip (fromMaybe "" (documentSummary document)))
+          finish (\x -> x {messageState = Just ReplyAnswered, messageBody = T.strip (summary <> staleText), messagePlan = Just made, messageDetail = ""})
 
 -- The brief -------------------------------------------------------------------------------
 
@@ -628,7 +740,14 @@ briefFor engine reply = do
           let
             config = Project.projectConfiguration (DB.entity p)
             path = hostPathToFilePath (Repository.repositoryPath (DB.entity r))
-          commit <- conversationCommit path config (DB.entity r)
+            authorize = readAuthorized engine r
+          reviewed <-
+            case messageThread reply of
+              ReviewThread _ run -> (E.runAccepted . DB.entity =<<) <$> db engine (O.findEntity DB.runTable run)
+              _ -> pure Nothing
+          -- Nothing of the repository is read before its authorization and identity are confirmed.
+          authorized <- authorize
+          commit <- either (pure . Left) (const (conversationCommit path config (DB.entity r) reviewed)) authorized
           case commit of
             Left reason -> pure (Left reason)
             Right c -> do
@@ -636,7 +755,8 @@ briefFor engine reply = do
               focus <- db engine (focusOf project (messageThread reply))
               history <- db engine (historyBefore project (messageThread reply) (DB.entityKey question))
               let
-                (requirements, draft, decisions, plan, queue) = records
+                (requirements, draft, agreed, plan, queue) = records
+                decisions = [(decisionTitle d, decisionBody d) | d <- fmap DB.entity agreed]
                 unitRevision =
                   case focus of
                     (_, revision) -> revision
@@ -663,8 +783,10 @@ briefFor engine reply = do
                     , basisRequirements = requirementsNumber =<< requirements
                     , basisPlan = fst <$> plan
                     , basisUnitRevision = unitRevision
+                    , basisDecisions = L.sort (fmap DB.entityKey agreed)
+                    , basisDraft = Nothing
                     }
-              pure (Right (Prepared (CommitView path c) basis brief human))
+              pure (Right (Prepared (CommitView path c authorize) basis brief human))
     (_, Nothing, _) -> pure (Left "The project has no repository to read.")
     _ -> pure (Left "The message this reply answers is gone.")
 
@@ -675,16 +797,52 @@ repositoryOf project = do
     Nothing -> pure Nothing
     Just e -> O.findFirstEntityBy DB.repositoryTable (O.where_ (O.fieldEquals DB.repositoryEngineerField (DB.entityKey (e :: DB.Entity Engineer.Engineer))))
 
-{- | The commit the conversation reads: what Lockstep accepted last (its
-development head), or before any work, the base branch's commit.
+{- | Whether the conversation may still read the repository, asked before its
+brief is made and before every read ('CommitView'): the same repository row,
+still set up, at the same folder, under the same authorization ('Repository.repositoryGrant')
+and with the same recognized Git directory ('Repository.repositoryGitIdentity'),
+which the launcher's last answer confirmed is the very directory this service
+sees there now ('Repository.SeenGitDirectory'). A repository put in its place,
+even one holding the same commits, is a different directory, and is refused.
 -}
-conversationCommit :: FilePath -> ProjectConfiguration -> Repository.Repository -> IO (Either T.Text CommitId)
-conversationCommit path config repository =
-  case Repository.repositoryDevelopmentHead repository of
-    Just head' -> pure (Right head')
-    Nothing
-      | Repository.repositorySetup repository /= Repository.SetupReady -> pure (Left "The project's repository is not ready yet, so the Engineer cannot read it. Open the project to see why.")
-      | otherwise -> do
+readAuthorized :: Engine -> DB.Entity Repository.Repository -> IO (Either T.Text ())
+readAuthorized engine authorized = do
+  now <- db engine (O.findEntity DB.repositoryTable (DB.entityKey authorized))
+  seen <- seenGitDirectory (Repository.repositoryPath before)
+  pure $ case now of
+    Nothing -> Left "The project's repository is no longer set up, so the Engineer cannot read it."
+    Just current
+      | Repository.repositorySetup (DB.entity current) /= Repository.SetupReady ->
+          Left "The project's repository is not ready, so the Engineer cannot read it. Open the project to see why."
+      | not (same (DB.entity current)) ->
+          Left "The project's folder or its authorization changed after this reply was prepared, so the Engineer reads nothing more of it. Send the message again."
+      | isNothing seen || seen /= Repository.repositorySeenGitDirectory (DB.entity current) ->
+          Left "Lockstep has not confirmed that the project's folder still holds the repository it recognized, so the Engineer cannot read it now. Wait for the folder to be checked again, or open the project to see why."
+      | otherwise -> Right ()
+ where
+  before = DB.entity authorized
+  same current =
+    Repository.repositoryPath current == Repository.repositoryPath before
+      && Repository.repositoryGrant current == Repository.repositoryGrant before
+      && Repository.repositoryGitIdentity current == Repository.repositoryGitIdentity before
+      && isJust (Repository.repositoryGitIdentity current)
+      && Repository.repositorySeenGitDirectory current == Repository.repositorySeenGitDirectory before
+
+{- | The commit the conversation reads, of a repository that is set up: in a
+result's review, exactly the reviewed (accepted) commit; otherwise what
+Lockstep accepted last (its development head), or before any work, the base
+branch's commit. It must be in the repository.
+-}
+conversationCommit :: FilePath -> ProjectConfiguration -> Repository.Repository -> Maybe CommitId -> IO (Either T.Text CommitId)
+conversationCommit path config repository reviewed
+  | Repository.repositorySetup repository /= Repository.SetupReady =
+      pure (Left "The project's repository is not ready yet, so the Engineer cannot read it. Open the project to see why.")
+  | otherwise =
+      case reviewed <|> Repository.repositoryDevelopmentHead repository of
+        Just c -> do
+          held <- holdsCommit path (commitIdText c)
+          pure (if held then Right c else Left "The commit the Engineer would read is no longer in the repository.")
+        Nothing -> do
           let
             base =
               case configBaseBranch config of
@@ -699,7 +857,7 @@ conversationCommit path config repository =
 projectRecords ::
   O.MonadOrville m =>
   ProjectId ->
-  m (Maybe Requirements, Maybe T.Text, [(T.Text, T.Text)], Maybe (Int32, [T.Text]), [T.Text])
+  m (Maybe Requirements, Maybe T.Text, [DB.Entity Decision], Maybe (Int32, [T.Text]), [T.Text])
 projectRecords project = do
   requirements <- fmap DB.entity <$> approvedRequirements project
   draft <-
@@ -721,7 +879,7 @@ projectRecords project = do
   pure
     ( requirements
     , T.take 20000 . requirementsBody . DB.entity <$> draft
-    , [(decisionTitle d, decisionBody d) | d <- fmap DB.entity decisions]
+    , decisions
     , (\x -> (fromMaybe 0 (planNumber x), planLines (planDocument x))) <$> plan
     , queueLines
     )
@@ -752,7 +910,10 @@ focusOf project thread =
               T.unlines $
                 [ "## The result under review"
                 , "The run ended: " <> E.runMessage (DB.entity (summaryRun (evidenceSummary e)))
-                , maybe "Not accepted." (\c -> "Accepted as commit " <> commitIdText c <> " (your tools read the project as accepted last, which may be later).") (E.runAccepted (DB.entity (summaryRun (evidenceSummary e))))
+                , maybe
+                    "Not accepted: your tools read the project as Lockstep accepted it last."
+                    (\c -> "Accepted as commit " <> commitIdText c <> ". Your tools read exactly that commit, the result under review; the project as Lockstep accepted it last may be later.")
+                    (E.runAccepted (DB.entity (summaryRun (evidenceSummary e))))
                 ]
                   <> case L.reverse (evidenceContracts e) of
                     c : _ -> ["Its Contract (revision " <> T.pack (show (E.contractRevision c)) <> "): " <> T.take 4000 (contractSummary (E.contractBody c))]

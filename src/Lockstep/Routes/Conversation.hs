@@ -31,7 +31,7 @@ import Lockstep.Components.Conversation (Dock (..), conversationDock)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Conversation (ThreadView (..), cancelReply, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
-import Lockstep.Data.Conversation (Asked (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..))
+import Lockstep.Data.Conversation (Asked (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
 import Lockstep.Data.Planning (Plan (..), Requirements (..))
@@ -165,11 +165,9 @@ talkPage status owner view thread message = do
         , dockMessages = messages
         , dockSubmission = submission
         , dockNow =
-            Basis
-              { basisCommit = Nothing
-              , basisRequirements = requirementsNumber . DB.entity =<< requirements
+            emptyBasis
+              { basisRequirements = requirementsNumber . DB.entity =<< requirements
               , basisPlan = planNumber . DB.entity =<< plan
-              , basisUnitRevision = Nothing
               }
         , dockMessage = message
         }

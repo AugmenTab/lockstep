@@ -5,6 +5,7 @@ module Lockstep.Database.Schema.WorkUnit
   , workUnitDescriptionField
   , workUnitAcceptanceField
   , workUnitPlanEntryField
+  , workUnitAmendedByField
   , dependencyTable
   , dependencyProjectField
   , dependencyUnitField
@@ -50,6 +51,12 @@ workUnitTable =
       <*> O.marshallField WorkUnit.workUnitPosition WorkUnit.positionField
       <*> O.marshallField WorkUnit.workUnitRevision WorkUnit.revisionField
       <*> O.marshallNested WorkUnit.workUnitSource sourceMarshaller
+      <*> O.marshallField WorkUnit.workUnitAmendedBy workUnitAmendedByField
+
+-- | The later plan revision that governs a plan's unit ('WorkUnit.governingPlan').
+workUnitAmendedByField :: O.FieldDefinition O.Nullable (Maybe PlanId)
+workUnitAmendedByField =
+  O.nullableField (identityField "amended_by_plan_id")
 
 workUnitProjectField :: O.FieldDefinition O.NotNull ProjectId
 workUnitProjectField =

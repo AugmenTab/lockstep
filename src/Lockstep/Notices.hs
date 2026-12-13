@@ -6,13 +6,17 @@ project's page and Home never disagree.
 A question or approval needs a response only while its run still waits in
 Needs attention since the moment it was recorded (and, for an approval, the
 same Contract revision still waits); a result, while its Work Unit is still In
-review from that run; a plan, while it is still a draft. An answer given in
-either place is recorded with the entry, with who gave it.
+review with exactly that result (its last accepted run, accepted at that
+moment: a result superseded by a later one, a revalidation say, needs nothing
+more and keeps its history); a plan, while it is still a draft. An answer
+given in either place is recorded with the entry it answered ('Receipt'), and
+only that one, with who gave it.
 -}
 module Lockstep.Notices
   ( recordAttention
   , recordReview
   , recordPlanNotice
+  , Receipt (..)
   , resolveRun
   , resolvePlan
   , backfillNotices
@@ -130,13 +134,35 @@ unitTitle :: O.MonadOrville m => E.Run -> m T.Text
 unitTitle run =
   maybe (T.pack "Work Unit") (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) <$> O.findEntity DB.workUnitTable (E.runUnitId run)
 
--- | Records the answer to the run's open entries of these kinds.
-resolveRun :: O.MonadOrville m => RunId -> [NoticeKind] -> HumanId -> T.Text -> m ()
-resolveRun key kinds human resolution = do
+{- | Exactly what a person's decision answered: the run, the moment it
+waited since (a question's or approval's episode, a result's acceptance) and,
+for an approval, the Contract revision waiting then.
+-}
+data Receipt
+  = Receipt
+  { receiptRun :: RunId
+  , receiptKinds :: [NoticeKind]
+  , receiptEpisode :: Time.UTCTime
+  , receiptRevision :: Maybe Int32
+  }
+
+{- | Records the answer with the entries it answered: the run's unanswered
+entries of these kinds recorded for that very moment (and an approval, for
+that revision). An entry of another moment, which the answer did not see, is
+left as it was: never described as answered by it.
+-}
+resolveRun :: O.MonadOrville m => Receipt -> HumanId -> T.Text -> m ()
+resolveRun receipt human resolution = do
   now <- liftIO Time.getCurrentTime
-  open <- O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticeRunField (Just key)))
-  for_ [n | n <- open, noticeKind (DB.entity n) `L.elem` kinds, isNothing (noticeResolvedAt (DB.entity n))] $ \n ->
+  open <- O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticeRunField (Just (receiptRun receipt))))
+  for_ (L.filter (answers . DB.entity) open) $ \n ->
     O.updateEntity DB.noticeTable (DB.entityKey n) (DB.entity n) {noticeResolution = resolution, noticeResolvedBy = Just human, noticeResolvedAt = Just now}
+ where
+  answers n =
+    noticeKind n `L.elem` receiptKinds receipt
+      && isNothing (noticeResolvedAt n)
+      && noticeEpisode n == Just (receiptEpisode receipt)
+      && (noticeKind n /= NoticeApproval || noticeRevision n == receiptRevision receipt)
 
 resolvePlan :: O.MonadOrville m => PlanId -> HumanId -> T.Text -> m ()
 resolvePlan plan human resolution = do
@@ -155,18 +181,24 @@ backfillNotices = do
   for_ waiting $ \r -> recordAttention (DB.entityKey r) (DB.entity r)
   accepted <- O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runStageField Accepted))
   for_ accepted $ \r -> do
-    unit <- O.findEntity DB.workUnitTable (E.runUnitId (DB.entity r))
-    latest <- latestAccepted (E.runUnitId (DB.entity r))
-    when (fmap (WorkUnit.workUnitColumn . DB.entity) unit == Just InReview && latest == Just (DB.entityKey r)) $
+    current <- currentResult (DB.entityKey r) (DB.entity r)
+    when current $
       recordReview (DB.entityKey r) (DB.entity r)
- where
-  latestAccepted unit =
-    fmap DB.entityKey
-      <$> O.findFirstEntityBy
-        DB.runTable
-        ( O.where_ (O.andExpr (O.fieldEquals DB.runUnitField unit) (O.fieldEquals DB.runStageField Accepted))
-            <> O.orderBy (O.orderByField DB.runStageSinceField O.descendingOrder)
-        )
+
+{- | Whether the run's accepted result is the one its Work Unit waits In
+review with: the unit's last accepted run.
+-}
+currentResult :: O.MonadOrville m => RunId -> E.Run -> m Bool
+currentResult key run = do
+  unit <- O.findEntity DB.workUnitTable (E.runUnitId run)
+  latest <-
+    O.findFirstEntityBy DB.runTable $
+      O.where_ (O.andExpr (O.fieldEquals DB.runUnitField (E.runUnitId run)) (O.fieldEquals DB.runStageField Accepted))
+        <> O.orderBy (O.orderByField DB.runStageSinceField O.descendingOrder)
+  pure $
+    E.runStage run == Accepted
+      && fmap (WorkUnit.workUnitColumn . DB.entity) unit == Just InReview
+      && fmap DB.entityKey latest == Just key
 
 -- | One Inbox entry as a person sees it.
 data InboxEntry
@@ -214,9 +246,9 @@ needsResponse notice
           found <- O.findEntity DB.runTable run
           case found of
             Nothing -> pure False
-            Just r -> do
-              unit <- O.findEntity DB.workUnitTable (E.runUnitId (DB.entity r))
-              pure (E.runStage (DB.entity r) == Accepted && fmap (WorkUnit.workUnitColumn . DB.entity) unit == Just InReview)
+            Just r
+              | Just (E.runStageSince (DB.entity r)) /= noticeEpisode notice -> pure False
+              | otherwise -> currentResult run (DB.entity r)
         (kind, Just run, _) -> do
           found <- O.findEntity DB.runTable run
           pure $ case found of

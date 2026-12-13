@@ -17,6 +17,8 @@ module Lockstep.Kernel.Inventory
   , entryKindText
   , entryKindFromText
   , InventoryEntry (..)
+  , EntryContent (..)
+  , StagedEntry (..)
   , FolderInventory (..)
   , LeftOut (..)
   , leftOutText
@@ -25,6 +27,7 @@ module Lockstep.Kernel.Inventory
   , excluded
   , maxEntries
   , maxFileBytes
+  , maxIncludedBytes
   , descends
   , excludeLines
   , approves
@@ -32,8 +35,8 @@ module Lockstep.Kernel.Inventory
 
 import Data.Char qualified as Char
 import Data.List qualified as L
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
-import Data.Set qualified as Set
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (Show)
@@ -69,11 +72,35 @@ data InventoryEntry
   , entryBytes :: Integer
   , entryRepository :: Bool
   -- ^ a folder holding a @.git@ of its own
+  , entryContent :: Maybe EntryContent
+  -- ^ an included file's or link's content as reviewed (none for what is left out)
   }
   deriving (Eq, Ord)
 
+{- | What an included file or link holds, as Git would commit it: the blob id
+of its bytes (of a link, its target), and for a file whether it is
+executable. The owner's review is of these, not only of names and sizes: an
+edit that keeps a file's size is still a change.
+-}
+data EntryContent
+  = EntryContent
+  { contentBlob :: T.Text
+  , contentExecutable :: Bool
+  }
+  deriving (Eq, Ord, Show)
+
+-- | One entry of the index staged for the first commit: its mode, blob id and path.
+data StagedEntry
+  = StagedEntry
+  { stagedMode :: T.Text
+  , stagedBlob :: T.Text
+  , stagedPath :: T.Text
+  }
+  deriving (Eq, Show)
+
 {- | The folder's entries, sorted by path. An incomplete inventory (more
-than 'maxEntries' entries) is never approved: such a folder is not supported.
+than 'maxEntries' entries, or more than 'maxIncludedBytes' of files to
+commit) is never approved: such a folder is not supported.
 -}
 data FolderInventory
   = FolderInventory
@@ -110,6 +137,11 @@ maxEntries =
 maxFileBytes :: Integer
 maxFileBytes =
   52428800
+
+-- | More than this in the files the first commit would hold (1 GiB), and the folder is not supported.
+maxIncludedBytes :: Integer
+maxIncludedBytes =
+  1073741824
 
 {- | Why the entry stays out, if it does. Every part of its path counts: a
 file inside a secrets folder is left out with it.
@@ -171,17 +203,28 @@ excludeLines inventory =
     | c `L.elem` ("\\*?[]!# " :: String) = T.pack ['\\', c]
     | otherwise = T.singleton c
 
-{- | Whether the paths staged for the first commit are what the owner
-approved: every one is an included entry's (files the folder's own
-@.gitignore@ ignores may be missing), and the folder still has the same
-entries as when it was reviewed.
+{- | Whether the index staged for the first commit is what the owner
+approved: every entry is an included file's or link's, with exactly the
+content and mode reviewed (files the folder's own @.gitignore@ ignores may be
+missing), and the folder still has the same entries, with the same contents,
+as when it was reviewed. A review recorded without contents approves nothing.
 -}
-approves :: FolderInventory -> FolderInventory -> [T.Text] -> Bool
+approves :: FolderInventory -> FolderInventory -> [StagedEntry] -> Bool
 approves reviewed now staged =
   inventoryComplete reviewed
     && reviewed == now
-    && L.all (`Set.member` allowed) staged
-    && L.all safePath staged
+    && L.all matches staged
  where
-  allowed = Set.fromList (fmap entryPath (L.filter ((/= Folder) . entryKind) (included reviewed)))
-  safePath p = not (T.any Char.isControl p)
+  allowed = Map.fromList [(entryPath e, e) | e <- included reviewed, entryKind e /= Folder]
+  matches s =
+    not (T.any Char.isControl (stagedPath s))
+      && case Map.lookup (stagedPath s) allowed of
+        Just e | Just c <- entryContent e -> stagedBlob s == contentBlob c && stagedMode s == stagedModeOf e c
+        _ -> False
+
+-- | The index mode Git stages the entry with.
+stagedModeOf :: InventoryEntry -> EntryContent -> T.Text
+stagedModeOf entry content
+  | entryKind entry == Link = T.pack "120000"
+  | contentExecutable content = T.pack "100755"
+  | otherwise = T.pack "100644"

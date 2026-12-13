@@ -49,7 +49,7 @@ import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), identityText)
 import Lockstep.Kernel.Plan (EntryKey, PlanEntry (..), Reconciled (..), UnitFacts (..), entryKeyFromText, maxEntries, planProblems, reconcile)
 import Lockstep.Kernel.Queue (columnLabel)
-import Lockstep.Planning (Documents (..))
+import Lockstep.Planning (Documents (..), PlanBasis (..), basisChanges)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), PlanningAction (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
@@ -415,7 +415,7 @@ planView view docs submission =
   , case approved of
       Just a
         | planRequirements (DB.entity a) /= currentRequirements ->
-            E.div [classes "planning-notice"] [E.text (T.pack "The approved requirements changed after this plan was approved. Queued work is unchanged. Review the plan before approving new work.")]
+            E.div [classes "planning-notice"] [E.text (T.pack "The approved requirements changed after this plan was approved. Its queued work is unchanged and still works to the requirements it was approved under, until a plan revision approved on the new ones takes a unit over (one never started). Review the plan before approving new work.")]
       _ -> E.noElement
   , E.div
       [classes "planning-columns"]
@@ -462,6 +462,8 @@ planView view docs submission =
   approved = listToMaybe (documentsPlans docs)
   shown = draft <|> approved
   currentRequirements = requirementsNumber . DB.entity =<< listToMaybe (documentsRequirements docs)
+  agreedNow = L.sort [DB.entityKey d | d <- documentsDecisions docs, decisionState (DB.entity d) == DecisionAccepted]
+  nowBasis = PlanBasis currentRequirements (planNumber . DB.entity =<< approved) agreedNow
   linked = documentsLinked docs
   units = maybe [] (documentUnits . planDocument . DB.entity) shown
   indexed = L.zip [0 :: Int ..] units
@@ -524,11 +526,17 @@ planView view docs submission =
               ]
                 <> [ E.form
                        (classes "inline-form" : postTo (Common.planningLink project RebasePlanAction))
-                       [ draftFields d
-                       , E.button [submitType, classes "outline"] [E.text (T.pack "Use the current requirements revision")]
-                       , E.span [classes "small"] [E.text (T.pack " The requirements were revised after this draft was planned. Review the units against them first.")]
-                       ]
-                   | planRequirements (DB.entity d) /= currentRequirements
+                       ( [draftFields d]
+                           -- Exactly what this page shows is acknowledged: a revision approved meanwhile is not.
+                           <> [hiddenField F.shownRequirementsField (number n) | Just n <- [currentRequirements]]
+                           <> [hiddenField F.shownDecisionField (identityText k) | k <- agreedNow]
+                           <> [ E.button [submitType, classes "outline"] [E.text (T.pack "Confirm against the current requirements and decisions")]
+                              , E.span [classes "small"] [E.text (T.pack " Since this draft was planned, " <> T.intercalate (T.pack "; ") revised <> T.pack ". Review the units against them first.")]
+                              ]
+                       )
+                   | let
+                       revised = basisChanges (DB.entity d) nowBasis {basisPlanRevision = planExtends (DB.entity d)}
+                   , not (L.null revised)
                    ]
                 <> [ E.p [classes "small"] [E.text (T.pack ("Approve & queue adds " <> show (checkNew c) <> " new Work Units to Backlog" <> amendedText c <> ". Approve & start puts them in Ready and starts the Engineer. Work already queued keeps its place and history."))]
                    , E.form

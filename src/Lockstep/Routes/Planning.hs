@@ -24,22 +24,21 @@ import Orville.PostgreSQL qualified as O
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Conversation (newSubmissionKey)
-import Lockstep.Data.Planning (ApprovalMode (..), DependencyDoc (..), DependencyKindDoc (..), Plan (..), PlanUnitDoc (..))
+import Lockstep.Data.Planning (ApprovalMode (..), DependencyDoc (..), DependencyKindDoc (..), PlanUnitDoc (..))
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), parseIdentity)
 import Lockstep.Planning
-  ( Documents (..)
-  , approvePlan
+  ( approvePlan
   , approveRequirements
   , discardPlan
   , discardRequirements
   , importPlan
   , loadDocuments
+  , rebasePlan
   , recordDecision
   , removePlanUnit
-  , savePlanDocument
   , savePlanUnit
   , saveRequirements
   , startPlanDraft
@@ -118,6 +117,8 @@ data PlanningForm
   , formAcceptance :: T.Text
   , formRequires :: [T.Text]
   , formRequiresApproval :: [T.Text]
+  , formShownRequirements :: Maybe Int32
+  , formShownDecisions :: [T.Text]
   }
 
 instance Orb.HasHandler PlanningPost where
@@ -145,6 +146,8 @@ instance Orb.HasHandler PlanningPost where
           <*> V.optionalText F.acceptanceField
           <*> V.withDefault [] (V.optional F.requiresField (V.list V.text))
           <*> V.withDefault [] (V.optional F.requiresApprovalField (V.list V.text))
+          <*> V.optional F.shownRequirementsField V.integral
+          <*> V.withDefault [] (V.optional F.shownDecisionField (V.list V.text))
       )
       $ \req owner -> do
         let
@@ -223,11 +226,10 @@ change owner view action form = do
       ImportPlanAction ->
         void <$> importPlan human project (if T.null (T.strip (formFileName form)) then T.pack "pasted JSON" else T.take 200 (formFileName form)) (formBody form)
       RebasePlanAction ->
-        withShown parseIdentity $ \(key, edits) -> do
-          draft <- documentsPlanDraft <$> loadDocuments project
-          case draft of
-            Just d | DB.entityKey d == key -> savePlanDocument project key edits (planDocument (DB.entity d)) (planSource (DB.entity d))
-            _ -> pure (Left stale)
+        -- Exactly the requirements revision and the decisions the page showed, or nothing.
+        case traverse parseIdentity (formShownDecisions form) of
+          Nothing -> pure (Left stale)
+          Just decisions' -> withShown parseIdentity (\(key, edits) -> rebasePlan project key edits (formShownRequirements form) decisions')
       ApprovePlanAction ->
         withShown parseIdentity (\(key, edits) -> approvePlan human project key edits ApproveQueue)
       ApproveStartAction ->

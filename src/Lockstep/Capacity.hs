@@ -37,6 +37,7 @@ module Lockstep.Capacity
   , releaseLease
   , leases
   , admitInvocation
+  , admitGated
   , lockAccount
   , AccountUse (..)
   , accountUse
@@ -736,6 +737,29 @@ admitInvocation account runRemaining invocation =
           (_, Left AllowanceUnknown) -> pure (Left (T.pack "Waiting: some of the account's usage is unknown, so what remains of its allowance cannot be established. Renew the allowance in Settings."))
           (_, Left AllowanceUsed) -> pure (Left (T.pack "Waiting: the account's token allowance is used, or reserved by its invocations running now. Raise or renew it in Settings."))
           (Right (), Right reserved) -> Right <$> O.insertAndReturnEntity DB.invocationTable invocation {E.invocationAccount = Just account, E.invocationReserved = fromIntegral reserved}
+
+{- | 'admitInvocation' for a call that no run's own boundaries hold (a
+conversation reply, R4): the installation's gate (Pause all, an invocation
+whose end is unconfirmed, a folder change draining) is decided at the claim
+itself, in the same transaction, after the account's row is locked and with
+the installation's limits locked: a call that waited for the account (another
+admission or a settlement held it) is decided on the gate as it is when it
+would be admitted, never as it was before it waited. Rows are locked in the
+order every other path takes them (the account, then the limits); refused,
+nothing is recorded or reserved.
+-}
+admitGated :: O.MonadOrville m => FilePath -> ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
+admitGated stateDirectory account runRemaining invocation =
+  O.withTransaction $ do
+    lockAccount account
+    found <- lockInstallationLimit
+    case found of
+      Nothing -> pure (Left (T.pack "Waiting: the installation's limits are not set up yet."))
+      Just row -> do
+        gate <- gateNow stateDirectory (DB.entity row)
+        case gate of
+          Open -> admitInvocation account runRemaining invocation
+          closed -> pure (Left (waitingText (GateClosed closed)))
 
 {- | The account's row, locked for the rest of the caller's transaction, as
 admission locks it: settling an invocation of the account (and recovering

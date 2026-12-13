@@ -172,6 +172,10 @@ data Plan
   -}
   , planExtends :: Maybe Int32
   -- ^ the approved plan revision it revises (none: the first)
+  , planDecisions :: Maybe [DecisionId]
+  {- ^ the agreed decisions it was planned against, as its requirements
+  revision is (none: recorded before decisions were, R4 review)
+  -}
   , planSource :: T.Text
   , planMessage :: Maybe MessageId
   -- ^ the Engineer's reply that proposed it, if it did

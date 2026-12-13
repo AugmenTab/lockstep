@@ -59,6 +59,7 @@ module Lockstep.Projects
   , setRepositoryWrite
   , allowVersionControl
   , lockFolders
+  , seenGitDirectory
   ) where
 
 import Control.Applicative ((<|>))
@@ -252,6 +253,7 @@ authorizeProject human workspace setup =
             , Repository.repositoryStaged = Nothing
             , Repository.repositoryWriteGrant = Nothing
             , Repository.repositoryDevelopmentHead = Nothing
+            , Repository.repositorySeenGitDirectory = Nothing
             }
         syncPoint AuthorizationOpen
         pure (Right (DB.entityKey project))
@@ -381,6 +383,7 @@ authorizeChange project repository setup =
                 -- Lockstep's development branch starts again from what it holds.
                 Repository.repositoryWriteGrant = Nothing
               , Repository.repositoryDevelopmentHead = Nothing
+              , Repository.repositorySeenGitDirectory = Nothing
               }
         pure (Right ())
 
@@ -413,14 +416,20 @@ authorizeRetry repository =
 
 {- | As the service starts: every repository waits for a new answer about its
 folder, so a ready one is recognized again (or not) from the folder as it is
-now; until then it stays as it was. Then the request is published.
+now; until then it stays as it was, except that what this service saw of its
+Git directory before is forgotten ('Repository.SeenGitDirectory'): nothing
+reads it without the launcher until an answer confirms it again. Then the
+request is published.
 -}
 recheckFolders :: O.MonadOrville m => FilePath -> m ()
 recheckFolders stateDirectory = do
   O.withTransaction $ do
     lockFolders
     request <- newRequest
-    O.updateFields DB.repositoryTable (O.setField Repository.mountGenerationField request :| []) Nothing
+    O.updateFields
+      DB.repositoryTable
+      (O.setField Repository.mountGenerationField request :| [O.setField DB.repositorySeenGitDirectoryField Nothing])
+      Nothing
   publishFolders stateDirectory
 
 {- | Before Lockstep writes in a repository (R2-B7): it waits for a new answer
@@ -722,18 +731,28 @@ settleSetup seen answer = do
                   Just (MountRefused reason) -> recordFailure r (T.pack "The folder is no longer available. " <> reason)
                   Just (MountReady git _) -> do
                     present <- liftIO (doesPathExist (hostPathToFilePath path <> "/.git"))
+                    -- Confirmed by this answer: the Git directory as this service sees it now.
+                    seenHere <- liftIO (seenGitDirectory path)
                     case (Repository.repositoryGitIdentity repository, git) of
                       _ | not present -> recordFailure r (T.pack "The folder is not available, or no longer holds the repository. Connect the drive or restore the folder, then try again.")
                       (Just recognized, Just seenNow) | recognized /= seenNow -> recordFailure r differentRepository
-                      (Nothing, Just seenNow) -> O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositoryGitIdentity = Just seenNow}
+                      (Nothing, Just seenNow) -> O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositoryGitIdentity = Just seenNow, Repository.repositorySeenGitDirectory = seenHere}
+                      {- Once per confirmation: this answer stays current until the
+                      next request, so what is seen later (a replacement, even)
+                      is never taken as confirmed by it. -}
+                      (Just _, Just _)
+                        | isNothing (Repository.repositorySeenGitDirectory repository) ->
+                            O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositorySeenGitDirectory = seenHere}
                       _ -> pure ()
                   Nothing -> pure ()
               Repository.SetupFailed _ -> pure NothingMore
   case followUp of
     NothingMore -> pure ()
+    {- Filled at once if it can be; whether it was is decided at the next answer
+    ('startRepository'), which fills what is still missing first. -}
     PublishStaged path token fill -> do
       published <- liftIO (publishStaged path token)
-      when (isRight published) (liftIO (fillPublished fill path))
+      when (isRight published) (void (liftIO (fillPublished fill path)))
     CloneInto r path token source branch -> do
       cloned <- liftIO (cloneRepository path token (cloneSourceToText source) (branchNameToText <$> branch))
       O.withTransaction $ do
@@ -791,12 +810,25 @@ data Fill
   | CheckOut
   | IndexOnly
 
-fillPublished :: Fill -> FilePath -> IO ()
+{- | Gives a published repository what its folder still needs: done, or why
+not. Repeated at the answer after publication until it is done, and the
+repository is ready only then ('startRepository').
+-}
+fillPublished :: Fill -> FilePath -> IO (Either T.Text ())
 fillPublished fill path =
   case fill of
-    NothingToFill -> pure ()
-    CheckOut -> void (checkOutPublished path)
-    IndexOnly -> void (indexPublished path)
+    NothingToFill -> pure (Right ())
+    CheckOut -> checkOutPublished path
+    IndexOnly -> indexPublished path
+
+fillFailed :: Fill -> T.Text -> T.Text
+fillFailed fill reason =
+  case fill of
+    CheckOut ->
+      T.pack "The repository was cloned, but its files could not all be checked out into the folder ("
+        <> reason
+        <> T.pack "). Lockstep never overwrites a file that is already there: move away the files named (or restore them as cloned), then choose Try again."
+    _ -> T.pack "The repository was made, but Lockstep could not prepare its index in the folder (" <> reason <> T.pack "). Choose Try again."
 
 differentRepository :: T.Text
 differentRepository =
@@ -867,9 +899,11 @@ startRepository r git staged adopting = do
     (Just bound, True) ->
       case git of
         Just seenNow | seenNow == bound -> do
-          -- A repository published before an interruption gets what it still needs now.
-          liftIO (fillPublished fill path)
-          NothingMore <$ inspect r git
+          -- A published repository gets what it still needs now, and is ready only once it has it all.
+          filled <- liftIO (fillPublished fill path)
+          case filled of
+            Left reason -> NothingMore <$ recordFailure r (fillFailed fill reason)
+            Right () -> NothingMore <$ inspect r git
         Just _ -> NothingMore <$ recordFailure r replacedWhileStarting
         Nothing -> NothingMore <$ askAgain repository
     (Just bound, False) ->
@@ -995,10 +1029,13 @@ register r observation git = do
           let
             recognized = git <|> Repository.repositoryGitIdentity repository
           awaits <- maybe newRequest (const (pure (Repository.repositoryAwaits repository))) recognized
+          -- Confirmed by this answer (it named the Git directory), as this service sees it now.
+          seen <- maybe (pure Nothing) (const (liftIO (seenGitDirectory (Repository.repositoryPath repository)))) git
           O.updateEntity DB.repositoryTable (DB.entityKey r) $
             repository
               { Repository.repositorySetup = Repository.SetupReady
               , Repository.repositoryGitIdentity = recognized
+              , Repository.repositorySeenGitDirectory = seen
               , Repository.repositoryAwaits = awaits
               , Repository.repositoryInspection =
                   Just
@@ -1062,6 +1099,11 @@ startable path token = do
           else notEmpty
     Right _ -> pure notEmpty
 
+-- | The folder's Git directory as this service sees it now ('Repository.SeenGitDirectory').
+seenGitDirectory :: HostPath -> IO (Maybe Repository.SeenGitDirectory)
+seenGitDirectory path =
+  fmap Repository.SeenGitDirectory <$> directoryIdentity (hostPathToFilePath path <> "/.git")
+
 recordFailure :: O.MonadOrville m => DB.Entity Repository.Repository -> T.Text -> m ()
 recordFailure r reason =
   O.updateEntity DB.repositoryTable (DB.entityKey r) ((DB.entity r) {Repository.repositorySetup = Repository.SetupFailed reason})
@@ -1071,7 +1113,7 @@ tooManyEntries :: T.Text
 tooManyEntries =
   T.pack "This folder is not under version control and holds more than "
     <> T.pack (Text.Show.show maxEntries)
-    <> T.pack " files and folders, more than Lockstep reviews before starting version control. Start Git in it yourself (git init, then a first commit), then choose Try again to adopt it as an existing repository."
+    <> T.pack " files and folders, or more than 1 GiB in the files a first commit would hold, more than Lockstep reviews before starting version control. Start Git in it yourself (git init, then a first commit), then choose Try again to adopt it as an existing repository."
 
 refusalText :: O.MonadOrville m => RegistrationRefusal -> m T.Text
 refusalText refusal =

@@ -27,6 +27,7 @@ module Lockstep.WorkQueue
   , createUnit
   , createUnitFrom
   , PlannedUnit (..)
+  , PlannedChange (..)
   , applyPlan
   , lockProject
   , UnitEdit (..)
@@ -181,6 +182,7 @@ insertUnit queue source project new = do
         , WorkUnit.workUnitPosition = WorkUnit.Position (lastPosition + 1)
         , WorkUnit.workUnitRevision = WorkUnit.initialRevision
         , WorkUnit.workUnitSource = source
+        , WorkUnit.workUnitAmendedBy = Nothing
         }
   pure (DB.entityKey created)
 
@@ -192,17 +194,39 @@ data PlannedUnit
   , plannedDescription :: T.Text
   , plannedAcceptance :: T.Text
   , plannedPrerequisites :: [(EntryKey, DependencyKind)]
-  , plannedExisting :: Maybe WorkUnitId
-  -- ^ the unit an earlier revision made of this entry (not yet started: the caller checked)
+  , plannedChange :: PlannedChange
   }
+
+-- | What the revision does with its entry's unit.
+data PlannedChange
+  = -- | a new Work Unit
+    PlannedNew
+  | -- | the unit an earlier revision made, never started: changed to the entry (the caller checked)
+    PlannedAmend WorkUnitId
+  | {- | the unit an earlier revision made, as it is; when it was never
+    started (True), the revision takes it as its own, so its approved basis
+    governs it from now on; a unit started before keeps the one it was worked on under
+    -}
+    PlannedKeep WorkUnitId Bool
+
+plannedUnitOf :: PlannedChange -> Maybe WorkUnitId
+plannedUnitOf change =
+  case change of
+    PlannedNew -> Nothing
+    PlannedAmend unit -> Just unit
+    PlannedKeep unit _ -> Just unit
 
 {- | Applies an approved plan revision to the queue, in the caller's
 transaction with the project locked: each new entry becomes a Work Unit at
 the bottom of the column given (in plan order), with the plan entry as its
-source; each existing one gets the entry's text; and the prerequisites among
+source; each amended one gets the entry's text; and the prerequisites among
 the plan's units become the plan's (a person's prerequisites on other units
-are kept). Refused, before anything is written, when the plan's
-prerequisites with the queue's would form a cycle.
+are kept). The revision is recorded as governing each unit it amends, and
+each it keeps that was never started ('WorkUnit.workUnitAmendedBy'): the
+source that made a unit stays as it was. A unit that was started keeps its
+governing revision: approving a later one never changes the authority of
+work already done or under way. Refused, before anything is written, when
+the plan's prerequisites with the queue's would form a cycle.
 -}
 applyPlan :: O.MonadOrville m => HumanId -> PlanId -> ProjectId -> Column -> [PlannedUnit] -> m (Either T.Text [WorkUnitId])
 applyPlan human plan project column planned = do
@@ -210,7 +234,7 @@ applyPlan human plan project column planned = do
   let
     planUnits = Set.fromList [u | u <- fmap DB.entityKey (queueUnits queue), Just _ <- [planEntryOf queue u]]
     keep e = not (Set.member (Dependency.dependencyPrerequisiteId e) planUnits && Set.member (Dependency.dependencyUnitId e) planUnits)
-    nodeOf key = maybe (Left key) Right (L.lookup key [(plannedKey p, u) | p <- planned, Just u <- [plannedExisting p]])
+    nodeOf key = maybe (Left key) Right (L.lookup key [(plannedKey p, u) | p <- planned, Just u <- [plannedUnitOf (plannedChange p)]])
     kept = [(Right (Dependency.dependencyUnitId e), Right (Dependency.dependencyPrerequisiteId e)) | e <- fmap DB.entity (queueDependencies queue), keep e]
     wanted = [(nodeOf (plannedKey p), nodeOf k) | p <- planned, (k, _) <- plannedPrerequisites p]
     graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- kept <> wanted]
@@ -219,18 +243,23 @@ applyPlan human plan project column planned = do
     Nothing -> do
       made <-
         for planned $ \p ->
-          case plannedExisting p of
-            Just unit -> do
+          case plannedChange p of
+            PlannedAmend unit -> do
               O.updateFields
                 DB.workUnitTable
                 ( O.setField DB.workUnitTitleField (plannedTitle p)
                     :| [ O.setField DB.workUnitDescriptionField (plannedDescription p)
                        , O.setField DB.workUnitAcceptanceField (plannedAcceptance p)
+                       , O.setField DB.workUnitAmendedByField (Just plan)
                        ]
                 )
                 (Just (O.fieldEquals unitKeyField unit))
               pure (plannedKey p, unit)
-            Nothing -> do
+            PlannedKeep unit adopted -> do
+              when adopted . void $
+                O.updateFields DB.workUnitTable (O.setField DB.workUnitAmendedByField (Just plan) :| []) (Just (O.fieldEquals unitKeyField unit))
+              pure (plannedKey p, unit)
+            PlannedNew -> do
               -- Each in plan order at the bottom of the column: the queue is read again for the positions so far.
               now <- loadQueue project
               unit <- insertUnit now (WorkUnit.PlanSource human plan (plannedKey p)) project (NewUnit (plannedTitle p) (plannedDescription p) (plannedAcceptance p) column)
@@ -254,8 +283,11 @@ applyPlan human plan project column planned = do
                 , Dependency.dependencyPrerequisiteId = prerequisite
                 , Dependency.dependencyKind = kind
                 }
-          for_ (L.find ((== unit) . DB.entityKey) (queueUnits queue)) $ \before ->
-            bumpRevision unit (WorkUnit.workUnitRevision (DB.entity before))
+          case plannedChange p of
+            PlannedAmend _ ->
+              for_ (L.find ((== unit) . DB.entityKey) (queueUnits queue)) $ \before ->
+                bumpRevision unit (WorkUnit.workUnitRevision (DB.entity before))
+            _ -> pure ()
       after <- loadQueue project
       advanceQueue project after
       pure (Right (fmap snd made))

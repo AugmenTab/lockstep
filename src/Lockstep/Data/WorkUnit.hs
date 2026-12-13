@@ -24,11 +24,13 @@ module Lockstep.Data.WorkUnit
   , workSourceLabels
   , workSourceDetail
   , workSourceHuman
+  , governingPlan
   , columnField
   , columnValidator
   , editableColumn
   ) where
 
+import Data.Maybe (fromMaybe)
 import Data.NonEmptyText qualified as NET
 import Data.Text qualified as T
 import Flipstone.Prelude
@@ -52,6 +54,11 @@ data WorkUnit
   , workUnitPosition :: Position
   , workUnitRevision :: Revision
   , workUnitSource :: WorkSource
+  , workUnitAmendedBy :: Maybe PlanId
+  {- ^ a plan's unit: the later approved plan revision that last took it as
+  its own (amended it, or kept it before it was ever started), and so governs
+  it; none: the revision that made it ('workUnitSource') still does
+  -}
   }
 
 type instance Entity.EntityKey WorkUnit = WorkUnitId
@@ -143,6 +150,15 @@ workSourceHuman source =
     DirectRequest h -> h
     PlanSource h _ _ -> h
     ConversationSource h _ -> h
+
+{- | The approved plan revision that governs a plan's unit now: the one that
+last took it as its own, else the one that made it. None for other work.
+-}
+governingPlan :: WorkUnit -> Maybe PlanId
+governingPlan unit =
+  case workUnitSource unit of
+    PlanSource _ made _ -> Just (fromMaybe made (workUnitAmendedBy unit))
+    _ -> Nothing
 
 columnField :: O.FieldDefinition O.NotNull Column
 columnField =

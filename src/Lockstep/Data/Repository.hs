@@ -34,6 +34,8 @@ module Lockstep.Data.Repository
   , StagedDirectory (..)
   , stagedDirectoryField
   , developmentHeadField
+  , SeenGitDirectory (..)
+  , seenGitDirectoryField
   , writable
   ) where
 
@@ -52,7 +54,7 @@ import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Kernel.GitBasis (CommitId)
 import Lockstep.Kernel.Identity (EngineerId, HumanId, RepositoryId (..), identityText)
-import Lockstep.Kernel.Inventory (FolderInventory (..), InventoryEntry (..), entryKindFromText, entryKindText)
+import Lockstep.Kernel.Inventory (EntryContent (..), FolderInventory (..), InventoryEntry (..), entryKindFromText, entryKindText)
 import Lockstep.Kernel.Repository
   ( AuthoritativeRemote (..)
   , PhysicalId (..)
@@ -79,9 +81,26 @@ data Repository
   is shared read-only until then, and again once that is revoked
   -}
   , repositoryDevelopmentHead :: Maybe CommitId
+  , repositorySeenGitDirectory :: Maybe SeenGitDirectory
   }
 
 type instance Entity.EntityKey Repository = RepositoryId
+
+{- | The repository's Git directory as this service sees it
+('Lockstep.Foundation.Filesystem.directoryIdentity'), recorded only at the
+moment the launcher's answer confirmed that the folder holds the recognized
+Git directory ('GitIdentity'), and forgotten whenever the service starts
+(these numbers need not survive a restart) until an answer confirms it again.
+What reads the repository without the launcher (the conversation, R4) reads
+only the Git directory that is still this one.
+-}
+newtype SeenGitDirectory
+  = SeenGitDirectory T.Text
+  deriving (Eq)
+
+seenGitDirectoryField :: O.FieldDefinition O.Nullable (Maybe SeenGitDirectory)
+seenGitDirectoryField =
+  O.nullableField (O.coerceField (O.unboundedTextField "git_directory_seen"))
 
 {- | The directory in which Lockstep built a new project's repository and has
 not yet published it, identified as the service sees it
@@ -283,6 +302,14 @@ entrySchema =
       #+ FC.required "kind" entryKind (FC.validateNamed (FC.unqualifiedName "EntryKind") entryKindText entryKindFromText FC.text)
       #+ FC.required "bytes" entryBytes FC.integer
       #+ FC.required "repository" entryRepository FC.boolean
+      #+ FC.optional "content" entryContent contentSchema
+
+contentSchema :: FC.Fleece t => FC.Schema t EntryContent
+contentSchema =
+  FC.object $
+    FC.constructor EntryContent
+      #+ FC.required "blob" contentBlob FC.text
+      #+ FC.required "executable" contentExecutable FC.boolean
 
 -- | What was observed of the repository when it was set up.
 data Inspection

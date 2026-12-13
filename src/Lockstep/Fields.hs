@@ -76,6 +76,8 @@ module Lockstep.Fields
   , bodyField
   , draftField
   , editsField
+  , shownRequirementsField
+  , shownDecisionField
   , fileNameField
   , decisionField
   , supersedesField
@@ -301,6 +303,14 @@ draftField = name 'd' "raft"
 -- | The draft's edit count, as the page showed it.
 editsField :: B.Name
 editsField = name 'e' "dits"
+
+-- | The approved requirements revision the page showed (none: there was none).
+shownRequirementsField :: B.Name
+shownRequirementsField = name 's' "hown_requirements"
+
+-- | Each agreed decision the page showed.
+shownDecisionField :: B.Name
+shownDecisionField = name 's' "hown_decision"
 
 -- | The name of the file a document was imported from.
 fileNameField :: B.Name

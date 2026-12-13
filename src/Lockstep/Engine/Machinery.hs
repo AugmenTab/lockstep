@@ -199,6 +199,8 @@ data Checkpoint
     BeforeBranchMove
   | -- | in the acceptance transaction, the branch moved, not yet recorded
     AfterBranchMove
+  | -- | a conversation reply's model call settled, its answer not yet published (R4)
+    ReplySettled
   deriving (Eq)
 
 -- | The VMs the service wants, and the launcher request that says so.

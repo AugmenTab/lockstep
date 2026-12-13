@@ -38,12 +38,13 @@ module Lockstep.Database.Schema.Conversation
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text qualified as T
 import Data.Time qualified as Time
+import Fleece.Core qualified as FC
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 
 import Lockstep.Data.Conversation qualified as C
 import Lockstep.Data.Fleece (fleeceField)
-import Lockstep.Data.Identity (identityField)
+import Lockstep.Data.Identity (identityField, identitySchema)
 import Lockstep.Data.Notice qualified as N
 import Lockstep.Data.Planning qualified as P
 import Lockstep.Data.Text (enumField)
@@ -244,6 +245,7 @@ planTable =
       <*> O.marshallField P.planDocument (fleeceField P.planDocumentSchema "document")
       <*> O.marshallField P.planRequirements (O.nullableField (O.integerField "requirements"))
       <*> O.marshallField P.planExtends (O.nullableField (O.integerField "extends"))
+      <*> O.marshallField P.planDecisions (O.nullableField (fleeceField (FC.list identitySchema) "decisions"))
       <*> O.marshallField P.planSource (O.unboundedTextField "source")
       <*> O.marshallField P.planMessage (O.nullableField (identityField "message_id"))
       <*> O.marshallField P.planAuthor (O.prefixField "author" humanIdField)

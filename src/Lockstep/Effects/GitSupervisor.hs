@@ -116,6 +116,7 @@ import Lockstep.Kernel.GitBasis
   , treeModeText
   , treePathValid
   )
+import Lockstep.Kernel.Inventory (StagedEntry (..))
 import Lockstep.Kernel.Runner (Limits (..), RunOutcome (..), RunSpec (..), outcomeName)
 
 -- Running Git ------------------------------------------------------------------
@@ -743,11 +744,12 @@ allowed it: the first commit holds the folder's files as they are, except
 what the exclude lines leave out (written to the new repository's
 @info/exclude@, so they stay out later too) and what the folder's own
 @.gitignore@ ignores. The files are read through a private index; nothing in
-the folder is changed. Before anything is committed, the paths staged are
-shown to the check, which refuses (@not-approved@) unless they are what the
-owner approved and the folder is still as it was reviewed.
+the folder is changed. Before anything is committed, the index staged (each
+entry's mode, blob id and path) is shown to the check, which refuses
+(@not-approved@) unless it is exactly what the owner approved and the folder
+is still as it was reviewed.
 -}
-stageAdoptedFiles :: FilePath -> T.Text -> T.Text -> [T.Text] -> ([T.Text] -> IO Bool) -> CommitMeta -> IO (Either T.Text T.Text)
+stageAdoptedFiles :: FilePath -> T.Text -> T.Text -> [T.Text] -> ([StagedEntry] -> IO Bool) -> CommitMeta -> IO (Either T.Text T.Text)
 stageAdoptedFiles repo token branch excludes approved meta =
   stageRepositoryWith repo token branch meta $ \identity staging -> do
     createDirectoryIfMissing False (staging <> "/info")
@@ -758,14 +760,26 @@ stageAdoptedFiles repo token branch excludes approved meta =
     off <- filtersOff staging
     worktree <- either (pure . Left) (const (git identity staging ["config", "core.bare", "false"])) off
     added <- either (pure . Left) (const (either (pure . Left) (\options -> inFolder (options <> ["add", "--all", "--", "."])) off)) worktree
-    listed <- either (pure . Left) (const (inFolder ["ls-files", "-z"])) added
+    listed <- either (pure . Left) (const (inFolder ["ls-files", "--stage", "-z"])) added
     case listed of
       Left code -> pure (Left code)
-      Right bytes -> do
-        let
-          staged = L.filter (not . T.null) (T.splitOn (T.pack "\NUL") (TE.decodeUtf8With lenientDecode bytes))
-        ok <- approved staged
-        pure (if ok then Right () else Left (T.pack "not-approved"))
+      Right bytes ->
+        -- An entry that cannot be read as one is never approved.
+        case traverse stagedEntry (L.filter (not . T.null) (T.splitOn (T.pack "\NUL") (TE.decodeUtf8With lenientDecode bytes))) of
+          Nothing -> pure (Left (T.pack "not-approved"))
+          Just staged -> do
+            ok <- approved staged
+            pure (if ok then Right () else Left (T.pack "not-approved"))
+ where
+  -- @<mode> <blob> <stage>\\t<path>@, as @ls-files --stage@ gives it.
+  stagedEntry line =
+    case T.breakOn (T.pack "\t") line of
+      (fields, rest)
+        | not (T.null rest)
+        , [mode, blob, stage] <- T.words fields
+        , stage == T.pack "0" ->
+            Just (StagedEntry mode blob (T.drop 1 rest))
+      _ -> Nothing
 
 {- | The index of a published adopted repository, from its @HEAD@, once:
 only while it has none. Its working tree is not touched: the files there are
@@ -871,9 +885,12 @@ publishStaged repo token = do
 
 {- | 'stageRepository' for a remote repository (R4): an anonymous clone of
 the address into 'startingDirectory', over HTTPS only (every other protocol is
-refused, even in a redirect or a submodule), with no hooks or templates, every
-object checked, and within ten minutes; on the given branch, or the remote's
-default one. It is marked for the token and left unpublished, like a built
+refused, even in a submodule), from exactly the address given (no redirect to
+another address is followed, and no configuration of the computer's own,
+global or system, applies: none of its credential helpers, extra headers,
+cookies or address rewrites), with no hooks or templates, every object
+checked, and within ten minutes; on the given branch, or the remote's default
+one. It is marked for the token and left unpublished, like a built
 repository, and an unfinished clone leaves nothing behind. The working tree is
 untouched: once published, 'checkOutPublished' fills it. Nothing is pushed,
 and no credential is used or kept.
@@ -887,11 +904,13 @@ cloneRepository repo token address branch = do
     https =
       [ (T.pack "GIT_ALLOW_PROTOCOL", T.pack "https")
       , (T.pack "GIT_ASKPASS", T.pack "/bin/false")
+      , (T.pack "GIT_CONFIG_GLOBAL", T.pack "/dev/null")
+      , (T.pack "GIT_CONFIG_NOSYSTEM", T.pack "1")
       ]
     options =
       L.concatMap
         (\o -> ["-c", o])
-        ["protocol.https.allow=always", "transfer.fsckObjects=true", "submodule.recurse=false", "http.followRedirects=initial"]
+        ["protocol.https.allow=always", "transfer.fsckObjects=true", "submodule.recurse=false", "http.followRedirects=false"]
     clone =
       options
         <> ["clone", "--bare", "--quiet", "--template=", "--no-recurse-submodules"]
@@ -926,20 +945,37 @@ cloneRepository repo token address branch = do
     Right result -> result
     Left (e :: IOException) -> Left (T.pack "clone-failed: " <> T.take 200 (T.pack (show e)))
 
-{- | Fills the working tree of a published clone from its @HEAD@, once: only
-while it has no index yet, and never over a file already there (Git refuses
-to overwrite one). The repository's own programs stay switched off.
+{- | Fills the working tree of a published clone from its @HEAD@, and says
+whether it is complete. Safe to repeat after an interruption, at any point:
+the index is made from @HEAD@ only while there is none; every file it names
+that is missing from the folder is written, and a file already there is never
+overwritten (Git's @checkout-index@ without @--force@). Complete only when
+every file the index names is in the folder exactly as committed; otherwise
+(@checkout-incomplete@, naming some) the files in the way are the owner's,
+left as they are. An index without the folder's files (a checkout that was
+interrupted) is therefore never taken for a finished one. The repository's
+own programs stay switched off.
 -}
 checkOutPublished :: FilePath -> IO (Either T.Text ())
 checkOutPublished repo = do
   indexed <- doesPathExist (repo <> "/.git/index")
-  if indexed
-    then pure (Right ())
-    else do
-      read' <- git [] repo ["read-tree", "HEAD"]
-      case read' of
-        Left code -> pure (Left code)
-        Right _ -> void <$> git [] repo ["checkout-index", "--all"]
+  read' <- if indexed then pure (Right ()) else void <$> git [] repo ["read-tree", "HEAD"]
+  case read' of
+    Left code -> pure (Left code)
+    Right () -> do
+      -- Its status is not the answer: a file already there is skipped, and the check below decides.
+      written <- gitExit [] repo ["checkout-index", "--all", "--quiet"]
+      refreshed <- either (pure . Left) (const (gitExit [] repo ["update-index", "-q", "--refresh"])) written
+      differing <- either (pure . Left) (const (git [] repo ["diff-files", "--name-only", "-z"])) refreshed
+      pure $ case differing of
+        Left code -> Left code
+        Right out
+          | BS.null out -> Right ()
+          | otherwise ->
+              let
+                names = L.filter (not . T.null) (T.splitOn (T.pack "\NUL") (TE.decodeUtf8With lenientDecode out))
+              in
+                Left (T.pack "checkout-incomplete: " <> T.intercalate (T.pack ", ") (L.take 5 names) <> (if L.length names > 5 then T.pack ", ..." else T.empty))
 
 -- | Where 'stageRepository' builds the repository for the token, inside the directory.
 startingDirectory :: FilePath -> T.Text -> FilePath

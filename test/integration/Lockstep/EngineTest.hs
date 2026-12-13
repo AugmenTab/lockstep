@@ -26,7 +26,8 @@ import Data.Traversable (for)
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
-import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
+import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
+import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
@@ -75,6 +76,7 @@ import Lockstep.Data.Roles qualified as Roles
 import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
+import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), viewTool)
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
 import Lockstep.Effects.Provider (exchangeRoot)
 import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
@@ -89,9 +91,9 @@ import Lockstep.Kernel.Queue (Column (..), DependencyKind (..))
 import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
 import Lockstep.Kernel.Schedule (Allocation (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
-import Lockstep.Notices (InboxEntry (..), loadInbox, outstandingCount)
+import Lockstep.Notices (InboxEntry (..), loadInbox, outstandingCount, recordAttention)
 import Lockstep.Planning (Documents (..), loadDocuments)
-import Lockstep.Projects (ProjectView (..))
+import Lockstep.Projects (ProjectView (..), recheckProjectFolder)
 import Lockstep.Runs (artifactPath, sha256Hex)
 import Lockstep.Session (Owner (..), findOwner)
 import Lockstep.Support.Engine
@@ -109,6 +111,7 @@ import Lockstep.Support.Engine
   , newFixture
   , promptsTo
   , providerFailure
+  , releaseHold
   , reviewJson
   , ruledJson
   , script
@@ -181,6 +184,17 @@ tests =
     , testCase "R4: Approve & start puts the plan's work in Ready and the one scheduler starts its first unit" approveAndStart
     , testCase "R4: a reply in progress when the service restarts is interrupted, never resent by itself; the thread is kept" conversationRestart
     , testCase "R4: an adopted folder without Git is reviewed before anything is written; version control starts only as allowed, with what was reviewed" nonGitAdoption
+    , testCase "R4 B1: a late plan never replaces a draft changed after it was asked for; a plan from revised requirements is approved only once confirmed against the revision shown" delayedProposal
+    , testCase "R4 B1: work keeps the plan revision it was approved under; a revision approved while a unit runs amends only waiting units, whose later claims bind it" plansGovernTheirWork
+    , testCase "R4 B2: a cancel while an answer or a plan settles, or while the provider refuses, ends the reply; nothing of it is used and its usage is kept" replyPublication
+    , testCase "R4 B2: a service stop between a plan's settlement and its publication interrupts it; no draft is made" publicationInterrupted
+    , testCase "R4 B2: a send racing a retry takes one; Pause all pressed while a reply waits for admission holds it, reserving nothing" conversationRaces
+    , testCase "R4 B3: a conversation reads only the authorized repository: a replacement, even with the same objects, is refused; another project's run goes on" conversationReadGuard
+    , testCase "R4 B3: a reply waiting while its repository's setup fails is refused, with no read and no model call" failedSetupRefusesReads
+    , testCase "R4 B3: a result's review reads exactly the reviewed commit and is told so" reviewReadsItsCommit
+    , testCase "R4 B5: a review entry is open only for the unit's latest result, through correction and revalidation; counts and read state follow" reviewNoticesFollowTheResult
+    , testCase "R4 B5: a question's entry is answered only by its own moment; duplicates, superseded entries and unknown-usage consent are recorded exactly" questionReceipts
+    , testCase "R4: an existing repository takes direct work on Lockstep's branch, and a conversation reads the accepted result" existingProjectWork
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -3553,3 +3567,706 @@ cloneIntake =
       "the project records where it would be cloned from"
       (Just "https://github.com/lockstep-test/absent.git")
       (cloneSourceToText <$> configCloneSource (Project.projectConfiguration (DB.entity (viewProject view))))
+
+-- R4 review: plan basis, reply publication, read access, the Inbox, evidence ----------------
+
+planDraftOf :: Setup -> ProjectId -> IO (DB.Entity Plan)
+planDraftOf setup project =
+  maybe (assertFailure "no plan draft") pure . documentsPlanDraft =<< documentsOf setup project
+
+-- | The draft as a page shows it.
+draftFieldsOf :: DB.Entity Plan -> [(String, String)]
+draftFieldsOf d =
+  [("draft", T.unpack (identityText (DB.entityKey d))), ("edits", show (planEdits (DB.entity d)))]
+
+planUnitFields :: String -> String -> String -> [(String, String)]
+planUnitFields key subphase title =
+  [("unit_key", key), ("phase", "1"), ("subphase", subphase), ("title", title), ("description", "Builds " <> title), ("acceptance", "make test")]
+
+twoUnitPlan :: Aeson.Value
+twoUnitPlan =
+  Aeson.object
+    [ "summary" Aeson..= ("Parse, then add." :: T.Text)
+    , "units" Aeson..= [planUnitJson "parse" "1" "Parse input" [], planUnitJson "add" "2" "Add numbers" [("parse", "technical")]]
+    ]
+
+inboxOf :: Setup -> IO [InboxEntry]
+inboxOf setup = do
+  o <- owner setup
+  orville setup (loadInbox (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)))
+
+planEntriesIn :: [InboxEntry] -> Int
+planEntriesIn =
+  L.length . L.filter ((== NoticePlan) . noticeKind . DB.entity . entryNotice)
+
+-- | The approved requirements revision now.
+requirementsRevision :: Setup -> ProjectId -> IO Int32
+requirementsRevision setup project = do
+  docs <- documentsOf setup project
+  maybe (assertFailure "no approved requirements") pure (requirementsNumber . DB.entity =<< listToMaybe (documentsRequirements docs))
+
+-- | The person confirms the draft against the requirements revision their page shows.
+confirmsAgainst :: Setup -> ProjectId -> DB.Entity Plan -> Int32 -> IO Reply
+confirmsAgainst setup project d shown =
+  planningDo setup project "use-current-requirements" (draftFieldsOf d <> [("shown_requirements", show shown)])
+
+-- | Cancels the project thread's open reply, as its page does.
+cancelsOpenReply :: Setup -> ProjectId -> Assertion
+cancelsOpenReply setup project = do
+  ThreadView messages <- orville setup (loadThread project ProjectThread)
+  open <- lastReply messages
+  cancelled <- talkTo setup project "cancel" [("message", T.unpack (identityText (DB.entityKey open)))]
+  assertEqual "the reply is cancelled" 303 (replyStatus cancelled)
+
+-- | The reply's model calls: (outcome, state, input tokens).
+replyCalls :: Setup -> DB.Entity Message -> IO [(E.InvocationOutcome, T.Text, Maybe Int32)]
+replyCalls setup reply = do
+  found <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just (DB.entityKey reply)))))
+  pure [(E.invocationOutcome i, E.invocationStateText (E.invocationState i), E.invocationInputTokens i) | i <- fmap DB.entity found]
+
+-- | The project thread's last reply as it is now.
+currentReply :: Setup -> ProjectId -> IO (DB.Entity Message)
+currentReply setup project = do
+  ThreadView messages <- orville setup (loadThread project ProjectThread)
+  lastReply messages
+
+-- | The project's row, locked for the rest of the transaction (as every change of its conversation takes it).
+lockProjectRow :: ProjectId -> O.Orville ()
+lockProjectRow project =
+  void . O.findFirstEntityBy DB.projectTable $
+    O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) project)
+      <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+-- | Holds a row lock in a transaction of its own until the action lets it go (the action is given that).
+holdingLock :: Setup -> O.Orville () -> (IO () -> IO a) -> IO a
+holdingLock setup lock action = do
+  locked <- newEmptyMVar
+  letGo <- newEmptyMVar
+  withAsync (orville setup (O.withTransaction (lock >> liftIO (putMVar locked () >> takeMVar letGo)))) $ \holder -> do
+    takeMVar locked
+    result <- action (putMVar letGo ())
+    wait holder
+    pure result
+
+-- | How many database sessions wait for a lock now.
+lockWaiters :: Setup -> IO Int
+lockWaiters setup =
+  fmap L.length . orville setup $
+    O.executeAndDecode
+      O.SelectQuery
+      (RawSql.fromString "SELECT pid::text AS pid FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+      (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.unboundedTextField "pid")))
+
+-- | The last commit view a conversation was given.
+lastView :: Fixture -> IO CommitView
+lastView fixture =
+  maybe (assertFailure "no commit view was given") pure . listToMaybe . L.reverse =<< readIORef (fixtureViews fixture)
+
+-- | A copy of the directory, file by file (a new directory with the same contents).
+copyTree :: FilePath -> FilePath -> IO ()
+copyTree from to = do
+  createDirectory to
+  names <- listDirectory from
+  for_ names $ \name -> do
+    directory <- doesDirectoryExist (from <> "/" <> name)
+    if directory
+      then copyTree (from <> "/" <> name) (to <> "/" <> name)
+      else copyFile (from <> "/" <> name) (to <> "/" <> name)
+
+-- | One unit's work, end to end: a Contract with one check, the file, an accepting review.
+scriptsUnit :: Setup -> T.Text -> Assertion
+scriptsUnit setup name =
+  script
+    (setupFixture setup)
+    [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
+    , (Implementer, candidate [(T.unpack name <> ".txt", name)])
+    , (Reviewer, accept)
+    ]
+
+{- | B1: a plan answered late never replaces a draft the person changed after
+asking for it. One planned from requirements revised while it was being
+written is kept with the basis its brief held, and is approved only once the
+person confirms it against exactly the revision their page shows.
+-}
+delayedProposal :: Assertion
+delayedProposal =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Delayed"
+    approvesRequirements setup project "# Calculator\n\nIt adds two numbers."
+    begun <- planningDo setup project "start-plan" []
+    assertEqual "the person starts a draft of their own" 303 (replyStatus begun)
+    mine <- planDraftOf setup project
+    working <- newIORef False
+    release <- newIORef False
+    script fixture [(Conversation, heldUntil working release (answering twoUnitPlan))]
+    asked <- talkTo setup project "ask-plan" [("submission", "late-1")]
+    assertEqual "a plan is asked for" 303 (replyStatus asked)
+    until' "the Engineer to work on it" (readIORef working)
+    edited <- planningDo setup project "save-plan-unit" (draftFieldsOf mine <> planUnitFields "mine" "1" "My unit")
+    assertEqual "meanwhile the person edits their draft" 303 (replyStatus edited)
+    atomicModifyIORef' release (const (True, ()))
+    late <- lastReply =<< replied setup project ProjectThread
+    assertEqual "the late reply is answered" (replyText ReplyAnswered) (stateIn late)
+    assertBool ("it says its plan was not kept: " <> T.unpack (messageBody (DB.entity late))) ("was not kept as the plan draft" `T.isInfixOf` messageBody (DB.entity late))
+    assertEqual "it links no draft" Nothing (messagePlan (DB.entity late))
+    kept <- planDraftOf setup project
+    assertEqual "the person's draft is still the draft, with their edit" (DB.entityKey mine, planEdits (DB.entity mine) + 1) (DB.entityKey kept, planEdits (DB.entity kept))
+    assertEqual "no plan waits in the Inbox" 0 . planEntriesIn =<< inboxOf setup
+    -- Asked for from the draft as it is: kept. The requirements are revised while it is written.
+    working' <- newIORef False
+    release' <- newIORef False
+    script fixture [(Conversation, heldUntil working' release' (answering twoUnitPlan))]
+    again <- talkTo setup project "ask-plan" [("submission", "late-2")]
+    assertEqual "a plan is asked for again" 303 (replyStatus again)
+    until' "the Engineer to work on it" (readIORef working')
+    approvesRequirements setup project "# Calculator\n\nIt adds and subtracts two numbers."
+    atomicModifyIORef' release' (const (True, ()))
+    proposed <- lastReply =<< replied setup project ProjectThread
+    draft <- planDraftOf setup project
+    assertEqual "this time the proposal is the draft" (Just (DB.entityKey draft)) (messagePlan (DB.entity proposed))
+    assertEqual "planned from the requirements its brief held, not the revision approved since" (Just 1) (planRequirements (DB.entity draft))
+    assertBool ("the reply says it must be confirmed: " <> T.unpack (messageBody (DB.entity proposed))) ("confirm it against them" `T.isInfixOf` messageBody (DB.entity proposed))
+    assertEqual "a plan proposed meanwhile waits in the Inbox" 1 . planEntriesIn =<< inboxOf setup
+    refused <- planningDo setup project "approve-plan" (draftFieldsOf draft)
+    assertEqual "a stale plan is not approved" 409 (replyStatus refused)
+    -- The confirmation acknowledges exactly the revision the page showed, never one approved after.
+    shown <- requirementsRevision setup project
+    approvesRequirements setup project "# Calculator\n\nIt adds, subtracts and multiplies two numbers."
+    stale <- confirmsAgainst setup project draft shown
+    assertEqual "a revision approved after the page was shown is not acknowledged" 409 (replyStatus stale)
+    unchanged <- planDraftOf setup project
+    assertEqual
+      "nothing changed"
+      (planRequirements (DB.entity draft), planEdits (DB.entity draft))
+      (planRequirements (DB.entity unchanged), planEdits (DB.entity unchanged))
+    current <- requirementsRevision setup project
+    confirmed <- confirmsAgainst setup project unchanged current
+    assertEqual "the revision shown now is acknowledged" 303 (replyStatus confirmed)
+    rebased <- planDraftOf setup project
+    assertEqual "planned from it from now on" (Just current) (planRequirements (DB.entity rebased))
+    approved <- planningDo setup project "approve-plan" (draftFieldsOf rebased)
+    assertEqual "then it is approved" 303 (replyStatus approved)
+
+{- | B1: work approved under a plan revision is bound to that revision's
+requirements, never to newer ones. A revision approved while one unit runs
+(amending a unit that waits and adding another) leaves the running one as it
+was, and the amended unit's later claim binds the revision that took it over.
+A draft planned before the requirements changed is not approved until it is
+confirmed against them.
+-}
+plansGovernTheirWork :: Assertion
+plansGovernTheirWork =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      boundTo key = fmap (\b -> (E.bindingRequirements b, E.bindingPlan b)) . E.runBinding <$> runOf setup key
+    (project, _) <- readyProject setup "Governed"
+    approvesRequirements setup project "# Calculator\n\nIt adds two numbers."
+    script fixture [(Conversation, answering twoUnitPlan)]
+    asked <- talkTo setup project "ask-plan" [("submission", "gov-1")]
+    assertEqual "a plan is asked for" 303 (replyStatus asked)
+    _ <- replied setup project ProjectThread
+    first <- planDraftOf setup project
+    approvedFirst <- planningDo setup project "approve-plan" (draftFieldsOf first)
+    assertEqual "the first revision is approved" 303 (replyStatus approvedFirst)
+    parse <- unitNamed service project "Parse input"
+    add <- unitNamed service project "Add numbers"
+    toTopOfReady setup parse
+    working <- newIORef False
+    release <- newIORef False
+    script
+      fixture
+      [ (Planner, heldUntil working release (simpleContract "parse" "test -f parse.txt" "tests/parse.sh" ["parse.txt"]))
+      , (Implementer, candidate [("parse.txt", "parsed")])
+      , (Reviewer, accept)
+      ]
+    parseRun <- started setup project parse
+    until' "the first unit's Planner to work" (readIORef working)
+    -- Meanwhile: a draft started, then the requirements revised.
+    begun <- planningDo setup project "start-plan" []
+    assertEqual "a revision is drafted" 303 (replyStatus begun)
+    approvesRequirements setup project "# Calculator\n\nIt adds and subtracts two numbers."
+    early <- planDraftOf setup project
+    refused <- planningDo setup project "approve-plan" (draftFieldsOf early)
+    assertEqual "a draft planned before the requirements changed is not approved" 409 (replyStatus refused)
+    revision <- requirementsRevision setup project
+    confirmed <- confirmsAgainst setup project early revision
+    assertEqual "the person confirms it against the revision shown" 303 (replyStatus confirmed)
+    rebased <- planDraftOf setup project
+    retitled <- planningDo setup project "save-plan-unit" (draftFieldsOf rebased <> [("index", "1")] <> planUnitFields "add" "2" "Add or subtract" <> [("requires", "parse")])
+    assertEqual "the waiting unit is amended" 303 (replyStatus retitled)
+    amending <- planDraftOf setup project
+    extended <- planningDo setup project "save-plan-unit" (draftFieldsOf amending <> planUnitFields "print" "3" "Print the result" <> [("requires", "add")])
+    assertEqual "a unit is added" 303 (replyStatus extended)
+    final <- planDraftOf setup project
+    approvedSecond <- planningDo setup project "approve-plan" (draftFieldsOf final)
+    assertEqual "the extension is approved while the first unit runs" 303 (replyStatus approvedSecond)
+    plans <- documentsPlans <$> documentsOf setup project
+    (secondPlan, firstPlan) <-
+      case plans of
+        [s, f] -> pure (DB.entityKey s, DB.entityKey f)
+        _ -> assertFailure "two approved revisions were expected"
+    atomicModifyIORef' release (const (True, ()))
+    _ <- reaches setup parseRun Accepted
+    assertEqual "the running unit kept the revision it was approved under, and that revision's requirements" (Just (Just 1, Just firstPlan)) =<< boundTo parseRun
+    parseNow <- orville setup (O.findEntity DB.workUnitTable parse)
+    assertEqual "it was not taken over by the new revision" (Just Nothing) (WorkUnit.workUnitAmendedBy . DB.entity <$> parseNow)
+    -- The amended unit, claimed now, binds the revision that took it over.
+    amended <- unitNamed service project "Add or subtract"
+    assertEqual "it was amended in place" add amended
+    toTopOfReady setup add
+    scriptsUnit setup "add"
+    addRun <- started setup project add
+    _ <- reaches setup addRun Accepted
+    assertEqual "it binds the newer revision and its requirements" (Just (Just revision, Just secondPlan)) =<< boundTo addRun
+    printing <- unitNamed service project "Print the result"
+    printNow <- orville setup (O.findEntity DB.workUnitTable printing)
+    assertEqual "the added unit is the newer revision's" (Just secondPlan) (WorkUnit.governingPlan . DB.entity =<< printNow)
+
+{- | B2: publication is decided once, under the reply's lock, after its call
+is settled: a cancellation requested while an answer or a plan was being
+settled wins (nothing of it is used, its usage is kept), and one requested
+while the provider refuses the call (its limit, its sign-in) ends the reply
+instead of leaving it waiting to be sent again.
+-}
+replyPublication :: Assertion
+replyPublication =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Publishes"
+    script fixture [(Conversation, answering (engineerAnswer "Too late to be used." []))]
+    holdAt fixture ReplySettled
+    sent <- talkTo setup project "send" [("body", "Hello?"), ("submission", "pub-1")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    until' "its answer to be settled" (readIORef (fixtureHeld fixture))
+    cancelsOpenReply setup project
+    releaseHold fixture
+    answered <- lastReply =<< replied setup project ProjectThread
+    assertEqual "the reply ends cancelled" (replyText ReplyCancelled) (stateIn answered)
+    assertEqual "its answer is not used" "" (messageBody (DB.entity answered))
+    assertBool ("and it says so: " <> T.unpack (messageDetail (DB.entity answered))) ("was not used" `T.isInfixOf` messageDetail (DB.entity answered))
+    assertEqual "its call is settled with its usage" [(E.OutcomeAnswered, E.invocationStateText E.InvocationSettled, Just 1000)] =<< replyCalls setup answered
+    -- A plan settled, then cancelled: no draft and no Inbox entry.
+    approvesRequirements setup project "# Calculator\n\nIt adds two numbers."
+    script fixture [(Conversation, answering twoUnitPlan)]
+    holdAt fixture ReplySettled
+    asked <- talkTo setup project "ask-plan" [("submission", "pub-2")]
+    assertEqual "a plan is asked for" 303 (replyStatus asked)
+    until' "the plan to be settled" (readIORef (fixtureHeld fixture))
+    cancelsOpenReply setup project
+    releaseHold fixture
+    planReply <- lastReply =<< replied setup project ProjectThread
+    assertEqual "the plan's reply ends cancelled" (replyText ReplyCancelled) (stateIn planReply)
+    assertEqual "no plan draft was made" Nothing . fmap DB.entityKey . documentsPlanDraft =<< documentsOf setup project
+    assertEqual "nothing waits in the Inbox" 0 . planEntriesIn =<< inboxOf setup
+    assertEqual "its usage is kept" [(E.OutcomeAnswered, E.invocationStateText E.InvocationSettled, Just 1000)] =<< replyCalls setup planReply
+    -- Refused by the provider, and cancelled meanwhile: it ends, and is not sent again.
+    for_ [("pub-3", "You have hit your usage limit."), ("pub-4", "Not logged in · Please run /login")] $ \(submission, said) -> do
+      working <- newIORef False
+      release <- newIORef False
+      script fixture [(Conversation, heldUntil working release (providerFailure said))]
+      refusedSend <- talkTo setup project "send" [("body", "Still there?"), ("submission", submission)]
+      assertEqual "the message is sent" 303 (replyStatus refusedSend)
+      until' "the Engineer to work on it" (readIORef working)
+      cancelsOpenReply setup project
+      atomicModifyIORef' release (const (True, ()))
+      ended <- lastReply =<< replied setup project ProjectThread
+      assertEqual ("refused (" <> T.unpack said <> ") and cancelled, it ends cancelled") (replyText ReplyCancelled) (stateIn ended)
+      assertBool ("it says the provider refused it: " <> T.unpack (messageDetail (DB.entity ended))) ("refused" `T.isInfixOf` messageDetail (DB.entity ended))
+      -- The account is let go again for what follows.
+      orville setup (saveAccount (\a -> a {S.accountCooldownUntil = Nothing, S.accountStrikes = 0, S.accountSignInNeeded = Nothing}))
+    assertEqual "nothing was sent again by itself" 4 . L.length =<< promptsTo fixture Conversation
+
+{- | B2: the service stops after a plan's call is settled and before it is
+published: the reply is interrupted, no draft or Inbox entry is made, and the
+call stays settled with its usage.
+-}
+publicationInterrupted :: Assertion
+publicationInterrupted =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Interrupted"
+    approvesRequirements setup project "# Calculator\n\nIt adds two numbers."
+    script fixture [(Conversation, answering twoUnitPlan)]
+    holdAt fixture ReplySettled
+    asked <- talkTo setup project "ask-plan" [("submission", "stop-1")]
+    assertEqual "a plan is asked for" 303 (replyStatus asked)
+    until' "the plan to be settled" (readIORef (fixtureHeld fixture))
+    serviceRestart (setupService setup)
+    reply <- lastReply =<< replied setup project ProjectThread
+    assertEqual "the reply is interrupted" (replyText ReplyInterrupted) (stateIn reply)
+    assertEqual "no plan draft was made" Nothing . fmap DB.entityKey . documentsPlanDraft =<< documentsOf setup project
+    assertEqual "nothing waits in the Inbox" 0 . planEntriesIn =<< inboxOf setup
+    assertEqual "its call stays settled with its usage" [(E.OutcomeAnswered, E.invocationStateText E.InvocationSettled, Just 1000)] =<< replyCalls setup reply
+
+{- | B2: a new message and a retry of the thread's failed reply, sent while
+the project's row is held, are decided one after the other: one is taken, the
+other refused, never two replies open. Pause all, pressed while a reply waits
+at its admission for the account, is decided at that admission: nothing is
+sent or reserved until Pause all ends.
+-}
+conversationRaces :: Assertion
+conversationRaces =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Races"
+    script fixture [(Conversation, providerFailure "The model could not answer.")]
+    first <- talkTo setup project "send" [("body", "Hello?"), ("submission", "race-1")]
+    assertEqual "the first message is sent" 303 (replyStatus first)
+    failed <- lastReply =<< replied setup project ProjectThread
+    assertEqual "its reply failed" (replyText ReplyFailed) (stateIn failed)
+    script fixture [(Conversation, answering (engineerAnswer "One answer." []))]
+    statuses <-
+      holdingLock setup (lockProjectRow project) $ \letGo ->
+        withAsync (talkTo setup project "send" [("body", "Another?"), ("submission", "race-2")]) $ \sending ->
+          withAsync (talkTo setup project "send-again" [("message", T.unpack (identityText (DB.entityKey failed)))]) $ \retrying -> do
+            untilWithin 10 "both to wait for the project's lock" ((>= 2) <$> lockWaiters setup)
+            letGo
+            sentReply <- wait sending
+            retried <- wait retrying
+            pure [replyStatus sentReply, replyStatus retried]
+    assertEqual "one is taken, the other refused" [303, 409] (L.sort statuses)
+    thread <- replied setup project ProjectThread
+    assertEqual
+      "one reply more, answered"
+      [replyText ReplyAnswered]
+      [stateIn m | m <- L.drop 2 thread, isJust (messageState (DB.entity m))]
+    -- Pause all while a reply waits for its account at admission.
+    account <- DB.entityKey <$> theAccount setup
+    script fixture [(Conversation, answering (engineerAnswer "After the pause." []))]
+    holdingLock setup (lockAccount account) $ \letGo -> do
+      sentNow <- talkTo setup project "send" [("body", "And now?"), ("submission", "race-3")]
+      assertEqual "the message is sent" 303 (replyStatus sentNow)
+      untilWithin 10 "its admission to wait for the account" ((>= 1) <$> lockWaiters setup)
+      orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = True}))
+      letGo
+    untilWithin 10 "the reply to wait for Pause all" (("Pause all" `T.isInfixOf`) . messageDetail . DB.entity <$> currentReply setup project)
+    waiting <- currentReply setup project
+    assertEqual "it still waits" (replyText ReplyWaiting) (stateIn waiting)
+    assertEqual "nothing was sent or reserved" [] =<< replyCalls setup waiting
+    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = False}))
+    after <- lastReply =<< replied setup project ProjectThread
+    assertEqual "once Pause all ends, it is answered" ("After the pause.", replyText ReplyAnswered) (messageBody (DB.entity after), stateIn after)
+
+{- | B3: the conversation reads only the repository its folder was authorized
+and recognized with. A Git directory put in its place, even a copy holding
+the same objects, is refused before any model call, and a reply already
+reading it reads nothing more; restored, it is read again. Another project's
+active run goes on undisturbed.
+-}
+conversationReadGuard :: Assertion
+conversationReadGuard =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, path) <- readyProject setup "Guarded"
+    (other, _) <- readyProject setup "Busy"
+    otherUnit <- addUnit setup other "Busy work"
+    working <- newIORef False
+    release <- newIORef False
+    script
+      fixture
+      [ (Planner, heldUntil working release (simpleContract "busy" "test -f busy.txt" "tests/busy.sh" ["busy.txt"]))
+      , (Implementer, candidate [("busy.txt", "busy")])
+      , (Reviewer, accept)
+      ]
+    busyRun <- started setup other otherUnit
+    until' "the other project's Planner to work" (readIORef working)
+    script fixture [(Conversation, answering (engineerAnswer "I read it." []))]
+    sent <- talkTo setup project "send" [("body", "What is there?"), ("submission", "guard-1")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    answered <- lastReply =<< replied setup project ProjectThread
+    assertEqual "it is answered" (replyText ReplyAnswered) (stateIn answered)
+    view <- lastView fixture
+    assertEqual "it may read the authorized repository" (Right ()) =<< viewAuthorized view
+    listed <- viewTool view "list" "{\"seq\": 1, \"op\": \"list\", \"args\": {\"path\": \"\"}}"
+    assertBool "its tools read it" ("\"ok\"" `BS.isInfixOf` listed)
+    -- Replaced by a copy holding the same objects.
+    renameDirectory (path <> "/.git") (path <> "/.git-original")
+    copyTree (path <> "/.git-original") (path <> "/.git")
+    same <- git path ["rev-parse", "HEAD"]
+    assertBool "the copy holds the same commits" (not (T.null same))
+    refusedNow <- viewAuthorized view
+    assertBool ("a reply reading it reads nothing more: " <> show refusedNow) (either ("has not confirmed" `T.isInfixOf`) (const False) refusedNow)
+    toolRefused <- viewTool view "list" "{\"seq\": 2, \"op\": \"list\", \"args\": {\"path\": \"\"}}"
+    assertBool "its tools read nothing more" ("\"failed\"" `BS.isInfixOf` toolRefused && not ("\"ok\"" `BS.isInfixOf` toolRefused))
+    asked <- L.length <$> promptsTo fixture Conversation
+    second <- talkTo setup project "send" [("body", "And now?"), ("submission", "guard-2")]
+    assertEqual "the message is sent" 303 (replyStatus second)
+    refused <- lastReply =<< replied setup project ProjectThread
+    assertEqual "a new reply is refused" (replyText ReplyFailed) (stateIn refused)
+    assertBool ("and says why: " <> T.unpack (messageDetail (DB.entity refused))) ("has not confirmed" `T.isInfixOf` messageDetail (DB.entity refused))
+    assertEqual "no model call was made" asked . L.length =<< promptsTo fixture Conversation
+    -- The other project's run was not disturbed.
+    atomicModifyIORef' release (const (True, ()))
+    _ <- reaches setup busyRun Accepted
+    -- Restored, the repository is read again.
+    removePathForcibly (path <> "/.git")
+    renameDirectory (path <> "/.git-original") (path <> "/.git")
+    assertEqual "the restored repository may be read again" (Right ()) =<< viewAuthorized view
+
+{- | B3: a reply waiting while its repository's setup fails (the folder no
+longer holds it) is refused when it is admitted, though Lockstep accepted work
+there before: nothing is read and no model call is made.
+-}
+failedSetupRefusesReads :: Assertion
+failedSetupRefusesReads =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      failedNow state = case state of Repository.SetupFailed _ -> True; _ -> False
+    (project, path) <- readyProject setup "Failed later"
+    unit <- addUnit setup project "Work"
+    scriptsUnit setup "work"
+    run <- started setup project unit
+    _ <- reaches setup run Accepted
+    hasHead <- isJust . Repository.repositoryDevelopmentHead . DB.entity . viewRepository <$> loadView service project
+    assertBool "Lockstep has a development head here" hasHead
+    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = True}))
+    script fixture [(Conversation, answering (engineerAnswer "Never sent." []))]
+    sent <- talkTo setup project "send" [("body", "Still there?"), ("submission", "failed-1")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    untilWithin 10 "the reply to wait for Pause all" (("Pause all" `T.isInfixOf`) . messageDetail . DB.entity <$> currentReply setup project)
+    renameDirectory (path <> "/.git") (path <> "/.git-away")
+    orville setup (recheckProjectFolder (serviceState service) project)
+    untilWithin 30 "the setup to fail" (failedNow <$> setupState service project)
+    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = False}))
+    reply <- lastReply =<< replied setup project ProjectThread
+    assertEqual "the reply fails" (replyText ReplyFailed) (stateIn reply)
+    assertBool ("because the repository is not ready: " <> T.unpack (messageDetail (DB.entity reply))) ("not ready" `T.isInfixOf` messageDetail (DB.entity reply))
+    assertEqual "no model call was made" 0 . L.length =<< promptsTo fixture Conversation
+    assertEqual "no commit view was given" 0 . L.length =<< readIORef (fixtureViews fixture)
+
+{- | B3: a result's review reads exactly the reviewed commit, and is told that
+the project as last accepted may be later; the project's thread reads that.
+-}
+reviewReadsItsCommit :: Assertion
+reviewReadsItsCommit =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Reviewed"
+    one <- addUnit setup project "One"
+    two <- addUnit setup project "Two"
+    scriptsUnit setup "one"
+    runOne <- started setup project one
+    firstResult <- acceptedOf =<< reaches setup runOne Accepted
+    scriptsUnit setup "two"
+    runTwo <- started setup project two
+    secondResult <- acceptedOf =<< reaches setup runTwo Accepted
+    assertBool "two results" (commitIdText firstResult /= commitIdText secondResult)
+    script fixture [(Conversation, answering (engineerAnswer "Reviewed." []))]
+    sent <-
+      talkTo
+        setup
+        project
+        "send"
+        [("body", "Is this right?"), ("submission", "rev-1"), ("unit", T.unpack (identityText one)), ("run", T.unpack (identityText runOne))]
+    assertEqual "the review's message is sent" 303 (replyStatus sent)
+    _ <- replied setup project (ReviewThread one runOne)
+    reviewView <- lastView fixture
+    assertEqual "its tools read exactly the reviewed commit" (commitIdText firstResult) (commitIdText (viewCommit reviewView))
+    prompt <- maybe (assertFailure "no prompt") pure . listToMaybe . L.reverse =<< promptsTo fixture Conversation
+    assertBool "it is told so, and that the project as last accepted may be later" ("Your tools read exactly that commit" `T.isInfixOf` prompt && "may be later" `T.isInfixOf` prompt)
+    script fixture [(Conversation, answering (engineerAnswer "The project." []))]
+    projectSent <- talkTo setup project "send" [("body", "And the project?"), ("submission", "rev-2")]
+    assertEqual "the project's message is sent" 303 (replyStatus projectSent)
+    _ <- replied setup project ProjectThread
+    projectView <- lastView fixture
+    assertEqual "the project's thread reads the project as last accepted" (commitIdText secondResult) (commitIdText (viewCommit projectView))
+
+{- | B5: a review entry needs a response only while its result is the unit's
+latest. Reopened by a correction of its prerequisite, the old entries close;
+revalidated, a new one opens for the new result, and accepting that result
+answers exactly that entry. Counts and read state follow.
+-}
+reviewNoticesFollowTheResult :: Assertion
+reviewNoticesFollowTheResult =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = Just (setupCookie setup)
+    (project, _) <- readyProject setup "Reviews"
+    base <- addUnit setup project "Base"
+    upper <- addUnit setup project "Upper"
+    linked <- addDependency service (setupCookie setup) upper base
+    assertEqual "the dependency is added" 303 (replyStatus linked)
+    scriptsUnit setup "base"
+    baseRun <- started setup project base
+    baseResult <- acceptedOf =<< reaches setup baseRun Accepted
+    scriptsUnit setup "upper"
+    upperRun <- started setup project upper
+    upperResult <- acceptedOf =<< reaches setup upperRun Accepted
+    o <- owner setup
+    let
+      reviewsOf run = L.filter (\e -> noticeKind (DB.entity (entryNotice e)) == NoticeReview && noticeRun (DB.entity (entryNotice e)) == Just run) <$> inboxOf setup
+      openOf run = fmap entryOpen <$> reviewsOf run
+      resolutionsOf run = fmap (noticeResolution . DB.entity . entryNotice) <$> reviewsOf run
+      counted = orville setup (outstandingCount (DB.entityKey (ownerWorkspace o)))
+    assertEqual "each result waits for review" ([True], [True]) =<< ((,) <$> openOf baseRun <*> openOf upperRun)
+    assertEqual "both are counted" 2 =<< counted
+    corrected <- corrects setup base (Decided baseRun baseResult) "The base must say more."
+    assertEqual "the prerequisite is corrected" (Right ()) corrected
+    assertEqual "the corrected result's entry is answered" [False] =<< openOf baseRun
+    assertBool "with the correction" . not . L.any T.null =<< resolutionsOf baseRun
+    assertEqual "the reopened result's entry needs nothing now" [False] =<< openOf upperRun
+    assertEqual "nothing is counted" 0 =<< counted
+    -- Revalidated on the corrected prerequisite: a new entry for the new result.
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "base" "test \"$(cat base.txt)\" = more" "tests/more.sh" ["base.txt"])
+      , (Implementer, candidate [("base.txt", "more")])
+      , (Reviewer, accept)
+      ]
+    baseAgain <- started setup project base
+    _ <- reaches setup baseAgain Accepted
+    upperAgain <- started setup project upper
+    revalidated <- acceptedOf =<< reaches setup upperAgain Accepted
+    assertEqual "the old entry stays closed" [False] =<< openOf upperRun
+    assertEqual "the revalidated result has its own entry" [True] =<< openOf upperAgain
+    assertEqual "the new results are counted" 2 =<< counted
+    -- Read and unread.
+    newEntry <- maybe (assertFailure "no entry for the revalidated result") pure . listToMaybe =<< reviewsOf upperAgain
+    let
+      notice = T.unpack (identityText (DB.entityKey (entryNotice newEntry)))
+    page <- get service cookie ("/inbox/needs-response/all/" <> notice)
+    assertEqual "the entry is shown" 200 (replyStatus page)
+    assertEqual "opening it reads it" [True] . fmap entryRead =<< reviewsOf upperAgain
+    unread <- post service cookie "/inbox/do/unread" [("notice", notice), ("filter", "all"), ("scope", "all")]
+    assertEqual "it can be marked unread" 303 (replyStatus unread)
+    assertEqual "it is unread again, and still open" [(False, True)] . fmap (\e -> (entryRead e, entryOpen e)) =<< reviewsOf upperAgain
+    -- Accepting the current result answers exactly its entry.
+    stale <- accepts setup upper (Decided upperRun upperResult)
+    assertBool "a decision about the old result is refused" (either (const True) (const False) stale)
+    done <- accepts setup upper (Decided upperAgain revalidated)
+    assertEqual "the current result is accepted" (Right ()) done
+    assertEqual "its entry is answered" [False] =<< openOf upperAgain
+    assertBool "with the acceptance" . not . L.any T.null =<< resolutionsOf upperAgain
+    assertEqual "the old entry is never described as answered by it" [""] =<< resolutionsOf upperRun
+    assertEqual "the base's new result is still counted" 1 =<< counted
+
+{- | B5: a question's entry is answered only by an answer to its own moment.
+Recorded twice for one moment, it is one entry; an answer to another moment
+is refused; an entry of an earlier moment stays unanswered and closed; and an
+answer that authorizes a new allowance although some usage is unknown
+records that consent.
+-}
+questionReceipts :: Assertion
+questionReceipts =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Receipts"
+    unit <- addUnit setup project "Thing"
+    script fixture [(Planner, providerFailure "Asked once.")]
+    key <- started setup project unit
+    waiting <- reaches setup key Attention
+    let
+      since = E.runStageSince waiting
+      earlier = Time.addUTCTime (-60) since
+      questions = L.filter (\e -> noticeRun (DB.entity (entryNotice e)) == Just key && noticeKind (DB.entity (entryNotice e)) == NoticeQuestion) <$> inboxOf setup
+      byMoment = fmap (\e -> (noticeEpisode (DB.entity (entryNotice e)), (entryOpen e, noticeResolution (DB.entity (entryNotice e)))))
+      newMoment before = untilWithin 30 "the run to ask again" ((\r -> E.runStage r == Attention && E.runStageSince r /= before) <$> runOf setup key)
+    orville setup (recordAttention key waiting)
+    orville setup $
+      O.insertEntity
+        DB.noticeTable
+        Notice
+          { noticeProjectId = project
+          , noticeKind = NoticeQuestion
+          , noticeUnit = Just unit
+          , noticeRun = Just key
+          , noticeEpisode = Just earlier
+          , noticeRevision = Nothing
+          , noticePlan = Nothing
+          , noticeTitle = "An earlier question"
+          , noticeBody = "Superseded."
+          , noticeResolution = ""
+          , noticeResolvedBy = Nothing
+          , noticeResolvedAt = Nothing
+          }
+    before <- byMoment <$> questions
+    assertEqual "one entry for this moment, open; the earlier one closed" [(Just earlier, (False, "")), (Just since, (True, ""))] (L.sortOn fst before)
+    o <- owner setup
+    wrong <- orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)) key (Time.addUTCTime 1 since) "Wrong moment." KeepUsageGate)
+    assertBool "an answer to another moment is refused" (either (const True) (const False) wrong)
+    script fixture [(Planner, answeringUnmetered (contractJson (contract [("ok", "test -f ok.txt")] [] ["ok.txt"])))]
+    resume setup key "Go on."
+    newMoment since
+    unknown <- runOf setup key
+    assertBool "its usage is unknown now" (E.runUsageUnknown unknown)
+    answered <- byMoment <$> questions
+    assertEqual
+      "the answer is recorded with its own moment's entry only"
+      [(Just earlier, (False, "")), (Just since, (False, "Answered: Go on.")), (Just (E.runStageSince unknown), (True, ""))]
+      (L.sortOn fst answered)
+    script fixture [(Planner, providerFailure "After the authorization.")]
+    resumeAuthorized setup key ""
+    newMoment (E.runStageSince unknown)
+    authorized <- byMoment <$> questions
+    assertEqual
+      "the consent is recorded with the entry it answered"
+      (Just (False, "Resumed without an answer. A new allowance was authorized although some of the run's usage was unknown."))
+      (L.lookup (Just (E.runStageSince unknown)) authorized)
+    orville setup (requestStop key)
+    void (reaches setup key Stopped)
+
+{- | Evidence (R4): an existing repository adopted as it is, direct work on it
+(a unit added to its queue and started, no plan) accepted on Lockstep's own
+branch with real Git, and a conversation whose tool reads that accepted
+result from the repository's objects.
+-}
+existingProjectWork :: Assertion
+existingProjectWork =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = setupCookie setup
+      fixture = setupFixture setup
+      path = serviceHome service <> "/Existing"
+    createDirectory path
+    _ <- git path ["init", "-q", "-b", "main"]
+    BS.writeFile (path <> "/README.md") "# Existing\n"
+    _ <- git path ["add", "README.md"]
+    _ <- git path ["-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "The owner's start"]
+    before <- checkout path
+    project <- createProject service cookie [("name", "Existing"), ("kind", "existing"), ("repository", "local"), ("location", path)]
+    assertReady "the adopted repository" =<< waitForSetup service project
+    allowed <- post service (Just cookie) (projectPath project <> "/repository/write") [("allow_write", "on")]
+    assertEqual "the owner allows Lockstep's own branch" 303 (replyStatus allowed)
+    unit <- addUnit setup project "Greeting"
+    script
+      fixture
+      [ (Planner, simpleContract "greeting" "grep -q hello greeting.txt" "tests/greeting.sh" ["greeting.txt"])
+      , (Implementer, candidate [("greeting.txt", "hello from Lockstep\n")])
+      , (Reviewer, accept)
+      ]
+    run <- startedWhenAdmitted setup project unit
+    result <- acceptedOf =<< reaches setup run Accepted
+    assertEqual "the result is on Lockstep's branch" (commitIdText result) =<< developmentHead path
+    assertEqual "with the work" "hello from Lockstep" =<< git path ["show", "refs/heads/lockstep/development:greeting.txt"]
+    assertEqual "on the owner's commit" "# Existing" =<< git path ["show", "refs/heads/lockstep/development:README.md"]
+    after <- checkout path
+    assertEqual "the owner's checkout is untouched" before after
+    -- The conversation's tool reads the accepted result from the repository's objects.
+    let
+      readsTheResult _ _ = do
+        view <- lastView fixture
+        raw <- viewTool view "read" "{\"seq\": 1, \"op\": \"read\", \"args\": {\"path\": \"greeting.txt\"}}"
+        pure (M.RoleResult (M.RoleAnswered (engineerAnswer (TE.decodeUtf8 raw) [])) (ReportedFinal (Usage 100 20 0 0)) ["read greeting.txt"])
+    script fixture [(Conversation, readsTheResult)]
+    sent <- talkTo setup project "send" [("body", "What does the greeting say?"), ("submission", "existing-1")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    reply <- lastReply =<< replied setup project ProjectThread
+    assertEqual "it is answered" (replyText ReplyAnswered) (stateIn reply)
+    view <- lastView fixture
+    assertEqual "its tools read the accepted result" (commitIdText result) (commitIdText (viewCommit view))
+    assertBool ("what its tool read is the file as accepted: " <> T.unpack (messageBody (DB.entity reply))) ("hello from Lockstep" `T.isInfixOf` messageBody (DB.entity reply))
+    assertEqual "still nothing of the owner's changed" before =<< checkout path

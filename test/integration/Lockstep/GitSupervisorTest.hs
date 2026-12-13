@@ -30,15 +30,20 @@ import Lockstep.Effects.GitSupervisor
   , advanceBranch
   , blobId
   , branchHead
+  , checkOutPublished
   , commitChanges
   , commitDiff
   , createBranch
   , observeBasis
   , snapshotChanges
+  , stageAdoptedFiles
   , treeEntries
   , writeSnapshot
   )
+import Lockstep.Effects.Inventory (readInventory)
 import Lockstep.Kernel.GitBasis (Change (..), TreeEntry (..), TreeMode (..), commitIdFromText)
+import Lockstep.Kernel.Inventory (EntryContent (..), FolderInventory (..), approves, excludeLines)
+import Lockstep.Kernel.Inventory qualified as Inventory
 import Lockstep.Runs (changeDiff)
 
 tests :: TestTree
@@ -61,6 +66,9 @@ tests =
     , testCase "R2-B1: a diff (as the review and the evidence show it) runs no configured textconv, external diff or pager" inertDiff
     , testCase "R2-B2: a symbolic, dangling or non-commit development ref is refused; main, HEAD, index and files stay" symbolicRefs
     , testCase "R2-B2: a development branch at main's tip moves alone; main and the checkout stay" sameTip
+    , testCase "R4-B4: a published clone's checkout is complete only with every file as committed; an interrupted one is finished on retry" cloneCheckout
+    , testCase "R4-B4: a clone's checkout never overwrites a file the owner put in the folder; once it is moved away, the retry completes" cloneCheckoutConflict
+    , testCase "R4-B4: an adoption commits only the reviewed contents and modes: a same-size edit or a mode change is refused, nothing left" adoptionBoundToContents
     ]
 
 -- Fixtures ------------------------------------------------------------------------
@@ -483,6 +491,112 @@ sameTip =
     digest (repo <> "/.git/index") >>= (@?= indexBefore)
     gitIn repo ["status", "--porcelain"] >>= (@?= "")
     BS.readFile (repo <> "/a.txt") >>= (@?= "alpha\n")
+
+{- | A clone as 'Lockstep.Effects.GitSupervisor.cloneRepository' publishes it
+(no HTTPS here: a bare copy of the repository, made the folder's @.git@), with
+no index and no files: its checkout not begun.
+-}
+publishedClone :: FilePath -> FilePath -> IO ()
+publishedClone repo folder = do
+  void (gitIn repo ["clone", "--bare", "--quiet", repo, folder <> "/.git"])
+  void (gitIn (folder <> "/.git") ["config", "core.bare", "false"])
+
+cloneCheckout :: Assertion
+cloneCheckout =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+    createDirectory folder
+    publishedClone repo folder
+    -- An interrupted checkout: the index is there, the files are not. The index is no proof of completion.
+    void (gitIn folder ["read-tree", "HEAD"])
+    present <- doesFileExist (folder <> "/a.txt")
+    assertBool "the interrupted checkout wrote no file" (not present)
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    readSymbolicLink (folder <> "/link") >>= (@?= "a.txt")
+    executable <- fileMode <$> getFileStatus (folder <> "/bin/run.sh")
+    assertBool "the executable bit is checked out" (executable `div` 64 `mod` 2 == 1)
+    gitIn folder ["status", "--porcelain"] >>= (@?= "")
+    -- A file lost after a partial checkout is written again; complete, a retry changes nothing.
+    removeFile (folder <> "/nested/dir/c.txt")
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    ready (checkOutPublished folder)
+    gitIn folder ["status", "--porcelain"] >>= (@?= "")
+
+cloneCheckoutConflict :: Assertion
+cloneCheckoutConflict =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+    createDirectory folder
+    -- The destination changed while it was being cloned: the owner put files there.
+    writeFile (folder <> "/a.txt") "the owner's own\n"
+    writeFile (folder <> "/notes.txt") "the owner's notes\n"
+    publishedClone repo folder
+    refused <- refusal (checkOutPublished folder)
+    assertBool ("the checkout is not complete, and says which file: " <> T.unpack refused) ("checkout-incomplete" `T.isPrefixOf` refused && "a.txt" `T.isInfixOf` refused)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "the owner's own\n")
+    BS.readFile (folder <> "/notes.txt") >>= (@?= "the owner's notes\n")
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    -- Refused again while the owner's file is there: never overwritten.
+    again <- refusal (checkOutPublished folder)
+    assertBool "still incomplete" ("checkout-incomplete" `T.isPrefixOf` again)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "the owner's own\n")
+    -- The owner moves it away: the retry completes, and their other file stays.
+    removeFile (folder <> "/a.txt")
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
+    BS.readFile (folder <> "/notes.txt") >>= (@?= "the owner's notes\n")
+
+adoptionBoundToContents :: Assertion
+adoptionBoundToContents =
+  withSystemTempDirectory "lockstep-adopt" $ \tmp -> do
+    let
+      folder = tmp <> "/notes"
+      starting = L.filter (".lockstep-start-" `L.isPrefixOf`)
+    createDirectory folder
+    writeFile (folder <> "/a.txt") "alpha\n"
+    writeFile (folder <> "/run.sh") "#!/bin/sh\n"
+    setFileMode (folder <> "/run.sh") 0o755
+    createSymbolicLink "a.txt" (folder <> "/link")
+    reviewed <- ready (readInventory folder)
+    let
+      contentOf path = Inventory.entryContent =<< L.find ((== path) . Inventory.entryPath) (inventoryEntries reviewed)
+      -- As the service checks it: the folder as it is then, and the index staged.
+      asNow staged = either (const False) (\found -> approves reviewed found staged) <$> readInventory folder
+      -- Only the index against the review (the folder's own entries not compared).
+      asStaged staged = pure (approves reviewed reviewed staged)
+      start check = refusal (stageAdoptedFiles folder "token" "main" (excludeLines reviewed) check meta)
+    contentOf "a.txt" @?= Just (EntryContent (blobId "alpha\n") False)
+    contentOf "run.sh" @?= Just (EntryContent (blobId "#!/bin/sh\n") True)
+    contentOf "link" @?= Just (EntryContent (blobId "a.txt") False)
+    -- An edit that keeps the size, after the review.
+    writeFile (folder <> "/a.txt") "ALPHA\n"
+    edited <- start asNow
+    edited @?= "not-approved"
+    -- The staged index itself must hold the reviewed bytes.
+    staleBytes <- start asStaged
+    staleBytes @?= "not-approved"
+    writeFile (folder <> "/a.txt") "alpha\n"
+    -- The same bytes, another mode.
+    setFileMode (folder <> "/run.sh") 0o644
+    staleMode <- start asStaged
+    staleMode @?= "not-approved"
+    setFileMode (folder <> "/run.sh") 0o755
+    left <- listDirectory folder
+    assertBool "a refused start leaves no repository and no unfinished build" (L.notElem ".git" left && L.null (starting left))
+    -- As reviewed: committed exactly so.
+    commit <- ready (stageAdoptedFiles folder "token" "main" (excludeLines reviewed) asNow meta)
+    tree <- gitIn folder ["--git-dir=" <> folder <> "/.lockstep-start-token", "ls-tree", "-r", T.unpack commit]
+    L.sort (L.lines tree)
+      @?= L.sort
+        [ "100644 blob " <> T.unpack (blobId "alpha\n") <> "\ta.txt"
+        , "120000 blob " <> T.unpack (blobId "a.txt") <> "\tlink"
+        , "100755 blob " <> T.unpack (blobId "#!/bin/sh\n") <> "\trun.sh"
+        ]
 
 -- | Whether git exited 0.
 gitExitCode :: FilePath -> [String] -> IO Bool

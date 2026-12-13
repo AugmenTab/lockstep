@@ -9,6 +9,7 @@ module Lockstep.ServiceTest
 import Data.ByteString qualified as BS
 import Data.CaseInsensitive qualified as CI
 import Data.Foldable (for_)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List qualified as L
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
@@ -57,13 +58,16 @@ import Lockstep.Support.Service
   , get
   , git
   , header
+  , loadStatements
   , openSession
   , post
   , refuseSharing
   , requireAdmin
   , send
+  , sqlStatements
   , withFreshDatabase
   , withService
+  , withServicePrepared
   )
 import Lockstep.WorkQueue (Queue (..))
 
@@ -81,6 +85,7 @@ tests =
     , testCase "settings refuse unsafe folders and keep the owner's choices" settings
     , testCase "the previous Lockstep's database is refused and left untouched" legacyDatabase
     , testCase "a migration that would drop or retype stored data is refused" destructiveMigration
+    , testCase "an R3 database is upgraded keeping its runs, their usage and the Work Queue" r3Upgrade
     ]
 
 guardedRequests :: Assertion
@@ -434,6 +439,66 @@ destructiveMigration = do
           (RawSql.fromString "SELECT data_type::text AS kind FROM information_schema.columns WHERE table_name = 'human' AND column_name = 'display_name'")
           (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.unboundedTextField "kind")))
     kept @?= [T.pack "text"]
+
+{- | A database R3 left (test/fixtures/r3-database.sql: R3's own test of two
+Work Units engineered in turn, dumped with @pg_dump --inserts@) is migrated
+when this release's service starts on it. Its runs, their bindings and
+outcomes, every model call's usage, the accounts' allowances and the Work
+Queue are as they were; what R4 adds is empty; and the project's page shows
+its work.
+-}
+r3Upgrade :: Assertion
+r3Upgrade = do
+  script <- TE.decodeUtf8 <$> BS.readFile "test/fixtures/r3-database.sql"
+  let
+    -- psql's own commands (\restrict) and the dump's session settings (some for newer servers) are not data.
+    sql = L.unlines (L.filter (not . ("\\" `L.isPrefixOf`)) (L.lines (T.unpack script)))
+    statements = L.filter (not . sessionSetting) (sqlStatements sql)
+    sessionSetting statement =
+      L.any (`L.isPrefixOf` L.dropWhile (`L.elem` (" \t\r\n" :: String)) statement) ["SET ", "SELECT pg_catalog.set_config"]
+  before <- newIORef []
+  withServicePrepared (\pool -> loadStatements pool statements >> (writeIORef before =<< kept pool)) $ \service -> do
+    was <- readIORef before
+    now <- kept (servicePool service)
+    assertBool "the fixture holds R3's work" (L.length (L.concat was) >= 2 + 6 + 2)
+    L.zip [T.pack "runs", T.pack "calls", T.pack "accounts", T.pack "units", T.pack "dependencies", T.pack "projects"] now
+      @?= L.zip [T.pack "runs", T.pack "calls", T.pack "accounts", T.pack "units", T.pack "dependencies", T.pack "projects"] was
+    rowsOf (servicePool service) "SELECT concat_ws(' ', title, queue_column, position) AS row FROM work_unit ORDER BY title"
+      >>= (@?= [T.pack "Farewell in-review 0", T.pack "Greeting done 0"])
+    rowsOf (servicePool service) "SELECT concat_ws(' ', count(*), sum(input_tokens), sum(output_tokens)) AS row FROM invocation WHERE state = 'settled'"
+      >>= (@?= [T.pack "6 6000 1200"])
+    rowsOf (servicePool service) "SELECT count(*)::text AS row FROM work_unit WHERE amended_by_plan_id IS NOT NULL"
+      >>= (@?= [T.pack "0"])
+    rowsOf (servicePool service) "SELECT count(*)::text AS row FROM invocation WHERE message_id IS NOT NULL"
+      >>= (@?= [T.pack "0"])
+    projects <- rowsOf (servicePool service) "SELECT id::text AS row FROM project"
+    cookie <- openSession service
+    for_ projects $ \project -> do
+      page <- get service (Just cookie) ("/projects/" <> T.unpack project)
+      replyStatus page @?= 200
+      let
+        body = replyBody page
+      assertBool "the project's page shows its work" (T.pack "Greeting" `T.isInfixOf` body && T.pack "Farewell" `T.isInfixOf` body)
+ where
+  kept pool =
+    traverse
+      (rowsOf pool)
+      [ "SELECT concat_ws(' ', id, stage, tokens, basis, accepted, binding, roles, finished_at) AS row FROM engineering_run ORDER BY id"
+      , "SELECT concat_ws(' ', id, engineering_run_id, role, state, outcome, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, reserved_tokens, account_id, usage_report) AS row FROM invocation ORDER BY id"
+      , "SELECT concat_ws(' ', id, allowance, allowance_since, strikes) AS row FROM provider_account ORDER BY id"
+      , "SELECT concat_ws(' ', id, title, queue_column, position, revision, source_kind) AS row FROM work_unit ORDER BY id"
+      , "SELECT concat_ws(' ', id, unit_id, prerequisite_id, kind) AS row FROM work_unit_dependency ORDER BY id"
+      , "SELECT concat_ws(' ', id, name, queue_revision) AS row FROM project ORDER BY id"
+      ]
+
+-- | One text column, named @row@, of a query's rows.
+rowsOf :: O.ConnectionPool -> String -> IO [T.Text]
+rowsOf pool query =
+  O.runOrville pool $
+    O.executeAndDecode
+      O.SelectQuery
+      (RawSql.fromString query)
+      (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.unboundedTextField "row")))
 
 tableNames :: O.ConnectionPool -> IO [T.Text]
 tableNames pool =

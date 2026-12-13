@@ -22,7 +22,11 @@ module Lockstep.Planning
   , recordDecision
   , withdrawDecision
   , startPlanDraft
-  , savePlanDocument
+  , PlanBasis (..)
+  , currentBasis
+  , basisChanges
+  , draftSeen
+  , rebasePlan
   , importPlan
   , savePlanUnit
   , removePlanUnit
@@ -63,12 +67,12 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Engine (setIntent)
 import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId, WorkUnitId)
-import Lockstep.Kernel.Plan (EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcile)
+import Lockstep.Kernel.Plan (Change (..), EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcile)
 import Lockstep.Kernel.Plan qualified as Plan
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (resolvePlan)
-import Lockstep.WorkQueue (NewUnit (..), PlannedUnit (..), Queue (..), applyPlan, createUnitFrom, loadQueue, lockProject)
+import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), applyPlan, createUnitFrom, loadQueue, lockProject)
 
 -- | Everything the Requirements & plan page shows of a project.
 data Documents
@@ -380,13 +384,57 @@ startPlanDraft human project =
       Just d -> pure (Right (DB.entityKey d))
       Nothing -> do
         latest <- approvedPlan project
-        newDraft human project (maybe (PlanDocument Nothing []) (planDocument . DB.entity) latest) (T.pack "Written in Lockstep") Nothing
+        basis <- currentBasis project
+        newDraft human project basis (maybe (PlanDocument Nothing []) (planDocument . DB.entity) latest) (T.pack "Written in Lockstep") Nothing
 
--- | Inserts a draft planned from the current requirements, revising the current plan (the project is locked).
-newDraft :: O.MonadOrville m => HumanId -> ProjectId -> PlanDocument -> T.Text -> Maybe MessageId -> m (Either T.Text PlanId)
-newDraft human project document source message = do
+{- | What a plan is planned against: the approved requirements revision, the
+approved plan revision it revises, and the agreed decisions.
+-}
+data PlanBasis
+  = PlanBasis
+  { basisRequirementsRevision :: Maybe Int32
+  , basisPlanRevision :: Maybe Int32
+  , basisDecisionIds :: [DecisionId]
+  }
+  deriving (Eq)
+
+-- | The project's basis as it is now.
+currentBasis :: O.MonadOrville m => ProjectId -> m PlanBasis
+currentBasis project = do
   requirements <- approvedRequirements project
   latest <- approvedPlan project
+  decisions <- agreedDecisions project
+  pure
+    PlanBasis
+      { basisRequirementsRevision = requirementsNumber . DB.entity =<< requirements
+      , basisPlanRevision = planNumber . DB.entity =<< latest
+      , basisDecisionIds = L.sort (fmap DB.entityKey decisions)
+      }
+
+{- | How the draft's basis differs from the project's now, for a person: the
+requirements revised, decisions changed, or another plan revision approved
+since it was planned. Empty: it is planned from the project as it is. A draft
+recorded before decisions were (none recorded) is not held to them.
+-}
+basisChanges :: Plan -> PlanBasis -> [T.Text]
+basisChanges plan now =
+  [ T.pack "it was planned from " <> revisionText (planRequirements plan) <> T.pack ", and " <> revisionText (basisRequirementsRevision now) <> T.pack " is approved now"
+  | planRequirements plan /= basisRequirementsRevision now
+  ]
+    <> [ T.pack "the agreed decisions changed after it was planned"
+       | Just decided <- [planDecisions plan]
+       , L.sort decided /= basisDecisionIds now
+       ]
+    <> [ T.pack "another plan revision was approved after it was started"
+       | planExtends plan /= basisPlanRevision now
+       ]
+ where
+  revisionText =
+    maybe (T.pack "no approved requirements") (\n -> T.pack ("requirements revision " <> show n))
+
+-- | Inserts a draft planned from the basis given (the project is locked).
+newDraft :: O.MonadOrville m => HumanId -> ProjectId -> PlanBasis -> PlanDocument -> T.Text -> Maybe MessageId -> m (Either T.Text PlanId)
+newDraft human project basis document source message = do
   created <-
     O.insertAndReturnEntity DB.planTable $
       Plan
@@ -394,8 +442,9 @@ newDraft human project document source message = do
         , planNumber = Nothing
         , planState = DocDraft
         , planDocument = document
-        , planRequirements = requirementsNumber . DB.entity =<< requirements
-        , planExtends = planNumber . DB.entity =<< latest
+        , planRequirements = basisRequirementsRevision basis
+        , planExtends = basisPlanRevision basis
+        , planDecisions = Just (basisDecisionIds basis)
         , planSource = source
         , planMessage = message
         , planAuthor = human
@@ -406,22 +455,25 @@ newDraft human project document source message = do
         }
   pure (Right (DB.entityKey created))
 
-{- | Saves the draft's whole document (the person reviewed it against the
-requirements as they are now, so it is planned from them from now on).
+{- | The person reviewed the draft against the requirements revision and the
+decisions their page showed, and records that it is planned from them now:
+refused (nothing changed) unless those are still the approved revision and
+the agreed decisions, so a revision approved meanwhile is never acknowledged
+unseen.
 -}
-savePlanDocument :: O.MonadOrville m => ProjectId -> PlanId -> Int32 -> PlanDocument -> T.Text -> m (Either T.Text ())
-savePlanDocument project key edits document source
-  | L.length (documentUnits document) > Plan.maxEntries = pure (Left (T.pack ("A plan holds at most " <> show Plan.maxEntries <> " Work Units.")))
-  | otherwise =
-      withPlanDraft project key edits $ \d -> do
-        requirements <- approvedRequirements project
+rebasePlan :: O.MonadOrville m => ProjectId -> PlanId -> Int32 -> Maybe Int32 -> [DecisionId] -> m (Either T.Text ())
+rebasePlan project key edits shownRequirements shownDecisions =
+  withPlanDraft project key edits $ \d -> do
+    now <- currentBasis project
+    if basisRequirementsRevision now /= shownRequirements || basisDecisionIds now /= L.sort shownDecisions
+      then pure (Left (T.pack "The requirements or the agreed decisions changed again after this page was shown. Look at them as they are now, then review the plan against them."))
+      else do
         O.updateEntity
           DB.planTable
           key
           (DB.entity d)
-            { planDocument = document
-            , planSource = source
-            , planRequirements = requirementsNumber . DB.entity =<< requirements
+            { planRequirements = shownRequirements
+            , planDecisions = Just (L.sort shownDecisions)
             , planEdits = edits + 1
             }
         pure (Right ())
@@ -439,7 +491,8 @@ importPlan human project name raw =
           O.withTransaction $ do
             lockProject project
             discardDraft human project
-            newDraft human project document (T.pack "Imported from " <> name) Nothing
+            basis <- currentBasis project
+            newDraft human project basis document (T.pack "Imported from " <> name) Nothing
 
 -- | Replaces the unit at the index of the draft, or adds it (no index).
 savePlanUnit :: O.MonadOrville m => ProjectId -> PlanId -> Int32 -> Maybe Int -> PlanUnitDoc -> m (Either T.Text ())
@@ -488,16 +541,34 @@ discardDraft human project = do
     O.updateEntity DB.planTable (DB.entityKey d) (DB.entity d) {planState = DocDiscarded}
     resolvePlan (DB.entityKey d) human (T.pack "Replaced by a newer proposed plan")
 
-{- | The Engineer's proposed plan, as a draft for a person to review: a
-draft being written is set aside (kept, as discarded), since the person asked
-for this one.
+-- | The project's plan draft now: none, or this draft at this edit count.
+draftSeen :: O.MonadOrville m => ProjectId -> m (Maybe (PlanId, Int32))
+draftSeen project =
+  fmap (\d -> (DB.entityKey d, planEdits (DB.entity d))) <$> planDraft project
+
+{- | The Engineer's proposed plan, as a draft for a person to review, with
+the basis it was actually generated against (the requirements revision, the
+plan revision and the decisions its brief held), never the project's as they
+are when the answer arrives: a draft planned from requirements revised since
+says so and cannot be approved until a person reviews it against them
+('basisChanges', 'approvePlan').
+
+The draft the person had when they asked ('draftSeen' then) is set aside
+(kept, as discarded), since they asked for this one. Refused, with why, when
+the plan draft is no longer the one they had then (they edited it, started
+one or discarded it meanwhile): an answer that arrives late never replaces
+newer work. In the caller's transaction, if any, with the project locked.
 -}
-recordProposedPlan :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> PlanDocument -> m (Either T.Text PlanId)
-recordProposedPlan human project message document =
+recordProposedPlan :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> Maybe (PlanId, Int32) -> PlanBasis -> PlanDocument -> m (Either T.Text PlanId)
+recordProposedPlan human project message seen basis document =
   O.withTransaction $ do
     lockProject project
-    discardDraft human project
-    newDraft human project document (T.pack "Proposed by the Engineer") (Just message)
+    now <- draftSeen project
+    if now /= seen
+      then pure (Left (T.pack "the plan draft was changed after this plan was asked for, so the proposal did not replace it"))
+      else do
+        discardDraft human project
+        newDraft human project basis document (T.pack "Proposed by the Engineer") (Just message)
 
 {- | Approves the draft as shown and puts it into the queue, in one
 transaction with the project locked: refused when it changed since the page
@@ -510,14 +581,13 @@ into Backlog ('ApproveQueue'), or into Ready with the Engineer started
 approvePlan :: O.MonadOrville m => HumanId -> ProjectId -> PlanId -> Int32 -> ApprovalMode -> m (Either T.Text Int32)
 approvePlan human project key edits mode =
   withPlanDraft project key edits $ \d -> do
-    requirements <- approvedRequirements project
-    latest <- approvedPlan project
+    basis <- currentBasis project
     linked <- linkedUnits project
     now <- liftIO Time.getCurrentTime
     let
       plan = DB.entity d
-      currentRequirements = requirementsNumber . DB.entity =<< requirements
-      latestNumber = planNumber . DB.entity =<< latest
+      latestNumber = basisPlanRevision basis
+      revisedSince = basisChanges plan basis {basisPlanRevision = planExtends plan}
     case planEntries (planDocument plan) of
       Left problems -> pure (Left (T.intercalate (T.pack " ") problems))
       Right entries ->
@@ -527,13 +597,13 @@ approvePlan human project key edits mode =
           case () of
             _
               | not (L.null (planProblems entries)) -> pure (Left (T.intercalate (T.pack " ") (planProblems entries)))
-              | planRequirements plan /= currentRequirements ->
-                  pure (Left (T.pack "The requirements were revised after this plan was drafted. Review the plan against the approved requirements and save it (or ask the Engineer for a new plan) before approving it."))
+              | not (L.null revisedSince) ->
+                  pure (Left (T.pack "The requirements or the agreed decisions changed after this plan was drafted (" <> T.intercalate (T.pack "; ") revisedSince <> T.pack "). Review the plan against them and confirm it (or ask the Engineer for a new plan) before approving it."))
               | planExtends plan /= latestNumber ->
                   pure (Left (T.pack "Another plan revision was approved after this draft was started. Discard this draft and revise the approved plan."))
               | not (L.null (reconciledRefusals reconciled)) -> pure (Left (T.intercalate (T.pack " ") (reconciledRefusals reconciled)))
               | otherwise ->
-                  case traverse (plannedUnit linked . changeEntry) (reconciledChanges reconciled) of
+                  case traverse plannedUnit (reconciledChanges reconciled) of
                     Left problem -> pure (Left problem)
                     Right units -> do
                       applied <- applyPlan human key project (if mode == ApproveStart then Ready else Backlog) units
@@ -556,9 +626,12 @@ approvePlan human project key edits mode =
                           when (mode == ApproveStart) (setIntent human project Schedule.Running)
                           pure (Right number)
 
--- | The entry as the queue gets it: its unit, if an earlier revision made one.
-plannedUnit :: Map.Map EntryKey UnitFacts -> PlanEntry -> Either T.Text PlannedUnit
-plannedUnit linked entry =
+{- | The entry as the queue gets it: a new unit, the unit an earlier revision
+made amended (never started: 'reconcile' refused otherwise), or kept as it is,
+taken over by this revision only if it was never started.
+-}
+plannedUnit :: Change -> Either T.Text PlannedUnit
+plannedUnit change =
   case WorkUnit.workUnitTitleFromText (entryTitle entry) of
     Left problem -> Left (T.pack problem)
     Right title ->
@@ -569,8 +642,14 @@ plannedUnit linked entry =
           , plannedDescription = entryDescription entry
           , plannedAcceptance = entryAcceptance entry
           , plannedPrerequisites = [(dependsOn p, dependsKind p) | p <- entryDependencies entry]
-          , plannedExisting = factUnit <$> Map.lookup (entryKey entry) linked
+          , plannedChange =
+              case change of
+                Amended _ facts -> PlannedAmend (factUnit facts)
+                Retained _ facts -> PlannedKeep (factUnit facts) (Plan.editable facts)
+                Added _ -> PlannedNew
           }
+ where
+  entry = changeEntry change
 
 -- | A Work Unit the Engineer proposed in the conversation, added to Backlog by the person.
 addProposedUnit :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> T.Text -> T.Text -> T.Text -> m (Either T.Text WorkUnitId)
