@@ -18,10 +18,13 @@ module Lockstep.Data.Notice
   , NoticeId (..)
   , NoticeRead (..)
   , NoticeReadId (..)
+  , episodeText
+  , episodeFromText
   ) where
 
 import Data.Text qualified as T
 import Data.Time qualified as Time
+import Data.Time.Format.ISO8601 qualified as ISO
 import Flipstone.Prelude
 
 import Lockstep.Database.Entity qualified as Entity
@@ -76,6 +79,15 @@ data Notice
   }
 
 type instance Entity.EntityKey Notice = NoticeId
+
+-- | A moment as a page carries it, exactly (to the microsecond stored), to bind an answer to it.
+episodeText :: Time.UTCTime -> T.Text
+episodeText =
+  T.pack . ISO.iso8601Show
+
+episodeFromText :: T.Text -> Either String Time.UTCTime
+episodeFromText raw =
+  maybe (Left "not a moment") Right (ISO.iso8601ParseM (T.unpack (T.strip raw)))
 
 -- | A person has read the entry.
 data NoticeRead

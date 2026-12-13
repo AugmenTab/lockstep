@@ -101,10 +101,12 @@ data Requirements
 
 type instance Entity.EntityKey Requirements = RequirementsId
 
+{- | An agreed decision is in force until a person withdraws it or records
+one that supersedes it; either way it is kept.
+-}
 data DecisionState
-  = DecisionProposed
-  | DecisionAccepted
-  | DecisionRejected
+  = DecisionAccepted
+  | DecisionWithdrawn
   | DecisionSuperseded
   deriving (Bounded, Enum, Eq)
 
@@ -112,22 +114,20 @@ decisionStateText :: DecisionState -> T.Text
 decisionStateText state =
   T.pack $
     case state of
-      DecisionProposed -> "proposed"
       DecisionAccepted -> "accepted"
-      DecisionRejected -> "rejected"
+      DecisionWithdrawn -> "withdrawn"
       DecisionSuperseded -> "superseded"
 
 decisionStateLabel :: DecisionState -> T.Text
 decisionStateLabel state =
   T.pack $
     case state of
-      DecisionProposed -> "Proposed"
       DecisionAccepted -> "Agreed"
-      DecisionRejected -> "Rejected"
+      DecisionWithdrawn -> "Withdrawn"
       DecisionSuperseded -> "Superseded"
 
-{- | A product or technical choice. One the Engineer proposes is only a
-proposal until a person agrees to it; a person's own is agreed as recorded.
+{- | A product or technical choice, recorded by the person who agreed to it
+(from the conversation, an Engineer's proposal they accepted, or their own).
 -}
 data Decision
   = Decision
@@ -139,6 +139,7 @@ data Decision
   -- ^ the conversation message it came from
   , decisionRecordedBy :: HumanId
   , decisionDecidedBy :: Maybe HumanId
+  -- ^ who withdrew or superseded it
   , decisionDecidedAt :: Maybe Time.UTCTime
   , decisionSupersedes :: Maybe DecisionId
   }

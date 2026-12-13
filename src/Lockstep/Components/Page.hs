@@ -21,8 +21,10 @@ import Brigid.HTML.Render.ByteString (renderLazyHTML)
 import Brigid.HTML.Types qualified as HTML
 import Brigid.Types qualified as B
 import Data.ByteString.Lazy qualified as LBS
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Flipstone.Prelude
+import Text.Show (show)
 
 import Lockstep.Components.Attributes (ariaLabel, buttonType, classes, contentText, elementId)
 import Lockstep.Components.Icon (Icon (..), icon, logo)
@@ -58,6 +60,10 @@ data Shell
   , shellWorkspaceName :: T.Text
   , shellInitial :: T.Text
   , shellCrumbs :: [T.Text]
+  , shellInbox :: Int
+  -- ^ Inbox entries that still need a response
+  , shellDock :: Maybe (E.ChildHTML E.Division E.Body)
+  -- ^ the conversation with a project's Engineer, beside the page
   }
 
 -- | The drawer's content and where closing it leads.
@@ -77,14 +83,16 @@ page :: Shell -> Maybe Drawer -> [E.ChildHTML E.Division E.Main] -> E.HTML
 page shell drawer content =
   document (shellTitle shell) $
     [ E.div
-        [A.class_ (HTML.Class (T.pack "app"))]
-        [ sidebar shell
-        , E.main
-            [A.class_ (HTML.Class (T.pack "main"))]
-            [ topbar shell
-            , E.div [classes "content", A.id (elementId 'c' "ontent")] content
-            ]
-        ]
+        [A.class_ (HTML.Class (T.pack (if isJust (shellDock shell) then "app with-conversation" else "app")))]
+        ( [ sidebar shell
+          , E.main
+              [A.class_ (HTML.Class (T.pack "main"))]
+              [ topbar shell
+              , E.div [classes "content", A.id (elementId 'c' "ontent")] content
+              ]
+          ]
+            <> maybe [] pure (shellDock shell)
+        )
     ]
       <> maybe [] drawerElements drawer
 
@@ -137,7 +145,7 @@ sidebar shell =
     , E.nav
         [classes "nav", ariaLabel (T.pack "Global")]
         [ navLink (shellActive shell == ActiveHome) Common.homeLink Home (T.pack "Home") Nothing
-        , navLink (shellActive shell == ActiveInbox) Common.inboxLink Inbox (T.pack "Inbox") (Just (T.pack "0"))
+        , navLink (shellActive shell == ActiveInbox) Common.inboxLink Inbox (T.pack "Inbox") (if shellInbox shell > 0 then Just (T.pack (show (shellInbox shell))) else Nothing)
         , navLink (shellActive shell == ActiveEngineers) Common.engineersLink EngineerIcon (T.pack "Engineers") Nothing
         ]
     , E.div

@@ -23,6 +23,7 @@ module Lockstep.Kernel.Plan
   , PlanEntry (..)
   , maxEntries
   , planProblems
+  , findCycle
   , sortedEntries
   , phasesOf
   , UnitFacts (..)
@@ -184,9 +185,15 @@ duplicates items =
 -- | A cycle among the entries' prerequisites (the keys along it), if there is one.
 cycleIn :: [PlanEntry] -> Maybe [EntryKey]
 cycleIn entries =
-  snd (L.foldl' start (Set.empty, Nothing) (fmap entryKey entries))
+  findCycle (Map.fromList [(entryKey e, fmap dependsOn (entryDependencies e)) | e <- entries])
+
+{- | A cycle in a graph given as each node's successors (the nodes along it,
+the first repeated at the end), if there is one.
+-}
+findCycle :: Ord a => Map.Map a [a] -> Maybe [a]
+findCycle edges =
+  snd (L.foldl' start (Set.empty, Nothing) (Map.keys edges))
  where
-  edges = Map.fromList [(entryKey e, fmap dependsOn (entryDependencies e)) | e <- entries]
   start (done, found) key =
     case found of
       Just _ -> (done, found)

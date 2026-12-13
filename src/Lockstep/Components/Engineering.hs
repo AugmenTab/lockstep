@@ -35,6 +35,7 @@ import Lockstep.Components.Capacity (decisionText, engineerActions, roleFields, 
 import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField, unavailablePanel)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
+import Lockstep.Data.Notice (episodeText)
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Roles (Contract (..))
 import Lockstep.Data.Schedule qualified as S
@@ -263,6 +264,7 @@ waitingBody view r =
             (Common.engineeringLink (projectKey view) ApproveAction)
             -- The exact run and revision shown: a stale page approves nothing (R2-B8).
             ( [ hiddenField F.runField (identityText (DB.entityKey r))
+              , hiddenField F.episodeField (episodeText (Eng.runStageSince run))
               , hiddenField F.contractRevisionField (number revision)
               , E.p [classes "small"] [E.text ("Contract revision " <> number revision <> " changes what was agreed (see the evidence). Approve it to let it bind, or answer below to have it revised again.")]
               ]
@@ -271,7 +273,7 @@ waitingBody view r =
             )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        ( [hiddenField F.runField (identityText (DB.entityKey r)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
+        ( [hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
             <> renewal
             <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
         )

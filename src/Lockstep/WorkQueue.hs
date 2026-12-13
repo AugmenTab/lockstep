@@ -25,6 +25,10 @@ module Lockstep.WorkQueue
   , Outcome (..)
   , NewUnit (..)
   , createUnit
+  , createUnitFrom
+  , PlannedUnit (..)
+  , applyPlan
+  , lockProject
   , UnitEdit (..)
   , saveUnit
   , moveUnit
@@ -36,7 +40,10 @@ module Lockstep.WorkQueue
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Traversable (for)
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
@@ -45,7 +52,8 @@ import Lockstep.Data.Dependency qualified as Dependency
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
-import Lockstep.Kernel.Identity (DependencyId, HumanId, ProjectId, WorkUnitId, WorkspaceId)
+import Lockstep.Kernel.Identity (DependencyId, HumanId, PlanId, ProjectId, WorkUnitId, WorkspaceId)
+import Lockstep.Kernel.Plan (EntryKey, findCycle)
 import Lockstep.Kernel.Queue
   ( Card (..)
   , Column (..)
@@ -141,29 +149,121 @@ data NewUnit
 
 -- | A direct request from the person, at the bottom of Backlog or Ready.
 createUnit :: O.MonadOrville m => HumanId -> ProjectId -> NewUnit -> m (Either T.Text WorkUnitId)
-createUnit human project new =
+createUnit human =
+  createUnitFrom (WorkUnit.DirectRequest human)
+
+-- | A new unit from its source (a person's request, or the conversation), at the bottom of Backlog or Ready.
+createUnitFrom :: O.MonadOrville m => WorkUnit.WorkSource -> ProjectId -> NewUnit -> m (Either T.Text WorkUnitId)
+createUnitFrom source project new =
   if newColumn new /= Backlog && newColumn new /= Ready
     then pure (Left (T.pack "New work starts in Backlog or Ready."))
     else O.withTransaction $ do
       lockProject project
       queue <- loadQueue project
-      let
-        positions = fmap (WorkUnit.workUnitPosition . DB.entity) (unitsIn (newColumn new) queue)
-        WorkUnit.Position lastPosition = L.foldl' max (WorkUnit.Position (-1)) positions
-      created <-
-        O.insertAndReturnEntity DB.workUnitTable $
-          WorkUnit.WorkUnit
-            { WorkUnit.workUnitProjectId = project
-            , WorkUnit.workUnitTitle = newTitle new
-            , WorkUnit.workUnitDescription = newDescription new
-            , WorkUnit.workUnitAcceptance = newAcceptance new
-            , WorkUnit.workUnitColumn = newColumn new
-            , WorkUnit.workUnitPosition = WorkUnit.Position (lastPosition + 1)
-            , WorkUnit.workUnitRevision = WorkUnit.initialRevision
-            , WorkUnit.workUnitSource = WorkUnit.DirectRequest human
-            }
+      created <- insertUnit queue source project new
       advanceQueue project queue
-      pure (Right (DB.entityKey created))
+      pure (Right created)
+
+-- | Inserts the unit at the bottom of its column, as the queue was loaded (the project locked).
+insertUnit :: O.MonadOrville m => Queue -> WorkUnit.WorkSource -> ProjectId -> NewUnit -> m WorkUnitId
+insertUnit queue source project new = do
+  let
+    positions = fmap (WorkUnit.workUnitPosition . DB.entity) (unitsIn (newColumn new) queue)
+    WorkUnit.Position lastPosition = L.foldl' max (WorkUnit.Position (-1)) positions
+  created <-
+    O.insertAndReturnEntity DB.workUnitTable $
+      WorkUnit.WorkUnit
+        { WorkUnit.workUnitProjectId = project
+        , WorkUnit.workUnitTitle = newTitle new
+        , WorkUnit.workUnitDescription = newDescription new
+        , WorkUnit.workUnitAcceptance = newAcceptance new
+        , WorkUnit.workUnitColumn = newColumn new
+        , WorkUnit.workUnitPosition = WorkUnit.Position (lastPosition + 1)
+        , WorkUnit.workUnitRevision = WorkUnit.initialRevision
+        , WorkUnit.workUnitSource = source
+        }
+  pure (DB.entityKey created)
+
+-- | One unit an approved plan revision puts in the queue, or changes there.
+data PlannedUnit
+  = PlannedUnit
+  { plannedKey :: EntryKey
+  , plannedTitle :: WorkUnit.WorkUnitTitle
+  , plannedDescription :: T.Text
+  , plannedAcceptance :: T.Text
+  , plannedPrerequisites :: [(EntryKey, DependencyKind)]
+  , plannedExisting :: Maybe WorkUnitId
+  -- ^ the unit an earlier revision made of this entry (not yet started: the caller checked)
+  }
+
+{- | Applies an approved plan revision to the queue, in the caller's
+transaction with the project locked: each new entry becomes a Work Unit at
+the bottom of the column given (in plan order), with the plan entry as its
+source; each existing one gets the entry's text; and the prerequisites among
+the plan's units become the plan's (a person's prerequisites on other units
+are kept). Refused, before anything is written, when the plan's
+prerequisites with the queue's would form a cycle.
+-}
+applyPlan :: O.MonadOrville m => HumanId -> PlanId -> ProjectId -> Column -> [PlannedUnit] -> m (Either T.Text [WorkUnitId])
+applyPlan human plan project column planned = do
+  queue <- loadQueue project
+  let
+    planUnits = Set.fromList [u | u <- fmap DB.entityKey (queueUnits queue), Just _ <- [planEntryOf queue u]]
+    keep e = not (Set.member (Dependency.dependencyPrerequisiteId e) planUnits && Set.member (Dependency.dependencyUnitId e) planUnits)
+    nodeOf key = maybe (Left key) Right (L.lookup key [(plannedKey p, u) | p <- planned, Just u <- [plannedExisting p]])
+    kept = [(Right (Dependency.dependencyUnitId e), Right (Dependency.dependencyPrerequisiteId e)) | e <- fmap DB.entity (queueDependencies queue), keep e]
+    wanted = [(nodeOf (plannedKey p), nodeOf k) | p <- planned, (k, _) <- plannedPrerequisites p]
+    graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- kept <> wanted]
+  case findCycle graph of
+    Just _ -> pure (Left (T.pack "The plan's prerequisites, with those already recorded in the queue, would form a cycle. Remove the prerequisite in the queue or in the plan."))
+    Nothing -> do
+      made <-
+        for planned $ \p ->
+          case plannedExisting p of
+            Just unit -> do
+              O.updateFields
+                DB.workUnitTable
+                ( O.setField DB.workUnitTitleField (plannedTitle p)
+                    :| [ O.setField DB.workUnitDescriptionField (plannedDescription p)
+                       , O.setField DB.workUnitAcceptanceField (plannedAcceptance p)
+                       ]
+                )
+                (Just (O.fieldEquals unitKeyField unit))
+              pure (plannedKey p, unit)
+            Nothing -> do
+              -- Each in plan order at the bottom of the column: the queue is read again for the positions so far.
+              now <- loadQueue project
+              unit <- insertUnit now (WorkUnit.PlanSource human plan (plannedKey p)) project (NewUnit (plannedTitle p) (plannedDescription p) (plannedAcceptance p) column)
+              pure (plannedKey p, unit)
+      let
+        unitOf key = L.lookup key made
+        allPlanUnits = Set.union planUnits (Set.fromList (fmap snd made))
+      for_ planned $ \p ->
+        for_ (unitOf (plannedKey p)) $ \unit -> do
+          let
+            current = [d | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit, Set.member (Dependency.dependencyPrerequisiteId (DB.entity d)) allPlanUnits]
+            target = [(u, kind) | (k, kind) <- plannedPrerequisites p, Just u <- [unitOf k]]
+            stale = [d | d <- current, (Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) `L.notElem` target]
+            missing = [t | t <- target, t `L.notElem` [(Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) | d <- current]]
+          for_ stale (O.deleteEntity DB.dependencyTable . DB.entityKey)
+          for_ missing $ \(prerequisite, kind) ->
+            O.insertEntity DB.dependencyTable $
+              Dependency.Dependency
+                { Dependency.dependencyProjectId = project
+                , Dependency.dependencyUnitId = unit
+                , Dependency.dependencyPrerequisiteId = prerequisite
+                , Dependency.dependencyKind = kind
+                }
+          for_ (L.find ((== unit) . DB.entityKey) (queueUnits queue)) $ \before ->
+            bumpRevision unit (WorkUnit.workUnitRevision (DB.entity before))
+      after <- loadQueue project
+      advanceQueue project after
+      pure (Right (fmap snd made))
+ where
+  planEntryOf queue unit =
+    case WorkUnit.workUnitSource . DB.entity <$> L.find ((== unit) . DB.entityKey) (queueUnits queue) of
+      Just (WorkUnit.PlanSource _ _ key) -> Just key
+      _ -> Nothing
 
 data UnitEdit
   = UnitEdit

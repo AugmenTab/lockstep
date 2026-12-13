@@ -28,6 +28,8 @@ module Lockstep.Database.Schema.Conversation
   , noticeRunField
   , noticeKindField
   , noticeEpisodeField
+  , noticePlanField
+  , noticeResolvedAtField
   , noticeReadTable
   , noticeReadNoticeField
   , noticeReadHumanField
@@ -277,12 +279,16 @@ noticeTable =
       <*> O.marshallField N.noticeRun noticeRunField
       <*> O.marshallField N.noticeEpisode noticeEpisodeField
       <*> O.marshallField N.noticeRevision (O.nullableField (O.integerField "contract_revision"))
-      <*> O.marshallField N.noticePlan (O.nullableField (identityField "plan_id"))
+      <*> O.marshallField N.noticePlan noticePlanField
       <*> O.marshallField N.noticeTitle (O.unboundedTextField "title")
       <*> O.marshallField N.noticeBody (O.unboundedTextField "body")
       <*> O.marshallField N.noticeResolution (O.unboundedTextField "resolution")
       <*> O.marshallField N.noticeResolvedBy (O.nullableField (O.prefixField "resolved_by" humanIdField))
-      <*> O.marshallField N.noticeResolvedAt (O.nullableField (O.utcTimestampField "resolved_at"))
+      <*> O.marshallField N.noticeResolvedAt noticeResolvedAtField
+
+noticeResolvedAtField :: O.FieldDefinition O.Nullable (Maybe Time.UTCTime)
+noticeResolvedAtField =
+  O.nullableField (O.utcTimestampField "resolved_at")
 
 noticeProjectField :: O.FieldDefinition O.NotNull ProjectId
 noticeProjectField =
@@ -295,6 +301,10 @@ noticeKindField =
 noticeRunField :: O.FieldDefinition O.Nullable (Maybe RunId)
 noticeRunField =
   O.nullableField (identityField "run_id")
+
+noticePlanField :: O.FieldDefinition O.Nullable (Maybe PlanId)
+noticePlanField =
+  O.nullableField (identityField "plan_id")
 
 noticeEpisodeField :: O.FieldDefinition O.Nullable (Maybe Time.UTCTime)
 noticeEpisodeField =

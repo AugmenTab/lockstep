@@ -50,6 +50,9 @@ module Lockstep.Engine
   ( Engine (..)
   , runEngine
   , recoverRuns
+  , settleOpen
+  , withUsage
+  , trySync
   , driveRun
   , effectiveSetting
   , defaultModel
@@ -147,6 +150,7 @@ import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToFilePath)
 import Lockstep.Data.JsonSchema (jsonSchema)
+import Lockstep.Data.Planning qualified as Planning
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
@@ -234,6 +238,8 @@ import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
+import Lockstep.Notices (recordAttention, recordReview, resolveRun)
+import Lockstep.Data.Notice (NoticeKind (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (askAboutFolderAgain, lockFolders)
@@ -1521,11 +1527,14 @@ recordAcceptance key candidate changed = do
     let
       run = DB.entity r
     previous <- lastAccepted (E.runUnitId run)
-    O.updateEntity DB.runTable key run {E.runStage = Accepted, E.runStageSince = now, E.runAccepted = Just candidate, E.runFinishedAt = Just now}
+    let
+      accepted = run {E.runStage = Accepted, E.runStageSince = now, E.runAccepted = Just candidate, E.runFinishedAt = Just now}
+    O.updateEntity DB.runTable key accepted
     repository <- repositoryOf (E.runProjectId run)
     for_ repository $ \rep ->
       O.updateEntity DB.repositoryTable (DB.entityKey rep) (DB.entity rep) {Repository.repositoryDevelopmentHead = Just candidate}
     engineeringMove (E.runUnitId run) InReview
+    recordReview key accepted
     for_ previous $ \p ->
       when (candidate /= E.runBasis run) $ do
         later <- reopenLaterResults (E.runProjectId run) (E.runUnitId run) (E.runStageSince (DB.entity p))
@@ -1972,16 +1981,19 @@ toAttention engine key stage message = do
       let
         run = DB.entity r
       when (stageActive (E.runStage run)) . unlessStopped key run now message $ do
-        O.updateEntity DB.runTable key $
-          run
-            { E.runStage = Attention
-            , E.runStageSince = now
-            , E.runResumeStage = Just (if stage == Reviewing then Verifying else stage)
-            , E.runMessage = message
-            , E.runPauseRequested = False
-            , E.runWaiting = ""
-            }
+        let
+          waiting =
+            run
+              { E.runStage = Attention
+              , E.runStageSince = now
+              , E.runResumeStage = Just (if stage == Reviewing then Verifying else stage)
+              , E.runMessage = message
+              , E.runPauseRequested = False
+              , E.runWaiting = ""
+              }
+        O.updateEntity DB.runTable key waiting
         engineeringMove (E.runUnitId run) NeedsAttention
+        recordAttention key waiting
 
 -- | The change, unless a person stopped the run: then 'stoppedInstead'.
 unlessStopped :: O.MonadOrville m => RunId -> E.Run -> Time.UTCTime -> T.Text -> m () -> m ()
@@ -2176,10 +2188,20 @@ unitTitle :: Engine -> WorkUnitId -> IO T.Text
 unitTitle engine unit =
   maybe "Work Unit" (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) <$> db engine (O.findEntity DB.workUnitTable unit)
 
--- | The Work Unit and the project's settings as the run was started on them; the project's name as it is.
+{- | The Work Unit and the project's settings as the run was started on them,
+with the approved requirements revision and the agreed decisions it started
+under (R4); the project's name as it is.
+-}
 unitBrief :: Engine -> E.Run -> E.RunBinding -> IO UnitBrief
 unitBrief engine run binding = do
   project <- db engine (O.findEntity DB.projectTable (E.runProjectId run))
+  requirements <-
+    case E.bindingRequirements binding of
+      Nothing -> pure Nothing
+      Just number ->
+        db engine . O.findFirstEntityBy DB.requirementsTable . O.where_ $
+          O.andExpr (O.fieldEquals DB.requirementsProjectField (E.runProjectId run)) (O.fieldEquals DB.requirementsNumberField (Just number))
+  decisions <- catMaybes <$> traverse (db engine . O.findEntity DB.decisionTable) (E.bindingDecisions binding)
   let
     p = fmap DB.entity project
     config = E.bindingConfiguration binding
@@ -2193,6 +2215,8 @@ unitBrief engine run binding = do
       , briefTitle = E.bindingTitle binding
       , briefDescription = E.bindingDescription binding
       , briefCriteria = unitObligations (E.bindingTitle binding) (E.bindingAcceptance binding)
+      , briefRequirements = (\r -> (fromMaybe 0 (Planning.requirementsNumber r), Planning.requirementsBody r)) . DB.entity <$> requirements
+      , briefDecisions = [(Planning.decisionTitle d, Planning.decisionBody d) | d <- fmap DB.entity decisions]
       }
 
 -- Settings -----------------------------------------------------------------------------
@@ -2533,10 +2557,14 @@ decides whether it goes on itself or, its basis or prerequisites having moved
 meanwhile, in a linked fresh run). Other work goes on meanwhile. A Contract
 revision waiting for approval is set aside: the Planner revises again, told
 the person's answer.
+
+The answer is to one question: the run must still wait since the moment the
+person's page (the project's or the Inbox) showed (@episode@, its stage's
+start); a later question of the same run is not answered by it (R4).
 -}
-resumeRun :: O.MonadOrville m => WorkspaceId -> RunId -> T.Text -> UsageConsent -> m (Either T.Text ())
-resumeRun workspace key answer consent =
-  resumeWithEffect workspace key consent (const (pure ())) $ \run ->
+resumeRun :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> T.Text -> UsageConsent -> m (Either T.Text ())
+resumeRun workspace human key episode answer consent =
+  resumeWithEffect workspace key episode consent (\_ -> resolveRun key [NoticeQuestion, NoticeApproval] human (if T.null (T.strip answer) then "Resumed without an answer." else "Answered: " <> T.strip answer)) $ \run ->
     let
       said = T.strip answer
     in
@@ -2559,9 +2587,9 @@ revision of that number, still the one waiting (a stale page is refused). It
 binds, recorded with who approved it, and the Implementer starts on it.
 Otherwise as 'resumeRun'.
 -}
-approveRevision :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Int32 -> UsageConsent -> m (Either T.Text ())
-approveRevision workspace human key shown consent =
-  resumeWithEffect workspace key consent record approve
+approveRevision :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> Int32 -> UsageConsent -> m (Either T.Text ())
+approveRevision workspace human key episode shown consent =
+  resumeWithEffect workspace key episode consent (\run -> record run >> resolveRun key [NoticeApproval, NoticeQuestion] human ("Approved Contract revision " <> T.pack (show shown) <> ".")) approve
  where
   approve run =
     case E.runPendingRevision run of
@@ -2601,12 +2629,14 @@ resumption chose ('continueRun' checks the binding, the basis and capacity
 when it does). A run some of whose usage is unknown resumes only with the
 person's explicit authorization.
 -}
-resumeWithEffect :: O.MonadOrville m => WorkspaceId -> RunId -> UsageConsent -> (E.Run -> m ()) -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
-resumeWithEffect workspace key consent effect resume =
+resumeWithEffect :: O.MonadOrville m => WorkspaceId -> RunId -> Time.UTCTime -> UsageConsent -> (E.Run -> m ()) -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
+resumeWithEffect workspace key episode consent effect resume =
   O.withTransaction $ do
     found <- lockRun key
     case found of
       Just r
+        | E.runStage (DB.entity r) == Attention && E.runStageSince (DB.entity r) /= episode ->
+            pure (Left "This run asked something new since the page you answered from was shown; your answer was not applied. Look at what it asks now, then answer.")
         | E.runStage (DB.entity r) == Attention -> do
             let
               run = DB.entity r
@@ -2800,8 +2830,8 @@ decidedCurrent unit (Decided run result) = do
 {- | The person accepts the technically accepted result they were shown: the
 Work Unit is Done. Refused when the unit or its result changed since.
 -}
-acceptWork :: O.MonadOrville m => WorkUnitId -> Decided -> m (Either T.Text ())
-acceptWork unit decided =
+acceptWork :: O.MonadOrville m => HumanId -> WorkUnitId -> Decided -> m (Either T.Text ())
+acceptWork human unit decided@(Decided run _) =
   O.withTransaction $ do
     found <- lockedUnit unit
     case fmap (WorkUnit.workUnitColumn . DB.entity) found of
@@ -2809,7 +2839,10 @@ acceptWork unit decided =
         stale <- decidedCurrent unit decided
         case stale of
           Just reason -> pure (Left reason)
-          Nothing -> Right () <$ engineeringMove unit Done
+          Nothing -> do
+            engineeringMove unit Done
+            resolveRun run [NoticeReview] human "Accepted."
+            pure (Right ())
       _ -> pure (Left "Only work in In review can be accepted.")
 
 {- | The person corrects the accepted result they were shown: the correction
@@ -2819,8 +2852,8 @@ that depends on it, directly or not, and was accepted on top of it goes back
 to Ready too, unchanged, to be revalidated (R2-B8); a run of such work that
 is still going is stopped.
 -}
-correctWork :: O.MonadOrville m => WorkUnitId -> Decided -> T.Text -> m (Either T.Text ())
-correctWork unit decided correction
+correctWork :: O.MonadOrville m => HumanId -> WorkUnitId -> Decided -> T.Text -> m (Either T.Text ())
+correctWork human unit decided@(Decided decidedRun _) correction
   | T.null (T.strip correction) = pure (Left "Say what must change.")
   | otherwise =
       O.withTransaction $ do
@@ -2850,6 +2883,7 @@ correctWork unit decided correction
                               <> T.strip correction
                         }
                     engineeringMove unit Ready
+                    resolveRun decidedRun [NoticeReview] human ("Correction asked: " <> T.strip correction)
                     {- What was accepted on top of it, directly or through others,
                     no longer stands as a prerequisite: each goes back to Ready,
                     unchanged, and cannot start until the corrected unit is

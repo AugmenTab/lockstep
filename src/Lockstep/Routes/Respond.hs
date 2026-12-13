@@ -19,6 +19,7 @@ module Lockstep.Routes.Respond
   , formBody
   , redirect
   , ownerPage
+  , ownerPageDocked
   , notFound
   , stateDirectory
   , installation
@@ -44,7 +45,8 @@ import Lockstep.Capacity (Installation, fromVmAllocation, loadInstallation)
 import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Capacity (Inherited (..))
 import Lockstep.Components.Common (shellFor)
-import Lockstep.Components.Page (Active (..), Drawer, bareDocument, page)
+import Lockstep.Components.Page (Active (..), Drawer, Shell (..), bareDocument, page)
+import Lockstep.Notices (outstandingCount)
 import Lockstep.Config qualified as Config
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Database qualified as DB
@@ -166,9 +168,15 @@ redirect link =
 
 -- | A page in the owner's application shell, with the projects in its navigation.
 ownerPage :: Owner -> Active -> T.Text -> [T.Text] -> Maybe Drawer -> [E.ChildHTML E.Division E.Main] -> Lockstep E.HTML
-ownerPage owner active title crumbs drawer content = do
+ownerPage owner active title crumbs drawer content =
+  ownerPageDocked owner active title crumbs drawer Nothing content
+
+-- | A page with the conversation with the project's Engineer beside it, when given.
+ownerPageDocked :: Owner -> Active -> T.Text -> [T.Text] -> Maybe Drawer -> Maybe (E.ChildHTML E.Division E.Body) -> [E.ChildHTML E.Division E.Main] -> Lockstep E.HTML
+ownerPageDocked owner active title crumbs drawer dock content = do
   projects <- listProjectSummaries (DB.entityKey (ownerWorkspace owner))
-  pure (page (shellFor owner projects active title crumbs) drawer content)
+  outstanding <- outstandingCount (DB.entityKey (ownerWorkspace owner))
+  pure (page (shellFor owner projects outstanding active title crumbs) {shellDock = dock} drawer content)
 
 -- | A page that does not exist, or belongs to another workspace: they look the same.
 notFound :: Owner -> Lockstep (Shrubbery.TaggedUnion PageResponses)

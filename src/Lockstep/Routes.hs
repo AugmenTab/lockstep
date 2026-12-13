@@ -20,6 +20,7 @@ import Shrubbery qualified
 
 import Lockstep.Routes.Engineering qualified as Engineering
 import Lockstep.Routes.Home qualified as Home
+import Lockstep.Routes.Planning qualified as Planning
 import Lockstep.Routes.Projects qualified as Projects
 import Lockstep.Routes.Session qualified as Session
 import Lockstep.Routes.Settings qualified as Settings
@@ -66,6 +67,8 @@ type Routes =
     , Engineering.RunGet
     , Engineering.RunArtifact
     , Engineering.WorkDecisionPost
+    , Planning.DocumentsGet
+    , Planning.PlanningPost
     ]
 
 routes :: Orb.ServerRouter r => r Routes
@@ -109,6 +112,8 @@ routes =
       /: Orb.get Engineering.runGet
       /: Orb.get Engineering.runArtifact
       /: Orb.post Engineering.workDecisionPost
+      /: Orb.get Planning.documentsGet
+      /: Orb.post Planning.planningPost
       /: R.emptyRoutes
 
 dispatch :: Routes -> Lockstep Wai.ResponseReceived

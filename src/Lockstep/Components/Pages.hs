@@ -48,6 +48,8 @@ import Lockstep.Components.Common
   )
 import Lockstep.Components.Engineering (modelSettings, providerSettings, questionPanels, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
+import Lockstep.Components.Planning (planningTab)
+import Lockstep.Planning (Documents)
 import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
@@ -73,7 +75,7 @@ import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule (Allocation (..), Intent (..), Limits (..))
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.ProviderAccount (Account)
-import Lockstep.Routes.Common (SettingsSection (..), settingsSectionLabel)
+import Lockstep.Routes.Common (DocSection (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Runs (RunEvidence, RunSummary)
 import Lockstep.Session (Owner (..))
@@ -242,6 +244,8 @@ repositoryLine setup =
 data ProjectTab
   = OverviewTab (Maybe Installation)
   | QueueTab
+  | DocumentsTab Documents DocSection T.Text
+  -- ^ the documents, the section shown, and a one-time key for asking the Engineer for a plan
   | ReviewTab [RunSummary] (Maybe RunEvidence)
   | SettingsTab Inherited
 
@@ -258,14 +262,14 @@ projectPage view tab message =
       , E.div
           [classes "actions"]
           [ statusBadge (projectState view)
-          , E.span [classes "outline unavailable", A.title (T.pack "Talking to the Engineer is not available yet")] [icon Chat, E.text (T.pack " Talk to Engineer"), E.span [classes "unavailable-note"] [E.text (T.pack "Not available yet")]]
+          , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
           ]
       ]
   , E.nav
       [classes "tabs", ariaLabel (T.pack "Project navigation")]
       [ tabLink isOverview (Common.projectLink (projectKey view)) "Overview"
       , tabLink isQueue (Common.projectQueueLink (projectKey view)) "Work queue"
-      , E.span [classes "unavailable", A.title (T.pack "Not available yet")] [E.text (T.pack "Requirements & plan")]
+      , tabLink isDocuments (Common.documentsLink (projectKey view) RequirementsSection) "Requirements & plan"
       , tabLink isReview (Common.projectReviewLink (projectKey view)) "Review & delivery"
       , tabLink isSettings (Common.projectSettingsLink (projectKey view)) "Settings"
       ]
@@ -275,15 +279,17 @@ projectPage view tab message =
       QueueTab ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
           <> board ReturnQueue (projectKey view) (viewQueue view) message
+      DocumentsTab docs section submission -> planningTab view docs section submission message
       ReviewTab runs chosen -> feedback "feedback" message : reviewTab view runs chosen
       SettingsTab inherited -> projectSettings inherited view message
  where
-  (isOverview, isQueue, isReview, isSettings) =
+  (isOverview, isQueue, isDocuments, isReview, isSettings) =
     case tab of
-      OverviewTab _ -> (True, False, False, False)
-      QueueTab -> (False, True, False, False)
-      ReviewTab _ _ -> (False, False, True, False)
-      SettingsTab _ -> (False, False, False, True)
+      OverviewTab _ -> (True, False, False, False, False)
+      QueueTab -> (False, True, False, False, False)
+      DocumentsTab {} -> (False, False, True, False, False)
+      ReviewTab _ _ -> (False, False, False, True, False)
+      SettingsTab _ -> (False, False, False, False, True)
 
 tabLink :: Bool -> B.RelativeURL B.Get -> String -> E.ChildHTML E.Nav E.Division
 tabLink current link label =

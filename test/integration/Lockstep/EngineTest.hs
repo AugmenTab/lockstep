@@ -62,6 +62,7 @@ import Lockstep.Capacity
   )
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
+import Lockstep.Data.Notice (episodeText)
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
@@ -311,6 +312,18 @@ runsOf :: Setup -> WorkUnitId -> IO [DB.Entity E.Run]
 runsOf setup unit =
   orville setup (O.findEntitiesBy DB.runTable (O.where_ (O.fieldEquals DB.runUnitField unit) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
 
+-- | The person accepts the result, as from its review page.
+accepts :: Setup -> WorkUnitId -> Decided -> IO (Either T.Text ())
+accepts setup unit decided = do
+  o <- owner setup
+  orville setup (acceptWork (DB.entityKey (ownerHuman o)) unit decided)
+
+-- | The person asks for a correction of the result.
+corrects :: Setup -> WorkUnitId -> Decided -> T.Text -> IO (Either T.Text ())
+corrects setup unit decided correction = do
+  o <- owner setup
+  orville setup (correctWork (DB.entityKey (ownerHuman o)) unit decided correction)
+
 resumeWith :: Setup -> RunId -> T.Text -> IO (Either T.Text ())
 resumeWith setup key answer =
   resumeConsenting setup key answer KeepUsageGate
@@ -318,7 +331,11 @@ resumeWith setup key answer =
 resumeConsenting :: Setup -> RunId -> T.Text -> UsageConsent -> IO (Either T.Text ())
 resumeConsenting setup key answer consent = do
   o <- owner setup
-  orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) key answer consent)
+  -- Answered from a page that shows the question as it is now.
+  found <- orville setup (O.findEntity DB.runTable key)
+  case found of
+    Nothing -> pure (Left "no such run")
+    Just r -> orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)) key (E.runStageSince (DB.entity r)) answer consent)
 
 {- | Resumes the run, trying again for up to 10 s while the folder's answer is
 still coming (as a person told to wait a moment would).
@@ -506,7 +523,7 @@ twoUnits =
     assertBool "the Planner and the Reviewer may only read" (L.all ((== ["read", "list", "search"]) . snd) (L.filter ((/= Implementer) . fst) tools))
     assertBool "the Implementer may write" (L.all (("write" `L.elem`) . snd) (L.filter ((== Implementer) . fst) tools))
     result <- acceptedOf accepted
-    done <- orville setup (acceptWork first (Decided one result))
+    done <- (accepts setup first (Decided one result))
     assertEqual "the person accepts the first" (Right ()) done
     assertEqual "accepted work is Done" Done =<< columnOf setup first
 
@@ -643,12 +660,15 @@ revisionApproval =
     let
       approve = post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/engineering/approve")
       thisRun = ("run", T.unpack (identityText key))
-    for_ [[], [thisRun], [thisRun, ("contract_revision", "1")], [("run", T.unpack (identityText unit)), ("contract_revision", "2")]] $ \fields -> do
+      thisEpisode = ("episode", T.unpack (episodeText (E.runStageSince waiting)))
+      -- The same run and revision, but a question asked at another moment (R4): it answers nothing.
+      otherEpisode = ("episode", T.unpack (episodeText (Time.addUTCTime 1 (E.runStageSince waiting))))
+    for_ [[], [thisRun], [thisRun, thisEpisode, ("contract_revision", "1")], [("run", T.unpack (identityText unit)), thisEpisode, ("contract_revision", "2")], [thisRun, ("contract_revision", "2")], [thisRun, otherEpisode, ("contract_revision", "2")]] $ \fields -> do
       stale <- approve fields
       assertEqual ("a stale approval is refused: " <> show fields) 409 (replyStatus stale)
       still <- runOf setup key
       assertEqual "the revision still waits" (Just 2) (E.runPendingRevision still)
-    approved <- approve [thisRun, ("contract_revision", "2")]
+    approved <- approve [thisRun, thisEpisode, ("contract_revision", "2")]
     assertEqual "approving answers with the Overview" 303 (replyStatus approved)
     _ <- reaches setup key Accepted
     contracts <- contractsOf setup key
@@ -1277,7 +1297,7 @@ throughThePages =
       [ (Implementer, candidate [("hello.txt", "packaged"), (".gitignore", "build/\n")])
       , (Reviewer, accept)
       ]
-    resumed <- post service cookie (page <> "/engineering/resume") [("run", T.unpack (identityText key)), ("answer", "Package hello.txt as hello.out"), ("renew_usage", "on")]
+    resumed <- post service cookie (page <> "/engineering/resume") [("run", T.unpack (identityText key)), ("episode", T.unpack (episodeText (E.runStageSince unknown))), ("answer", "Package hello.txt as hello.out"), ("renew_usage", "on")]
     assertEqual "Resume is answered with the Overview" 303 (replyStatus resumed)
     accepted <- reaches setup key Accepted
     result <- acceptedOf accepted
@@ -1345,18 +1365,18 @@ decisions =
       ]
     upperRun <- started setup project upper
     upperResult <- acceptedOf =<< reaches setup upperRun Accepted
-    wrong <- orville setup (acceptWork upper (Decided upperRun baseResult))
+    wrong <- (accepts setup upper (Decided upperRun baseResult))
     assertBool "a decision about another result is refused" (either ("no longer the one waiting" `T.isInfixOf`) (const False) wrong)
-    wrongRun <- orville setup (acceptWork upper (Decided baseRun upperResult))
+    wrongRun <- (accepts setup upper (Decided baseRun upperResult))
     assertBool "a decision about another run is refused" (either ("no longer the one waiting" `T.isInfixOf`) (const False) wrongRun)
     assertEqual "the unit still waits" InReview =<< columnOf setup upper
-    done <- orville setup (acceptWork upper (Decided upperRun upperResult))
+    done <- (accepts setup upper (Decided upperRun upperResult))
     assertEqual "the right decision is taken" (Right ()) done
-    corrected <- orville setup (correctWork base (Decided baseRun baseResult) "The base must say more.")
+    corrected <- (corrects setup base (Decided baseRun baseResult) "The base must say more.")
     assertEqual "the prerequisite is corrected" (Right ()) corrected
     assertEqual "it is Ready again" Ready =<< columnOf setup base
     assertEqual "what was accepted on top of it is reopened" Ready =<< columnOf setup upper
-    twice <- orville setup (correctWork base (Decided baseRun baseResult) "Again.")
+    twice <- (corrects setup base (Decided baseRun baseResult) "Again.")
     assertBool "a second correction of the same result is refused" (either (const True) (const False) twice)
     -- The prerequisite accepted again, what stands on it is revalidated: its own checks, on the new head, and no model call.
     script
@@ -2469,7 +2489,7 @@ revalidationObligations =
     work "later"
     laterRun <- started setup project later
     _ <- reaches setup laterRun Accepted
-    corrected <- orville setup (correctWork base (Decided baseRun baseResult) "It must say more.")
+    corrected <- (corrects setup base (Decided baseRun baseResult) "It must say more.")
     assertEqual "the base is corrected" (Right ()) corrected
     assertEqual "what declares it a prerequisite is reopened at once" Ready =<< columnOf setup upper
     assertEqual "what was only accepted after it waits for the correction" InReview =<< columnOf setup later
@@ -2617,7 +2637,7 @@ earlierResultReopened =
       pure (key, result)
     case accepted of
       [(keyA, _), _, (keyB, resultB)] -> do
-        assertEqual "B is corrected" (Right ()) =<< orville setup (correctWork unitB (Decided keyB resultB) "It must change a.txt too.")
+        assertEqual "B is corrected" (Right ()) =<< (corrects setup unitB (Decided keyB resultB) "It must change a.txt too.")
         script
           fixture
           [ (Planner, answering (contractJson (contract [("b2", "test \"$(cat a.txt)\" = changed")] [("tests/b2.sh", "# protected test of b2\n")] ["b.txt", "a.txt"])))
@@ -2676,7 +2696,7 @@ reopenedChainHeld =
       pure (key, result)
     case accepted of
       [(keyA, _), (keyX, _), (keyB, resultB)] -> do
-        assertEqual "B is corrected" (Right ()) =<< orville setup (correctWork unitB (Decided keyB resultB) "It must change a.txt too.")
+        assertEqual "B is corrected" (Right ()) =<< (corrects setup unitB (Decided keyB resultB) "It must change a.txt too.")
         assertEqual "nothing depends on B" [Ready, InReview, InReview, Ready] =<< traverse (columnOf setup) [unitB, unitA, unitX, unitY]
         script
           fixture
@@ -2738,7 +2758,7 @@ revisedRevalidationContinued =
     script fixture [(Planner, simpleContract "b" "test -f b.txt" "tests/b.sh" ["b.txt"]), (Implementer, candidate [("b.txt", "b")]), (Reviewer, accept)]
     keyB <- started setup project unitB
     resultB <- acceptedOf =<< reaches setup keyB Accepted
-    assertEqual "B is corrected" (Right ()) =<< orville setup (correctWork unitB (Decided keyB resultB) "It must break a.txt.")
+    assertEqual "B is corrected" (Right ()) =<< (corrects setup unitB (Decided keyB resultB) "It must break a.txt.")
     script
       fixture
       [ (Planner, answering (contractJson (contract [("b2", "test \"$(cat a.txt)\" = broken")] [("tests/b2.sh", "# protected test of b2\n")] ["b.txt", "a.txt"])))

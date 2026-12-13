@@ -867,10 +867,10 @@ effectiveRoles setting engineer main =
         , S.configAccount = fromMaybe main ((own >>= S.overrideAccount) <|> (installation >>= S.overrideAccount))
         }
 
--- | The activities a model can be chosen for.
+-- | The activities a model can be chosen for (the conversation's since R4).
 overridableRoles :: [Role]
 overridableRoles =
-  [Planner, Implementer, Reviewer]
+  [Planner, Implementer, Reviewer, Conversation]
 
 overrideFor :: Role -> Maybe [S.RoleOverride] -> Maybe S.RoleOverride
 overrideFor role =

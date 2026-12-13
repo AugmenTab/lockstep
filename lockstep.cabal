@@ -47,8 +47,10 @@ library
       Lockstep.Components.Icon
       Lockstep.Components.Page
       Lockstep.Components.Pages
+      Lockstep.Components.Planning
       Lockstep.Components.Setup
       Lockstep.Config
+      Lockstep.Conversation
       Lockstep.Data.BranchName
       Lockstep.Data.Commit
       Lockstep.Data.Conversation
@@ -109,6 +111,8 @@ library
       Lockstep.Kernel.Runner
       Lockstep.Kernel.Schedule
       Lockstep.Mounts
+      Lockstep.Notices
+      Lockstep.Planning
       Lockstep.Projects
       Lockstep.ProviderAccount
       Lockstep.Routes
@@ -116,6 +120,7 @@ library
       Lockstep.Routes.Engineering
       Lockstep.Routes.Home
       Lockstep.Routes.Overrides
+      Lockstep.Routes.Planning
       Lockstep.Routes.Projects
       Lockstep.Routes.Respond
       Lockstep.Routes.Session
