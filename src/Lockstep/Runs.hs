@@ -26,6 +26,7 @@ import Crypto.Hash qualified as Hash
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.List qualified as L
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -42,7 +43,7 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.GitSupervisor (commitDiff)
 import Lockstep.Effects.Provider (Stream (..), readStream)
-import Lockstep.Kernel.Engineering (Role, reportedUsage, usageTotal)
+import Lockstep.Kernel.Engineering (Role, Stage (..), reportedUsage, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId, identityText)
 
@@ -65,17 +66,21 @@ data Activity
   , activityTokens :: Maybe Int
   }
 
-{- | The project's run waiting for a person or still working, else its most
-recent one. (At most one run of a project is active or waiting, and it began
-after every other run ended, so it is also the most recent.)
+{- | The project's run that is working, else one that waits (for a person, or
+paused), else its most recent one. At most one works at a time; any number may
+wait.
 -}
 latestRun :: O.MonadOrville m => ProjectId -> m (Maybe RunSummary)
 latestRun project = do
-  found <-
+  working <- newest (Planning :| [Implementing, Verifying, Reviewing, Accepting])
+  waiting <- newest (Attention :| [Paused])
+  latest <- newest (minBound :| [minBound .. maxBound])
+  traverse summarize (working <|> waiting <|> latest)
+ where
+  newest stages =
     O.findFirstEntityBy DB.runTable $
-      O.where_ (O.fieldEquals DB.runProjectField project)
+      O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField stages))
         <> O.orderBy (O.orderByField DB.runStageSinceField O.descendingOrder)
-  traverse summarize found
 
 -- | The project's runs, most recent first (at most 50).
 projectRuns :: O.MonadOrville m => ProjectId -> m [RunSummary]

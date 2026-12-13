@@ -18,10 +18,11 @@ import Orb qualified
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (engineersPage, homePage, inboxPage)
 import Lockstep.Database qualified as DB
+import Lockstep.Engine (effectiveSetting)
 import Lockstep.Handler (OwnerSession)
-import Lockstep.Projects (listProjectQueues, listProjectSummaries)
+import Lockstep.Projects (listProjectQueues)
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Routes.Respond (PageResponses, ownerHandler, ownerPage)
+import Lockstep.Routes.Respond (PageResponses, installation, ownerHandler, ownerPage)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 
@@ -39,7 +40,8 @@ instance Orb.HasHandler Home where
   routeHandler =
     ownerHandler "Home" $ \_ owner -> do
       projects <- listProjectQueues (DB.entityKey (ownerWorkspace owner))
-      Orb.return200 =<< ownerPage owner ActiveHome (T.pack "Home") [T.pack "Home"] Nothing (homePage projects)
+      found <- installation
+      Orb.return200 =<< ownerPage owner ActiveHome (T.pack "Home") [T.pack "Home"] Nothing (homePage found projects)
 
 data Inbox = Inbox
 
@@ -69,5 +71,6 @@ instance Orb.HasHandler Engineers where
 
   routeHandler =
     ownerHandler "Engineers" $ \_ owner -> do
-      projects <- listProjectSummaries (DB.entityKey (ownerWorkspace owner))
-      Orb.return200 =<< ownerPage owner ActiveEngineers (T.pack "Engineers") [T.pack "Engineers"] Nothing (engineersPage projects)
+      setting <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
+      found <- installation
+      Orb.return200 =<< ownerPage owner ActiveEngineers (T.pack "Engineers") [T.pack "Engineers"] Nothing (engineersPage setting found)

@@ -24,6 +24,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
+import Data.Set qualified as Set
 import Data.String (fromString)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -37,6 +38,7 @@ import System.Log.FastLogger qualified as FL
 import Text.Show (show)
 import UnliftIO qualified
 
+import Lockstep.Capacity (ensureInstallation, fromVmAllocation)
 import Lockstep.Components.Page (bareDocument, renderPage)
 import Lockstep.Config qualified as Config
 import Lockstep.Data.HostPath (HostPath, hostPathFromText)
@@ -79,7 +81,9 @@ serveWith makeMachinery config = do
       (logger, finishLogger) <- FL.newFastLogger (FL.LogStdout FL.defaultBufSize)
       machinery <- makeMachinery stateDirectory
       driving <- newMVar Map.empty
+      dispatching <- newMVar Set.empty
       let
+        vm = fromVmAllocation (Config.vmAllocation server)
         engine =
           Engine
             { enginePool = pool
@@ -87,8 +91,11 @@ serveWith makeMachinery config = do
             , engineMachinery = machinery
             , engineLog = \line -> logger (FL.toLogStr (line <> T.pack "\n"))
             , engineDriving = driving
+            , engineVm = vm
+            , engineDispatching = dispatching
             }
       void (O.runOrville pool (ensureOwner projectsDirectory))
+      O.runOrville pool (ensureInstallation vm)
       -- What a stopped service left running is settled before anything else.
       recoverRuns engine
       O.runOrville pool (recheckFolders stateDirectory)

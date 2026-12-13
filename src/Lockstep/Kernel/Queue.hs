@@ -21,6 +21,7 @@ module Lockstep.Kernel.Queue
   , prerequisiteSatisfied
   , unsatisfiedPrerequisites
   , firstEligible
+  , skippedAhead
   , DependencyRefusal (..)
   , dependencyRefusal
   , renderDependencyRefusal
@@ -141,6 +142,23 @@ firstEligible cards edges =
     <$> L.find
       (\card -> cardColumn card == Ready && L.null (unsatisfiedPrerequisites cards edges (cardId card)))
       cards
+
+{- | The Ready cards ahead of the first eligible one (all of Ready when none
+is eligible) that are skipped because a prerequisite is not satisfied, each
+with what it waits for, so the skip is shown rather than hidden.
+-}
+skippedAhead :: [Card] -> [Edge] -> [(WorkUnitId, [Edge])]
+skippedAhead cards edges =
+  let
+    eligible = firstEligible cards edges
+    ahead = L.takeWhile ((/= eligible) . Just . cardId) (L.filter ((== Ready) . cardColumn) cards)
+  in
+    [ (cardId c, waits)
+    | c <- ahead
+    , let
+        waits = unsatisfiedPrerequisites cards edges (cardId c)
+    , not (L.null waits)
+    ]
 
 data DependencyRefusal
   = SelfDependency

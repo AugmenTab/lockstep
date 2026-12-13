@@ -9,11 +9,12 @@ module Lockstep.BrowserSmokeTest
   ( tests
   ) where
 
+import Control.Concurrent (threadDelay)
+import Control.Monad (forever)
 import Data.Aeson ((.=))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types qualified as AesonTypes
-import Data.ByteString qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as LBS8
 import Data.Foldable (for_)
 import Data.List qualified as L
@@ -28,23 +29,127 @@ import System.Process (readProcessWithExitCode)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import Text.Show (show)
+import UnliftIO.Async (withAsync)
+import UnliftIO.Exception (tryAny)
 
+import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Kernel.Identity (ProjectId (..), WorkUnitId (..), identityText, parseIdentity)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Session (findOwner, mintLaunchGrant)
-import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, eventually, get, header, openSession, post, withService)
+import Lockstep.Support.Project (waitForSetup)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, header, measureHost, openSession, post, withService)
 
 tests :: TestTree
 tests =
   testGroup
     "R1 browser smoke (headless Chromium, no npm)"
     [ testCase "open, drag, refuse, keyboard controls, themes and a narrow window" smoke
+    , testCase "continuous engineering: Pause all, Engineers, limits, providers, models, and a question answered beside the live panel" capacityPages
     ]
 
-smoke :: Assertion
-smoke =
+{- | The pages of continuous engineering. The service's machinery refuses
+everything, so once started the Engineer takes each Ready unit and asks about
+it: real questions, without a VM or a provider.
+-}
+capacityPages :: Assertion
+capacityPages =
+  withAtlas $ \service project grant shots -> do
+    let
+      base = "http://127.0.0.1:" <> show (servicePort service)
+      projectPath = "/projects/" <> T.unpack (identityText project)
+      shot name = step "screenshot" [str "path" (shots <> "/r3-" <> name <> ".png")]
+      waitFor label expression = step "wait_for" [str "label" label, str "expression" expression]
+      open label path = step "open" [str "label" label, str "url" (base <> path)]
+      press selector = step "press" [str "selector" selector]
+      -- Long enough for a theme's colours to finish changing.
+      settle = step "eval" [str "label" "settled", str "expression" "new Promise(r => setTimeout(() => r('yes'), 700))"]
+      shows' text = "document.body.innerText.includes('" <> text <> "')"
+      viewport width height mobile = step "viewport" [num "width" width, num "height" height, Key.fromString "mobile" .= mobile]
+      theme name = step "eval" [str "label" "theme", str "expression" ("localStorage.setItem('lockstep-theme','" <> name <> "'); document.documentElement.dataset.theme='" <> name <> "'")]
+      steps =
+        [ viewport 1440 1000 False
+        , open "session" ("/session/new#" <> T.unpack grant)
+        , waitFor "home" ("location.pathname === '/' && " <> shows' "Pause all")
+        , theme "dark"
+        , settle
+        , shot "home-dark"
+        , press "form[action='/engineers/all/pause'] button"
+        , waitFor "paused_all" (shows' "Resume all")
+        , press "form[action='/engineers/all/resume'] button"
+        , waitFor "resumed_all" (shows' "Pause all")
+        , open "engineers" "/engineers"
+        , waitFor "engineers_ready" (shows' "1. Atlas Engineer")
+        , shot "engineers-dark"
+        , theme "light"
+        , settle
+        , shot "engineers-light"
+        , open "resources" "/settings/resources"
+        , waitFor "resources_ready" (shows' "Shared resource limits")
+        , step "type" [str "selector" "input[name='engineers']", str "text" "3"]
+        , shot "resources-light"
+        , press "form[action='/settings/resources'] .setting-footer button"
+        , waitFor "resources_saved" (shows' "0 of 3")
+        , open "providers" "/settings/providers"
+        , waitFor "providers_ready" (shows' "Invocations at once")
+        , shot "providers-light"
+        , open "models" "/settings/models"
+        , waitFor "models_ready" (shows' "Planner model")
+        , shot "models-light"
+        , open "project_settings" (projectPath <> "/settings")
+        , waitFor "project_settings_ready" (shows' "Development VM CPUs")
+        , step "eval" [str "label" "scrolled", str "expression" "document.querySelector('form[action$=\"/engineer\"]').scrollIntoView()"]
+        , shot "project-settings-light"
+        , open "overview" projectPath
+        , press ("form[action='" <> projectPath <> "/engineering/start'] button")
+        , waitFor "working" (shows' "Pause")
+        , open "questions" projectPath
+        , waitFor "asked" "document.querySelector('textarea[name=\"answer\"]') !== null || (location.reload(), false)"
+        , shot "overview-question-light"
+        , -- What the person types stays while the panel beside it updates itself.
+          step "type" [str "selector" "textarea[name='answer']", str "text" "A long considered answer"]
+        , step "eval" [str "label" "waited", str "expression" "new Promise(r => setTimeout(() => r('yes'), 5000))"]
+        , waitFor "answer_kept" "document.querySelector('textarea[name=\"answer\"]').value === 'A long considered answer'"
+        , viewport 390 844 True
+        ]
+          <> L.concat
+            [ [ open ("narrow_" <> name) path
+              , waitFor ("fits_" <> name) "document.documentElement.scrollWidth <= window.innerWidth + 1"
+              , shot ("narrow-" <> name)
+              ]
+            | (name, path) <- [("engineers", "/engineers"), ("overview", projectPath), ("resources", "/settings/resources"), ("settings", projectPath <> "/settings")]
+            ]
+          <> [step "errors" [str "label" "page_error"]]
+    -- The launcher's watcher, as ./lockstep runs it: what the service asks about the folder is answered, and this computer is measured.
+    observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
+    [ key
+      | key <-
+          [ "home"
+          , "paused_all"
+          , "resumed_all"
+          , "engineers_ready"
+          , "resources_ready"
+          , "resources_saved"
+          , "providers_ready"
+          , "models_ready"
+          , "project_settings_ready"
+          , "working"
+          , "asked"
+          , "answer_kept"
+          , "fits_engineers"
+          , "fits_overview"
+          , "fits_resources"
+          , "fits_settings"
+          ]
+      , L.lookup key observed /= Just "true"
+      ]
+      @?= []
+    [v | ("page_error", v) <- observed] @?= []
+
+-- | A service with the project Atlas (Alpha in Backlog, Bravo and Charlie Ready), its repository ready, and a grant to sign in with.
+withAtlas :: (Service -> ProjectId -> T.Text -> String -> IO a) -> IO a
+withAtlas action =
   withService $ \service -> do
     shots <- fromMaybe ".local/reset/screenshots" <$> lookupEnv "LOCKSTEP_SCREENSHOT_DIR"
     createDirectoryIfMissing True shots
@@ -70,13 +175,41 @@ smoke =
       projectPath = "/projects/" <> T.unpack (identityText (project :: ProjectId))
     for_ [("Alpha", "backlog"), ("Bravo", "ready"), ("Charlie", "ready")] $ \(title, column) ->
       post service (Just cookie) (projectPath <> "/work") [("title", title), ("column", column)]
-    eventually "the repository to be ready" $ do
-      page <- readPage service cookie projectPath
-      pure (T.pack "Ready" `T.isInfixOf` page)
+    setup <- waitForSetup service project
+    case setup of
+      Repository.SetupReady -> pure ()
+      _ -> assertFailure "the repository is not ready"
     token <- O.runOrville (servicePool service) (findOwner >>= traverse mintLaunchGrant)
     grant <- maybe (assertFailure "no owner") pure token
+    action service project grant shots
+
+{- | Runs the driver's steps in the browser: what it observed. A failed step
+fails the test, saying which conditions never held.
+-}
+drive :: [Aeson.Value] -> IO [(String, String)]
+drive steps = do
+  (code, out, err) <- readProcessWithExitCode "python3" ["-I", "test/browser/cdp.py"] (LBS8.unpack (Aeson.encode steps))
+  let
+    observed = [(k, v) | line <- L.lines out, (k, '\t' : v) <- [L.break (== '\t') line]]
+  case code of
+    ExitSuccess -> pure observed
+    ExitFailure _ ->
+      assertFailure $
+        "the browser driver failed: "
+          <> fromMaybe err (L.lookup "error" observed)
+          <> "; conditions that never held: "
+          <> L.unwords [k | (k, "false") <- observed]
+          <> "; page errors: "
+          <> L.intercalate " | " [v | ("page_error", v) <- observed]
+          <> "; last page text: "
+          <> L.take 600 (fromMaybe "" (lastText observed))
+
+smoke :: Assertion
+smoke =
+  withAtlas $ \service project grant shots -> do
     bravo <- unitNamed service project "Bravo"
     let
+      projectPath = "/projects/" <> T.unpack (identityText project)
       base = "http://127.0.0.1:" <> show (servicePort service)
       shot name = step "screenshot" [str "path" (shots <> "/" <> name <> ".png")]
       setTheme theme = step "eval" [str "label" ("theme." <> theme), str "expression" ("localStorage.setItem('lockstep-theme','" <> theme <> "'); document.documentElement.dataset.theme='" <> theme <> "'")]
@@ -150,22 +283,9 @@ smoke =
         , shot "home-narrow"
         , step "errors" [str "label" "page_error"]
         ]
-    (code, out, err) <- readProcessWithExitCode "python3" ["-I", "test/browser/cdp.py"] (LBS8.unpack (Aeson.encode steps))
+    observed <- drive steps
     let
-      observed = [(k, v) | line <- L.lines out, (k, '\t' : v) <- [L.break (== '\t') line]]
       value key = L.lookup key observed
-    case code of
-      ExitSuccess -> pure ()
-      ExitFailure _ ->
-        assertFailure $
-          "the browser driver failed: "
-            <> fromMaybe err (value "error")
-            <> "; conditions that never held: "
-            <> L.unwords [k | (k, "false") <- observed]
-            <> "; page errors: "
-            <> L.intercalate " | " [v | ("page_error", v) <- observed]
-            <> "; last page text: "
-            <> L.take 600 (fromMaybe "" (lastText observed))
     [ key
       | key <-
           [ "signed_in"
@@ -214,10 +334,6 @@ str key value =
 num :: String -> Int -> AesonTypes.Pair
 num key value =
   Key.fromString key .= value
-
-readPage :: Service -> BS.ByteString -> String -> IO T.Text
-readPage service cookie path =
-  replyBody <$> get service (Just cookie) path
 
 unitNamed :: Service -> ProjectId -> String -> IO WorkUnitId
 unitNamed service project title = do

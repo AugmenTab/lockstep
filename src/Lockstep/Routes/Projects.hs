@@ -35,6 +35,7 @@ module Lockstep.Routes.Projects
 
 import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
+import Data.List qualified as L
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Orb qualified
@@ -53,7 +54,7 @@ import Lockstep.Kernel.Engineering (Stage (..), stageActive)
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration, setRepositoryWrite)
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, hostHome, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
+import Lockstep.Routes.Respond (PageResponses, Respond, engineerSettings, formHandler, hostHome, installation, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Runs (RunSummary (..))
 import Lockstep.Session (Owner (..))
 import Lockstep.Settings (saveGeneral)
@@ -211,7 +212,7 @@ instance Orb.HasHandler ProjectOverview where
 
   routeHandler =
     ownerHandler "Projects.Overview" $ \req owner ->
-      projectTab owner (overviewProject (Orb.reqRoute req)) OverviewTab
+      projectTab owner (overviewProject (Orb.reqRoute req)) . OverviewTab =<< installation
 
 newtype ProjectQueue
   = ProjectQueue {queueProject :: ProjectId}
@@ -243,7 +244,7 @@ instance Orb.HasHandler ProjectSettings where
 
   routeHandler =
     ownerHandler "Projects.Settings" $ \req owner ->
-      projectTab owner (settingsProject (Orb.reqRoute req)) SettingsTab
+      projectTab owner (settingsProject (Orb.reqRoute req)) . SettingsTab =<< engineerSettings owner
 
 projectTab :: Owner -> ProjectId -> ProjectTab -> Respond
 projectTab owner project tab =
@@ -342,7 +343,7 @@ instance Orb.HasHandler ConfigurationPost where
 engineering :: ProjectView -> Bool
 engineering view =
   case fmap (Eng.runStage . DB.entity . summaryRun) (viewRun view) of
-    Just stage -> stageActive stage || stage == Attention
+    Just stage -> stageActive stage || stage `L.elem` [Attention, Paused]
     Nothing -> False
 
 savedDraft :: ProjectView -> SetupDraft
@@ -422,4 +423,5 @@ instance Orb.HasHandler RepositoryWrite where
                 (viewName view)
                 [T.pack "Projects", viewName view]
                 Nothing
-                (projectPage view SettingsTab (Just (True, reason)))
+                . (\setting -> projectPage view (SettingsTab setting) (Just (True, reason)))
+              =<< engineerSettings owner

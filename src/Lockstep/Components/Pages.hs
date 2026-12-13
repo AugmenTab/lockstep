@@ -22,18 +22,21 @@ import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Brigid.Types qualified as B
 import Data.List qualified as L
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
 
+import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..))
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, submitType, valueText)
 import Lockstep.Components.Board (ReturnTo (..), board)
+import Lockstep.Components.Capacity (Inherited, accountSettings, decisionText, engineerConfiguration, engineerRow, pauseAllControl, resourceSettings)
 import Lockstep.Components.Common
   ( Option (..)
   , ProjectState (..)
   , feedback
   , hiddenField
+  , pill
   , projectState
   , projectStateText
   , selectField
@@ -43,9 +46,10 @@ import Lockstep.Components.Common
   , textField
   , unavailablePanel
   )
-import Lockstep.Components.Engineering (modelSettings, providerSettings, reviewTab, runPanel)
+import Lockstep.Components.Engineering (modelSettings, providerSettings, questionPanels, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.BranchName (branchNameToText)
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.HostPath (hostPathToText)
 import Lockstep.Data.Human qualified as Human
@@ -59,12 +63,14 @@ import Lockstep.Data.ProjectConfiguration
   , workSourceKindLabel
   )
 import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Kernel.Queue (Column (..))
+import Lockstep.Kernel.Schedule (Allocation (..), Intent (..), Limits (..))
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.ProviderAccount (Account)
 import Lockstep.Routes.Common (SettingsSection (..), settingsSectionLabel)
@@ -99,21 +105,42 @@ nextTitle queue = do
   unit <- L.find ((== key) . DB.entityKey) (queueUnits queue)
   pure (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))
 
-homePage :: [(ProjectSummary, Queue)] -> Content
-homePage projects =
+homePage :: Maybe Installation -> [(ProjectSummary, Queue)] -> Content
+homePage found unordered =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Your projects")], E.p [] [E.text (T.pack "See what is being built and what needs your attention.")]]
-      , E.a [classes "primary", A.href Common.newProjectLink] [icon Plus, E.text (T.pack " New project")]
+      , E.div
+          [classes "actions"]
+          [ maybe E.noElement (pauseAllControl . installationSchedule) found
+          , E.a [classes "primary", A.href Common.newProjectLink] [icon Plus, E.text (T.pack " New project")]
+          ]
       ]
   , E.div
       [classes "stats"]
-      [ stat "Engineers" (count projects) Nothing (T.pack "One per project; start it from the project's Overview")
-      , stat "Needs your attention" (count (L.filter ((== SetupNeedsAttention) . setupState . summarySetup . fst) projects)) Nothing (T.pack "Projects whose setup needs you")
-      , stat "Projects" (count projects) Nothing (T.pack "In your personal workspace")
-      , stat "Work units" (count (L.concatMap (queueUnits . snd) projects)) Nothing (T.pack "Across all projects")
+      [ stat "Engineers working" (known (number . viewWorking)) (Just (T.pack " / " <> known (number . limitEngineers . viewLimits))) projectCount
+      , stat "Needs your attention" (number (L.length attention + L.length failedSetups + L.length signedOut)) Nothing (T.pack "Questions, and projects whose setup needs you")
+      , stat "Memory reserved" (known (number . allocationMemoryMib . viewReserved)) (Just (T.pack " / " <> known (number . allocationMemoryMib . limitBudget . viewLimits) <> T.pack " MiB")) (T.pack "By working Engineers and the verifiers")
+      , stat "Model invocations" (maybe unknown (number . L.sum . fmap (useRunning . snd) . installationAccounts) found) (fmap (\i -> T.pack " / " <> number (L.sum [S.accountConcurrency (DB.entity a) | (a, _) <- installationAccounts i, S.accountConnected (DB.entity a)])) found) (T.pack "Running on your subscription")
       ]
-  , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Projects")], E.span [] [E.text (count projects <> T.pack " projects")]]
+  , if L.null attention && L.null signedOut
+      then E.noElement
+      else
+        E.div
+          [classes "panel subpage"]
+          ( E.h2 [] [E.text (T.pack "Needs your attention")]
+              : fmap signInRow signedOut
+                <> fmap
+                  ( \(project, unit) ->
+                      E.div
+                        [classes "listrow"]
+                        [ E.div [] [E.strong [] [E.text (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))], E.div [classes "small"] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject project))))]]
+                        , E.a [classes "outline", A.href (Common.projectLink (DB.entityKey (summaryProject project)))] [E.text (T.pack "Open project")]
+                        ]
+                  )
+                  attention
+          )
+  , E.div [classes "section"] [E.h2 [] [E.text (T.pack "Projects")], E.span [] [E.text (projectCount <> T.pack ", by priority")]]
   , if L.null projects
       then
         E.div
@@ -121,8 +148,34 @@ homePage projects =
           [ E.p [] [E.text (T.pack "You have no projects yet. Create one to choose its folder and set up its repository.")]
           , E.a [classes "primary", A.href Common.newProjectLink] [icon Plus, E.text (T.pack " Create your first project")]
           ]
-      else E.div [classes "project-grid"] (fmap projectCard projects)
+      else E.div [classes "project-grid"] (fmap (\p -> projectCard (stateOf p) p) projects)
   ]
+ where
+  unknown = T.pack "\8211"
+  projectCount = count projects <> T.pack (if L.length projects == 1 then " project" else " projects")
+  known f = maybe unknown (f . installationSchedule) found
+  states = maybe [] (viewEngineers . installationSchedule) found
+  stateOf (summary, _) = engineerStateOf found (DB.entityKey (summaryProject summary))
+  place (summary, _) = fromMaybe (L.length states) (L.findIndex ((== DB.entityKey (summaryProject summary)) . DB.entityKey . stateProject) states)
+  projects = L.sortOn place unordered
+  attention = [(summary, unit) | (summary, queue) <- projects, unit <- unitsIn NeedsAttention queue]
+  signedOut = [DB.entity a | (a, _) <- maybe [] installationAccounts found, isJust (S.accountSignInNeeded (DB.entity a))]
+  signInRow account =
+    E.div
+      [classes "listrow"]
+      [ E.div [] [E.strong [] [E.text (T.pack "Sign in again")], E.div [classes "small"] [E.text (S.accountLabel account <> T.pack ": its sign-in has expired, so every Engineer waits.")]]
+      , E.a [classes "outline", A.href (Common.settingsSectionLink Providers)] [E.text (T.pack "Open AI providers")]
+      ]
+  failedSetups = L.filter ((== SetupNeedsAttention) . setupState . summarySetup . fst) projects
+
+number :: Integral a => a -> T.Text
+number =
+  T.pack . show . toInteger
+
+-- | The project's Engineer as the scheduler sees it.
+engineerStateOf :: Maybe Installation -> ProjectId -> Maybe EngineerState
+engineerStateOf found project =
+  found >>= L.find ((== project) . DB.entityKey . stateProject) . viewEngineers . installationSchedule
 
 stat :: String -> T.Text -> Maybe T.Text -> T.Text -> E.ChildHTML E.Division E.Division
 stat label value suffix sub =
@@ -133,12 +186,29 @@ stat label value suffix sub =
     , E.div [classes "sub"] [E.text sub]
     ]
 
-projectCard :: (ProjectSummary, Queue) -> E.ChildHTML E.Division E.Division
-projectCard (summary, queue) =
+projectCard :: Maybe EngineerState -> (ProjectSummary, Queue) -> E.ChildHTML E.Division E.Division
+projectCard state (summary, queue) =
   let
     project = DB.entity (summaryProject summary)
     units = queueUnits queue
     done = unitsIn Done queue
+    -- What its Engineer is doing, once its repository is ready.
+    engineer =
+      case summarySetup summary of
+        Repository.SetupReady -> state
+        _ -> Nothing
+    engineerLine = fmap (decisionText . stateDecision) engineer
+    cardState =
+      case engineer of
+        Just s
+          | not (L.null (unitsIn NeedsAttention queue)) -> EngineerWaiting
+          | stateWriting s -> EngineerWorking
+          | otherwise ->
+              case Engineer.engineerIntent (DB.entity (stateEngineer s)) of
+                Idle -> NotStarted
+                Running -> EngineerIdle
+                Paused -> EngineerPaused
+        Nothing -> setupState (summarySetup summary)
   in
     E.a
       [classes "project-card", A.href (Common.projectLink (DB.entityKey (summaryProject summary)))]
@@ -146,13 +216,13 @@ projectCard (summary, queue) =
           [classes "cardhead"]
           [ E.span [classes "proj-symbol"] [E.text (Project.projectInitial (Project.projectName project))]
           , E.h2 [] [E.text (Project.projectNameToText (Project.projectName project))]
-          , statusBadge (setupState (summarySetup summary))
+          , statusBadge cardState
           ]
       , E.div
           [classes "cardbody"]
           [ E.div [classes "small"] [E.text (Project.projectDescription project)]
           , E.strong [] [E.text (fromMaybe (T.pack "No eligible work") (nextTitle queue))]
-          , E.span [classes "small"] [E.text (repositoryLine (summarySetup summary))]
+          , E.span [classes "small"] [E.text (fromMaybe (repositoryLine (summarySetup summary)) engineerLine)]
           ]
       , E.div
           [classes "progress"]
@@ -170,10 +240,10 @@ repositoryLine setup =
 
 -- | The project's tabs; Review & delivery with its runs and the evidence shown.
 data ProjectTab
-  = OverviewTab
+  = OverviewTab (Maybe Installation)
   | QueueTab
   | ReviewTab [RunSummary] (Maybe RunEvidence)
-  | SettingsTab
+  | SettingsTab Inherited
 
 projectPage :: ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
 projectPage view tab message =
@@ -201,19 +271,19 @@ projectPage view tab message =
       ]
   ]
     <> case tab of
-      OverviewTab -> overview view message
+      OverviewTab found -> overview (engineerStateOf found (projectKey view)) view message
       QueueTab ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
           <> board ReturnQueue (projectKey view) (viewQueue view) message
       ReviewTab runs chosen -> feedback "feedback" message : reviewTab view runs chosen
-      SettingsTab -> projectSettings view message
+      SettingsTab inherited -> projectSettings inherited view message
  where
   (isOverview, isQueue, isReview, isSettings) =
     case tab of
-      OverviewTab -> (True, False, False, False)
+      OverviewTab _ -> (True, False, False, False)
       QueueTab -> (False, True, False, False)
       ReviewTab _ _ -> (False, False, True, False)
-      SettingsTab -> (False, False, False, True)
+      SettingsTab _ -> (False, False, False, True)
 
 tabLink :: Bool -> B.RelativeURL B.Get -> String -> E.ChildHTML E.Nav E.Division
 tabLink current link label =
@@ -221,11 +291,12 @@ tabLink current link label =
     ([A.href link] <> (if current then [classes "active", A.customAttribute (T.pack "aria-current") (T.pack "page")] else []))
     [E.text (T.pack label)]
 
-overview :: ProjectView -> Maybe (Bool, T.Text) -> Content
-overview view message =
-  [ E.div
+overview :: Maybe EngineerState -> ProjectView -> Maybe (Bool, T.Text) -> Content
+overview state view message =
+  [ E.div [classes "questions", A.id (elementId 'q' "uestions")] (questionPanels state view)
+  , E.div
       [classes "dash"]
-      [ runPanel view
+      [ runPanel state view
       , repositoryPanel view
       ]
   , E.div
@@ -244,12 +315,17 @@ repositoryPanel view =
   let
     repository = DB.entity (viewRepository view)
     path = hostPathToText (Repository.repositoryPath repository)
+    -- The repository's own state; the Engineer's is at the top of the page.
+    badge =
+      case Repository.repositorySetup repository of
+        Repository.SetupReady -> pill "done" (T.pack "Ready")
+        setup -> statusBadge (setupState setup)
     origin =
       case Repository.repositoryOrigin repository of
         Repository.CreatedByLockstep -> T.pack "Created by Lockstep"
         Repository.AdoptedExisting -> T.pack "Existing folder, adopted as it was"
     common =
-      [ E.div [classes "run-top"] [E.span [classes "label"] [E.text (T.pack "Repository")], statusBadge (projectState view)]
+      [ E.div [classes "run-top"] [E.span [classes "label"] [E.text (T.pack "Repository")], badge]
       , summaryRow (T.pack "Folder") path
       , summaryRow (T.pack "Origin") origin
       ]
@@ -297,8 +373,8 @@ repositoryPanel view =
                   ]
           )
 
-projectSettings :: ProjectView -> Maybe (Bool, T.Text) -> Content
-projectSettings view message =
+projectSettings :: Inherited -> ProjectView -> Maybe (Bool, T.Text) -> Content
+projectSettings inherited view message =
   let
     config = Project.projectConfiguration (DB.entity (viewProject view))
   in
@@ -330,6 +406,7 @@ projectSettings view message =
                    , summaryRow (T.pack "Responsible for") (T.pack "This project's repository only")
                    , summaryRow (T.pack "State") (projectStateText (projectState view))
                    ]
+               , engineerConfiguration inherited (projectKey view) (DB.entity (viewEngineer view))
                ]
         )
     ]
@@ -366,8 +443,8 @@ repositoryAccess view =
             ]
         ]
 
-settingsPage :: Owner -> Account -> Eng.ProviderSetting -> SettingsSection -> Maybe (Bool, T.Text) -> Content
-settingsPage owner account setting section message =
+settingsPage :: Owner -> Account -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> Maybe (Bool, T.Text) -> Content
+settingsPage owner account setting found section message =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Settings")], E.p [] [E.text (T.pack "Manage your Lockstep installation and engineering defaults.")]]
@@ -382,7 +459,7 @@ settingsPage owner account setting section message =
           )
       , E.div
           [classes "settings-main"]
-          (feedback "setting-result" message : settingsBody owner account setting section)
+          (feedback "setting-result" message : settingsBody owner account setting found section)
       ]
   ]
 
@@ -411,10 +488,10 @@ sectionIcon s =
 
 sectionAvailable :: SettingsSection -> Bool
 sectionAvailable s =
-  s `L.elem` [General, Providers, Models, People]
+  s `L.elem` [General, Providers, Models, Resources, People]
 
-settingsBody :: Owner -> Account -> Eng.ProviderSetting -> SettingsSection -> [E.ChildHTML E.Division E.Division]
-settingsBody owner account setting section =
+settingsBody :: Owner -> Account -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> [E.ChildHTML E.Division E.Division]
+settingsBody owner account setting found section =
   let
     workspace = DB.entity (ownerWorkspace owner)
     human = DB.entity (ownerHuman owner)
@@ -453,7 +530,7 @@ settingsBody owner account setting section =
             [classes "panel"]
             [ E.h2 [] [E.text (T.pack "Installation")]
             , summaryRow (T.pack "Deployment") (T.pack "Local \183 Personal")
-            , summaryRow (T.pack "Version") (T.pack "Product reset R1")
+            , summaryRow (T.pack "Version") (T.pack "Product reset R3")
             ]
         ]
       People ->
@@ -481,8 +558,9 @@ settingsBody owner account setting section =
                 [E.button [submitType, classes "outline"] [E.text (T.pack "Sign out everywhere")]]
             ]
         ]
-      Providers -> providerSettings account
+      Providers -> providerSettings account <> accountSettings found
       Models -> modelSettings setting
+      Resources -> resourceSettings found
       _ ->
         [ unavailablePanel (settingsSectionLabel section) (T.pack "This part of Lockstep is not available in this release. Nothing here can be changed yet.")
         ]
@@ -497,26 +575,25 @@ inboxPage =
       [E.p [] [E.text (T.pack "No messages. When an Engineer needs you, its project shows Needs your attention and its Overview asks the question.")]]
   ]
 
-engineersPage :: [ProjectSummary] -> Content
-engineersPage projects =
+engineersPage :: Eng.ProviderSetting -> Maybe Installation -> Content
+engineersPage setting found =
   [ E.div
       [classes "head"]
-      [E.div [] [E.h1 [] [E.text (T.pack "Engineers")], E.p [] [E.text (T.pack "One Engineer per project, responsible for that project's repository.")]]]
+      [ E.div [] [E.h1 [] [E.text (T.pack "Engineers")], E.p [] [E.text (T.pack "One Engineer per project, in priority order: the first to wait gets capacity first. A working Engineer is never interrupted for another.")]]
+      , E.div
+          [classes "actions"]
+          [ maybe E.noElement (pauseAllControl . installationSchedule) found
+          , E.a [classes "outline", A.href (Common.settingsSectionLink Resources)] [E.text (T.pack "Resource limits "), icon Arrow]
+          ]
+      ]
   , E.div
-      [classes "panel subpage"]
-      ( if L.null projects
-          then [E.p [] [E.text (T.pack "Each project you create gets its own Engineer.")]]
-          else
-            fmap
-              ( \summary ->
-                  E.div
-                    [classes "listrow"]
-                    [ E.div [] [E.strong [] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject summary))) <> T.pack " Engineer")], E.div [classes "small"] [E.text (T.pack "Start it and follow its work on the project's Overview")]]
-                    , statusBadge (setupState (summarySetup summary))
-                    , E.a [classes "outline", A.href (Common.projectLink (DB.entityKey (summaryProject summary)))] [E.text (T.pack "Open project")]
-                    ]
-              )
-              projects
+      [classes "settings-main"]
+      ( case found of
+          Just installation
+            | states <- viewEngineers (installationSchedule installation)
+            , not (L.null states) ->
+                L.zipWith (engineerRow setting installation) [1 ..] states
+          _ -> [E.p [] [E.text (T.pack "Each project you create gets its own Engineer.")]]
       )
   ]
 

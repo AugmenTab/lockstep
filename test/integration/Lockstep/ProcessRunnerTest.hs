@@ -9,7 +9,7 @@ module Lockstep.ProcessRunnerTest
   ( tests
   ) where
 
-import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (IOException, try)
 import Data.ByteString qualified as BS
@@ -40,6 +40,7 @@ tests =
     , testCase "the wall clock ends a run: timed-out, and the whole group is gone" wallClock
     , testCase "a descendant that outlives the program is killed with the group" lingeringDescendant
     , testCase "a cancelled run ends promptly: cancelled, and the group is gone" cancellation
+    , testCase "an interrupted run leaves no process, not even a dead one" interruption
     , testCase "a failing or killed program is never a success" failures
     , testCase "malformed requests are refused before anything starts" refusals
     , testCase "only the given environment reaches the program" environmentOnly
@@ -143,6 +144,21 @@ cancellation =
         assertBool ("ended promptly: " <> show (resultMillis r)) (resultMillis r < 5000)
         still <- alive (resultStdout r)
         assertBool "the descendant is gone" (not still)
+
+-- | The calling thread is killed (as when the service stops): its program is killed and reaped, not left dead in the process table.
+interruption :: Assertion
+interruption =
+  inTemp $ \dir -> do
+    cancel <- newCancel
+    caller <- forkIO (void (runDirect cancel (specIn dir ["/bin/sh", "-c", "echo $$ > pid; sleep 30"])))
+    threadDelay 500000
+    printed <- BS.readFile (dir <> "/pid")
+    started <- alive printed
+    assertBool "the program runs" started
+    killThread caller
+    threadDelay 500000
+    still <- alive printed
+    assertBool "the program is gone, and reaped" (not still)
 
 failures :: Assertion
 failures =

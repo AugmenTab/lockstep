@@ -8,6 +8,7 @@ import Lockstep.Database.Functions qualified as Functions
 import Lockstep.Database.Schema.Engineering (artifactTable, checkResultTable, contractTable, invocationTable, providerSettingTable, runTable)
 import Lockstep.Database.Schema.Human (humanTable, workspaceTable)
 import Lockstep.Database.Schema.Project (engineerTable, mountRequestSequence, projectTable, repositoryTable)
+import Lockstep.Database.Schema.Schedule (installationLimitTable, providerAccountTable, verifierLeaseTable)
 import Lockstep.Database.Schema.Session (launchGrantTable, sessionTable)
 import Lockstep.Database.Schema.WorkUnit (dependencyTable, workUnitTable)
 
@@ -24,6 +25,9 @@ lockstepSchema =
   , SchemaSequence mountRequestSequence
   , SchemaTable workUnitTable
   , SchemaTable dependencyTable
+  , SchemaTable installationLimitTable
+  , SchemaTable providerAccountTable
+  , SchemaTable verifierLeaseTable
   , SchemaTable runTable
   , SchemaTable contractTable
   , SchemaTable invocationTable

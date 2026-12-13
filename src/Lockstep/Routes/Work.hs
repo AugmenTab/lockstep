@@ -44,7 +44,7 @@ import Lockstep.Kernel.Identity (DependencyId, ProjectId, WorkUnitId)
 import Lockstep.Kernel.Queue (Column (..), DependencyKind (..), dependencyKindText)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, notFound, ownerHandler, ownerPage, redirect, viewName, withProject)
+import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, installation, notFound, ownerHandler, ownerPage, redirect, viewName, withProject)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
@@ -358,7 +358,8 @@ afterChange owner unit returnTo outcome =
         case owned of
           Nothing -> notFound owner
           Just (project, _) ->
-            withProject owner (DB.entityKey project) $ \view ->
+            withProject owner (DB.entityKey project) $ \view -> do
+              found <- installation
               Orb.return409
                 =<< ownerPage
                   owner
@@ -366,7 +367,7 @@ afterChange owner unit returnTo outcome =
                   (viewName view)
                   [T.pack "Projects", viewName view]
                   Nothing
-                  (projectPage view (if returnTo == ReturnOverview then OverviewTab else QueueTab) (Just (True, reason)))
+                  (projectPage view (if returnTo == ReturnOverview then OverviewTab found else QueueTab) (Just (True, reason)))
 
 -- | Only units of the owner's workspace can be changed; others are not found.
 ifOwned :: Owner -> WorkUnitId -> Respond -> Respond

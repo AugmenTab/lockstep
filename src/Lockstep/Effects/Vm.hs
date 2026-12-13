@@ -26,6 +26,9 @@ module Lockstep.Effects.Vm
   , developmentSpec
   , verifierSpec
   , requestVms
+  , VmUsage (..)
+  , Measured (..)
+  , readUsage
   , vmStarted
   , VmsAnswer (..)
   , vmsAnswer
@@ -51,15 +54,20 @@ module Lockstep.Effects.Vm
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Exception (throwIO, try)
 import Data.ByteString qualified as BS
 import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Time (UTCTime)
 import Flipstone.Prelude
 import GHC.Clock (getMonotonicTimeNSec)
-import System.Directory (doesFileExist, renameFile)
+import GHC.Float (Double)
+import System.Directory (doesFileExist, getModificationTime, renameFile)
 import System.IO (FilePath)
+import System.IO.Error (isDoesNotExistError)
+import Text.Read (readMaybe)
 import Text.Show (Show, show)
 
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
@@ -80,10 +88,10 @@ developmentVm :: ProjectId -> VmName
 developmentVm project =
   VmName (T.pack "dev-" <> T.filter (/= '-') (identityText project))
 
--- | The installation's one verification slot.
-verifierVm :: VmName
-verifierVm =
-  VmName (T.pack "verify")
+-- | One of the installation's verifier slots (1 or 2).
+verifierVm :: Int -> VmName
+verifierVm slot =
+  VmName (T.pack "verify-" <> T.pack (show slot))
 
 -- | What each VM is given (R2-B7: configured, within bounds).
 data VmAllocation
@@ -123,15 +131,68 @@ developmentSpec :: VmAllocation -> ProjectId -> VmSpec
 developmentSpec allocation project =
   VmSpec (T.pack "dev") (developmentVm project) allocation Nothing
 
-verifierSpec :: VmAllocation -> T.Text -> VmSpec
-verifierSpec allocation token =
-  VmSpec (T.pack "verify") verifierVm allocation (Just token)
+verifierSpec :: VmAllocation -> Int -> T.Text -> VmSpec
+verifierSpec allocation slot token =
+  VmSpec (T.pack "verify") (verifierVm slot) allocation (Just token)
+
+-- | One running VM as the launcher last measured it ('readUsage'); Nothing where it could not.
+data VmUsage
+  = VmUsage
+  { usageName :: T.Text
+  , usageReserved :: Maybe VmAllocation
+  , usageResidentKib :: Maybe Int
+  , usageCpuPercent :: Maybe Double
+  , usageDiskUsedKib :: Maybe Int
+  }
+
+-- | The host and Lockstep's running VMs, as the launcher last measured them.
+data Measured
+  = Measured
+  { measuredCpus :: Maybe Int
+  , measuredMemoryMib :: Maybe Int
+  , measuredFreeDiskGib :: Maybe Int
+  , measuredVms :: [VmUsage]
+  , measuredAt :: Maybe UTCTime
+  -- ^ when the measurement was written
+  }
+
+{- | The launcher's latest measurement (@vms.usage@, written every second
+while it runs); Nothing when there is none.
+-}
+readUsage :: FilePath -> IO (Maybe Measured)
+readUsage stateDirectory = do
+  let
+    path = stateDirectory <> "/vms.usage"
+  exists <- doesFileExist path
+  if not exists
+    then pure Nothing
+    else do
+      written <- getModificationTime path
+      fields <- fmap (T.splitOn (T.pack "\t")) . T.lines . TE.decodeUtf8With lenientDecode <$> BS.readFile path
+      let
+        number t = readMaybe (T.unpack t) :: Maybe Int
+        host = [(number c, number m, number f) | [k, c, m, f] <- fields, k == T.pack "host"]
+        vms =
+          [ VmUsage
+              { usageName = name
+              , usageReserved = VmAllocation <$> number c <*> number m <*> number d
+              , usageResidentKib = number rss
+              , usageCpuPercent = readMaybe (T.unpack cpu)
+              , usageDiskUsedKib = number used
+              }
+          | [k, name, c, m, d, rss, cpu, used] <- fields
+          , k == T.pack "vm"
+          ]
+      pure $ case host of
+        (c, m, f) : _ -> Just (Measured c m f vms (Just written))
+        [] -> Nothing
 
 {- | Asks the launcher for exactly these VMs (every other one is stopped), as
-a new request; its id is returned.
+a new request, naming each VM of the second list that the answer must say is
+stopped, even one that was never made; the request's id is returned.
 -}
-requestVms :: FilePath -> [VmSpec] -> IO T.Text
-requestVms stateDirectory specs = do
+requestVms :: FilePath -> [VmSpec] -> [VmName] -> IO T.Text
+requestVms stateDirectory specs confirm = do
   stamp <- getMonotonicTimeNSec
   let
     request = T.pack (show stamp)
@@ -146,7 +207,8 @@ requestVms stateDirectory specs = do
           ]
             <> maybe [] pure (specToken spec)
         )
-    body = T.unlines ((T.pack "request\t" <> request) : fmap line specs)
+    stop name = T.pack "stop\t" <> vmNameText name
+    body = T.unlines ((T.pack "request\t" <> request) : fmap line specs <> fmap stop confirm)
     target = stateDirectory <> "/vms.desired"
   BS.writeFile (target <> ".partial") (TE.encodeUtf8 body)
   renameFile (target <> ".partial") target
@@ -159,18 +221,29 @@ data VmsAnswer
   -- ^ each VM named: started, or why not
   , answerStopFailures :: [(T.Text, T.Text)]
   -- ^ each VM it could not confirm stopped, and why
+  , answerStopped :: [T.Text]
+  {- ^ each VM not named that it confirmed is not running (stopped now, or
+  already): only these are known to be stopped
+  -}
   }
 
--- | The launcher's answer to the request, once it has answered it (Nothing until then).
+{- | The launcher's answer to the request, once it has answered it (Nothing
+until then): for each VM named, started or why not; for every other VM it
+has, stopped (now or already) or why it could not be.
+-}
 vmsAnswer :: FilePath -> T.Text -> IO (Maybe VmsAnswer)
 vmsAnswer stateDirectory request = do
   let
     path = stateDirectory <> "/vms.status"
-  exists <- doesFileExist path
-  if not exists
-    then pure Nothing
-    else do
-      fields <- fmap (T.splitOn (T.pack "\t")) . T.lines . TE.decodeUtf8With lenientDecode <$> BS.readFile path
+  -- The launcher replaces the file by renaming another onto it; across the shared folder it can be missing for a moment, which is no answer yet.
+  read' <- try (BS.readFile path)
+  case read' of
+    Left e
+      | isDoesNotExistError e -> pure Nothing
+      | otherwise -> throwIO e
+    Right bytes -> do
+      let
+        fields = fmap (T.splitOn (T.pack "\t")) (T.lines (TE.decodeUtf8With lenientDecode bytes))
       pure $ case fields of
         [k, r] : rest
           | k == T.pack "request" && r == request ->
@@ -187,6 +260,12 @@ vmsAnswer stateDirectory request = do
                       | vm : name : state : detail <- rest
                       , vm == T.pack "vm"
                       , state == T.pack "stop-failed"
+                      ]
+                  , answerStopped =
+                      [ name
+                      | vm : name : state : _ <- rest
+                      , vm == T.pack "vm"
+                      , state == T.pack "stopped"
                       ]
                   }
         _ -> Nothing

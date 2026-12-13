@@ -189,15 +189,16 @@ supervise cancelled limits started group handle out err = do
   stderrDone <- newEmptyMVar
   outReader <- forkIO (readCapped out (limitStdoutBytes limits) Stdout events stdoutDone)
   errReader <- forkIO (readCapped err (limitStderrBytes limits) Stderr events stderrDone)
+  waiter <-
+    forkIO $ do
+      -- A failure to wait is an unknown exit, never a success.
+      code <- try (Process.waitForProcess handle)
+      void (tryPutMVar exitCode (either (\(_ :: IOException) -> ExitFailure (-1)) id code))
+      void (tryPutMVar events EventExit)
   helpers <-
     traverse
       forkIO
-      [ do
-          -- A failure to wait is an unknown exit, never a success.
-          code <- try (Process.waitForProcess handle)
-          void (tryPutMVar exitCode (either (\(_ :: IOException) -> ExitFailure (-1)) id code))
-          void (tryPutMVar events EventExit)
-      , threadDelay (limitWallMillis limits * 1000) >> void (tryPutMVar events EventTimeout)
+      [ threadDelay (limitWallMillis limits * 1000) >> void (tryPutMVar events EventTimeout)
       , readMVar cancelled >> void (tryPutMVar events EventCancel)
       ]
   let
@@ -217,7 +218,7 @@ supervise cancelled limits started group handle out err = do
       errRead <- finishReader 2000 errReader err stderrDone
       code <- tryReadMVar exitCode
       finished <- getMonotonicTimeNSec
-      traverse_ killThread helpers
+      traverse_ killThread (waiter : helpers)
       let
         (outBytes, outTotal) = fromMaybe (BS.empty, 0) outRead
         (errBytes, errTotal) = fromMaybe (BS.empty, 0) errRead
@@ -242,6 +243,7 @@ supervise cancelled limits started group handle out err = do
           , resultMillis = millisBetween started finished
           , resultDescendantsKilled = descendants
           }
+  -- Interrupted, the waiter still reaps the program it killed: otherwise it would stay, dead, as long as Lockstep runs.
   body `onException` (killIfAlive group >> traverse_ killThread (outReader : errReader : helpers))
 
 {- | Reads in chunks, keeping at most the limit; past the limit it reports the

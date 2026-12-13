@@ -58,6 +58,10 @@ type Routes =
     , Settings.SettingsSectionPost
     , Settings.ProviderActionPost
     , Engineering.EngineeringPost
+    , Engineering.EveryonePost
+    , Engineering.PriorityPost
+    , Engineering.EngineerConfigurationPost
+    , Engineering.UnitActionPost
     , Engineering.ProjectReview
     , Engineering.RunGet
     , Engineering.RunArtifact
@@ -97,6 +101,10 @@ routes =
       /: Orb.post Settings.settingsSectionPost
       /: Orb.post Settings.providerActionPost
       /: Orb.post Engineering.engineeringPost
+      /: Orb.post Engineering.everyonePost
+      /: Orb.post Engineering.priorityPost
+      /: Orb.post Engineering.engineerConfigurationPost
+      /: Orb.post Engineering.unitActionPost
       /: Orb.get Engineering.projectReview
       /: Orb.get Engineering.runGet
       /: Orb.get Engineering.runArtifact
