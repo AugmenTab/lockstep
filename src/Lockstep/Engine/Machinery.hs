@@ -16,6 +16,8 @@ module Lockstep.Engine.Machinery
   , Deadlines (..)
   , liveDeadlines
   , invokeLive
+  , converseLive
+  , CommitView (..)
   , endingOf
   , placeAccounts
   , roleAccount
@@ -40,6 +42,7 @@ import System.IO (FilePath)
 import Text.Show (show)
 import UnliftIO.Async qualified as Async
 
+import Lockstep.Effects.CommitView (CommitView (..), viewTool)
 import Lockstep.Effects.Process (RunResult)
 import Lockstep.Effects.Provider
   ( Ending (..)
@@ -173,6 +176,10 @@ data Machinery
   {- ^ runs the role, its tools in the place as its account, until it ends
   (or its deadline); asked with the usage so far whether to cancel it. Every
   process of the role is ended before it returns, or it says RoleUnsettled.
+  -}
+  , converse :: CommitView -> RoleRequest -> (Maybe Usage -> IO Bool) -> IO RoleResult
+  {- ^ the Engineer's conversation (R4): as 'invoke', its read, list and
+  search answered from the commit's Git objects; nothing runs in a VM
   -}
   , confirmEnded :: Settle -> T.Text -> IO Ended
   {- ^ ends an invocation found running or unsettled (after a restart): the
@@ -360,6 +367,7 @@ liveMachinery allocation stateDirectory = do
       , checkIn = runCheck . verifierVm
       , fetchFrom = fetchFile . verifierVm
       , invoke = invokeLive liveDeadlines
+      , converse = converseLive liveDeadlines
       , confirmEnded = \target name -> do
           provider <- confirmProviderEnded liveDeadlines name
           guest <-
@@ -442,7 +450,46 @@ end the provider did not confirm, or whose processes could not be ended, is
 'RoleUnsettled'.
 -}
 invokeLive :: Deadlines -> Place -> RoleRequest -> (Maybe Usage -> IO Bool) -> IO RoleResult
-invokeLive deadlines place request shouldCancel = do
+invokeLive deadlines place request =
+  invokeWith
+    deadlines
+    ToolPlace
+      { placeRun = \name call -> do
+          let
+            seconds = if callOperation call == T.pack "exec" then 600 else 60
+          toolCall vm (workspaceOf place) account name (callOperation call) seconds (callRequest call)
+      , placeCancel = \name sequenceNumber -> void (cancelToolCall vm account name sequenceNumber)
+      , placeSettle = settleAccounts vm (placeAccounts place)
+      }
+    request
+ where
+  vm = vmOf place
+  account = roleAccount (requestTools request)
+
+{- | A conversation's invocation (R4): its tools are answered by Lockstep from
+one commit's Git objects on the host ('viewTool'); it has no VM and no
+process of its own to end.
+-}
+converseLive :: Deadlines -> CommitView -> RoleRequest -> (Maybe Usage -> IO Bool) -> IO RoleResult
+converseLive deadlines view =
+  invokeWith
+    deadlines
+    ToolPlace
+      { placeRun = \_ call -> Right <$> viewTool view (callOperation call) (callRequest call)
+      , placeCancel = \_ _ -> pure ()
+      , placeSettle = pure (Right ())
+      }
+
+-- | Where an invocation's tool calls run, and how its processes are ended.
+data ToolPlace
+  = ToolPlace
+  { placeRun :: T.Text -> ToolCall -> IO (Either T.Text BS.ByteString)
+  , placeCancel :: T.Text -> Int -> IO ()
+  , placeSettle :: IO (Either T.Text ())
+  }
+
+invokeWith :: Deadlines -> ToolPlace -> RoleRequest -> (Maybe Usage -> IO Bool) -> IO RoleResult
+invokeWith deadlines place request shouldCancel = do
   prepared <- prepareRun request
   case prepared of
     -- Never handed to the provider: nothing was used.
@@ -456,7 +503,7 @@ invokeLive deadlines place request shouldCancel = do
         stopAll = do
           jobs <- readIORef inFlight
           for_ (Map.elems jobs) Async.cancel
-          settleAccounts vm (placeAccounts place)
+          placeSettle place
       outcome <- loop deadline inFlight cancelled `onException` (cancelInvocation name >> stopAll)
       settled <- stopAll
       stream <- readStream name
@@ -469,9 +516,6 @@ invokeLive deadlines place request shouldCancel = do
       pure (RoleResult ending (streamUsage stream) (streamActivity stream))
  where
   name = requestExchange request
-  vm = vmOf place
-  workspace = workspaceOf place
-  account = roleAccount (requestTools request)
   {- Just how the invoker says it ended, every process gone; Nothing if it
   never said so, even once cancelled (a receipt that is no proof is cancelled
   and waited past at once, as the deadline would). -}
@@ -503,7 +547,7 @@ invokeLive deadlines place request shouldCancel = do
       case Map.lookup (callSequence call) running of
         Just job
           | callCancelled call -> do
-              _ <- cancelToolCall vm account name (callSequence call)
+              placeCancel place name (callSequence call)
               Async.cancel job
         Just _ -> pure ()
         Nothing
@@ -514,9 +558,7 @@ invokeLive deadlines place request shouldCancel = do
               job <- Async.async (runTool call)
               atomicModifyIORef' inFlight (\m -> (Map.insert (callSequence call) job m, ()))
   runTool call = do
-    let
-      seconds = if callOperation call == T.pack "exec" then 600 else 60
-    result <- toolCall vm workspace account name (callOperation call) seconds (callRequest call)
+    result <- placeRun place name call
     case result of
       Right body -> answerToolCall name (callSequence call) HostCompleted body
       Left reason -> answerToolCall name (callSequence call) (HostFailed reason) BS.empty

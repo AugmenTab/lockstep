@@ -421,7 +421,7 @@ recoverRuns engine = do
       stopped = "Lockstep stopped while this run was in " <> stageLabel stage <> ". Nothing was accepted."
     unless (stage == Accepting) $ do
       engineer <- db engine (engineerOf (E.runProjectId run))
-      unsettled <- db engine (O.findFirstEntityBy DB.invocationTable (O.where_ (O.andExpr (O.fieldEquals DB.invocationRunField key) openInvocations)))
+      unsettled <- db engine (O.findFirstEntityBy DB.invocationTable (O.where_ (O.andExpr (DB.invocationOfRun key) openInvocations)))
       if fmap (Engineer.engineerIntent . DB.entity) engineer == Just Schedule.Running && isNothing unsettled
         then toPaused engine key stage (stopped <> " Its Engineer is running, so it continues from there.")
         else toAttention engine key stage (stopped <> " Resume to continue from there.")
@@ -431,8 +431,9 @@ settleAbandoned :: Engine -> IO ()
 settleAbandoned engine = do
   open <- db engine (O.findEntitiesBy DB.invocationTable (O.where_ openInvocations))
   for_ open $ \i -> do
-    run <- db engine (O.findEntity DB.runTable (E.invocationRunId (DB.entity i)))
-    unless (maybe False (stageActive . E.runStage . DB.entity) run) $
+    run <- maybe (pure Nothing) (db engine . O.findEntity DB.runTable) (E.invocationRunId (DB.entity i))
+    -- A conversation's is retried by its own worker ('Lockstep.Conversation').
+    unless (isNothing (E.invocationRunId (DB.entity i)) || maybe False (stageActive . E.runStage . DB.entity) run) $
       void (settleOpen engine i)
 
 {- | Ends one invocation not known to have ended and records what is known:
@@ -444,11 +445,12 @@ settleOpen :: Engine -> DB.Entity E.Invocation -> IO Bool
 settleOpen engine i = do
   let
     invocation = DB.entity i
-  found <- db engine (O.findEntity DB.runTable (E.invocationRunId invocation))
-  case found of
-    Nothing -> pure False
-    Just r -> do
-      ended <- confirmEnded (engineMachinery engine) (settleOf (E.runProjectId (DB.entity r)) invocation) (E.invocationExchange invocation)
+  -- A conversation's invocation has no run: it ran nowhere but at the provider.
+  owner <- maybe (pure Nothing) (db engine . O.findEntity DB.runTable) (E.invocationRunId invocation)
+  case (E.invocationRunId invocation, owner) of
+    (Just _, Nothing) -> pure False
+    _ -> do
+      ended <- confirmEnded (engineMachinery engine) (maybe SettleProvider (\r -> settleOf (E.runProjectId (DB.entity r)) invocation) owner) (E.invocationExchange invocation)
       now <- Time.getCurrentTime
       let
         recorded = E.invocationUsage invocation
@@ -492,7 +494,7 @@ settleOpen engine i = do
                 , E.invocationFinishedAt = Just now
                 , E.invocationReported = Just report
                 }
-            withRun (DB.entityKey r) counted
+            for_ owner (\r -> withRun (DB.entityKey r) counted)
           pure True
         else do
           db engine . O.withTransaction $ do
@@ -504,7 +506,7 @@ settleOpen engine i = do
                 , E.invocationDetail = "Lockstep could not confirm that this invocation, and every process it started, ended. Nothing new runs until it can."
                 , E.invocationReported = Just report
                 }
-            withRun (DB.entityKey r) counted
+            for_ owner (\r -> withRun (DB.entityKey r) counted)
           pure False
 
 -- | Changes the invocation as it is now, its row locked (what its lease's end recorded is kept).
@@ -593,7 +595,7 @@ stepChecked engine r = do
     key = DB.entityKey r
     run = DB.entity r
     stage = E.runStage run
-  open <- db engine (O.findEntitiesBy DB.invocationTable (O.where_ (O.andExpr (O.fieldEquals DB.invocationRunField key) openInvocations)))
+  open <- db engine (O.findEntitiesBy DB.invocationTable (O.where_ (O.andExpr (DB.invocationOfRun key) openInvocations)))
   settled <- traverse (settleOpen engine) open
   case () of
     _
@@ -1683,7 +1685,7 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
   let
     record =
       E.Invocation
-        { E.invocationRunId = key
+        { E.invocationRunId = Just key
         , E.invocationRole = role
         , -- The Implementer makes the next attempt; the Reviewer reviews the one just recorded.
           E.invocationAttempt = E.runAttempts run + (if role == Implementer then 1 else 0)
@@ -1709,6 +1711,7 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
         , E.invocationReported = Just E.UsageNone
         , E.invocationReserved = 0
         , E.invocationPlaceStopped = Nothing
+        , E.invocationMessage = Nothing
         }
     {- The account admits it (the shared provider's state, its hold, concurrency,
     cooldown and allowance, its row locked) or the run waits, saying why, until

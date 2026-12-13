@@ -23,6 +23,12 @@ module Lockstep.Kernel.Identity
   , ResourceLimitId (..)
   , ProviderAccountId (..)
   , VerifierSlotId (..)
+  , MessageId (..)
+  , RequirementsId (..)
+  , DecisionId (..)
+  , PlanId (..)
+  , NoticeId (..)
+  , NoticeReadId (..)
   , parseUuid
   , uuidText
   , uuidFromWords
@@ -107,6 +113,34 @@ newtype ProviderAccountId
 
 newtype VerifierSlotId
   = VerifierSlotId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One message of a project conversation (a person's, or the Engineer's reply).
+newtype MessageId
+  = MessageId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One revision (draft or approved) of a project's product requirements.
+newtype RequirementsId
+  = RequirementsId UUID
+  deriving (Eq, Ord, Show)
+
+newtype DecisionId
+  = DecisionId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One revision (draft or approved) of a project's implementation plan.
+newtype PlanId
+  = PlanId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One Inbox entry: a question, an approval asked for, an update.
+newtype NoticeId
+  = NoticeId UUID
+  deriving (Eq, Ord, Show)
+
+newtype NoticeReadId
+  = NoticeReadId UUID
   deriving (Eq, Ord, Show)
 
 {- | The canonical form only: lowercase hex in 8-4-4-4-12 groups. The library

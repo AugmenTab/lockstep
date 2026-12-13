@@ -51,6 +51,7 @@ library
       Lockstep.Config
       Lockstep.Data.BranchName
       Lockstep.Data.Commit
+      Lockstep.Data.Conversation
       Lockstep.Data.Dependency
       Lockstep.Data.Engineer
       Lockstep.Data.Engineering
@@ -59,6 +60,8 @@ library
       Lockstep.Data.Human
       Lockstep.Data.Identity
       Lockstep.Data.JsonSchema
+      Lockstep.Data.Notice
+      Lockstep.Data.Planning
       Lockstep.Data.Project
       Lockstep.Data.ProjectConfiguration
       Lockstep.Data.Repository
@@ -73,6 +76,7 @@ library
       Lockstep.Database.Functions
       Lockstep.Database.Migrate
       Lockstep.Database.Schema
+      Lockstep.Database.Schema.Conversation
       Lockstep.Database.Schema.Engineering
       Lockstep.Database.Schema.Human
       Lockstep.Database.Schema.Project
@@ -80,6 +84,7 @@ library
       Lockstep.Database.Schema.Session
       Lockstep.Database.Schema.WorkUnit
       Lockstep.Database.Triggers
+      Lockstep.Effects.CommitView
       Lockstep.Effects.Git
       Lockstep.Effects.GitSupervisor
       Lockstep.Effects.Process
@@ -98,6 +103,7 @@ library
       Lockstep.Kernel.Enum
       Lockstep.Kernel.GitBasis
       Lockstep.Kernel.Identity
+      Lockstep.Kernel.Plan
       Lockstep.Kernel.Queue
       Lockstep.Kernel.Repository
       Lockstep.Kernel.Runner
@@ -269,6 +275,7 @@ test-suite lockstep-unit
       Lockstep.Kernel.CandidateTest
       Lockstep.Kernel.EngineeringTest
       Lockstep.Kernel.GitBasisTest
+      Lockstep.Kernel.PlanTest
       Lockstep.Kernel.QueueTest
       Lockstep.Kernel.RemoteTest
       Lockstep.Kernel.RepositoryTest

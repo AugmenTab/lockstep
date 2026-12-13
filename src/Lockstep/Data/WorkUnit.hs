@@ -22,6 +22,7 @@ module Lockstep.Data.WorkUnit
   , WorkSource (..)
   , workSourceLabel
   , workSourceDetail
+  , workSourceHuman
   , columnField
   , columnValidator
   , editableColumn
@@ -35,7 +36,8 @@ import Orville.PostgreSQL qualified as O
 
 import Lockstep.Data.Text (boundedName, enumField)
 import Lockstep.Database.Entity qualified as Entity
-import Lockstep.Kernel.Identity (HumanId, ProjectId, WorkUnitId (..))
+import Lockstep.Kernel.Identity (HumanId, MessageId, PlanId, ProjectId, WorkUnitId (..))
+import Lockstep.Kernel.Plan (EntryKey, entryKeyText)
 import Lockstep.Kernel.Queue (Column (..), columnText)
 import Lockstep.Validation qualified as V
 
@@ -104,22 +106,37 @@ revisionValidator :: V.Validator Orb.FormField Revision
 revisionValidator =
   Revision <$> V.integral
 
-{- | Where the unit came from. Direct requests are the first source; plans and
-other sources will be further constructors with their own references.
+{- | Where the unit came from, with who put it in the queue: a person's direct
+request; an approved plan revision's entry (its stable key); or the project's
+conversation (the message it was proposed in or captured from).
 -}
-newtype WorkSource
+data WorkSource
   = DirectRequest HumanId
+  | PlanSource HumanId PlanId EntryKey
+  | ConversationSource HumanId MessageId
   deriving (Eq)
 
 workSourceLabel :: WorkSource -> T.Text
 workSourceLabel source =
   case source of
     DirectRequest _ -> T.pack "Direct request"
+    PlanSource {} -> T.pack "Plan"
+    ConversationSource _ _ -> T.pack "Conversation"
 
 workSourceDetail :: WorkSource -> T.Text
 workSourceDetail source =
   case source of
     DirectRequest _ -> T.pack "Entered in Lockstep as a request from a person."
+    PlanSource _ _ key -> T.pack "Added from an approved implementation plan (entry " <> entryKeyText key <> T.pack ")."
+    ConversationSource _ _ -> T.pack "Proposed in the project's conversation with its Engineer and added by a person."
+
+-- | Who put the unit in the queue.
+workSourceHuman :: WorkSource -> HumanId
+workSourceHuman source =
+  case source of
+    DirectRequest h -> h
+    PlanSource h _ _ -> h
+    ConversationSource h _ -> h
 
 columnField :: O.FieldDefinition O.NotNull Column
 columnField =

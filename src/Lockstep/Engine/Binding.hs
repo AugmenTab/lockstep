@@ -19,6 +19,7 @@ import Orville.PostgreSQL qualified as O
 import Lockstep.Data.Dependency qualified as Dependency
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToText)
+import Lockstep.Data.Planning qualified as Planning
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
@@ -43,6 +44,13 @@ currentBinding project unit = do
   u <- O.findEntity DB.workUnitTable unit
   edges <- O.findEntitiesBy DB.dependencyTable (O.where_ (O.fieldEquals DB.dependencyUnitField unit))
   prerequisites <- traverse (prerequisiteOf . DB.entity) edges
+  requirements <-
+    O.findFirstEntityBy DB.requirementsTable $
+      O.where_ (O.andExpr (O.fieldEquals DB.requirementsProjectField project) (O.fieldEquals DB.requirementsStateField Planning.DocApproved))
+        <> O.orderBy (O.orderByField DB.requirementsNumberField O.descendingOrder)
+  decisions <-
+    O.findEntitiesBy DB.decisionTable $
+      O.where_ (O.andExpr (O.fieldEquals DB.decisionProjectField project) (O.fieldEquals DB.decisionStateField Planning.DecisionAccepted))
   pure $ case (p, repository, u) of
     (Just found, Just r, Just w)
       | Just (Repository.GitIdentity git) <- Repository.repositoryGitIdentity (DB.entity r) ->
@@ -58,6 +66,8 @@ currentBinding project unit = do
               , E.bindingDescription = WorkUnit.workUnitDescription (DB.entity w)
               , E.bindingAcceptance = WorkUnit.workUnitAcceptance (DB.entity w)
               , E.bindingPrerequisites = L.sortOn E.prerequisiteUnit prerequisites
+              , E.bindingRequirements = Planning.requirementsNumber . DB.entity =<< requirements
+              , E.bindingDecisions = L.sort (fmap DB.entityKey decisions)
               }
       | otherwise -> Left (T.pack "The project's repository has no recognized Git directory.")
     _ -> Left (T.pack "The project, its repository or the Work Unit no longer exists.")
@@ -85,7 +95,9 @@ prerequisiteOf dependency = do
 
 {- | What changed from the recorded binding to the current one, for a
 person, or Nothing. A prerequisite that is no longer satisfied (corrected,
-say) has no delivering run, so it differs too.
+say) has no delivering run, so it differs too. The requirements and decisions
+the run started with are not compared (R4): a revision approved later governs
+the work started after it, never what an authorized run is doing.
 -}
 bindingProblem :: E.RunBinding -> E.RunBinding -> Maybe T.Text
 bindingProblem recorded now =

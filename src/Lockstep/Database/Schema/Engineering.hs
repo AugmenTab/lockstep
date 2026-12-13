@@ -23,6 +23,7 @@ module Lockstep.Database.Schema.Engineering
   , contractPendingField
   , invocationTable
   , invocationRunField
+  , invocationOfRun
   , invocationStateFields
   , checkResultTable
   , checkRunField
@@ -43,6 +44,7 @@ import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
+import Orville.PostgreSQL.Expr qualified as Expr
 
 import Lockstep.Data.Commit (commitIdField)
 import Lockstep.Data.Engineering qualified as Engineering
@@ -52,6 +54,7 @@ import Lockstep.Data.Roles (storedContractSchema)
 import Lockstep.Data.Schedule (allocationFieldNamed, roleConfigsField, roleOverridesField)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
+import Lockstep.Database.Schema.Conversation (invocationMessageField)
 import Lockstep.Database.Schema.Human (humanIdField, workspaceIdField)
 import Lockstep.Database.Schema.Project (projectIdField)
 import Lockstep.Database.Schema.Schedule (accountIdField)
@@ -241,6 +244,7 @@ invocationTable =
       <*> O.marshallField Engineering.invocationReported Engineering.usageReportField
       <*> O.marshallField Engineering.invocationReserved (O.setDefaultValue (O.integerDefault 0) (O.integerField "reserved_tokens"))
       <*> O.marshallField Engineering.invocationPlaceStopped (O.nullableField (O.utcTimestampField "place_stopped_at"))
+      <*> O.marshallField Engineering.invocationMessage invocationMessageField
  where
   tokens name = O.nullableField (O.integerField name)
 
@@ -256,9 +260,17 @@ invocationFinishedField :: O.FieldDefinition O.Nullable (Maybe Time.UTCTime)
 invocationFinishedField =
   finishedField
 
-invocationRunField :: O.FieldDefinition O.NotNull RunId
+{- | Nullable since R4: a conversation's invocation belongs to no run (it is
+bound to its reply instead, 'invocationMessageField').
+-}
+invocationRunField :: O.FieldDefinition O.Nullable (Maybe RunId)
 invocationRunField =
-  runIdField
+  O.nullableField runIdField
+
+-- | The invocations of the run.
+invocationOfRun :: RunId -> Expr.BooleanExpr
+invocationOfRun run =
+  O.fieldEquals invocationRunField (Just run)
 
 detailField :: O.FieldDefinition O.NotNull T.Text
 detailField =

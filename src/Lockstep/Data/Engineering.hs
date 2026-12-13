@@ -47,7 +47,7 @@ module Lockstep.Data.Engineering
   ) where
 
 import Data.List qualified as L
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Fleece.Core ((#+))
@@ -70,8 +70,10 @@ import Lockstep.Kernel.Identity
   ( ArtifactId (..)
   , CheckResultId (..)
   , ContractId (..)
+  , DecisionId (..)
   , HumanId (..)
   , InvocationId (..)
+  , MessageId
   , ProjectId
   , ProviderAccountId
   , ProviderSettingId (..)
@@ -292,11 +294,13 @@ roleField =
   enumField roleText "role"
 
 {- | One provider invocation of a role, bound to its run, attempt and Contract
-revision. Its usage is what the provider reported; unknown stays unknown.
+revision, or (the Engineer's conversation, R4) to the reply it answers. Its
+usage is what the provider reported; unknown stays unknown.
 -}
 data Invocation
   = Invocation
-  { invocationRunId :: RunId
+  { invocationRunId :: Maybe RunId
+  -- ^ the run of an engineering role's invocation; none for a conversation's
   , invocationRole :: Role
   , invocationAttempt :: Int32
   , invocationContract :: Maybe Int32
@@ -332,6 +336,8 @@ data Invocation
   {- ^ when the verifier it worked in (its lease's start) was confirmed
   stopped: no process of it can be left there
   -}
+  , invocationMessage :: Maybe MessageId
+  -- ^ the conversation reply it answers (none: a run's invocation)
   }
 
 type instance Entity.EntityKey Invocation = InvocationId
@@ -441,6 +447,13 @@ data RunBinding
   , bindingDescription :: T.Text
   , bindingAcceptance :: T.Text
   , bindingPrerequisites :: [Prerequisite]
+  , bindingRequirements :: Maybe Int32
+  {- ^ the project's approved requirements revision when the run started
+  (R4), which its Planner is given; a later revision does not change what an
+  authorized run works to, so it is not checked again
+  -}
+  , bindingDecisions :: [DecisionId]
+  -- ^ the project's agreed decisions when the run started, likewise
   }
   deriving (Eq)
 
@@ -459,7 +472,7 @@ data Prerequisite
 bindingSchema :: FC.Fleece t => FC.Schema t RunBinding
 bindingSchema =
   FC.object $
-    FC.constructor RunBinding
+    FC.constructor binding
       #+ FC.required "repository" bindingRepository identitySchema
       #+ FC.required "folder" bindingFolder FC.text
       #+ FC.required "grant" bindingGrant FC.text
@@ -470,6 +483,11 @@ bindingSchema =
       #+ FC.required "description" bindingDescription FC.text
       #+ FC.required "acceptance" bindingAcceptance FC.text
       #+ FC.required "prerequisites" bindingPrerequisites (FC.list prerequisiteSchema)
+      #+ FC.optional "requirements" bindingRequirements FC.int32
+      #+ FC.optional "decisions" (\b -> if L.null (bindingDecisions b) then Nothing else Just (bindingDecisions b)) (FC.list identitySchema)
+ where
+  binding repository folder grant git writer configuration title description acceptance prerequisites requirements decisions =
+    RunBinding repository folder grant git writer configuration title description acceptance prerequisites requirements (fromMaybe [] decisions)
 
 prerequisiteSchema :: FC.Fleece t => FC.Schema t Prerequisite
 prerequisiteSchema =

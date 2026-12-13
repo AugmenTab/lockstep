@@ -63,7 +63,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -249,7 +249,9 @@ openInvocations =
 
 {- | The projects whose repository has a writer now: a run executing, or an
 invocation of one of its runs not known to have ended (whatever its run's
-stage: a potentially live writer is never just a waiting card).
+stage: a potentially live writer is never just a waiting card). A
+conversation's invocation (no run) only reads a commit's objects on the host,
+so it is never a writer.
 -}
 writingProjects :: O.MonadOrville m => m (Set.Set ProjectId)
 writingProjects =
@@ -263,7 +265,7 @@ writingRuns :: O.MonadOrville m => m (Map.Map ProjectId (Maybe Allocation))
 writingRuns = do
   active <- O.findEntitiesBy DB.runTable (O.where_ activeStages)
   open <- O.findEntitiesBy DB.invocationTable (O.where_ openInvocations)
-  owners <- traverse (O.findEntity DB.runTable . E.invocationRunId . DB.entity) open
+  owners <- traverse (O.findEntity DB.runTable) (mapMaybe (E.invocationRunId . DB.entity) open)
   pure (Map.fromListWith largerOf [(E.runProjectId r, E.runAllocation r) | r <- fmap DB.entity (active <> catMaybes owners)])
  where
   largerOf a b = (largerAllocation <$> a <*> b) <|> a <|> b

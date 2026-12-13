@@ -1,0 +1,87 @@
+{-# LANGUAGE TypeFamilies #-}
+
+{- | The Inbox's entries: the same questions, approvals and results as a
+project's own pages, recorded when they happen so they are kept after they
+are answered or no longer current.
+
+A question or an approval belongs to one moment of one run: the run waiting
+in Needs attention since a given time ('noticeEpisode'). It is open only
+while the run still waits there since then; once a person answers it, the
+answer is recorded with it (who, when, what). Reading an entry is each
+person's own ('NoticeRead') and answers nothing.
+-}
+module Lockstep.Data.Notice
+  ( NoticeKind (..)
+  , noticeKindText
+  , noticeKindLabel
+  , Notice (..)
+  , NoticeId (..)
+  , NoticeRead (..)
+  , NoticeReadId (..)
+  ) where
+
+import Data.Text qualified as T
+import Data.Time qualified as Time
+import Flipstone.Prelude
+
+import Lockstep.Database.Entity qualified as Entity
+import Lockstep.Kernel.Identity (HumanId, NoticeId (..), NoticeReadId (..), PlanId, ProjectId, RunId, WorkUnitId)
+
+data NoticeKind
+  = -- | a run waits for a person's answer
+    NoticeQuestion
+  | -- | a run waits for a person to approve a revised Contract
+    NoticeApproval
+  | -- | a Work Unit was technically accepted and waits for review
+    NoticeReview
+  | -- | the Engineer proposed an implementation plan
+    NoticePlan
+  deriving (Bounded, Enum, Eq)
+
+noticeKindText :: NoticeKind -> T.Text
+noticeKindText kind =
+  T.pack $
+    case kind of
+      NoticeQuestion -> "question"
+      NoticeApproval -> "approval"
+      NoticeReview -> "review"
+      NoticePlan -> "plan"
+
+noticeKindLabel :: NoticeKind -> T.Text
+noticeKindLabel kind =
+  T.pack $
+    case kind of
+      NoticeQuestion -> "Question"
+      NoticeApproval -> "Approval"
+      NoticeReview -> "Ready for review"
+      NoticePlan -> "Plan proposed"
+
+data Notice
+  = Notice
+  { noticeProjectId :: ProjectId
+  , noticeKind :: NoticeKind
+  , noticeUnit :: Maybe WorkUnitId
+  , noticeRun :: Maybe RunId
+  , noticeEpisode :: Maybe Time.UTCTime
+  -- ^ a question or approval: since when its run waits for the answer
+  , noticeRevision :: Maybe Int32
+  -- ^ an approval: the Contract revision waiting for it
+  , noticePlan :: Maybe PlanId
+  , noticeTitle :: T.Text
+  , noticeBody :: T.Text
+  , noticeResolution :: T.Text
+  -- ^ the answer given, as recorded
+  , noticeResolvedBy :: Maybe HumanId
+  , noticeResolvedAt :: Maybe Time.UTCTime
+  }
+
+type instance Entity.EntityKey Notice = NoticeId
+
+-- | A person has read the entry.
+data NoticeRead
+  = NoticeRead
+  { readNotice :: NoticeId
+  , readHuman :: HumanId
+  }
+
+type instance Entity.EntityKey NoticeRead = NoticeReadId

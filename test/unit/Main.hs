@@ -10,6 +10,7 @@ import Lockstep.Engine.EndingTest qualified as EndingTest
 import Lockstep.Kernel.CandidateTest qualified as CandidateTest
 import Lockstep.Kernel.EngineeringTest qualified as EngineeringTest
 import Lockstep.Kernel.GitBasisTest qualified as GitBasisTest
+import Lockstep.Kernel.PlanTest qualified as PlanTest
 import Lockstep.Kernel.QueueTest qualified as QueueTest
 import Lockstep.Kernel.RemoteTest qualified as RemoteTest
 import Lockstep.Kernel.RepositoryTest qualified as RepositoryTest
@@ -24,6 +25,7 @@ main =
     testGroup
       "lockstep-unit"
       [ QueueTest.tests
+      , PlanTest.tests
       , ScheduleTest.tests
       , SetupTest.tests
       , RepositoryTest.tests

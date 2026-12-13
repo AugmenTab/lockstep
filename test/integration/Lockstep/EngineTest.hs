@@ -467,7 +467,7 @@ twoUnits =
       ]
     one <- started setup project first
     accepted <- reaches setup one Accepted
-    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField one)))
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun one)))
     assertEqual
       "the Reviewer is recorded with the attempt it reviewed"
       [(Planner, 0), (Implementer, 1), (Reviewer, 1)]
@@ -753,7 +753,7 @@ stopRun =
     assertBool "nothing is accepted" (isNothing (E.runAccepted run))
     assertEqual "the development branch did not move" basis =<< developmentHead path
     assertEqual "the Work Unit is Ready again" Ready =<< columnOf setup unit
-    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key)))
     assertEqual "the invocation was cancelled" [E.OutcomeCancelled] (fmap (E.invocationOutcome . DB.entity) invocations)
 
 startRules :: Assertion
@@ -816,7 +816,7 @@ attention =
     authorized <- reaches setup unmetered Attention
     assertBool ("then the Planner is asked again: " <> T.unpack (E.runMessage authorized)) ("after the authorization" `T.isInfixOf` E.runMessage authorized)
     assertEqual "once" (asked + 1) . L.length =<< promptsTo (setupFixture setup) Planner
-    unmeteredInvocations <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField unmetered)))
+    unmeteredInvocations <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun unmetered)))
     assertEqual
       "the first invocation's usage is still recorded as unknown"
       [(E.OutcomeUsageUnknown, Nothing)]
@@ -856,7 +856,7 @@ quarantine =
     key <- started setup project unit
     waiting <- reaches setup key Attention
     assertBool ("a person is told: " <> T.unpack (E.runMessage waiting)) ("could not be confirmed ended" `T.isInfixOf` E.runMessage waiting)
-    invocations <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    invocations <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key)))
     assertBool "the invocation is quarantined" (fmap E.invocationState invocations == [E.InvocationUnsettled])
     assertBool "it has no end time" (L.all (isNothing . E.invocationFinishedAt) invocations)
     blocked <- start setup other elsewhere
@@ -883,7 +883,7 @@ quarantine =
     script fixture [(Planner, providerFailure "a later failure")]
     confirming True
     confirmed <- reaches setup key Attention
-    settled <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    settled <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key)))
     assertBool "the quarantined invocation is settled" (L.all ((== E.InvocationSettled) . E.invocationState) settled)
     assertBool ("its unreported usage asks for authorization again: " <> T.unpack (E.runMessage confirmed)) ("authorize usage again" `T.isInfixOf` E.runMessage confirmed)
     assertEqual "nothing was dispatched meanwhile" 1 . L.length =<< promptsTo fixture Planner
@@ -1371,7 +1371,7 @@ decisions =
     revalidated <- reaches setup upperAgain Accepted
     assertEqual "it revalidates the accepted run" (Just upperRun) (E.runRevalidates revalidated)
     assertEqual "nothing changed: the head is its result" (Just newHead) (E.runAccepted revalidated)
-    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField upperAgain)))
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun upperAgain)))
     assertEqual "no role was invoked" 0 (L.length invocations)
     assertBool "its checks ran again" . L.any (\c -> E.checkName c == "upper" && E.checkOutcome c == E.CheckPassed) =<< checksOf setup upperAgain
     assertEqual "it waits for the person again" InReview =<< columnOf setup upper
@@ -1589,7 +1589,7 @@ recovery =
     run <- runOf setup key
     assertEqual "the interrupted run waits for a person" Attention (E.runStage run)
     assertEqual "it resumes where it was" (Just Planning) (E.runResumeStage run)
-    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key)))
     assertEqual "the interrupted invocation is recorded" [E.OutcomeInterrupted] (fmap (E.invocationOutcome . DB.entity) invocations)
     assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
     ended <- readIORef (fixtureEnded (setupFixture setup))
@@ -1785,7 +1785,7 @@ liveInterruption =
     until' "every process of the CLI's group to end" (not <$> groupAlive group)
     ending <- BS.readFile (exchangeRoot <> "/" <> name <> "/exit.json")
     assertBool ("the provider says it was cancelled: " <> show ending) ("\"cancelled\"" `BS.isInfixOf` ending)
-    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key)))
     assertEqual "the interrupted invocation is recorded" [E.OutcomeInterrupted] (fmap (E.invocationOutcome . DB.entity) invocations)
     assertBool "and settled" (fmap (E.invocationState . DB.entity) invocations == [E.InvocationSettled])
     assertEqual "it is the one that ran" [T.pack name] (fmap (E.invocationExchange . DB.entity) invocations)
@@ -1836,7 +1836,7 @@ receiptsAreProof =
     key <- started setup project unit
     let
       receipt name = BS.writeFile (exchangeRoot <> "/" <> T.unpack name <> "/exit.json")
-      invocationsOf = fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+      invocationsOf = fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key)))
       quarantined description = do
         waiting <- reaches setup key Attention
         assertBool (description <> ": a person is told: " <> T.unpack (E.runMessage waiting)) ("could not be confirmed ended" `T.isInfixOf` E.runMessage waiting)
@@ -1901,7 +1901,7 @@ readinessCheck =
     assertBool ("the missing program is named: " <> T.unpack (E.runMessage waiting)) ("does not have flutter" `T.isInfixOf` E.runMessage waiting)
     assertBool "and how to provide it" ("./lockstep vm-image" `T.isInfixOf` E.runMessage waiting)
     assertEqual "nothing was sent to the model" [] =<< promptsTo (setupFixture setup) Planner
-    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key)))
+    invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key)))
     assertEqual "no invocation was made" 0 (L.length invocations)
     orville setup (requestStop key)
     _ <- reaches setup key Stopped
@@ -1986,7 +1986,7 @@ refusalOf setup project =
 -- | The run's invocations, oldest first.
 invocationsIn :: Setup -> RunId -> IO [E.Invocation]
 invocationsIn setup key =
-  fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationRunField key) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
+  fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
 
 -- | The main provider account, as it is now.
 theAccount :: Setup -> IO (DB.Entity S.ProviderAccount)

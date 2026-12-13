@@ -60,7 +60,7 @@ import Text.Show (show)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), endingConfirmed, invocationEnding, prepareRun, readStream)
 import Lockstep.Effects.Vm (foundPrograms)
-import Lockstep.Engine.Machinery (Checkpoint (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, endingOf)
+import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, converseLive, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Reported (..), Role (..), Usage (..), noUsage)
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -256,7 +256,11 @@ fixtureMachinery fixture =
     , fetchFrom = \slot path -> shared (guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] Nothing)
     , invoke = \place request shouldCancel -> do
         live <- readIORef (fixtureExchange fixture)
-        if live then exchanged request else scripted place request shouldCancel
+        if live then exchanged request else scripted (roleOf request) (workspace fixture place) request shouldCancel
+    , converse = \view request shouldCancel -> do
+        live <- readIORef (fixtureExchange fixture)
+        -- Through the exchange, its tools are answered from the commit as in production.
+        if live then converseLive exchangeDeadlines view request shouldCancel else scripted Conversation (viewRepository view) request shouldCancel
     , confirmEnded = \target name -> do
         atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [name], ()))
         atomicModifyIORef' (fixtureSettles fixture) (\a -> (a <> [target], ()))
@@ -294,12 +298,11 @@ fixtureMachinery fixture =
                 | endingConfirmed how -> pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream))
                 | otherwise -> pure (RoleResult (RoleUnsettled "the provider's receipt is no proof that it ended") (streamUsage stream) (streamActivity stream))
         watch
-  scripted place request shouldCancel = do
-    let
-      role
-        | requestSystem request == plannerSystem = Planner
-        | requestSystem request == implementerSystem = Implementer
-        | otherwise = Reviewer
+  roleOf request
+    | requestSystem request == plannerSystem = Planner
+    | requestSystem request == implementerSystem = Implementer
+    | otherwise = Reviewer
+  scripted role directory request shouldCancel = do
     atomicModifyIORef' (fixturePrompts fixture) (\p -> (p <> [(role, requestPrompt request)], ()))
     atomicModifyIORef' (fixtureTools fixture) (\p -> (p <> [(role, requestTools request)], ()))
     next <-
@@ -308,7 +311,7 @@ fixtureMachinery fixture =
           (before, (_, s) : after) -> (before <> after, Just s)
           _ -> (steps, Nothing)
     case next of
-      Just s -> s (workspace fixture place) shouldCancel
+      Just s -> s directory shouldCancel
       Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) (ReportedFinal noUsage) [])
   asRoot =
     guest Nothing

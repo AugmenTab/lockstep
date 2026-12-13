@@ -185,6 +185,7 @@ inertMachinery =
     , checkIn = \_ _ _ -> pure (Left none)
     , fetchFrom = \_ _ -> pure (Left none)
     , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
+    , converse = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
     , confirmEnded = \_ _ -> pure (Ended True (ReportedFinal noUsage))
     , reached = const (pure ())
     }

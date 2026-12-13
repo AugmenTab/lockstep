@@ -49,6 +49,7 @@ module Lockstep.Effects.GitSupervisor
   , blobId
   , commitTime
   , protectedGit
+  , protectedGitExit
   , filtersOff
   ) where
 
@@ -145,6 +146,11 @@ here runs: for reading a repository Lockstep does not control (adoption).
 protectedGit :: FilePath -> [String] -> IO (Either T.Text BS.ByteString)
 protectedGit =
   git []
+
+-- | 'protectedGit', for a command whose exit status is itself an answer (as @git grep@'s 1: nothing found).
+protectedGitExit :: FilePath -> [String] -> IO (Either T.Text (Int, BS.ByteString, BS.ByteString))
+protectedGitExit =
+  gitExit []
 
 {- | Runs @git -C repo@ with the safety options through the finite runner
 (C-P4.2 R2): its own process group, no input, no inherited descriptors, 60 s,
