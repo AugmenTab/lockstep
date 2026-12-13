@@ -206,9 +206,10 @@ findCycle edges =
         let
           (after, inner) =
             L.foldl'
-              (\(d, f) next -> case f of
+              ( \(d, f) next -> case f of
                   Just _ -> (d, f)
-                  Nothing -> visit (key : path) (d, Nothing) next)
+                  Nothing -> visit (key : path) (d, Nothing) next
+              )
               (done, Nothing)
               (Map.findWithDefault [] key edges)
         in

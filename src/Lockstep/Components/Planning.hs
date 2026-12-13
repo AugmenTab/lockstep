@@ -42,8 +42,8 @@ import Lockstep.Data.Planning
   , decisionStateLabel
   , planEntries
   )
-import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Project qualified as Project
+import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), identityText)
@@ -313,24 +313,24 @@ decisionsView view docs =
           [classes "panel planning-main"]
           ( (if L.null (documentsDecisions docs) then [E.p [classes "small"] [E.text (T.pack "No recorded decisions.")]] else fmap record (documentsDecisions docs))
               <> [ E.form
-                    (classes "plan-approval" : postTo (Common.planningLink project RecordDecisionAction))
-                    [ E.h3 [] [E.text (T.pack "Record an agreed decision")]
-                    , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Title")], E.input [A.type_ HTML.InputText, A.name F.titleField, A.required, A.maxlength 200]]
-                    , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Decision and rationale")], E.textarea [A.name F.bodyField, A.rows 4, A.required] T.empty]
-                    , if L.null agreed
-                        then E.noElement
-                        else
-                          E.label
-                            [classes "setup-field"]
-                            [ E.span [] [E.text (T.pack "It replaces (optional)")]
-                            , E.select
-                                [A.name F.supersedesField]
-                                ( E.option [valueText T.empty] [E.text (T.pack "Nothing: a new decision")]
-                                    : [E.option [valueText (identityText (DB.entityKey d))] [E.text (decisionTitle (DB.entity d))] | d <- agreed]
-                                )
-                            ]
-                    , E.div [classes "actions"] [E.button [submitType, classes "primary"] [E.text (T.pack "Record decision")]]
-                    ]
+                     (classes "plan-approval" : postTo (Common.planningLink project RecordDecisionAction))
+                     [ E.h3 [] [E.text (T.pack "Record an agreed decision")]
+                     , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Title")], E.input [A.type_ HTML.InputText, A.name F.titleField, A.required, A.maxlength 200]]
+                     , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Decision and rationale")], E.textarea [A.name F.bodyField, A.rows 4, A.required] T.empty]
+                     , if L.null agreed
+                         then E.noElement
+                         else
+                           E.label
+                             [classes "setup-field"]
+                             [ E.span [] [E.text (T.pack "It replaces (optional)")]
+                             , E.select
+                                 [A.name F.supersedesField]
+                                 ( E.option [valueText T.empty] [E.text (T.pack "Nothing: a new decision")]
+                                     : [E.option [valueText (identityText (DB.entityKey d))] [E.text (decisionTitle (DB.entity d))] | d <- agreed]
+                                 )
+                             ]
+                     , E.div [classes "actions"] [E.button [submitType, classes "primary"] [E.text (T.pack "Record decision")]]
+                     ]
                  ]
           )
       , E.aside
@@ -400,15 +400,15 @@ planView view docs submission =
       "Phase-ordered work with explicit dependencies, for the project's one queue."
       ( [discussLink view "Discuss plan"]
           <> [ E.form
-                (classes "inline-form" : postTo (Common.talkLink project AskPlanAction))
-                [ hiddenField F.submissionField submission
-                , E.button [submitType, classes "outline"] [E.text (T.pack "Ask the Engineer for a plan")]
-                ]
+                 (classes "inline-form" : postTo (Common.talkLink project AskPlanAction))
+                 [ hiddenField F.submissionField submission
+                 , E.button [submitType, classes "outline"] [E.text (T.pack "Ask the Engineer for a plan")]
+                 ]
              | isJust currentRequirements
              ]
           <> [ E.form
-                (classes "inline-form" : postTo (Common.planningLink project StartPlanAction))
-                [E.button [submitType, classes "outline"] [E.text (T.pack (if isJust approved then "Draft a revision" else "New draft"))]]
+                 (classes "inline-form" : postTo (Common.planningLink project StartPlanAction))
+                 [E.button [submitType, classes "outline"] [E.text (T.pack (if isJust approved then "Draft a revision" else "New draft"))]]
              | isNothing draft
              ]
       )
@@ -435,7 +435,7 @@ planView view docs submission =
                     ]
                 ]
             ]
-              <> maybe [] (\s -> [E.p [] [E.text s]]) (documentSummary =<< fmap (planDocument . DB.entity) shown)
+              <> maybe [] (\s -> [E.p [] [E.text s]]) (documentSummary . planDocument . DB.entity =<< shown)
               <> counts
               <> phases
               <> approval
@@ -475,18 +475,16 @@ planView view docs submission =
       , E.span [classes "small"] [E.text (maybe T.empty dateText (planApprovedAt (DB.entity p)) <> T.pack " · " <> T.pack (show (L.length (documentUnits (planDocument (DB.entity p))))) <> T.pack " units")]
       ]
   counts =
-    if L.null units
-      then []
-      else
-        [ E.div
-            [classes "plan-counts"]
-            ( [ countBox (L.length (L.nub (fmap (T.strip . unitDocPhase) units))) "Phases"
-              , countBox (L.length units) "Work Units"
-              , countBox (L.sum (fmap (L.length . unitDocDependencies) units)) "Dependencies"
-              ]
-                <> maybe [] (\c -> [countBox (checkNew c) "New to queue"]) check
-            )
-        ]
+    [ E.div
+        [classes "plan-counts"]
+        ( [ countBox (L.length (L.nub (fmap (T.strip . unitDocPhase) units))) "Phases"
+          , countBox (L.length units) "Work Units"
+          , countBox (L.sum (fmap (L.length . unitDocDependencies) units)) "Dependencies"
+          ]
+            <> maybe [] (\c -> [countBox (checkNew c) "New to queue"]) check
+        )
+    | not (L.null units)
+    ]
   countBox n label =
     E.div [] [E.rawHTML (T.pack "<b>" <> T.pack (show n) <> T.pack "</b>"), E.span [classes "small"] [E.text (T.pack label)]]
   phases =
@@ -511,7 +509,8 @@ planView view docs submission =
                 : fmap (planRow view linked draft units) members
             )
         | phase <- L.nub (fmap (T.strip . unitDocPhase . snd) (L.sortOn (phaseOrder . snd) indexed))
-        , let members = L.sortOn (phaseOrder . snd) [(i, u) | (i, u) <- indexed, T.strip (unitDocPhase u) == phase]
+        , let
+            members = L.sortOn (phaseOrder . snd) [(i, u) | (i, u) <- indexed, T.strip (unitDocPhase u) == phase]
         ]
   approval =
     case (draft, check) of
@@ -524,24 +523,24 @@ planView view docs submission =
                   else E.div [classes "planning-notice", A.customAttribute (T.pack "role") (T.pack "status")] [E.text (T.intercalate (T.pack "\n") (checkProblems c))]
               ]
                 <> [ E.form
-                      (classes "inline-form" : postTo (Common.planningLink project RebasePlanAction))
-                      [ draftFields d
-                      , E.button [submitType, classes "outline"] [E.text (T.pack "Use the current requirements revision")]
-                      , E.span [classes "small"] [E.text (T.pack " The requirements were revised after this draft was planned. Review the units against them first.")]
-                      ]
+                       (classes "inline-form" : postTo (Common.planningLink project RebasePlanAction))
+                       [ draftFields d
+                       , E.button [submitType, classes "outline"] [E.text (T.pack "Use the current requirements revision")]
+                       , E.span [classes "small"] [E.text (T.pack " The requirements were revised after this draft was planned. Review the units against them first.")]
+                       ]
                    | planRequirements (DB.entity d) /= currentRequirements
                    ]
                 <> [ E.p [classes "small"] [E.text (T.pack ("Approve & queue adds " <> show (checkNew c) <> " new Work Units to Backlog" <> amendedText c <> ". Approve & start puts them in Ready and starts the Engineer. Work already queued keeps its place and history."))]
                    , E.form
-                      (postTo (Common.planningLink project ApprovePlanAction))
-                      [ draftFields d
-                      , E.div
-                          [classes "actions"]
-                          [ E.button ([submitType, classes "outline"] <> [A.disabled | blocked c]) [E.text (T.pack "Approve & queue")]
-                          , actionButton "primary" (Common.planningLink project ApproveStartAction) "Approve & start" [A.disabled | blocked c]
-                          , actionButton "" (Common.planningLink project DiscardPlanAction) "Discard draft" []
-                          ]
-                      ]
+                       (postTo (Common.planningLink project ApprovePlanAction))
+                       [ draftFields d
+                       , E.div
+                           [classes "actions"]
+                           [ E.button ([submitType, classes "outline"] <> [A.disabled | blocked c]) [E.text (T.pack "Approve & queue")]
+                           , actionButton "primary" (Common.planningLink project ApproveStartAction) "Approve & start" [A.disabled | blocked c]
+                           , actionButton "" (Common.planningLink project DiscardPlanAction) "Discard draft" []
+                           ]
+                       ]
                    ]
             )
         ]
@@ -657,31 +656,30 @@ unitForm :: ProjectId -> DB.Entity Plan -> [PlanUnitDoc] -> Maybe Int -> PlanUni
 unitForm project d units index u =
   E.form
     (classes "plan-editor-fields" : postTo (Common.planningLink project SavePlanUnitAction))
-    ( [ draftFields d
-      , maybe E.noElement (hiddenField F.indexField . T.pack . show) index
-      , field "Identifier" F.unitKeyField (unitDocId u) "Lowercase letters, digits, '.', '_' or '-'. It links the unit to its queued Work Unit, so keep it once approved."
-      , E.div
-          [classes "setup-two"]
-          [ field "Phase" F.phaseField (unitDocPhase u) ""
-          , field "Subphase" F.subphaseField (unitDocSubphase u) ""
-          ]
-      , field "Title" F.titleField (unitDocTitle u) ""
-      , area "Description" F.descriptionField (unitDocDescription u)
-      , area "Acceptance requirements" F.acceptanceField (unitDocAcceptance u)
-      , E.div
-          []
-          ( E.h3 [] [E.text (T.pack "Prerequisites")]
-              : if L.null others
-                then [E.p [classes "small"] [E.text (T.pack "No other units yet.")]]
-                else fmap prerequisite others
-          )
-      , E.div
-          [classes "editor-footer"]
-          ( E.button [submitType, classes "primary"] [E.text (T.pack (if isJust index then "Save unit" else "Add unit"))]
-              : [actionButton "outline" (Common.planningLink project RemovePlanUnitAction) "Remove from the draft" [A.customAttribute (T.pack "formnovalidate") T.empty] | isJust index]
-          )
-      ]
-    )
+    [ draftFields d
+    , maybe E.noElement (hiddenField F.indexField . T.pack . show) index
+    , field "Identifier" F.unitKeyField (unitDocId u) "Lowercase letters, digits, '.', '_' or '-'. It links the unit to its queued Work Unit, so keep it once approved."
+    , E.div
+        [classes "setup-two"]
+        [ field "Phase" F.phaseField (unitDocPhase u) ""
+        , field "Subphase" F.subphaseField (unitDocSubphase u) ""
+        ]
+    , field "Title" F.titleField (unitDocTitle u) ""
+    , area "Description" F.descriptionField (unitDocDescription u)
+    , area "Acceptance requirements" F.acceptanceField (unitDocAcceptance u)
+    , E.div
+        []
+        ( E.h3 [] [E.text (T.pack "Prerequisites")]
+            : if L.null others
+              then [E.p [classes "small"] [E.text (T.pack "No other units yet.")]]
+              else fmap prerequisite others
+        )
+    , E.div
+        [classes "editor-footer"]
+        ( E.button [submitType, classes "primary"] [E.text (T.pack (if isJust index then "Save unit" else "Add unit"))]
+            : [actionButton "outline" (Common.planningLink project RemovePlanUnitAction) "Remove from the draft" [A.customAttribute (T.pack "formnovalidate") T.empty] | isJust index]
+        )
+    ]
  where
   others = [o | o <- units, unitDocId o /= unitDocId u || isNothing index]
   field label name value hint =

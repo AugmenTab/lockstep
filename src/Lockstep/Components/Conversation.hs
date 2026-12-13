@@ -93,19 +93,19 @@ conversationDock dock =
             <> [ hiddenField F.submissionField (dockSubmission dock)
                , E.label [classes "small", A.for (elementId 'c' "onversation-input")] [E.text (T.pack "Message your Engineer")]
                , E.textarea
-                  [ A.id (elementId 'c' "onversation-input")
-                  , A.name F.bodyField
-                  , A.rows 3
-                  , A.required
-                  , A.maxlength (fromIntegral maxMessageLength)
-                  , placeholderText (T.pack "Ask, discuss or propose a change\8230")
-                  ]
-                  T.empty
+                   [ A.id (elementId 'c' "onversation-input")
+                   , A.name F.bodyField
+                   , A.rows 3
+                   , A.required
+                   , A.maxlength (fromIntegral maxMessageLength)
+                   , placeholderText (T.pack "Ask, discuss or propose a change\8230")
+                   ]
+                   T.empty
                , E.div
-                  [classes "actions"]
-                  [ E.span [classes "small"] [E.text (T.pack "Uses your provider allowance")]
-                  , E.button [submitType, classes "primary"] [E.text (T.pack "Send")]
-                  ]
+                   [classes "actions"]
+                   [ E.span [classes "small"] [E.text (T.pack "Uses your provider allowance")]
+                   , E.button [submitType, classes "primary"] [E.text (T.pack "Send")]
+                   ]
                ]
         )
     ]

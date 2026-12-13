@@ -39,9 +39,9 @@ import Lockstep.Planning
   , loadDocuments
   , recordDecision
   , removePlanUnit
-  , saveRequirements
   , savePlanDocument
   , savePlanUnit
+  , saveRequirements
   , startPlanDraft
   , withdrawDecision
   )
@@ -203,7 +203,7 @@ change owner view action form = do
             Left reason -> pure (Left reason)
             Right _ -> approveRequirements human project key (edits + 1)
       DiscardRequirementsAction ->
-        withShown parseIdentity (\(key, edits) -> discardRequirements project key edits)
+        withShown parseIdentity (uncurry (discardRequirements project))
       RecordDecisionAction ->
         let
           -- Blank: a new decision, replacing none.
@@ -233,7 +233,7 @@ change owner view action form = do
       ApproveStartAction ->
         withShown parseIdentity (\(key, edits) -> approvePlan human project key edits ApproveStart)
       DiscardPlanAction ->
-        withShown parseIdentity (\(key, edits) -> discardPlan human project key edits)
+        withShown parseIdentity (uncurry (discardPlan human project))
   unitDoc =
     PlanUnitDoc
       { unitDocId = T.strip (formUnitKey form)

@@ -197,16 +197,16 @@ detail v e =
         <> respond
         <> [ E.div [classes "comm-divider"] []
            , E.div
-              [classes "actions"]
-              [ E.form
-                  [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.inboxActionLink (if entryRead e then MarkUnreadAction else MarkReadAction))]
-                  ( returnFields v
-                      <> [ hiddenField F.noticeField (identityText key)
-                         , E.button [submitType, classes "outline"] [E.text (T.pack (if entryRead e then "Mark unread" else "Mark read"))]
-                         ]
-                  )
-              , E.a [classes "outline", A.href (Common.projectLink project)] [E.text (T.pack "Open project "), icon Arrow]
-              ]
+               [classes "actions"]
+               [ E.form
+                   [classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.inboxActionLink (if entryRead e then MarkUnreadAction else MarkReadAction))]
+                   ( returnFields v
+                       <> [ hiddenField F.noticeField (identityText key)
+                          , E.button [submitType, classes "outline"] [E.text (T.pack (if entryRead e then "Mark unread" else "Mark read"))]
+                          ]
+                   )
+               , E.a [classes "outline", A.href (Common.projectLink project)] [E.text (T.pack "Open project "), icon Arrow]
+               ]
            , E.p [classes "comm-inline-note"] [E.text (T.pack "Reading an entry does not answer a question or accept work.")]
            ]
     )
@@ -254,10 +254,10 @@ detail v e =
                   ]
                     <> maybe [] (\rev -> [hiddenField F.contractRevisionField (T.pack (show rev))]) (noticeRevision n)
                     <> [ E.div
-                          [classes "actions"]
-                          [ E.button [submitType, classes "primary"] [E.text (T.pack "Approve this revision")]
-                          , E.a [classes "outline", A.href (Common.projectLink project)] [E.text (T.pack "Read it on the Overview")]
-                          ]
+                           [classes "actions"]
+                           [ E.button [submitType, classes "primary"] [E.text (T.pack "Approve this revision")]
+                           , E.a [classes "outline", A.href (Common.projectLink project)] [E.text (T.pack "Read it on the Overview")]
+                           ]
                        , E.p [classes "comm-inline-note"] [E.text (T.pack "Approving binds this Contract revision for the run, which then goes on.")]
                        ]
                 )

@@ -48,7 +48,6 @@ import Lockstep.Components.Common
 import Lockstep.Components.Engineering (modelSettings, providerSettings, questionPanels, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Components.Planning (planningTab)
-import Lockstep.Planning (Documents)
 import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
@@ -72,6 +71,7 @@ import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule (Allocation (..), Intent (..), Limits (..))
+import Lockstep.Planning (Documents)
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.ProviderAccount (Account)
 import Lockstep.Routes.Common (DocSection (..), SettingsSection (..), settingsSectionLabel)
@@ -243,8 +243,8 @@ repositoryLine setup =
 data ProjectTab
   = OverviewTab (Maybe Installation)
   | QueueTab
-  | DocumentsTab Documents DocSection T.Text
-  -- ^ the documents, the section shown, and a one-time key for asking the Engineer for a plan
+  | -- | the documents, the section shown, and a one-time key for asking the Engineer for a plan
+    DocumentsTab Documents DocSection T.Text
   | ReviewTab [RunSummary] (Maybe RunEvidence)
   | SettingsTab Inherited
 

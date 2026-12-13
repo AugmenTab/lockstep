@@ -37,7 +37,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time qualified as Time
@@ -146,7 +146,7 @@ linkedUnits project = do
           _ -> pure Nothing
       )
       (queueUnits queue)
-  pure (Map.fromList [f | Just f <- facts])
+  pure (Map.fromList (catMaybes facts))
  where
   factsOf queue started u =
     UnitFacts
@@ -533,7 +533,7 @@ approvePlan human project key edits mode =
                   pure (Left (T.pack "Another plan revision was approved after this draft was started. Discard this draft and revise the approved plan."))
               | not (L.null (reconciledRefusals reconciled)) -> pure (Left (T.intercalate (T.pack " ") (reconciledRefusals reconciled)))
               | otherwise ->
-                  case traverse (plannedUnit linked) (fmap changeEntry (reconciledChanges reconciled)) of
+                  case traverse (plannedUnit linked . changeEntry) (reconciledChanges reconciled) of
                     Left problem -> pure (Left problem)
                     Right units -> do
                       applied <- applyPlan human key project (if mode == ApproveStart then Ready else Backlog) units

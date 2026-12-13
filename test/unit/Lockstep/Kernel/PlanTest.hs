@@ -37,7 +37,7 @@ import Lockstep.Kernel.Queue (Column (..), DependencyKind (..))
 -- | Every key the tests use is valid; an invalid one would become u0 and fail the test's assertions.
 key :: String -> EntryKey
 key raw =
-  either (const (entryKeyFor 0)) id (entryKeyFromText (T.pack raw))
+  fromRight (entryKeyFor 0) (entryKeyFromText (T.pack raw))
 
 entry :: String -> Int -> [Int] -> [String] -> PlanEntry
 entry k phase sub deps =
@@ -95,7 +95,7 @@ tests =
         assertBool "too long" (isLeft (entryKeyFromText (T.replicate 65 (T.pack "a"))))
     , testCase "phases and subphases order as numbers" $ do
         let
-          code p s = either (const (PhaseCode 0 [])) id (parsePhaseCode (T.pack p) (T.pack s))
+          code p s = fromRight (PhaseCode 0 []) (parsePhaseCode (T.pack p) (T.pack s))
         assertBool "10 after 9" (code "10" "1" > code "9" "1")
         assertBool "2.10 after 2.9" (code "1" "2.10" > code "1" "2.9")
         assertBool "not a number" (isLeft (parsePhaseCode (T.pack "one") (T.pack "1")))
@@ -125,7 +125,8 @@ tests =
         assertBool "acceptance" (L.any (T.isInfixOf (T.pack "no acceptance requirements")) problems)
         assertBool "description" (L.any (T.isInfixOf (T.pack "no description")) problems)
     , testProperty "plans whose prerequisites point backwards are well formed, in any order" $
-        QC.forAll genPlan $ \plan -> planProblems plan QC.=== []
+        QC.forAll genPlan $
+          \plan -> planProblems plan QC.=== []
     , testProperty "a prerequisite back to a later entry of the same phase makes a cycle" $
         QC.forAll genPlan $ \plan ->
           let

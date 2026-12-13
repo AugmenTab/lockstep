@@ -46,13 +46,13 @@ import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Capacity (Inherited (..))
 import Lockstep.Components.Common (shellFor)
 import Lockstep.Components.Page (Active (..), Drawer, Shell (..), bareDocument, page)
-import Lockstep.Notices (outstandingCount)
 import Lockstep.Config qualified as Config
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Database qualified as DB
 import Lockstep.Engine (effectiveSetting)
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
 import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Notices (outstandingCount)
 import Lockstep.Projects (ProjectView (..), listProjectSummaries, loadProject)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Session (Owner (..))
@@ -168,8 +168,8 @@ redirect link =
 
 -- | A page in the owner's application shell, with the projects in its navigation.
 ownerPage :: Owner -> Active -> T.Text -> [T.Text] -> Maybe Drawer -> [E.ChildHTML E.Division E.Main] -> Lockstep E.HTML
-ownerPage owner active title crumbs drawer content =
-  ownerPageDocked owner active title crumbs drawer Nothing content
+ownerPage owner active title crumbs drawer =
+  ownerPageDocked owner active title crumbs drawer Nothing
 
 -- | A page with the conversation with the project's Engineer beside it, when given.
 ownerPageDocked :: Owner -> Active -> T.Text -> [T.Text] -> Maybe Drawer -> Maybe (E.ChildHTML E.Division E.Body) -> [E.ChildHTML E.Division E.Main] -> Lockstep E.HTML

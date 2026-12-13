@@ -261,8 +261,8 @@ instance Orb.HasHandler TalkPost where
                     Just i | i >= 0 -> listToMaybe (L.drop i (messageProposals m))
                     _ -> Nothing
                 outcome :: B.RelativeURL B.Get -> Either T.Text a -> Respond
-                outcome go result =
-                  either refused (const (redirect go)) result
+                outcome go =
+                  either refused (const (redirect go))
               case talkAction route of
                 SendAction ->
                   outcome back =<< sendMessage human project thread AskedDiscussion (formBody form) (formSubmission form)

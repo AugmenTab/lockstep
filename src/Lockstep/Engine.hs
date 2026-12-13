@@ -150,6 +150,7 @@ import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToFilePath)
 import Lockstep.Data.JsonSchema (jsonSchema)
+import Lockstep.Data.Notice (NoticeKind (..))
 import Lockstep.Data.Planning qualified as Planning
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
@@ -238,10 +239,9 @@ import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
-import Lockstep.Notices (recordAttention, recordReview, resolveRun)
-import Lockstep.Data.Notice (NoticeKind (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
+import Lockstep.Notices (recordAttention, recordReview, resolveRun)
 import Lockstep.Projects (askAboutFolderAgain, lockFolders)
 import Lockstep.Runs (artifactPath, changeDiff, plainName, sha256Hex)
 import Lockstep.WorkQueue (Queue (..), engineeringMove, loadQueue, nextEligible, queueCards, queueEdges)

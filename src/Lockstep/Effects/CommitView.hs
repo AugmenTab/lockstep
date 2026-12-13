@@ -53,7 +53,7 @@ viewPath raw =
     trimmed = T.dropWhile (== '/') (fromMaybe raw (T.stripPrefix (T.pack "/workspace") raw))
     segments = L.filter (\s -> s /= T.pack "." && not (T.null s)) (T.splitOn (T.pack "/") trimmed)
   in
-    if L.any (== T.pack "..") segments || T.any (== '\0') raw
+    if T.pack ".." `L.elem` segments || T.any (== '\0') raw
       then Left (T.pack "Paths are relative to the repository root and cannot use '..'.")
       else Right (T.intercalate (T.pack "/") segments)
 
@@ -95,7 +95,7 @@ operate view op args =
     "list" -> withPath listDirectory'
     "search" ->
       case textArg "pattern" of
-        Just pattern | not (T.null pattern) -> withPath (search pattern)
+        Just wanted | not (T.null wanted) -> withPath (search wanted)
         _ -> pure (Left (T.pack "ValueError: bad pattern"))
     _ -> pure (Left (T.pack "This conversation's tools only read the project's files."))
  where
@@ -135,8 +135,9 @@ operate view op args =
         Right . cut . T.intercalate (T.pack "\n") $
           [ kindOf meta <> T.pack " " <> name
           | entry <- L.filter (not . BS.null) (BS.split 0 bytes)
-          , let (meta, rest) = T.breakOn (T.pack "\t") (decoded entry)
-                name = T.drop 1 rest
+          , let
+              (meta, rest) = T.breakOn (T.pack "\t") (decoded entry)
+              name = T.drop 1 rest
           ]
   kindOf meta =
     case T.words meta of
@@ -144,10 +145,10 @@ operate view op args =
         | kind == T.pack "tree" -> T.pack "dir"
         | mode == T.pack "120000" -> T.pack "link"
       _ -> T.pack "file"
-  search pattern path = do
+  search wanted path = do
     found <-
       protectedGitExit repo $
-        ["grep", "-nIE", "--no-color", "-e", T.unpack pattern, commit, "--"] <> [T.unpack path | not (T.null path)]
+        ["grep", "-nIE", "--no-color", "-e", T.unpack wanted, commit, "--"] <> [T.unpack path | not (T.null path)]
     pure $ case found of
       Left code -> Left (T.pack "search failed: " <> code)
       Right (code, out, err)

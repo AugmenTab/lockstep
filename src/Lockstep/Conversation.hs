@@ -98,6 +98,7 @@ import Lockstep.Data.Planning (Decision (..), DependencyDoc (..), DocState (..),
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
+import Lockstep.Data.Roles (Contract (..))
 import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
@@ -114,7 +115,6 @@ import Lockstep.Kernel.Queue (columnLabel)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
 import Lockstep.Notices (recordPlanNotice)
 import Lockstep.Planning (agreedDecisions, approvedPlan, approvedRequirements, recordProposedPlan)
-import Lockstep.Data.Roles (Contract (..))
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), runEvidence)
 import Lockstep.WorkQueue (Queue (..), loadQueue)
 
@@ -463,11 +463,32 @@ prepare engine key reply = do
           case admitted of
             Left reason -> waitingBecause engine key reason
             Right invocation -> do
-              db engine . O.withTransaction $ do
-                current <- lockedMessage key
-                for_ current $ \m ->
-                  O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyAnswering, messageDetail = "", messageBasis = Just (preparedBasis p)}
-              invokeReply engine key reply p allowance (model, effort) invocation
+              -- Only a reply still waiting is sent: one cancelled meanwhile is not.
+              proceed <-
+                db engine . O.withTransaction $ do
+                  current <- lockedMessage key
+                  case current of
+                    Just m
+                      | messageState (DB.entity m) == Just ReplyWaiting && not (messageCancelRequested (DB.entity m)) -> do
+                          O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyAnswering, messageDetail = "", messageBasis = Just (preparedBasis p)}
+                          pure True
+                    _ -> pure False
+              if proceed
+                then invokeReply engine key reply p allowance (model, effort) invocation
+                else do
+                  now <- Time.getCurrentTime
+                  db engine . O.withTransaction $ do
+                    lockAccount accountKey
+                    O.updateEntity DB.invocationTable (DB.entityKey invocation) $
+                      (DB.entity invocation)
+                        { E.invocationState = E.InvocationSettled
+                        , E.invocationOutcome = E.OutcomeCancelled
+                        , E.invocationDetail = "Cancelled before it was sent: nothing reached the provider."
+                        , E.invocationReported = Just E.UsageFinal
+                        , E.invocationInputTokens = Just 0
+                        , E.invocationOutputTokens = Just 0
+                        , E.invocationFinishedAt = Just now
+                        }
         _ -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = "The project or its provider account no longer exists."})
 
 -- | The model call and how it ended, recorded on the invocation and the reply.
