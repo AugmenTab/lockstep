@@ -6,6 +6,7 @@ module Lockstep.Support.Project
   , loadView
   , setupState
   , waitForSetup
+  , describeSetup
   , unitNamed
   , unitsByColumn
   , queueRevisionOf
@@ -98,8 +99,19 @@ waitForSetup service project = do
     state <- setupState service project
     pure $ case state of
       Repository.AwaitingAccess -> False
+      Repository.StartingVersionControl _ -> False
       _ -> True
   setupState service project
+
+-- | A setup state, for a failure's message.
+describeSetup :: Repository.SetupState -> String
+describeSetup state =
+  case state of
+    Repository.AwaitingAccess -> "still waiting"
+    Repository.SetupReady -> "ready"
+    Repository.SetupFailed reason -> "failed: " <> T.unpack reason
+    Repository.NeedsVersionControl _ -> "waiting for its owner to start version control"
+    Repository.StartingVersionControl _ -> "starting version control"
 
 unitNamed :: Service -> ProjectId -> String -> IO WorkUnitId
 unitNamed service project title = do

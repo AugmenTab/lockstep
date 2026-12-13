@@ -26,7 +26,7 @@ import Data.Traversable (for)
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
-import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
@@ -84,6 +84,7 @@ import Lockstep.Engine.Machinery qualified as M
 import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..), Stage (..), Usage (..), noUsage, stageText)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (MessageId (..), NoticeId (..), PlanId (..), ProjectId (..), RequirementsId (..), RunId, WorkUnitId, identityText, uuidFromWords)
+import Lockstep.Kernel.Inventory (InventoryEntry (..), excluded, included)
 import Lockstep.Kernel.Queue (Column (..), DependencyKind (..))
 import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
 import Lockstep.Kernel.Schedule (Allocation (..))
@@ -118,7 +119,7 @@ import Lockstep.Support.Engine
   , workspace
   , writing
   )
-import Lockstep.Support.Project (addDependency, createProject, loadView, projectPath, setupForm, setupState, unitNamed, waitForSetup)
+import Lockstep.Support.Project (addDependency, createProject, describeSetup, loadView, projectPath, setupForm, setupState, unitNamed, waitForSetup)
 import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, desiredFolders, get, git, header, measureHost, openSession, post, runLauncher, withService, withServiceUsing)
 import Lockstep.WorkQueue (Outcome (..), Queue (..), UnitEdit (..), moveUnit, saveUnit)
 
@@ -177,6 +178,7 @@ tests =
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
     , testCase "R4: a remote repository is cloned only from a public HTTPS address; a clone that fails leaves its folder empty and says why" cloneIntake
+    , testCase "R4: an adopted folder without Git is reviewed before anything is written; version control starts only as allowed, with what was reviewed" nonGitAdoption
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -239,7 +241,7 @@ readyProjectWith setup name extra = do
   case state of
     Repository.SetupReady -> pure (project, location)
     Repository.SetupFailed reason -> assertFailure ("the repository is not ready: " <> T.unpack reason)
-    Repository.AwaitingAccess -> assertFailure "the repository is still waiting"
+    other -> assertFailure ("the repository is " <> describeSetup other)
 
 -- | That the repository's setup finished ready; otherwise why not.
 assertReady :: String -> Repository.SetupState -> Assertion
@@ -247,7 +249,7 @@ assertReady what state =
   case state of
     Repository.SetupReady -> pure ()
     Repository.SetupFailed reason -> assertFailure (what <> ": it failed: " <> T.unpack reason)
-    Repository.AwaitingAccess -> assertFailure (what <> ": it is still waiting")
+    other -> assertFailure (what <> ": it is " <> describeSetup other)
 
 addUnit :: Setup -> ProjectId -> String -> IO WorkUnitId
 addUnit setup project title = do
@@ -1756,7 +1758,7 @@ adoptedWrites =
     case state of
       Repository.SetupReady -> pure ()
       Repository.SetupFailed reason -> assertFailure ("the adopted repository is not ready: " <> T.unpack reason)
-      Repository.AwaitingAccess -> assertFailure "the adopted repository is still waiting"
+      other -> assertFailure ("the adopted repository is " <> describeSetup other)
     first <- addUnit setup project "Greeting"
     assertBool "a read-only repository is refused" . refusedReadOnly =<< start setup project first
     settings <- get service (Just cookie) (projectPath project <> "/settings")
@@ -3375,6 +3377,76 @@ inboxAnswers =
       (fmap (noticeEpisode . DB.entity . entryNotice) asking)
     orville setup (requestStop key)
     void (reaches setup key Stopped)
+
+nonGitAdoption :: Assertion
+nonGitAdoption =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = setupCookie setup
+      path = serviceHome service <> "/Notes"
+      write rel = BS.writeFile (path <> "/" <> rel)
+    -- The owner's files, with no Git: some to keep, a likely secret, downloaded content and another repository.
+    createDirectory path
+    for_ ["src", "keys", "node_modules", "node_modules/pkg", "nested"] (\d -> createDirectory (path <> "/" <> d))
+    write "README.md" "the owner's notes\n"
+    write "src/main.py" "print('hello')\n"
+    write ".env" "TOKEN=not-for-git\n"
+    write "keys/id_rsa" "not a real key\n"
+    write "node_modules/pkg/index.js" "module.exports = 1\n"
+    write ".gitignore" "build.log\n"
+    write "build.log" "a log the owner ignores\n"
+    _ <- git (path <> "/nested") ["init", "-q", "-b", "main"]
+    project <- createProject service cookie [("name", "Notes"), ("kind", "existing"), ("repository", "local"), ("location", path)]
+    let
+      repositoryNow = DB.entity . viewRepository <$> loadView service project
+      allow reviewed = post service (Just cookie) (projectPath project <> "/repository/version-control") [("reviewed", reviewed)]
+      reviewOf r = case Repository.repositoryAwaits r of Repository.MountGeneration n -> show n
+    first <- waitForSetup service project
+    case first of
+      Repository.NeedsVersionControl inventory -> do
+        let
+          kept = fmap entryPath (included inventory)
+          left = fmap (entryPath . fst) (excluded inventory)
+        for_ ["README.md", "src/main.py", ".gitignore", "build.log"] $ \p -> assertBool ("kept: " <> p) (T.pack p `L.elem` kept)
+        for_ [".env", "keys/id_rsa", "node_modules", "nested"] $ \p -> assertBool ("left out: " <> p) (T.pack p `L.elem` left)
+      other -> assertFailure ("the folder without Git is " <> describeSetup other)
+    gitBefore <- doesPathExist (path <> "/.git")
+    assertBool "nothing is written before the owner allows it: no repository" (not gitBefore)
+    page <- get service (Just cookie) (projectPath project)
+    assertBool "the review shows what stays out" (T.pack ".env" `T.isInfixOf` replyBody page && T.pack "Start version control here" `T.isInfixOf` replyBody page)
+    -- A page shown for an earlier review does not allow this one.
+    stale <- allow "0"
+    assertEqual "a stale review is refused" 409 (replyStatus stale)
+    -- The folder changes after the review: nothing is committed, and the owner reviews it again.
+    reviewed <- reviewOf <$> repositoryNow
+    write "new.txt" "added after the review\n"
+    allowed <- allow reviewed
+    assertEqual "the current review is allowed" 303 (replyStatus allowed)
+    changed <- waitForSetup service project
+    case changed of
+      Repository.SetupFailed reason -> assertBool (T.unpack reason) ("changed after you reviewed" `T.isInfixOf` reason)
+      other -> assertFailure ("a folder changed since its review is " <> describeSetup other)
+    left <- listDirectory path
+    assertBool "a refused start leaves no repository or unfinished build" (L.all (\n -> n /= ".git" && not (".lockstep-start-" `L.isPrefixOf` n)) left)
+    _ <- post service (Just cookie) (projectPath project <> "/repository/retry") []
+    again <- waitForSetup service project
+    case again of
+      Repository.NeedsVersionControl inventory -> assertBool "the new review has the new file" (T.pack "new.txt" `L.elem` fmap entryPath (included inventory))
+      other -> assertFailure ("the second review is " <> describeSetup other)
+    _ <- allow . reviewOf =<< repositoryNow
+    finished <- waitForSetup service project
+    assertReady "the started repository" finished
+    committed <- git path ["ls-tree", "-r", "--name-only", "HEAD"]
+    assertEqual "the first commit holds the reviewed files the owner's .gitignore does not ignore" (fmap T.pack [".gitignore", "README.md", "new.txt", "src/main.py"]) (T.lines committed)
+    status <- git path ["status", "--porcelain", "--untracked-files=all"]
+    assertEqual "the folder is clean: left-out and ignored entries are excluded, nothing was changed" T.empty status
+    secret <- BS.readFile (path <> "/.env")
+    assertEqual "the left-out secret is untouched" "TOKEN=not-for-git\n" secret
+    excludes <- BS.readFile (path <> "/.git/info/exclude")
+    assertBool "left-out entries stay out of later commits" (BS.isInfixOf "/.env\n" excludes && BS.isInfixOf "/node_modules/\n" excludes)
+    grant <- Repository.repositoryWriteGrant <$> repositoryNow
+    assertBool "allowing it also allowed Lockstep's own branch here" (isJust grant)
 
 cloneIntake :: Assertion
 cloneIntake =

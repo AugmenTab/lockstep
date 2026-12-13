@@ -118,6 +118,8 @@ setupState setup =
   case setup of
     Repository.AwaitingAccess -> SettingUp
     Repository.SetupFailed _ -> SetupNeedsAttention
+    Repository.NeedsVersionControl _ -> SetupNeedsAttention
+    Repository.StartingVersionControl _ -> SettingUp
     Repository.SetupReady -> NotStarted
 
 projectStateClass :: ProjectState -> T.Text

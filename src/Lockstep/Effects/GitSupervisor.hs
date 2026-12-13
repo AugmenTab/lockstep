@@ -41,8 +41,10 @@ module Lockstep.Effects.GitSupervisor
   , initializeRepository
   , stageRepository
   , cloneRepository
+  , stageAdoptedFiles
   , publishStaged
   , checkOutPublished
+  , indexPublished
   , startingDirectory
   , startingName
   , startedBy
@@ -733,7 +735,52 @@ directory can be identified before it becomes the folder's @.git@
 a refusal code.
 -}
 stageRepository :: FilePath -> T.Text -> T.Text -> CommitMeta -> IO (Either T.Text T.Text)
-stageRepository repo token branch meta = do
+stageRepository repo token branch meta =
+  stageRepositoryWith repo token branch meta (\_ _ -> pure (Right ()))
+
+{- | 'stageRepository' for an adopted folder without Git (R4), once its owner
+allowed it: the first commit holds the folder's files as they are, except
+what the exclude lines leave out (written to the new repository's
+@info/exclude@, so they stay out later too) and what the folder's own
+@.gitignore@ ignores. The files are read through a private index; nothing in
+the folder is changed. Before anything is committed, the paths staged are
+shown to the check, which refuses (@not-approved@) unless they are what the
+owner approved and the folder is still as it was reviewed.
+-}
+stageAdoptedFiles :: FilePath -> T.Text -> T.Text -> [T.Text] -> ([T.Text] -> IO Bool) -> CommitMeta -> IO (Either T.Text T.Text)
+stageAdoptedFiles repo token branch excludes approved meta =
+  stageRepositoryWith repo token branch meta $ \identity staging -> do
+    createDirectoryIfMissing False (staging <> "/info")
+    BS.writeFile (staging <> "/info/exclude") (TE.encodeUtf8 (T.unlines excludes))
+    let
+      inFolder = git (identity <> [(T.pack "GIT_WORK_TREE", T.pack repo)]) repo
+    -- No content filter named in any configuration runs over the owner's files: their bytes are committed as they are.
+    off <- filtersOff staging
+    worktree <- either (pure . Left) (const (git identity staging ["config", "core.bare", "false"])) off
+    added <- either (pure . Left) (const (either (pure . Left) (\options -> inFolder (options <> ["add", "--all", "--", "."])) off)) worktree
+    listed <- either (pure . Left) (const (inFolder ["ls-files", "-z"])) added
+    case listed of
+      Left code -> pure (Left code)
+      Right bytes -> do
+        let
+          staged = L.filter (not . T.null) (T.splitOn (T.pack "\NUL") (TE.decodeUtf8With lenientDecode bytes))
+        ok <- approved staged
+        pure (if ok then Right () else Left (T.pack "not-approved"))
+
+{- | The index of a published adopted repository, from its @HEAD@, once:
+only while it has none. Its working tree is not touched: the files there are
+the ones committed.
+-}
+indexPublished :: FilePath -> IO (Either T.Text ())
+indexPublished repo = do
+  indexed <- doesPathExist (repo <> "/.git/index")
+  if indexed
+    then pure (Right ())
+    else void <$> git [] repo ["read-tree", "HEAD"]
+
+-- | 'stageRepository', with the index filled by the given step (given the environment and the directory) before it is committed.
+stageRepositoryWith :: FilePath -> T.Text -> T.Text -> CommitMeta -> ([(T.Text, T.Text)] -> FilePath -> IO (Either T.Text ())) -> IO (Either T.Text T.Text)
+stageRepositoryWith repo token branch meta fill = do
   tmpRoot <- getTemporaryDirectory
   suffix <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 12 :: IO BS.ByteString)
   let
@@ -763,9 +810,10 @@ stageRepository repo token branch meta = do
           pure (Right commit)
     steps = do
       initialized <- run ["init", "--quiet", "--bare", "--initial-branch=" <> T.unpack branch]
-      case initialized of
+      filled <- either (pure . Left) (const (fill identity staging)) initialized
+      case filled of
         Left code -> pure (Left code)
-        Right _ -> do
+        Right () -> do
           tree <- text <$> run ["write-tree"]
           BS.writeFile (scratch <> "/message") (TE.encodeUtf8 (metaMessage meta))
           case tree of

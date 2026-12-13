@@ -57,6 +57,7 @@ module Lockstep.Projects
   , folderChangeWaiting
   , engineeringEngaged
   , setRepositoryWrite
+  , allowVersionControl
   , lockFolders
   ) where
 
@@ -80,6 +81,7 @@ import Orville.PostgreSQL.Plan qualified as Plan
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import System.Directory (doesDirectoryExist, doesPathExist, listDirectory)
 import System.IO (FilePath)
+import Text.Show qualified
 
 import Lockstep.Data.BranchName (BranchName, branchNameToText)
 import Lockstep.Data.CloneSource (CloneSource, cloneSourceToText)
@@ -91,11 +93,13 @@ import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..), Repository
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorktreeState)
-import Lockstep.Effects.GitSupervisor (CommitMeta (..), checkOutPublished, cloneRepository, holdsCommit, publishStaged, stageRepository, startedBy, startingDirectory, startingName)
+import Lockstep.Effects.GitSupervisor (CommitMeta (..), checkOutPublished, cloneRepository, holdsCommit, indexPublished, publishStaged, stageAdoptedFiles, stageRepository, startedBy, startingDirectory, startingName)
+import Lockstep.Effects.Inventory (readInventory)
 import Lockstep.Effects.Sync (SyncPoint (..), syncPoint)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Engineering (Stage (..))
 import Lockstep.Kernel.Identity (HumanId, ProjectId, RepositoryId, WorkspaceId, identityText)
+import Lockstep.Kernel.Inventory (FolderInventory (..), approves, excludeLines, maxEntries)
 import Lockstep.Kernel.Repository
   ( OwnedRepository (..)
   , Ownership (..)
@@ -544,6 +548,47 @@ setRepositoryWrite stateDirectory human repository allowed = do
   when (isRight changed) (publishFolders stateDirectory)
   pure changed
 
+{- | The owner allows Lockstep to start version control in an adopted folder
+without Git (R4), having reviewed what it holds: the review shown (the
+request it was made for) must still be the current one. Lockstep may then
+write in the folder: its new @.git@ (a first commit of the reviewed files,
+left-out entries excluded) and afterwards its own development branch, as
+'setRepositoryWrite' allows; the files themselves are never changed. The
+folder is asked for again with that access, and the repository is started
+from the answer. Refused while the project's Engineer is engaged.
+-}
+allowVersionControl :: O.MonadOrville m => FilePath -> HumanId -> RepositoryId -> Int64 -> m (Either T.Text ())
+allowVersionControl stateDirectory human repository shown = do
+  changed <-
+    O.withTransaction $ do
+      lockFolders
+      found <- lockRepository repository
+      case found of
+        Nothing -> pure (Left (T.pack "This repository is not part of your workspace."))
+        Just r -> do
+          let
+            current = DB.entity r
+          project <- projectOfRepository current
+          engaged <- maybe (pure False) (engineeringEngaged . DB.entityKey) project
+          case Repository.repositorySetup current of
+            Repository.NeedsVersionControl reviewed
+              | Repository.repositoryAwaits current /= Repository.MountGeneration shown ->
+                  pure (Left (T.pack "The folder was reviewed again after this page was shown. Review what it holds now, then allow it again."))
+              | engaged ->
+                  pure (Left (T.pack "The Engineer is working on this project, or waiting for your answer about it. Stop that run first."))
+              | otherwise -> do
+                  request <- newRequest
+                  O.updateEntity DB.repositoryTable (DB.entityKey r) $
+                    current
+                      { Repository.repositorySetup = Repository.StartingVersionControl reviewed
+                      , Repository.repositoryWriteGrant = Just human
+                      , Repository.repositoryAwaits = request
+                      }
+                  pure (Right ())
+            _ -> pure (Left (T.pack "This folder is not waiting for version control to be started."))
+  when (isRight changed) (publishFolders stateDirectory)
+  pure changed
+
 -- | Whether the project has a run working, waiting for a person or paused.
 engineeringEngaged :: O.MonadOrville m => ProjectId -> m Bool
 engineeringEngaged project =
@@ -663,6 +708,15 @@ settleSetup seen answer = do
                   Just (MountRefused reason) -> NothingMore <$ recordFailure r reason
                   Just (MountReady git staged) | visible -> setUp r git staged
                   _ -> pure NothingMore
+              -- Allowed by its owner: the folder's repository is started from what they reviewed.
+              Repository.StartingVersionControl reviewed -> do
+                visible <- liftIO (doesDirectoryExist (hostPathToFilePath path))
+                case decision of
+                  Just (MountRefused reason) -> NothingMore <$ recordFailure r reason
+                  Just (MountReady git staged) | visible -> startRepository r git staged (Just reviewed)
+                  _ -> pure NothingMore
+              -- Waits for its owner's review.
+              Repository.NeedsVersionControl _ -> pure NothingMore
               Repository.SetupReady ->
                 NothingMore <$ case decision of
                   Just (MountRefused reason) -> recordFailure r (T.pack "The folder is no longer available. " <> reason)
@@ -677,9 +731,9 @@ settleSetup seen answer = do
               Repository.SetupFailed _ -> pure NothingMore
   case followUp of
     NothingMore -> pure ()
-    PublishStaged path token cloned -> do
+    PublishStaged path token fill -> do
       published <- liftIO (publishStaged path token)
-      when (cloned && isRight published) (void (liftIO (checkOutPublished path)))
+      when (isRight published) (liftIO (fillPublished fill path))
     CloneInto r path token source branch -> do
       cloned <- liftIO (cloneRepository path token (cloneSourceToText source) (branchNameToText <$> branch))
       O.withTransaction $ do
@@ -725,8 +779,24 @@ minutes and so is never done while the folders are locked.
 -}
 data FollowUp
   = NothingMore
-  | PublishStaged FilePath T.Text Bool
+  | PublishStaged FilePath T.Text Fill
   | CloneInto (DB.Entity Repository.Repository) FilePath T.Text CloneSource (Maybe BranchName)
+
+{- | What a published repository still needs in its folder: a clone's working
+tree is checked out; an adopted folder's files are already there, so only its
+index is made; a new repository's empty tree needs nothing.
+-}
+data Fill
+  = NothingToFill
+  | CheckOut
+  | IndexOnly
+
+fillPublished :: Fill -> FilePath -> IO ()
+fillPublished fill path =
+  case fill of
+    NothingToFill -> pure ()
+    CheckOut -> void (checkOutPublished path)
+    IndexOnly -> void (indexPublished path)
 
 differentRepository :: T.Text
 differentRepository =
@@ -743,7 +813,7 @@ new project's repository.
 setUp :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Repository.GitIdentity -> Maybe Staged -> m FollowUp
 setUp r git staged =
   case (Repository.repositoryInspection (DB.entity r), Repository.repositoryOrigin (DB.entity r)) of
-    (Nothing, Repository.CreatedByLockstep) -> startRepository r git staged
+    (Nothing, Repository.CreatedByLockstep) -> startRepository r git staged Nothing
     _ -> NothingMore <$ inspect r git
 
 {- | A new project's repository, bound to the start that built it before
@@ -765,8 +835,8 @@ An interrupted start resumes from what was recorded: an unbound build is
 begun again; a bound one that was not renamed yet is renamed, if the answer
 still finds it.
 -}
-startRepository :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Repository.GitIdentity -> Maybe Staged -> m FollowUp
-startRepository r git staged = do
+startRepository :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Repository.GitIdentity -> Maybe Staged -> Maybe FolderInventory -> m FollowUp
+startRepository r git staged adopting = do
   let
     repository = DB.entity r
     path = hostPathToFilePath (Repository.repositoryPath repository)
@@ -777,44 +847,80 @@ startRepository r git staged = do
   project <- projectOfRepository repository
   let
     config = Project.projectConfiguration . DB.entity <$> project
-    -- A remote repository's clone, rather than a new repository.
-    cloneFrom = config >>= \c -> if configRepository c == RemoteRepository then configCloneSource c else Nothing
-    cloned = isJust cloneFrom
+    branch = maybe (T.pack "main") branchNameToText (config >>= configBaseBranch)
+    -- A remote repository's clone, or an adopted folder's files, rather than a new empty repository.
+    cloneFrom = config >>= \c -> if configRepository c == RemoteRepository && isNothing adopting then configCloneSource c else Nothing
+    fill
+      | isJust adopting = IndexOnly
+      | isJust cloneFrom = CheckOut
+      | otherwise = NothingToFill
+    built made =
+      case made of
+        Left reason -> NothingMore <$ recordFailure r reason
+        Right () -> do
+          identified <- liftIO (directoryIdentity starting)
+          case identified of
+            Nothing -> NothingMore <$ recordFailure r (T.pack "Lockstep could not prepare the repository in the folder. Choose Try again.")
+            Just identity -> NothingMore <$ askAgain repository {Repository.repositoryStaged = Just (Repository.StagedDirectory identity)}
   published <- liftIO (doesPathExist (path <> "/.git"))
   case (Repository.repositoryGitIdentity repository, published) of
     (Just bound, True) ->
       case git of
         Just seenNow | seenNow == bound -> do
-          -- A clone published before an interruption is checked out now, if it was not yet.
-          when cloned (void (liftIO (checkOutPublished path)))
+          -- A repository published before an interruption gets what it still needs now.
+          liftIO (fillPublished fill path)
           NothingMore <$ inspect r git
         Just _ -> NothingMore <$ recordFailure r replacedWhileStarting
         Nothing -> NothingMore <$ askAgain repository
     (Just bound, False) ->
       case staged of
-        Just s@(Staged _ identity) | ours s && identity == bound -> PublishStaged path token cloned <$ askAgain repository
+        Just s@(Staged _ identity) | ours s && identity == bound -> PublishStaged path token fill <$ askAgain repository
         _ -> NothingMore <$ recordFailure r replacedWhileStarting
     (Nothing, _) -> do
       seenHere <- liftIO (directoryIdentity starting)
       case (Repository.repositoryStaged repository, staged) of
         (Just (Repository.StagedDirectory recorded), Just s@(Staged _ identity))
           | ours s && seenHere == Just recorded && not published ->
-              PublishStaged path token cloned
+              PublishStaged path token fill
                 <$ askAgain repository {Repository.repositoryGitIdentity = Just identity, Repository.repositoryStaged = Nothing}
-        _ -> do
-          ready <- liftIO (startable path token)
-          case (ready, cloneFrom) of
-            (Left reason, _) -> NothingMore <$ recordFailure r reason
-            (Right (), Just source) -> pure (CloneInto r path token source (config >>= configBaseBranch))
-            (Right (), Nothing) -> do
-              built <- liftIO (createRepository path token project)
-              case built of
-                Left reason -> NothingMore <$ recordFailure r reason
-                Right () -> do
-                  made <- liftIO (directoryIdentity starting)
-                  case made of
-                    Nothing -> NothingMore <$ recordFailure r (T.pack "Lockstep could not prepare the repository in the folder. Choose Try again.")
-                    Just identity -> NothingMore <$ askAgain repository {Repository.repositoryStaged = Just (Repository.StagedDirectory identity)}
+        _ ->
+          case adopting of
+            Just reviewed
+              | published -> NothingMore <$ recordFailure r gitAppeared
+              | otherwise -> built =<< liftIO (adoptFiles path token branch reviewed)
+            Nothing -> do
+              ready <- liftIO (startable path token)
+              case (ready, cloneFrom) of
+                (Left reason, _) -> NothingMore <$ recordFailure r reason
+                (Right (), Just source) -> pure (CloneInto r path token source (config >>= configBaseBranch))
+                (Right (), Nothing) -> built =<< liftIO (createRepository path token project)
+
+{- | The adopted folder's repository, built from its files as its owner
+reviewed them (R4): refused, with nothing left behind, if the folder changed
+since, or if anything else would be committed.
+-}
+adoptFiles :: FilePath -> T.Text -> T.Text -> FolderInventory -> IO (Either T.Text ())
+adoptFiles path token branch reviewed = do
+  now <- Time.getCurrentTime
+  let
+    meta = CommitMeta {metaMessage = T.pack "Start version control (Lockstep)\n\nThe folder's files as its owner reviewed them; likely secrets, generated content, large files and nested repositories are left out (.git/info/exclude).\n", metaEpoch = floor (utcTimeToPOSIXSeconds now)}
+    check staged = do
+      current <- readInventory path
+      pure (either (const False) (\found -> approves reviewed found staged) current)
+  made <- stageAdoptedFiles path token branch (excludeLines reviewed) check meta
+  pure $ case made of
+    Right _ -> Right ()
+    Left code
+      | code == T.pack "not-approved" -> Left changedSinceReview
+      | otherwise -> Left (T.pack "Lockstep could not start version control in the folder (" <> code <> T.pack "). Nothing in it was changed. Choose Try again.")
+
+changedSinceReview :: T.Text
+changedSinceReview =
+  T.pack "The folder's contents changed after you reviewed them, so version control was not started and nothing in the folder was changed. Choose Try again to review them again."
+
+gitAppeared :: T.Text
+gitAppeared =
+  T.pack "The folder now has a Git repository of its own, so Lockstep did not start another. Choose Try again to adopt that repository as it is."
 
 replacedWhileStarting :: T.Text
 replacedWhileStarting =
@@ -828,7 +934,17 @@ inspect r git = do
     repository = DB.entity r
     path = hostPathToFilePath (Repository.repositoryPath repository)
   observed <- liftIO (observeRepository path Nothing)
+  gitThere <- liftIO (doesPathExist (path <> "/.git"))
   case observed of
+    -- An adopted folder without Git: its owner reviews what is there before anything is written (R4).
+    Left NotAGitRepository
+      | Repository.repositoryOrigin repository == Repository.AdoptedExisting && not gitThere -> do
+          inventory <- liftIO (readInventory path)
+          case inventory of
+            Left reason -> recordFailure r reason
+            Right found
+              | inventoryComplete found -> O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositorySetup = Repository.NeedsVersionControl found}
+              | otherwise -> recordFailure r tooManyEntries
     Left refusal -> recordFailure r =<< refusalText refusal
     Right observation -> do
       same <- liftIO (sameRepository path observation (Repository.repositoryInspection repository))
@@ -951,6 +1067,12 @@ recordFailure r reason =
   O.updateEntity DB.repositoryTable (DB.entityKey r) ((DB.entity r) {Repository.repositorySetup = Repository.SetupFailed reason})
 
 -- | The refusal as a sentence, naming the project that owns a conflicting repository.
+tooManyEntries :: T.Text
+tooManyEntries =
+  T.pack "This folder is not under version control and holds more than "
+    <> T.pack (Text.Show.show maxEntries)
+    <> T.pack " files and folders, more than Lockstep reviews before starting version control. Start Git in it yourself (git init, then a first commit), then choose Try again to adopt it as an existing repository."
+
 refusalText :: O.MonadOrville m => RegistrationRefusal -> m T.Text
 refusalText refusal =
   let

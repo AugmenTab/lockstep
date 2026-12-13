@@ -58,6 +58,7 @@ module Lockstep.Fields
   , tokensField
   , codeField
   , allowWriteField
+  , reviewedField
 
     -- * Shared capacity
   , engineersField
@@ -250,6 +251,9 @@ codeField = name 'c' "ode"
 
 allowWriteField :: B.Name
 allowWriteField = name 'a' "llow_write"
+
+reviewedField :: B.Name
+reviewedField = name 'r' "eviewed"
 
 engineersField :: B.Name
 engineersField = name 'e' "ngineers"

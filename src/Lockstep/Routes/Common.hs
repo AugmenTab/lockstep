@@ -21,6 +21,7 @@ module Lockstep.Routes.Common
   , projectConfigurationPath
   , repositoryRetryPath
   , repositoryWritePath
+  , repositoryVersionControlPath
   , newWorkPath
   , workPath
   , workUnitPath
@@ -68,6 +69,7 @@ module Lockstep.Routes.Common
   , saveConfigurationLink
   , repositoryRetryLink
   , repositoryWriteLink
+  , repositoryVersionControlLink
   , newWorkLink
   , createWorkLink
   , workUnitLink
@@ -475,6 +477,10 @@ repositoryWritePath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId
 repositoryWritePath constructor accessor =
   projectSubPath "repository" constructor accessor /- "write"
 
+repositoryVersionControlPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+repositoryVersionControlPath constructor accessor =
+  projectSubPath "repository" constructor accessor /- "version-control"
+
 newWorkPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
 newWorkPath constructor accessor =
   projectSubPath "work" constructor accessor /- "new"
@@ -731,6 +737,10 @@ saveConfigurationLink project =
 repositoryRetryLink :: ProjectId -> B.RelativeURL B.Post
 repositoryRetryLink project =
   B.post (ByProject project) (repositoryRetryPath ByProject byProject)
+
+repositoryVersionControlLink :: ProjectId -> B.RelativeURL B.Post
+repositoryVersionControlLink project =
+  B.post (ByProject project) (repositoryVersionControlPath ByProject byProject)
 
 repositoryWriteLink :: ProjectId -> B.RelativeURL B.Post
 repositoryWriteLink project =

@@ -47,6 +47,7 @@ import Lockstep.Components.Common
   )
 import Lockstep.Components.Engineering (modelSettings, providerSettings, questionPanels, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
+import Lockstep.Components.Inventory (inventoryReview)
 import Lockstep.Components.Planning (planningTab)
 import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.Engineer qualified as Engineer
@@ -237,6 +238,8 @@ repositoryLine setup =
   case setup of
     Repository.AwaitingAccess -> T.pack "Preparing the repository\8230"
     Repository.SetupFailed _ -> T.pack "Repository setup needs attention"
+    Repository.NeedsVersionControl _ -> T.pack "Review the folder to start version control"
+    Repository.StartingVersionControl _ -> T.pack "Starting version control\8230"
     Repository.SetupReady -> T.pack "Repository ready"
 
 -- | The project's tabs; Review & delivery with its runs and the evidence shown.
@@ -336,6 +339,24 @@ repositoryPanel view =
       ]
   in
     case Repository.repositorySetup repository of
+      Repository.NeedsVersionControl inventory ->
+        E.section
+          [classes "panel repo-state", A.id (elementId 'r' "epository-status")]
+          (common <> inventoryReview (projectKey view) (generation (Repository.repositoryAwaits repository)) inventory)
+      Repository.StartingVersionControl _ ->
+        E.section
+          [ classes "panel repo-state"
+          , A.id (elementId 'r' "epository-status")
+          , hx "get" (Common.linkText (Common.projectLink (projectKey view)))
+          , hx "trigger" (T.pack "every 2s")
+          , hx "select" (T.pack "#repository-status")
+          , hx "swap" (T.pack "outerHTML")
+          ]
+          ( common
+              <> [ E.progress [ariaLabel (T.pack "Starting version control")] []
+                 , E.p [classes "small"] [E.text (T.pack "Lockstep is being given write access to this folder and is starting version control with the files you reviewed. This page updates by itself.")]
+                 ]
+          )
       Repository.AwaitingAccess ->
         E.section
           [ classes "panel repo-state"
@@ -377,6 +398,10 @@ repositoryPanel view =
                   , summaryRow (T.pack "Uncommitted changes") (T.pack (if Repository.inspectionDirty inspection then "Yes, kept as they are" else "None"))
                   ]
           )
+
+generation :: Repository.MountGeneration -> Int64
+generation (Repository.MountGeneration n) =
+  n
 
 projectSettings :: Inherited -> ProjectView -> Maybe (Bool, T.Text) -> Content
 projectSettings inherited view message =

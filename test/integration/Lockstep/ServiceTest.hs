@@ -33,6 +33,7 @@ import Lockstep.Session (findOwner, mintLaunchGrant)
 import Lockstep.Support.Project
   ( addDependency
   , createProject
+  , describeSetup
   , eligible
   , loadView
   , move
@@ -197,7 +198,7 @@ adoptedProject =
     case ready of
       Repository.SetupReady -> pure ()
       Repository.SetupFailed reason -> assertFailure ("adoption failed: " <> T.unpack reason)
-      Repository.AwaitingAccess -> assertFailure "still waiting"
+      other -> assertFailure (describe other)
     headAfter <- git path ["rev-parse", "HEAD"]
     statusAfter <- git path ["status", "--porcelain"]
     branch <- git path ["branch", "--show-current"]
@@ -443,8 +444,5 @@ tableNames pool =
       (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.unboundedTextField "name")))
 
 describe :: Repository.SetupState -> String
-describe state =
-  case state of
-    Repository.AwaitingAccess -> "still waiting"
-    Repository.SetupReady -> "ready"
-    Repository.SetupFailed reason -> "failed: " <> T.unpack reason
+describe =
+  describeSetup
