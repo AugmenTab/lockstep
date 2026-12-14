@@ -31,7 +31,7 @@ import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, do
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, intersectFileModes, nullFileMode, ownerExecuteMode, setFileMode)
+import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, intersectFileModes, nullFileMode, ownerExecuteMode, readSymbolicLink, setFileMode)
 import System.Posix.Signals (nullSignal, signalProcessGroup)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
@@ -4512,6 +4512,8 @@ cloneCheckoutThroughSetup =
     BS.writeFile (source <> "/a.txt") "alpha\n"
     BS.writeFile (source <> "/run.sh") "#!/bin/sh\necho run\n"
     setFileMode (source <> "/run.sh") 0o755
+    createDirectory (source <> "/docs")
+    BS.writeFile (source <> "/docs/b.txt") "beta\n"
     _ <- git source ["add", "-A"]
     _ <- git source ["-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "The source"]
     _ <- git source ["clone", "--bare", "-q", source, location <> "/.git"]
@@ -4526,7 +4528,20 @@ cloneCheckoutThroughSetup =
     assertEqual "nothing was written in the folder" [".git"] =<< listDirectory location
     assertEqual "the index is left as it was" "" =<< git location ["ls-files"]
     _ <- git location ["read-tree", "HEAD"]
+    -- A folder of the tree is a link to one outside, holding the committed bytes.
+    let
+      outside = serviceHome service <> "/outside"
+    createDirectory outside
+    BS.writeFile (outside <> "/b.txt") "beta\n"
+    createSymbolicLink outside (location <> "/docs")
+    linked <- retry
+    assertBool ("a linked folder is refused, though it holds the committed bytes: " <> describeSetup linked) ("is a link" `L.isInfixOf` describeSetup linked)
+    assertEqual "nothing was written in the folder" [".git", "docs"] . L.sort =<< listDirectory location
+    assertEqual "the link is left" outside =<< readSymbolicLink (location <> "/docs")
+    assertEqual "and what it points to" ["b.txt"] =<< listDirectory outside
+    removeFile (location <> "/docs")
     assertReady "the restored clone" =<< retry
+    assertEqual "the linked folder's file is written in the clone" "beta\n" =<< BS.readFile (location <> "/docs/b.txt")
     assertEqual "the files are as committed" "alpha\n" =<< BS.readFile (location <> "/a.txt")
     mode <- fileMode <$> getFileStatus (location <> "/run.sh")
     assertBool "with the executable bit" (intersectFileModes mode ownerExecuteMode /= nullFileMode)

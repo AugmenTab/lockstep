@@ -73,6 +73,7 @@ tests =
     , testCase "R4-B4: an adoption commits only the reviewed contents and modes: a same-size edit or a mode change is refused, nothing left" adoptionBoundToContents
     , testCase "R4-B4: a clone's index that does not match its commit is refused and left as it is; restored, the checkout completes" cloneCheckoutDivergedIndex
     , testCase "R4-B4: a clone's checkout runs no configured filter and converts nothing" cloneCheckoutInert
+    , testCase "R4-B4: a clone's checkout reads nothing through a linked folder, and its case probe leaves what is already there" cloneCheckoutConfined
     , testCase "R4-B3: the conversation's read, list and search never follow a replacement ref" replacementRefsIgnored
     ]
 
@@ -583,6 +584,44 @@ cloneCheckoutDivergedIndex =
     BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
     status <- gitIn folder ["status", "--porcelain"]
     status @?= ""
+
+{- | R4 B4: a clone's checkout reads, checks and writes nothing through a
+linked folder, even when what it points to holds the committed bytes: it is
+refused and left with its target. A file or link already at the case probe's
+old fixed name in the Git directory is left as it is. Once the owner moves
+the link aside, the checkout completes.
+-}
+cloneCheckoutConfined :: Assertion
+cloneCheckoutConfined =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+      outside = tmp <> "/outside"
+      victim = tmp <> "/victim.txt"
+    createDirectory folder
+    publishedClone repo folder
+    void (gitIn folder ["read-tree", "HEAD"])
+    createDirectoryIfMissing True (outside <> "/dir")
+    writeFile (outside <> "/dir/c.txt") "gamma\n"
+    createSymbolicLink outside (folder <> "/nested")
+    writeFile victim "keep\n"
+    createSymbolicLink victim (folder <> "/.git/.lockstep-case-probe")
+    writeFile (folder <> "/.git/.LOCKSTEP-CASE-PROBE-OWN") "own\n"
+    linked <- refusal (checkOutPublished folder)
+    assertBool ("a linked folder is refused, though it holds the committed bytes: " <> T.unpack linked) ("checkout-path-linked: nested/dir/c.txt" `T.isPrefixOf` linked)
+    BS.readFile (outside <> "/dir/c.txt") >>= (@?= "gamma\n")
+    listDirectory outside >>= (@?= ["dir"])
+    BS.readFile victim >>= (@?= "keep\n")
+    readSymbolicLink (folder <> "/.git/.lockstep-case-probe") >>= (@?= victim)
+    BS.readFile (folder <> "/.git/.LOCKSTEP-CASE-PROBE-OWN") >>= (@?= "own\n")
+    removeFile (folder <> "/nested")
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    status <- gitIn folder ["status", "--porcelain"]
+    status @?= ""
+    BS.readFile victim >>= (@?= "keep\n")
+    probes <- L.filter (".lockstep-case-probe-" `L.isPrefixOf`) <$> listDirectory (folder <> "/.git")
+    probes @?= []
 
 {- | R4 B4: a clone's checkout runs no configured filter (in any scope the
 repository can name it) and converts nothing: the files are the committed

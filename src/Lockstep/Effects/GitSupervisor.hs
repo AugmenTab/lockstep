@@ -79,7 +79,6 @@ import System.Directory
   ( createDirectory
   , createDirectoryIfMissing
   , doesDirectoryExist
-  , doesFileExist
   , doesPathExist
   , getTemporaryDirectory
   , listDirectory
@@ -509,20 +508,26 @@ writeSnapshotWithin limits repo commit dest = do
           Left code -> pure (Left code)
           Right n -> writeAll (written + n) rest
 
-{- | Whether the (empty) directory's disk folds letter case: a probe file and
-its upper-case name. A probe that cannot be made is taken as folding.
+{- | Whether the directory's disk folds letter case: a probe file of a fresh
+random name, created only if nothing is there (never through a link, never
+over anything), and its upper-case name. Only the probe this made is removed;
+anything else in the directory is left as it is. A probe that cannot be made
+is taken as folding.
 -}
 foldsCase :: FilePath -> IO Bool
 foldsCase dir = do
+  nonce <- getRandomBytes 12
   let
-    lower = dir <> "/.lockstep-case-probe"
-  probed <-
-    try $ do
-      BS.writeFile lower BS.empty
-      found <- doesFileExist (dir <> "/.LOCKSTEP-CASE-PROBE")
-      removeFile lower
+    name = ".lockstep-case-probe-" <> BS8.unpack (convertToBase Base16 (nonce :: BS.ByteString))
+    lower = dir <> "/" <> name
+    upper = dir <> "/" <> fmap Char.toUpper name
+  made <- try (openFd lower WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True} >>= closeFd)
+  case made of
+    Left (_ :: IOException) -> pure True
+    Right () -> do
+      found <- either (\(_ :: IOException) -> False) (const True) <$> try (getSymbolicLinkStatus upper)
+      void (try (removeFile lower) :: IO (Either IOException ()))
       pure found
-  pure (either (\(_ :: IOException) -> True) id probed)
 
 emptyDirectory :: FilePath -> IO Bool
 emptyDirectory dir = do
@@ -956,7 +961,9 @@ says whether it is complete. Every file is written by Lockstep itself from the
 commit's own objects, as a snapshot is ('writeEntry'): no checkout program,
 content filter, line-ending or encoding conversion of any configuration
 (global, system or the repository's) runs, so the bytes are exactly as
-committed; nothing is written through a link, and a file already there is
+committed. Nothing is written, read or checked through a link on the way to a
+path (a linked folder in the way is refused, @checkout-path-linked@, before
+anything is written, and left with what it points to); a file already there is
 never overwritten. Safe to repeat after an interruption, at any point.
 
 The index is made from @HEAD@ only while there is none, without touching the
@@ -966,8 +973,9 @@ naming some) and left as it is, before anything is written. Complete only when
 every file of @HEAD@ is in the folder exactly as committed (its bytes, its
 executable bit, a link's target) and the index still matches @HEAD@;
 otherwise (@checkout-incomplete@, naming some) the files in the way are the
-owner's, left as they are. Within the snapshot limits ('defaultSnapshotLimits';
-a file over 16 MiB is @file-too-large@). The index's record of the files is
+owner's, left as they are. Within the snapshot limits ('defaultSnapshotLimits',
+counting every file of the tree, those already there included; a file over
+16 MiB is @file-too-large@). The index's record of the files is
 then refreshed with every configured filter switched off ('filtersOff') and
 no global or system configuration.
 -}
@@ -986,21 +994,25 @@ checkOutPublished repo = do
           | otherwise -> do
               -- Probed inside the clone's own Git directory, never among the owner's files.
               folds <- foldsCase (repo <> "/.git")
-              if folds && pathsFoldTogether (fmap entryPath entries <> submodules)
-                then pure (Left (T.pack "tree-path-collision"))
-                else do
-                  written <- fill 0 entries
-                  for_ submodules emptyDirectoryFor
-                  differing <- either (pure . Left) (const (Right <$> filterM differs entries)) written
-                  missing <- filterM (fmap not . isDirectoryHere) submodules
-                  case differing of
-                    Left code -> pure (Left code)
-                    Right wrong
-                      | not (L.null wrong && L.null missing) -> pure (named "checkout-incomplete" (fmap entryPath wrong <> missing))
-                      | otherwise -> do
-                          still <- indexMatches commit
-                          off <- filtersOff repo
-                          either (pure . Left) (\o -> void <$> gitExit isolated repo (o <> ["update-index", "-q", "--refresh"])) (still >> off)
+              -- Nothing is read, checked or written through a link on the way to a path.
+              linked <- filterM (fmap not . safeParents repo . T.unpack) (fmap entryPath entries <> submodules)
+              case () of
+                _
+                  | folds && pathsFoldTogether (fmap entryPath entries <> submodules) -> pure (Left (T.pack "tree-path-collision"))
+                  | not (L.null linked) -> pure (named "checkout-path-linked" linked)
+                  | otherwise -> do
+                      written <- fill 0 entries
+                      for_ submodules emptyDirectoryFor
+                      differing <- either (pure . Left) (const (Right <$> filterM differs entries)) written
+                      missing <- filterM (fmap not . isDirectoryHere) submodules
+                      case differing of
+                        Left code -> pure (Left code)
+                        Right wrong
+                          | not (L.null wrong && L.null missing) -> pure (named "checkout-incomplete" (fmap entryPath wrong <> missing))
+                          | otherwise -> do
+                              still <- indexMatches commit
+                              off <- filtersOff repo
+                              either (pure . Left) (\o -> void <$> gitExit isolated repo (o <> ["update-index", "-q", "--refresh"])) (still >> off)
     _ -> pure (Left (T.pack "no-commit"))
  where
   isolated =
@@ -1018,39 +1030,58 @@ checkOutPublished repo = do
     Left (T.pack code <> T.pack ": " <> T.intercalate (T.pack ", ") (L.take 5 names) <> (if L.length names > 5 then T.pack ", ..." else T.empty))
   present path =
     either (\(_ :: IOException) -> False) (const True) <$> try (getSymbolicLinkStatus path)
-  -- Only what is missing is written; what is there is checked below.
+  -- No existing segment on the way to the path is a link (each use asks again).
+  safe path =
+    safeParents repo (T.unpack path)
+  {- Only what is missing is written; what is there is checked below. The
+  bytes of the whole tree count against the snapshot limit, those already
+  there (from an earlier attempt, or the owner's) as well as those written. -}
   fill written entries =
     case entries of
       [] -> pure (Right ())
       entry : rest -> do
-        there <- present (at (entryPath entry))
-        if there
-          then fill written rest
-          else do
+        allowed <- safe (entryPath entry)
+        found <- try (getSymbolicLinkStatus (at (entryPath entry)))
+        case found of
+          _ | not allowed -> pure (named "checkout-path-linked" [entryPath entry])
+          Right status ->
+            let
+              size = if isRegularFile status then toInteger (fileSize status) else 0
+            in
+              if written + size > limitBytes defaultSnapshotLimits
+                then pure (Left (T.pack "snapshot-too-large"))
+                else fill (written + size) rest
+          Left (_ :: IOException) -> do
             one <- writeEntry repo repo (limitBytes defaultSnapshotLimits - written) entry
             either (pure . Left) (\n -> fill (written + n) rest) one
   emptyDirectoryFor path = do
-    safe <- safeParents repo (T.unpack path)
+    allowed <- safe path
     there <- present (at path)
-    when (safe && not there) (void (try (createDirectoryIfMissing True (at path)) :: IO (Either IOException ())))
-  isDirectoryHere path =
-    either (\(_ :: IOException) -> False) isDirectory <$> try (getSymbolicLinkStatus (at path))
+    when (allowed && not there) (void (try (createDirectoryIfMissing True (at path)) :: IO (Either IOException ())))
+  isDirectoryHere path = do
+    allowed <- safe path
+    if allowed
+      then either (\(_ :: IOException) -> False) isDirectory <$> try (getSymbolicLinkStatus (at path))
+      else pure False
   differs entry = do
     let
       target = at (entryPath entry)
+    allowed <- safe (entryPath entry)
     found <-
-      try $ do
-        status <- getSymbolicLinkStatus target
-        case entryMode entry of
-          ModeSymlink
-            | isSymbolicLink status -> Just . blobId . TE.encodeUtf8 . T.pack <$> readSymbolicLink target
-          mode
-            | mode /= ModeSymlink
-                && isRegularFile status
-                && fileSize status <= 16777216
-                && executable status == (mode == ModeExecutable) ->
-                Just . blobId <$> BS.readFile target
-          _ -> pure Nothing
+      if not allowed
+        then pure (Right Nothing)
+        else try $ do
+          status <- getSymbolicLinkStatus target
+          case entryMode entry of
+            ModeSymlink
+              | isSymbolicLink status -> Just . blobId . TE.encodeUtf8 . T.pack <$> readSymbolicLink target
+            mode
+              | mode /= ModeSymlink
+                  && isRegularFile status
+                  && fileSize status <= 16777216
+                  && executable status == (mode == ModeExecutable) ->
+                  Just . blobId <$> BS.readFile target
+            _ -> pure Nothing
     pure $ case found of
       Right (Just blob) -> blob /= entryBlob entry
       Right Nothing -> True

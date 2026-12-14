@@ -847,6 +847,11 @@ fillFailed :: Fill -> T.Text -> T.Text
 fillFailed fill reason =
   case fill of
     CheckOut
+      | T.pack "checkout-path-linked" `T.isPrefixOf` reason ->
+          T.pack "The repository was cloned, but a folder on the way to some of its files is a link ("
+            <> reason
+            <> T.pack "). Lockstep never reads or writes through a link: move the link aside (what it points to is left as it is), then choose Try again."
+    CheckOut
       | T.pack "checkout-index-diverged" `T.isPrefixOf` reason ->
           T.pack "The repository was cloned, but its index no longer matches the cloned commit ("
             <> reason
