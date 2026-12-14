@@ -68,7 +68,7 @@ import Network.HTTP.Types qualified as HTTP
 import Network.Socket qualified as Socket
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
-import System.Directory (createDirectoryIfMissing, doesFileExist, findExecutable, makeAbsolute, removeFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, findExecutable, makeAbsolute, removeFile, renameFile)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath, IOMode (AppendMode), openFile)
@@ -501,10 +501,16 @@ applyFolders service = do
 
 {- | Writes the launcher's measurement of this computer now (@vms.usage@), as
 its watcher does every second: a host of 64 CPUs, 128 GiB and 1000 GiB free.
+Like the watcher, it writes a new file and renames it into place: a page
+reading the measurement in this same process never meets it half written, or
+open for writing (GHC refuses that read as a locked file).
 -}
 measureHost :: Service -> IO ()
-measureHost service =
-  BS.writeFile (serviceState service <> "/vms.usage") (TE.encodeUtf8 (T.pack "host\t64\t131072\t1000\n"))
+measureHost service = do
+  let
+    path = serviceState service <> "/vms.usage"
+  BS.writeFile (path <> ".new") (TE.encodeUtf8 (T.pack "host\t64\t131072\t1000\n"))
+  renameFile (path <> ".new") path
 
 {- | From now on, Docker refuses to share any folder whose path contains the
 text (nothing, to share every folder again).
