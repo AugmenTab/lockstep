@@ -18,8 +18,11 @@ import Network.Wai qualified as Wai
 import Orb qualified
 import Shrubbery qualified
 
+import Lockstep.Routes.Conversation qualified as Conversation
 import Lockstep.Routes.Engineering qualified as Engineering
 import Lockstep.Routes.Home qualified as Home
+import Lockstep.Routes.Inbox qualified as Inbox
+import Lockstep.Routes.Planning qualified as Planning
 import Lockstep.Routes.Projects qualified as Projects
 import Lockstep.Routes.Session qualified as Session
 import Lockstep.Routes.Settings qualified as Settings
@@ -46,6 +49,7 @@ type Routes =
     , Projects.ConfigurationPost
     , Projects.RepositoryRetry
     , Projects.RepositoryWrite
+    , Projects.RepositoryVersionControl
     , Work.NewWork
     , Work.CreateWork
     , Work.WorkUnitGet
@@ -66,6 +70,15 @@ type Routes =
     , Engineering.RunGet
     , Engineering.RunArtifact
     , Engineering.WorkDecisionPost
+    , Planning.DocumentsGet
+    , Planning.PlanningPost
+    , Conversation.ProjectTalk
+    , Conversation.UnitTalk
+    , Conversation.ReviewTalk
+    , Conversation.TalkPost
+    , Inbox.InboxActionPost
+    , Inbox.InboxView
+    , Inbox.InboxEntryGet
     ]
 
 routes :: Orb.ServerRouter r => r Routes
@@ -89,6 +102,7 @@ routes =
       /: Orb.post Projects.configurationPost
       /: Orb.post Projects.repositoryRetry
       /: Orb.post Projects.repositoryWrite
+      /: Orb.post Projects.repositoryVersionControl
       /: Orb.get Work.newWork
       /: Orb.post Work.createWork
       /: Orb.get Work.workUnitGet
@@ -109,6 +123,15 @@ routes =
       /: Orb.get Engineering.runGet
       /: Orb.get Engineering.runArtifact
       /: Orb.post Engineering.workDecisionPost
+      /: Orb.get Planning.documentsGet
+      /: Orb.post Planning.planningPost
+      /: Orb.get Conversation.projectTalk
+      /: Orb.get Conversation.unitTalk
+      /: Orb.get Conversation.reviewTalk
+      /: Orb.post Conversation.talkPost
+      /: Orb.post Inbox.inboxActionPost
+      /: Orb.get Inbox.inboxView
+      /: Orb.get Inbox.inboxEntryGet
       /: R.emptyRoutes
 
 dispatch :: Routes -> Lockstep Wai.ResponseReceived

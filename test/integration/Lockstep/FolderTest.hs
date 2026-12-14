@@ -45,7 +45,7 @@ import Lockstep.Kernel.Identity (ProjectId, identityText)
 import Lockstep.Mounts (MountStatus (..), parseRequestId, requestGeneration)
 import Lockstep.Projects (Answer (..), ProjectView (..), authorizeChange, authorizeRetry, settleSetup)
 import Lockstep.Setup (ValidSetup (..))
-import Lockstep.Support.Project (createProject, loadView, projectPath, setupForm, setupState, utf8, waitForSetup)
+import Lockstep.Support.Project (createProject, describeSetup, loadView, projectPath, setupForm, setupState, utf8, waitForSetup)
 import Lockstep.Support.Service
   ( Reply (..)
   , Service (..)
@@ -96,7 +96,7 @@ ready service project = do
   case state of
     Repository.SetupReady -> pure ()
     Repository.SetupFailed reason -> assertFailure ("setup failed: " <> T.unpack reason)
-    Repository.AwaitingAccess -> assertFailure "setup is still waiting"
+    other -> assertFailure ("setup is " <> describeSetup other)
 
 {- | The setup fails (a ready project's too: it stays ready until the answer
 about its folder is settled), for a reason mentioning the text.
@@ -107,8 +107,7 @@ failedWith service project expected = do
   state <- setupState service project
   case state of
     Repository.SetupFailed reason -> assertBool (T.unpack reason) (expected `T.isInfixOf` reason)
-    Repository.SetupReady -> assertFailure ("setup succeeded; expected a failure mentioning: " <> T.unpack expected)
-    Repository.AwaitingAccess -> assertFailure "setup is still waiting"
+    other -> assertFailure ("setup is " <> describeSetup other <> "; expected a failure mentioning: " <> T.unpack expected)
 
 -- | The project folders of the last time the service was started: (source, target, access).
 lastShared :: Service -> IO [(T.Text, T.Text, T.Text)]
@@ -271,7 +270,12 @@ wrongFolder =
     commitIn right "readme"
     project <- createProject service cookie (adoptForm "App" wrong)
     _ <- applyFolders service
-    failedWith service project (T.pack "Git repository")
+    -- R4: a folder without Git waits for its owner's review; nothing is written to it.
+    eventually "the folder's review to be shown" $ do
+      state <- setupState service project
+      pure $ case state of
+        Repository.NeedsVersionControl _ -> True
+        _ -> False
     -- Corrected in the configuration editor.
     corrected <- post service (Just cookie) (projectPath project <> "/configuration") (adoptForm "App" right)
     replyStatus corrected @?= 303
@@ -552,7 +556,7 @@ stillReady service project =
   setupState service project >>= \s -> case s of
     Repository.SetupReady -> pure ()
     Repository.SetupFailed reason -> assertFailure ("an intact repository was failed: " <> T.unpack reason)
-    Repository.AwaitingAccess -> assertFailure "an intact repository is waiting"
+    other -> assertFailure ("an intact repository is " <> describeSetup other)
 
 {- | An authorization that is never committed (the request handling it is
 interrupted) is never published: while it is open, and after it is rolled

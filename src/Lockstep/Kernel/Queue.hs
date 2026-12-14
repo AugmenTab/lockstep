@@ -83,7 +83,7 @@ review or Done); a human-approval prerequisite needs the person's acceptance
 data DependencyKind
   = Technical
   | HumanApproval
-  deriving (Bounded, Enum, Eq, Show)
+  deriving (Bounded, Enum, Eq, Ord, Show)
 
 dependencyKindText :: DependencyKind -> T.Text
 dependencyKindText kind =

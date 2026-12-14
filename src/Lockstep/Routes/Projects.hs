@@ -31,6 +31,8 @@ module Lockstep.Routes.Projects
   , repositoryRetry
   , RepositoryWrite (..)
   , repositoryWrite
+  , RepositoryVersionControl (..)
+  , repositoryVersionControl
   ) where
 
 import Beeline.Routing qualified as R
@@ -52,7 +54,7 @@ import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Engineering (Stage (..), stageActive)
 import Lockstep.Kernel.Identity (ProjectId)
-import Lockstep.Projects (CreateRefusal (..), ProjectView (..), changeRepository, createProject, retrySetup, saveConfiguration, setRepositoryWrite)
+import Lockstep.Projects (CreateRefusal (..), ProjectView (..), allowVersionControl, changeRepository, createProject, retrySetup, saveConfiguration, setRepositoryWrite)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Respond (PageResponses, Respond, engineerSettings, formHandler, hostHome, installation, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Runs (RunSummary (..))
@@ -312,6 +314,7 @@ instance Orb.HasHandler ConfigurationPost where
               || draftRepository draft /= draftRepository saved
               || T.strip (draftLocation draft) /= draftLocation saved
               || T.strip (draftBranch draft) /= draftBranch saved
+              || T.strip (draftCloneSource draft) /= draftCloneSource saved
           save name = saveConfiguration project name (T.strip (draftDescription draft)) (draftConfiguration draft)
         case (completeSetup home projectsDirectory draft, Project.projectNameFromText (draftName draft)) of
           (Left problem, _) -> configurationResponse Orb.return422 owner view draft (Just problem)
@@ -391,6 +394,33 @@ instance Orb.HasHandler RepositoryRetry where
         directory <- stateDirectory
         retrySetup directory (DB.entityKey (viewRepository view))
         redirect (Common.projectLink (DB.entityKey (viewProject view)))
+
+-- | The owner allows Lockstep to start version control in an adopted folder without Git, having reviewed it.
+newtype RepositoryVersionControl
+  = RepositoryVersionControl {versionControlProject :: ProjectId}
+
+repositoryVersionControl :: R.Router r => R.Builder r RepositoryVersionControl RepositoryVersionControl
+repositoryVersionControl =
+  Common.repositoryVersionControlPath RepositoryVersionControl versionControlProject
+
+instance Orb.HasHandler RepositoryVersionControl where
+  type HandlerRequestBody RepositoryVersionControl = Int64
+  type HandlerResponses RepositoryVersionControl = PageResponses
+  type HandlerPermissionAction RepositoryVersionControl = OwnerSession
+  type HandlerMonad RepositoryVersionControl = Lockstep
+
+  routeHandler =
+    formHandler "Projects.Repository.VersionControl" (V.required F.reviewedField V.integral) $ \req owner ->
+      withProject owner (versionControlProject (Orb.reqRoute req)) $ \view -> do
+        directory <- stateDirectory
+        let
+          project = DB.entityKey (viewProject view)
+        changed <- allowVersionControl directory (DB.entityKey (ownerHuman owner)) (DB.entityKey (viewRepository view)) (Orb.reqBody req)
+        case changed of
+          Right () -> redirect (Common.projectLink project)
+          Left reason ->
+            Orb.return409
+              =<< ownerPage owner (ActiveProject project) (viewName view) [T.pack "Projects", viewName view] Nothing (projectPage view (OverviewTab Nothing) (Just (True, reason)))
 
 -- | The owner allows Lockstep to write its own branch in an adopted repository, or stops allowing it.
 newtype RepositoryWrite

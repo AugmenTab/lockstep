@@ -24,21 +24,28 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import Text.Show (Show, show)
 
+import Data.Text.Encoding qualified as TE
+import Lockstep.Effects.CommitView (CommitView (..), viewTool)
 import Lockstep.Effects.GitSupervisor
   ( Basis (..)
   , CommitMeta (..)
   , advanceBranch
   , blobId
   , branchHead
+  , checkOutPublished
   , commitChanges
   , commitDiff
   , createBranch
   , observeBasis
   , snapshotChanges
+  , stageAdoptedFiles
   , treeEntries
   , writeSnapshot
   )
+import Lockstep.Effects.Inventory (readInventory)
 import Lockstep.Kernel.GitBasis (Change (..), TreeEntry (..), TreeMode (..), commitIdFromText)
+import Lockstep.Kernel.Inventory (EntryContent (..), FolderInventory (..), approves, excludeLines)
+import Lockstep.Kernel.Inventory qualified as Inventory
 import Lockstep.Runs (changeDiff)
 
 tests :: TestTree
@@ -61,6 +68,13 @@ tests =
     , testCase "R2-B1: a diff (as the review and the evidence show it) runs no configured textconv, external diff or pager" inertDiff
     , testCase "R2-B2: a symbolic, dangling or non-commit development ref is refused; main, HEAD, index and files stay" symbolicRefs
     , testCase "R2-B2: a development branch at main's tip moves alone; main and the checkout stay" sameTip
+    , testCase "R4-B4: a published clone's checkout is complete only with every file as committed; an interrupted one is finished on retry" cloneCheckout
+    , testCase "R4-B4: a clone's checkout never overwrites a file the owner put in the folder; once it is moved away, the retry completes" cloneCheckoutConflict
+    , testCase "R4-B4: an adoption commits only the reviewed contents and modes: a same-size edit or a mode change is refused, nothing left" adoptionBoundToContents
+    , testCase "R4-B4: a clone's index that does not match its commit is refused and left as it is; restored, the checkout completes" cloneCheckoutDivergedIndex
+    , testCase "R4-B4: a clone's checkout runs no configured filter and converts nothing" cloneCheckoutInert
+    , testCase "R4-B4: a clone's checkout reads nothing through a linked folder, and its case probe leaves what is already there" cloneCheckoutConfined
+    , testCase "R4-B3: the conversation's read, list and search never follow a replacement ref" replacementRefsIgnored
     ]
 
 -- Fixtures ------------------------------------------------------------------------
@@ -483,6 +497,240 @@ sameTip =
     digest (repo <> "/.git/index") >>= (@?= indexBefore)
     gitIn repo ["status", "--porcelain"] >>= (@?= "")
     BS.readFile (repo <> "/a.txt") >>= (@?= "alpha\n")
+
+{- | A clone as 'Lockstep.Effects.GitSupervisor.cloneRepository' publishes it
+(no HTTPS here: a bare copy of the repository, made the folder's @.git@), with
+no index and no files: its checkout not begun.
+-}
+publishedClone :: FilePath -> FilePath -> IO ()
+publishedClone repo folder = do
+  void (gitIn repo ["clone", "--bare", "--quiet", repo, folder <> "/.git"])
+  void (gitIn (folder <> "/.git") ["config", "core.bare", "false"])
+
+cloneCheckout :: Assertion
+cloneCheckout =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+    createDirectory folder
+    publishedClone repo folder
+    -- An interrupted checkout: the index is there, the files are not. The index is no proof of completion.
+    void (gitIn folder ["read-tree", "HEAD"])
+    present <- doesFileExist (folder <> "/a.txt")
+    assertBool "the interrupted checkout wrote no file" (not present)
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    readSymbolicLink (folder <> "/link") >>= (@?= "a.txt")
+    executable <- fileMode <$> getFileStatus (folder <> "/bin/run.sh")
+    assertBool "the executable bit is checked out" (executable `div` 64 `mod` 2 == 1)
+    gitIn folder ["status", "--porcelain"] >>= (@?= "")
+    -- A file lost after a partial checkout is written again; complete, a retry changes nothing.
+    removeFile (folder <> "/nested/dir/c.txt")
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    ready (checkOutPublished folder)
+    gitIn folder ["status", "--porcelain"] >>= (@?= "")
+
+cloneCheckoutConflict :: Assertion
+cloneCheckoutConflict =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+    createDirectory folder
+    -- The destination changed while it was being cloned: the owner put files there.
+    writeFile (folder <> "/a.txt") "the owner's own\n"
+    writeFile (folder <> "/notes.txt") "the owner's notes\n"
+    publishedClone repo folder
+    refused <- refusal (checkOutPublished folder)
+    assertBool ("the checkout is not complete, and says which file: " <> T.unpack refused) ("checkout-incomplete" `T.isPrefixOf` refused && "a.txt" `T.isInfixOf` refused)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "the owner's own\n")
+    BS.readFile (folder <> "/notes.txt") >>= (@?= "the owner's notes\n")
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    -- Refused again while the owner's file is there: never overwritten.
+    again <- refusal (checkOutPublished folder)
+    assertBool "still incomplete" ("checkout-incomplete" `T.isPrefixOf` again)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "the owner's own\n")
+    -- The owner moves it away: the retry completes, and their other file stays.
+    removeFile (folder <> "/a.txt")
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
+    BS.readFile (folder <> "/notes.txt") >>= (@?= "the owner's notes\n")
+
+{- | R4 B4: an index that does not name the cloned commit (emptied during the
+setup, or changed by its owner) is refused before anything is written, and
+left as it is; once it matches again, the checkout completes.
+-}
+cloneCheckoutDivergedIndex :: Assertion
+cloneCheckoutDivergedIndex =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+    createDirectory folder
+    publishedClone repo folder
+    void (gitIn folder ["read-tree", "--empty"])
+    emptied <- refusal (checkOutPublished folder)
+    assertBool ("an emptied index is refused: " <> T.unpack emptied) ("checkout-index-diverged" `T.isPrefixOf` emptied)
+    listDirectory folder >>= (@?= [".git"])
+    void (gitIn folder ["read-tree", "HEAD"])
+    void (gitIn folder ["rm", "--cached", "-q", "a.txt"])
+    staged <- refusal (checkOutPublished folder)
+    assertBool ("a staged change is refused, and named: " <> T.unpack staged) ("checkout-index-diverged: a.txt" `T.isPrefixOf` staged)
+    staying <- gitIn folder ["diff-index", "--cached", "--name-only", "HEAD"]
+    staying @?= "a.txt\n"
+    listDirectory folder >>= (@?= [".git"])
+    void (gitIn folder ["reset", "-q"])
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
+    status <- gitIn folder ["status", "--porcelain"]
+    status @?= ""
+
+{- | R4 B4: a clone's checkout reads, checks and writes nothing through a
+linked folder, even when what it points to holds the committed bytes: it is
+refused and left with its target. A file or link already at the case probe's
+old fixed name in the Git directory is left as it is. Once the owner moves
+the link aside, the checkout completes.
+-}
+cloneCheckoutConfined :: Assertion
+cloneCheckoutConfined =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+      outside = tmp <> "/outside"
+      victim = tmp <> "/victim.txt"
+    createDirectory folder
+    publishedClone repo folder
+    void (gitIn folder ["read-tree", "HEAD"])
+    createDirectoryIfMissing True (outside <> "/dir")
+    writeFile (outside <> "/dir/c.txt") "gamma\n"
+    createSymbolicLink outside (folder <> "/nested")
+    writeFile victim "keep\n"
+    createSymbolicLink victim (folder <> "/.git/.lockstep-case-probe")
+    writeFile (folder <> "/.git/.LOCKSTEP-CASE-PROBE-OWN") "own\n"
+    linked <- refusal (checkOutPublished folder)
+    assertBool ("a linked folder is refused, though it holds the committed bytes: " <> T.unpack linked) ("checkout-path-linked: nested/dir/c.txt" `T.isPrefixOf` linked)
+    BS.readFile (outside <> "/dir/c.txt") >>= (@?= "gamma\n")
+    listDirectory outside >>= (@?= ["dir"])
+    BS.readFile victim >>= (@?= "keep\n")
+    readSymbolicLink (folder <> "/.git/.lockstep-case-probe") >>= (@?= victim)
+    BS.readFile (folder <> "/.git/.LOCKSTEP-CASE-PROBE-OWN") >>= (@?= "own\n")
+    removeFile (folder <> "/nested")
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/nested/dir/c.txt") >>= (@?= "gamma\n")
+    status <- gitIn folder ["status", "--porcelain"]
+    status @?= ""
+    BS.readFile victim >>= (@?= "keep\n")
+    probes <- L.filter (".lockstep-case-probe-" `L.isPrefixOf`) <$> listDirectory (folder <> "/.git")
+    probes @?= []
+
+{- | R4 B4: a clone's checkout runs no configured filter (in any scope the
+repository can name it) and converts nothing: the files are the committed
+bytes, and the filter's program never runs.
+-}
+cloneCheckoutInert :: Assertion
+cloneCheckoutInert =
+  withSystemTempDirectory "lockstep-inert" $ \tmp -> do
+    let
+      repo = tmp <> "/repo"
+      folder = tmp <> "/clone"
+      marker = tmp <> "/MARKER"
+      program = "sh -c 'echo ran >> " <> marker <> "; cat'"
+    createDirectory repo
+    void (gitIn repo ["init", "-q", "-b", "main"])
+    writeFile (repo <> "/.gitattributes") "*.txt filter=demo text eol=crlf\n"
+    writeFile (repo <> "/a.txt") "one\ntwo\n"
+    void (gitIn repo ["add", "-A"])
+    void (gitIn repo ["commit", "-q", "-m", "filtered"])
+    createDirectory folder
+    publishedClone repo folder
+    traverse_ (\key -> gitIn (folder <> "/.git") ["config", "filter.demo." <> key, program]) ["smudge", "clean", "process"]
+    void (gitIn (folder <> "/.git") ["config", "filter.demo.required", "true"])
+    ready (checkOutPublished folder)
+    doesFileExist marker >>= (@?= False)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "one\ntwo\n")
+    BS.readFile (folder <> "/.gitattributes") >>= (@?= "*.txt filter=demo text eol=crlf\n")
+
+{- | R4 B3: the conversation's tools read a commit's own objects: a
+replacement ref for it (@git replace@) is not followed by read, list or
+search.
+-}
+replacementRefsIgnored :: Assertion
+replacementRefsIgnored =
+  withSystemTempDirectory "lockstep-replace" $ \tmp -> do
+    let
+      repo = tmp <> "/repo"
+      head' = L.takeWhile (/= '\n') <$> gitIn repo ["rev-parse", "HEAD"]
+    createDirectory repo
+    void (gitIn repo ["init", "-q", "-b", "main"])
+    writeFile (repo <> "/a.txt") "original\n"
+    void (gitIn repo ["add", "a.txt"])
+    void (gitIn repo ["commit", "-q", "-m", "original"])
+    first <- head'
+    removeFile (repo <> "/a.txt")
+    writeFile (repo <> "/b.txt") "replacement\n"
+    void (gitIn repo ["add", "-A"])
+    void (gitIn repo ["commit", "-q", "-m", "replacement"])
+    second <- head'
+    void (gitIn repo ["replace", first, second])
+    followed <- gitIn repo ["ls-tree", "--name-only", first]
+    followed @?= "b.txt\n"
+    commit <- maybe (assertFailure "not a commit id") pure (commitIdFromText (T.pack first))
+    let
+      view = CommitView {viewRepository = repo, viewCommit = commit, viewAuthorized = pure (Right ())}
+      call op args = TE.decodeUtf8 <$> viewTool view (T.pack op) (TE.encodeUtf8 (T.pack ("{\"seq\": 1, \"op\": \"" <> op <> "\", \"args\": " <> args <> "}")))
+    readOne <- call "read" "{\"path\": \"a.txt\"}"
+    assertBool ("read gives the commit's own file: " <> T.unpack readOne) ("original" `T.isInfixOf` readOne && "\"ok\"" `T.isInfixOf` readOne)
+    listed <- call "list" "{\"path\": \"\"}"
+    assertBool ("list gives the commit's own tree: " <> T.unpack listed) ("a.txt" `T.isInfixOf` listed && not ("b.txt" `T.isInfixOf` listed))
+    found <- call "search" "{\"pattern\": \"replacement|original\", \"path\": \"\"}"
+    assertBool ("search finds only the commit's own content: " <> T.unpack found) ("a.txt" `T.isInfixOf` found && "original" `T.isInfixOf` found && not ("b.txt" `T.isInfixOf` found))
+
+adoptionBoundToContents :: Assertion
+adoptionBoundToContents =
+  withSystemTempDirectory "lockstep-adopt" $ \tmp -> do
+    let
+      folder = tmp <> "/notes"
+      starting = L.filter (".lockstep-start-" `L.isPrefixOf`)
+    createDirectory folder
+    writeFile (folder <> "/a.txt") "alpha\n"
+    writeFile (folder <> "/run.sh") "#!/bin/sh\n"
+    setFileMode (folder <> "/run.sh") 0o755
+    createSymbolicLink "a.txt" (folder <> "/link")
+    reviewed <- ready (readInventory folder)
+    let
+      contentOf path = Inventory.entryContent =<< L.find ((== path) . Inventory.entryPath) (inventoryEntries reviewed)
+      -- As the service checks it: the folder as it is then, and the index staged.
+      asNow staged = either (const False) (\found -> approves reviewed found staged) <$> readInventory folder
+      -- Only the index against the review (the folder's own entries not compared).
+      asStaged staged = pure (approves reviewed reviewed staged)
+      start check = refusal (stageAdoptedFiles folder "token" "main" (excludeLines reviewed) check meta)
+    contentOf "a.txt" @?= Just (EntryContent (blobId "alpha\n") False)
+    contentOf "run.sh" @?= Just (EntryContent (blobId "#!/bin/sh\n") True)
+    contentOf "link" @?= Just (EntryContent (blobId "a.txt") False)
+    -- An edit that keeps the size, after the review.
+    writeFile (folder <> "/a.txt") "ALPHA\n"
+    edited <- start asNow
+    edited @?= "not-approved"
+    -- The staged index itself must hold the reviewed bytes.
+    staleBytes <- start asStaged
+    staleBytes @?= "not-approved"
+    writeFile (folder <> "/a.txt") "alpha\n"
+    -- The same bytes, another mode.
+    setFileMode (folder <> "/run.sh") 0o644
+    staleMode <- start asStaged
+    staleMode @?= "not-approved"
+    setFileMode (folder <> "/run.sh") 0o755
+    left <- listDirectory folder
+    assertBool "a refused start leaves no repository and no unfinished build" (L.notElem ".git" left && L.null (starting left))
+    -- As reviewed: committed exactly so.
+    commit <- ready (stageAdoptedFiles folder "token" "main" (excludeLines reviewed) asNow meta)
+    tree <- gitIn folder ["--git-dir=" <> folder <> "/.lockstep-start-token", "ls-tree", "-r", T.unpack commit]
+    L.sort (L.lines tree)
+      @?= L.sort
+        [ "100644 blob " <> T.unpack (blobId "alpha\n") <> "\ta.txt"
+        , "120000 blob " <> T.unpack (blobId "a.txt") <> "\tlink"
+        , "100755 blob " <> T.unpack (blobId "#!/bin/sh\n") <> "\trun.sh"
+        ]
 
 -- | Whether git exited 0.
 gitExitCode :: FilePath -> [String] -> IO Bool

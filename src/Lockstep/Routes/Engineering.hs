@@ -42,6 +42,7 @@ import Data.Char qualified as Char
 import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orb qualified
 import Orville.PostgreSQL qualified as O
@@ -53,6 +54,7 @@ import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
+import Lockstep.Data.Notice (episodeFromText)
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Engine
@@ -112,6 +114,10 @@ data EngineeringForm
   , formShownRun :: Maybe RunId
   , formShownRevision :: Maybe Int32
   , formRenewUsage :: Bool
+  , formEpisode :: Maybe Time.UTCTime
+  -- ^ when the question answered began, as the page showed it
+  , formFromInbox :: Bool
+  -- ^ answered from the Inbox, which is shown again after
   }
 
 instance Orb.HasHandler EngineeringPost where
@@ -128,6 +134,8 @@ instance Orb.HasHandler EngineeringPost where
           <*> V.optional F.runField identityValidator
           <*> V.optional F.contractRevisionField V.integral
           <*> V.checkbox F.renewUsageField
+          <*> V.optional F.episodeField (V.text `V.chain` V.eitherValidator episodeFromText)
+          <*> fmap (== T.pack "inbox") (V.optionalText F.returnField)
       )
       $ \req owner -> do
         let
@@ -137,10 +145,11 @@ instance Orb.HasHandler EngineeringPost where
           consent = if formRenewUsage body then AuthorizeDespiteUnknown else KeepUsageGate
           human = DB.entityKey (ownerHuman owner)
           workspace = DB.entityKey (ownerWorkspace owner)
+          outdated = T.pack "This run is not waiting for you now (the page was out of date). Look at it again, then decide."
           -- Only a run of this project that waits for the person (R2-B8): a stale page changes nothing.
           waiting act = do
             found <- attentionRunOf project (formShownRun body)
-            maybe (pure (Left (T.pack "This run is not waiting for you now (the page was out of date). Look at it again, then decide."))) (act . DB.entityKey) found
+            maybe (pure (Left outdated)) (act . DB.entityKey) found
         withProject owner project $ \view -> do
           let
             start
@@ -153,13 +162,16 @@ instance Orb.HasHandler EngineeringPost where
               PauseAction -> Right () <$ pauseEngineer human project
               StopAction -> Right () <$ stopEngineer human project
               StopRunAction -> waiting (fmap Right . requestStop)
-              ResumeAction -> waiting (\run -> resumeRun workspace run (formAnswer body) consent)
+              ResumeAction ->
+                case formEpisode body of
+                  Just episode -> waiting (\run -> resumeRun workspace human run episode (formAnswer body) consent)
+                  Nothing -> pure (Left outdated)
               ApproveAction ->
-                case (formShownRun body, formShownRevision body) of
-                  (Just _, Just shown) -> waiting (\run -> approveRevision workspace human run shown consent)
+                case (formShownRun body, formShownRevision body, formEpisode body) of
+                  (Just _, Just shown, Just episode) -> waiting (\run -> approveRevision workspace human run episode shown consent)
                   _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
           case outcome of
-            Right () -> redirect (Common.projectLink project)
+            Right () -> redirect (if formFromInbox body then Common.inboxLink else Common.projectLink project)
             Left reason -> overviewWith Orb.return409 owner view reason
 
 overviewWith :: (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond
@@ -435,8 +447,8 @@ instance Orb.HasHandler WorkDecisionPost where
           Just (project, _) -> do
             outcome <-
               case decisionChoice route of
-                AcceptDecision -> acceptWork unit result
-                CorrectDecision -> correctWork unit result (formCorrection body)
+                AcceptDecision -> acceptWork (DB.entityKey (ownerHuman owner)) unit result
+                CorrectDecision -> correctWork (DB.entityKey (ownerHuman owner)) unit result (formCorrection body)
             case outcome of
               Right () -> redirect (Common.projectQueueLink (DB.entityKey project))
               Left reason -> reviewResponse Orb.return409 owner (DB.entityKey project) Nothing (Just (True, reason))

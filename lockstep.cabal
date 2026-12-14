@@ -43,14 +43,21 @@ library
       Lockstep.Components.Board
       Lockstep.Components.Capacity
       Lockstep.Components.Common
+      Lockstep.Components.Conversation
       Lockstep.Components.Engineering
       Lockstep.Components.Icon
+      Lockstep.Components.Inbox
+      Lockstep.Components.Inventory
       Lockstep.Components.Page
       Lockstep.Components.Pages
+      Lockstep.Components.Planning
       Lockstep.Components.Setup
       Lockstep.Config
+      Lockstep.Conversation
       Lockstep.Data.BranchName
+      Lockstep.Data.CloneSource
       Lockstep.Data.Commit
+      Lockstep.Data.Conversation
       Lockstep.Data.Dependency
       Lockstep.Data.Engineer
       Lockstep.Data.Engineering
@@ -59,6 +66,8 @@ library
       Lockstep.Data.Human
       Lockstep.Data.Identity
       Lockstep.Data.JsonSchema
+      Lockstep.Data.Notice
+      Lockstep.Data.Planning
       Lockstep.Data.Project
       Lockstep.Data.ProjectConfiguration
       Lockstep.Data.Repository
@@ -73,6 +82,7 @@ library
       Lockstep.Database.Functions
       Lockstep.Database.Migrate
       Lockstep.Database.Schema
+      Lockstep.Database.Schema.Conversation
       Lockstep.Database.Schema.Engineering
       Lockstep.Database.Schema.Human
       Lockstep.Database.Schema.Project
@@ -80,8 +90,10 @@ library
       Lockstep.Database.Schema.Session
       Lockstep.Database.Schema.WorkUnit
       Lockstep.Database.Triggers
+      Lockstep.Effects.CommitView
       Lockstep.Effects.Git
       Lockstep.Effects.GitSupervisor
+      Lockstep.Effects.Inventory
       Lockstep.Effects.Process
       Lockstep.Effects.Provider
       Lockstep.Effects.Sync
@@ -98,18 +110,25 @@ library
       Lockstep.Kernel.Enum
       Lockstep.Kernel.GitBasis
       Lockstep.Kernel.Identity
+      Lockstep.Kernel.Inventory
+      Lockstep.Kernel.Plan
       Lockstep.Kernel.Queue
       Lockstep.Kernel.Repository
       Lockstep.Kernel.Runner
       Lockstep.Kernel.Schedule
       Lockstep.Mounts
+      Lockstep.Notices
+      Lockstep.Planning
       Lockstep.Projects
       Lockstep.ProviderAccount
       Lockstep.Routes
       Lockstep.Routes.Common
+      Lockstep.Routes.Conversation
       Lockstep.Routes.Engineering
       Lockstep.Routes.Home
+      Lockstep.Routes.Inbox
       Lockstep.Routes.Overrides
+      Lockstep.Routes.Planning
       Lockstep.Routes.Projects
       Lockstep.Routes.Respond
       Lockstep.Routes.Session
@@ -155,6 +174,7 @@ library
     , json-fleece-core
     , memory
     , mtl
+    , network-uri
     , non-empty-text
     , orb
     , orville-postgresql
@@ -265,10 +285,13 @@ test-suite lockstep-unit
   main-is: Main.hs
   other-modules:
       Lockstep.ConfigTest
+      Lockstep.Data.CloneSourceTest
       Lockstep.Engine.EndingTest
       Lockstep.Kernel.CandidateTest
       Lockstep.Kernel.EngineeringTest
       Lockstep.Kernel.GitBasisTest
+      Lockstep.Kernel.InventoryTest
+      Lockstep.Kernel.PlanTest
       Lockstep.Kernel.QueueTest
       Lockstep.Kernel.RemoteTest
       Lockstep.Kernel.RepositoryTest

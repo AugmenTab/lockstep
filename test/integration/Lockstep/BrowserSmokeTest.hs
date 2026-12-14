@@ -40,6 +40,7 @@ import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Session (findOwner, mintLaunchGrant)
 import Lockstep.Support.Project (waitForSetup)
 import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, header, measureHost, openSession, post, withService)
+import System.IO (writeFile)
 
 tests :: TestTree
 tests =
@@ -47,7 +48,85 @@ tests =
     "R1 browser smoke (headless Chromium, no npm)"
     [ testCase "open, drag, refuse, keyboard controls, themes and a narrow window" smoke
     , testCase "continuous engineering: Pause all, Engineers, limits, providers, models, and a question answered beside the live panel" capacityPages
+    , testCase "R4: Talk to Engineer, Requirements & plan, the Inbox, and a folder without Git reviewed and started" conversationPages
     ]
+
+{- | The R4 pages. The service's machinery refuses every model call, so a
+message's reply fails honestly and can be sent again; a folder without Git is
+reviewed and then started by a press of its button.
+-}
+conversationPages :: Assertion
+conversationPages =
+  withAtlas $ \service project grant shots -> do
+    cookie <- openSession service
+    let
+      notes = serviceRoot service <> "/notes"
+    createDirectoryIfMissing True (notes <> "/src")
+    writeFile (notes <> "/README.md") "The owner's notes.\n"
+    writeFile (notes <> "/src/app.py") "print('hello')\n"
+    writeFile (notes <> "/.env") "TOKEN=not-for-git\n"
+    adopted <-
+      post service (Just cookie) "/projects/setup" [("mode", "direct"), ("action", "create"), ("kind", "existing"), ("name", "Notes"), ("description", "Notes without Git."), ("repository", "local"), ("location", notes), ("sources", "direct")]
+    notesProject <-
+      maybe (assertFailure ("adopting the folder answered " <> show (replyStatus adopted))) pure $
+        header "Location" adopted >>= T.stripPrefix (T.pack "/projects/") >>= parseIdentity
+    let
+      base = "http://127.0.0.1:" <> show (servicePort service)
+      projectPath = "/projects/" <> T.unpack (identityText project)
+      notesPath = "/projects/" <> T.unpack (identityText (notesProject :: ProjectId))
+      shot name = step "screenshot" [str "path" (shots <> "/r4-" <> name <> ".png")]
+      waitFor label expression = step "wait_for" [str "label" label, str "expression" expression]
+      open label path = step "open" [str "label" label, str "url" (base <> path)]
+      press selector = step "press" [str "selector" selector]
+      shows' text = "document.body.innerText.includes('" <> text <> "')"
+      reloading condition = "(" <> condition <> ") || (location.reload(), false)"
+      viewport width height mobile = step "viewport" [num "width" width, num "height" height, Key.fromString "mobile" .= mobile]
+      steps =
+        [ viewport 1440 1000 False
+        , open "session" ("/session/new#" <> T.unpack grant)
+        , waitFor "home" (shows' "Atlas")
+        , open "talk" (projectPath <> "/talk")
+        , waitFor "talk_ready" "document.querySelector('#conversation-input') !== null"
+        , step "type" [str "selector" "#conversation-input", str "text" "How should the parser be structured?"]
+        , press "form.conversation-compose button[type=submit]"
+        , waitFor "message_kept" (shows' "How should the parser be structured?")
+        , waitFor "reply_settled" (reloading (shows' "Send again"))
+        , shot "talk"
+        , open "requirements" (projectPath <> "/documents/requirements")
+        , waitFor "requirements_ready" (shows' "Requirements")
+        , shot "requirements"
+        , open "plan" (projectPath <> "/documents/plan")
+        , waitFor "plan_ready" (shows' "plan")
+        , shot "plan"
+        , open "inbox" "/inbox"
+        , waitFor "inbox_ready" (shows' "Inbox")
+        , shot "inbox"
+        , open "review" notesPath
+        , waitFor "review_shown" (reloading (shows' "Start version control here" <> " && " <> shows' ".env"))
+        , shot "folder-review"
+        , press "#repository-status form button[type=submit]"
+        , waitFor "started" (reloading (shows' "Latest commit"))
+        , shot "folder-started"
+        , viewport 390 844 True
+        ]
+          <> L.concat
+            [ [ open ("narrow_" <> name) path
+              , waitFor ("fits_" <> name) "document.documentElement.scrollWidth <= window.innerWidth + 1"
+              , shot ("narrow-" <> name)
+              ]
+            | (name, path) <- [("talk", projectPath <> "/talk"), ("inbox", "/inbox"), ("plan", projectPath <> "/documents/plan")]
+            ]
+          <> [step "errors" [str "label" "page_error"]]
+    observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
+    [ key
+      | key <-
+          ["home", "talk_ready", "message_kept", "reply_settled", "requirements_ready", "plan_ready", "inbox_ready", "review_shown", "started", "fits_talk", "fits_inbox", "fits_plan"]
+      , L.lookup key observed /= Just "true"
+      ]
+      @?= []
+    [v | ("page_error", v) <- observed] @?= []
+    committed <- readProcessWithExitCode "git" ["-C", notes, "ls-tree", "-r", "--name-only", "HEAD"] ""
+    committed @?= (ExitSuccess, "README.md\nsrc/app.py\n", "")
 
 {- | The pages of continuous engineering. The service's machinery refuses
 everything, so once started the Engineer takes each Ready unit and asks about

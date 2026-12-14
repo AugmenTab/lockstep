@@ -21,6 +21,7 @@ module Lockstep.Routes.Common
   , projectConfigurationPath
   , repositoryRetryPath
   , repositoryWritePath
+  , repositoryVersionControlPath
   , newWorkPath
   , workPath
   , workUnitPath
@@ -41,6 +42,15 @@ module Lockstep.Routes.Common
   , runArtifactPath
   , workDecisionPath
   , providerActionPath
+  , documentsPath
+  , planningPath
+  , projectTalkPath
+  , unitTalkPath
+  , reviewTalkPath
+  , talkPath
+  , inboxViewPath
+  , inboxEntryPath
+  , inboxActionPath
 
     -- * Links
   , linkText
@@ -59,6 +69,7 @@ module Lockstep.Routes.Common
   , saveConfigurationLink
   , repositoryRetryLink
   , repositoryWriteLink
+  , repositoryVersionControlLink
   , newWorkLink
   , createWorkLink
   , workUnitLink
@@ -81,6 +92,15 @@ module Lockstep.Routes.Common
   , runArtifactLink
   , workDecisionLink
   , providerActionLink
+  , documentsLink
+  , planningLink
+  , projectTalkLink
+  , unitTalkLink
+  , reviewTalkLink
+  , talkLink
+  , inboxViewLink
+  , inboxEntryLink
+  , inboxActionLink
 
     -- * Values in paths
   , setupModeParam
@@ -98,6 +118,14 @@ module Lockstep.Routes.Common
   , workDecisionText
   , ProviderAction (..)
   , providerActionText
+  , DocSection (..)
+  , PlanningAction (..)
+  , TalkAction (..)
+  , InboxFilter (..)
+  , inboxFilterText
+  , InboxScope (..)
+  , inboxScopeText
+  , InboxAction (..)
   ) where
 
 import Beeline.HTTP.Client qualified as H
@@ -109,7 +137,7 @@ import Flipstone.Prelude
 
 import Lockstep.Data.Identity (identityParam)
 import Lockstep.Kernel.Enum (parseEnumText)
-import Lockstep.Kernel.Identity (DependencyId (..), ProjectId (..), RunId (..), WorkUnitId (..))
+import Lockstep.Kernel.Identity (DependencyId (..), NoticeId (..), ProjectId (..), RunId (..), WorkUnitId (..), identityText, parseIdentity)
 import Lockstep.Setup (SetupMode, setupModeText)
 
 setupModeParam :: R.ParameterDefinition SetupMode
@@ -250,6 +278,127 @@ providerActionText action =
     SendCodeAction -> "code"
     ReleaseHoldAction -> "release-hold"
 
+-- | A part of the Requirements & plan tab.
+data DocSection
+  = RequirementsSection
+  | PlanSection
+  | DecisionsSection
+  deriving (Bounded, Enum, Eq)
+
+docSectionText :: DocSection -> T.Text
+docSectionText section =
+  case section of
+    RequirementsSection -> "requirements"
+    PlanSection -> "plan"
+    DecisionsSection -> "decisions"
+
+-- | What a person changes in a project's requirements, decisions or plan.
+data PlanningAction
+  = SaveRequirementsAction
+  | ApproveRequirementsAction
+  | DiscardRequirementsAction
+  | RecordDecisionAction
+  | WithdrawDecisionAction
+  | StartPlanAction
+  | SavePlanUnitAction
+  | RemovePlanUnitAction
+  | ImportPlanAction
+  | RebasePlanAction
+  | ApprovePlanAction
+  | ApproveStartAction
+  | DiscardPlanAction
+  deriving (Bounded, Enum, Eq)
+
+planningActionText :: PlanningAction -> T.Text
+planningActionText action =
+  case action of
+    SaveRequirementsAction -> "save-requirements"
+    ApproveRequirementsAction -> "approve-requirements"
+    DiscardRequirementsAction -> "discard-requirements"
+    RecordDecisionAction -> "record-decision"
+    WithdrawDecisionAction -> "withdraw-decision"
+    StartPlanAction -> "start-plan"
+    SavePlanUnitAction -> "save-plan-unit"
+    RemovePlanUnitAction -> "remove-plan-unit"
+    ImportPlanAction -> "import-plan"
+    RebasePlanAction -> "use-current-requirements"
+    ApprovePlanAction -> "approve-plan"
+    ApproveStartAction -> "approve-and-start"
+    DiscardPlanAction -> "discard-plan"
+
+-- | What a person does in a conversation with the Engineer.
+data TalkAction
+  = SendAction
+  | AskPlanAction
+  | CancelReplyAction
+  | SendAgainAction
+  | CaptureRequirementAction
+  | CaptureDecisionAction
+  | AddWorkAction
+  deriving (Bounded, Enum, Eq)
+
+talkActionText :: TalkAction -> T.Text
+talkActionText action =
+  case action of
+    SendAction -> "send"
+    AskPlanAction -> "ask-plan"
+    CancelReplyAction -> "cancel"
+    SendAgainAction -> "send-again"
+    CaptureRequirementAction -> "capture-requirement"
+    CaptureDecisionAction -> "capture-decision"
+    AddWorkAction -> "add-work"
+
+-- | Which Inbox entries are shown.
+data InboxFilter
+  = NeedsResponseFilter
+  | UnreadFilter
+  | AllFilter
+  | AnsweredFilter
+  deriving (Bounded, Enum, Eq)
+
+inboxFilterText :: InboxFilter -> T.Text
+inboxFilterText filter' =
+  case filter' of
+    NeedsResponseFilter -> "needs-response"
+    UnreadFilter -> "unread"
+    AllFilter -> "all"
+    AnsweredFilter -> "answered"
+
+-- | Every project's entries, or one project's.
+data InboxScope
+  = AllProjects
+  | OneProject ProjectId
+  deriving (Eq)
+
+inboxScopeText :: InboxScope -> T.Text
+inboxScopeText scope =
+  case scope of
+    AllProjects -> "all"
+    OneProject p -> identityText p
+
+inboxScopeFromText :: T.Text -> Maybe InboxScope
+inboxScopeFromText t
+  | t == "all" = Just AllProjects
+  | otherwise = OneProject <$> parseIdentity t
+
+inboxScopeParam :: R.ParameterDefinition InboxScope
+inboxScopeParam =
+  R.convertParam Nothing (maybe (Left "unknown scope") Right . inboxScopeFromText) inboxScopeText (R.textParam "scope")
+
+-- | What a person does in the Inbox.
+data InboxAction
+  = ShowAction
+  | MarkReadAction
+  | MarkUnreadAction
+  deriving (Bounded, Enum, Eq)
+
+inboxActionText :: InboxAction -> T.Text
+inboxActionText action =
+  case action of
+    ShowAction -> "show"
+    MarkReadAction -> "read"
+    MarkUnreadAction -> "unread"
+
 enumParam :: (Bounded a, Enum a) => T.Text -> (a -> T.Text) -> R.ParameterDefinition a
 enumParam name toText =
   R.convertParam
@@ -327,6 +476,10 @@ repositoryRetryPath constructor accessor =
 repositoryWritePath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
 repositoryWritePath constructor accessor =
   projectSubPath "repository" constructor accessor /- "write"
+
+repositoryVersionControlPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+repositoryVersionControlPath constructor accessor =
+  projectSubPath "repository" constructor accessor /- "version-control"
 
 newWorkPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
 newWorkPath constructor accessor =
@@ -443,6 +596,67 @@ providerActionPath :: R.Router r => (ProviderAction -> route) -> (route -> Provi
 providerActionPath constructor accessor =
   R.make constructor /- "settings" /- "provider" /+ R.Param (enumParam "action" providerActionText) accessor
 
+documentsPath :: R.Router r => (ProjectId -> DocSection -> route) -> (route -> ProjectId) -> (route -> DocSection) -> R.Builder r route route
+documentsPath constructor projectOf sectionOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "documents"
+    /+ R.Param (enumParam "section" docSectionText) sectionOf
+
+planningPath :: R.Router r => (ProjectId -> PlanningAction -> route) -> (route -> ProjectId) -> (route -> PlanningAction) -> R.Builder r route route
+planningPath constructor projectOf actionOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "planning"
+    /+ R.Param (enumParam "action" planningActionText) actionOf
+
+projectTalkPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+projectTalkPath =
+  projectSubPath "talk"
+
+unitTalkPath :: R.Router r => (WorkUnitId -> route) -> (route -> WorkUnitId) -> R.Builder r route route
+unitTalkPath constructor accessor =
+  workUnitPath constructor accessor /- "talk"
+
+reviewTalkPath :: R.Router r => (ProjectId -> RunId -> route) -> (route -> ProjectId) -> (route -> RunId) -> R.Builder r route route
+reviewTalkPath constructor projectOf runOf =
+  runPath constructor projectOf runOf /- "talk"
+
+talkPath :: R.Router r => (ProjectId -> TalkAction -> route) -> (route -> ProjectId) -> (route -> TalkAction) -> R.Builder r route route
+talkPath constructor projectOf actionOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "talk"
+    /+ R.Param (enumParam "action" talkActionText) actionOf
+
+inboxViewPath :: R.Router r => (InboxFilter -> InboxScope -> route) -> (route -> InboxFilter) -> (route -> InboxScope) -> R.Builder r route route
+inboxViewPath constructor filterOf scopeOf =
+  R.make constructor
+    /- "inbox"
+    /+ R.Param (enumParam "filter" inboxFilterText) filterOf
+    /+ R.Param inboxScopeParam scopeOf
+
+inboxEntryPath ::
+  R.Router r =>
+  (InboxFilter -> InboxScope -> NoticeId -> route) ->
+  (route -> InboxFilter) ->
+  (route -> InboxScope) ->
+  (route -> NoticeId) ->
+  R.Builder r route route
+inboxEntryPath constructor filterOf scopeOf noticeOf =
+  R.make constructor
+    /- "inbox"
+    /+ R.Param (enumParam "filter" inboxFilterText) filterOf
+    /+ R.Param inboxScopeParam scopeOf
+    /+ R.Param (identityParam "notice") noticeOf
+
+inboxActionPath :: R.Router r => (InboxAction -> route) -> (route -> InboxAction) -> R.Builder r route route
+inboxActionPath constructor accessor =
+  R.make constructor /- "inbox" /- "do" /+ R.Param (enumParam "action" inboxActionText) accessor
+
 -- Links ------------------------------------------------------------------------
 
 newtype ByProject
@@ -523,6 +737,10 @@ saveConfigurationLink project =
 repositoryRetryLink :: ProjectId -> B.RelativeURL B.Post
 repositoryRetryLink project =
   B.post (ByProject project) (repositoryRetryPath ByProject byProject)
+
+repositoryVersionControlLink :: ProjectId -> B.RelativeURL B.Post
+repositoryVersionControlLink project =
+  B.post (ByProject project) (repositoryVersionControlPath ByProject byProject)
 
 repositoryWriteLink :: ProjectId -> B.RelativeURL B.Post
 repositoryWriteLink project =
@@ -646,3 +864,57 @@ newtype ByProviderAction
 providerActionLink :: ProviderAction -> B.RelativeURL B.Post
 providerActionLink action =
   B.post (ByProviderAction action) (providerActionPath ByProviderAction byProviderAction)
+
+data BySection'
+  = BySection' ProjectId DocSection
+
+documentsLink :: ProjectId -> DocSection -> B.RelativeURL B.Get
+documentsLink project section =
+  B.get (BySection' project section) (documentsPath BySection' (\(BySection' p _) -> p) (\(BySection' _ s) -> s))
+
+data ByPlanning
+  = ByPlanning ProjectId PlanningAction
+
+planningLink :: ProjectId -> PlanningAction -> B.RelativeURL B.Post
+planningLink project action =
+  B.post (ByPlanning project action) (planningPath ByPlanning (\(ByPlanning p _) -> p) (\(ByPlanning _ a) -> a))
+
+projectTalkLink :: ProjectId -> B.RelativeURL B.Get
+projectTalkLink project =
+  B.get (ByProject project) (projectTalkPath ByProject byProject)
+
+unitTalkLink :: WorkUnitId -> B.RelativeURL B.Get
+unitTalkLink unit =
+  B.get (ByUnit unit) (unitTalkPath ByUnit byUnit)
+
+reviewTalkLink :: ProjectId -> RunId -> B.RelativeURL B.Get
+reviewTalkLink project run =
+  B.get (ByRun project run) (reviewTalkPath ByRun (\(ByRun p _) -> p) (\(ByRun _ r) -> r))
+
+data ByTalk
+  = ByTalk ProjectId TalkAction
+
+talkLink :: ProjectId -> TalkAction -> B.RelativeURL B.Post
+talkLink project action =
+  B.post (ByTalk project action) (talkPath ByTalk (\(ByTalk p _) -> p) (\(ByTalk _ a) -> a))
+
+data ByInbox
+  = ByInbox InboxFilter InboxScope
+
+inboxViewLink :: InboxFilter -> InboxScope -> B.RelativeURL B.Get
+inboxViewLink filter' scope =
+  B.get (ByInbox filter' scope) (inboxViewPath ByInbox (\(ByInbox f _) -> f) (\(ByInbox _ s) -> s))
+
+data ByEntry
+  = ByEntry InboxFilter InboxScope NoticeId
+
+inboxEntryLink :: InboxFilter -> InboxScope -> NoticeId -> B.RelativeURL B.Get
+inboxEntryLink filter' scope notice =
+  B.get (ByEntry filter' scope notice) (inboxEntryPath ByEntry (\(ByEntry f _ _) -> f) (\(ByEntry _ s _) -> s) (\(ByEntry _ _ n) -> n))
+
+newtype ByInboxAction
+  = ByInboxAction {byInboxAction :: InboxAction}
+
+inboxActionLink :: InboxAction -> B.RelativeURL B.Post
+inboxActionLink action =
+  B.post (ByInboxAction action) (inboxActionPath ByInboxAction byInboxAction)

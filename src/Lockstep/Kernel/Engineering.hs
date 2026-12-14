@@ -141,6 +141,8 @@ data Role
   = Planner
   | Implementer
   | Reviewer
+  | -- | the Engineer in a project's conversation (R4): it answers, it never changes anything
+    Conversation
   deriving (Bounded, Enum, Eq, Show)
 
 roleText :: Role -> T.Text
@@ -150,6 +152,7 @@ roleText role =
       Planner -> "planner"
       Implementer -> "implementer"
       Reviewer -> "reviewer"
+      Conversation -> "conversation"
 
 roleLabel :: Role -> T.Text
 roleLabel role =
@@ -158,12 +161,15 @@ roleLabel role =
       Planner -> "Planner"
       Implementer -> "Implementer"
       Reviewer -> "Reviewer"
+      Conversation -> "Conversation"
 
 {- | The tools a role's invocation is given (R2-B4). Only the Implementer
 writes or runs commands; the Planner and the Reviewer only read, list and
 search, as an account that may not write the workspace, so a command cannot
-change the code they plan or review. Every tool runs in the project's
-development VM, never where the provider runs.
+change the code they plan or review. Every engineering tool runs in the
+project's development VM, never where the provider runs. The conversation's
+read, list and search are answered by Lockstep itself from one commit's Git
+objects ('Lockstep.Engine.Machinery'): nothing it does can write.
 -}
 roleTools :: Role -> [T.Text]
 roleTools role =

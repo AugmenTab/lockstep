@@ -34,6 +34,9 @@ module Lockstep.Data.Repository
   , StagedDirectory (..)
   , stagedDirectoryField
   , developmentHeadField
+  , SeenGitDirectory (..)
+  , seenGitDirectoryField
+  , candidateGitDirectoryField
   , writable
   ) where
 
@@ -46,11 +49,13 @@ import Orville.PostgreSQL qualified as O
 import Text.Show (show)
 
 import Lockstep.Data.Commit (commitIdField)
+import Lockstep.Data.Fleece (fleeceField)
 import Lockstep.Data.HostPath (HostPath)
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Kernel.GitBasis (CommitId)
 import Lockstep.Kernel.Identity (EngineerId, HumanId, RepositoryId (..), identityText)
+import Lockstep.Kernel.Inventory (EntryContent (..), FolderInventory (..), InventoryEntry (..), entryKindFromText, entryKindText)
 import Lockstep.Kernel.Repository
   ( AuthoritativeRemote (..)
   , PhysicalId (..)
@@ -77,9 +82,37 @@ data Repository
   is shared read-only until then, and again once that is revoked
   -}
   , repositoryDevelopmentHead :: Maybe CommitId
+  , repositorySeenGitDirectory :: Maybe SeenGitDirectory
+  , repositoryCandidateGitDirectory :: Maybe SeenGitDirectory
+  {- ^ the Git directory as this service saw it before the request now awaited
+  was made, to be confirmed by that request's answer
+  -}
   }
 
 type instance Entity.EntityKey Repository = RepositoryId
+
+{- | The repository's Git directory as this service sees it
+('Lockstep.Foundation.Filesystem.directoryIdentity'), recorded only once the
+service saw the same directory before a request was made and again when the
+launcher's answer to it, confirming that the folder holds the recognized Git
+directory ('GitIdentity'), was taken: the answer is then about that directory.
+Forgotten whenever the service starts (these numbers need not survive a
+restart) until it is confirmed again. What reads the repository without the
+launcher (the conversation, R4) reads only the Git directory that is still
+this one.
+-}
+newtype SeenGitDirectory
+  = SeenGitDirectory T.Text
+  deriving (Eq)
+
+seenGitDirectoryField :: O.FieldDefinition O.Nullable (Maybe SeenGitDirectory)
+seenGitDirectoryField =
+  O.nullableField (O.coerceField (O.unboundedTextField "git_directory_seen"))
+
+-- | The Git directory seen before the request awaited now ('repositoryCandidateGitDirectory').
+candidateGitDirectoryField :: O.FieldDefinition O.Nullable (Maybe SeenGitDirectory)
+candidateGitDirectoryField =
+  O.nullableField (O.coerceField (O.unboundedTextField "git_directory_candidate"))
 
 {- | The directory in which Lockstep built a new project's repository and has
 not yet published it, identified as the service sees it
@@ -194,17 +227,27 @@ writable repository =
     CreatedByLockstep -> True
     AdoptedExisting -> isJust (repositoryWriteGrant repository)
 
+{- | Where the repository's setup is. An adopted folder without Git (R4)
+waits for its owner with the inventory they review
+('NeedsVersionControl'); once they allow it, Lockstep starts version control
+there with what that inventory includes ('StartingVersionControl'), then
+inspects the repository like any other.
+-}
 data SetupState
   = AwaitingAccess
   | SetupReady
   | SetupFailed T.Text
+  | NeedsVersionControl FolderInventory
+  | StartingVersionControl FolderInventory
   deriving (Eq)
 
--- | The stored kind of a 'SetupState'; a failure's reason is stored beside it.
+-- | The stored kind of a 'SetupState'; a failure's reason, or the inventory, is stored beside it.
 data SetupStatus
   = StatusAwaitingAccess
   | StatusReady
   | StatusFailed
+  | StatusNeedsVersionControl
+  | StatusStartingVersionControl
   deriving (Bounded, Enum, Eq)
 
 setupStatusText :: SetupStatus -> T.Text
@@ -214,6 +257,8 @@ setupStatusText status =
       StatusAwaitingAccess -> "awaiting-access"
       StatusReady -> "ready"
       StatusFailed -> "failed"
+      StatusNeedsVersionControl -> "needs-version-control"
+      StatusStartingVersionControl -> "starting-version-control"
 
 setupStatus :: SetupState -> SetupStatus
 setupStatus state =
@@ -221,6 +266,8 @@ setupStatus state =
     AwaitingAccess -> StatusAwaitingAccess
     SetupReady -> StatusReady
     SetupFailed _ -> StatusFailed
+    NeedsVersionControl _ -> StatusNeedsVersionControl
+    StartingVersionControl _ -> StatusStartingVersionControl
 
 setupStatusField :: O.FieldDefinition O.NotNull SetupStatus
 setupStatusField =
@@ -233,15 +280,48 @@ setupMarshaller =
       case state of
         SetupFailed reason -> Just reason
         _ -> Nothing
-    fromColumns status reason =
+    inventory state =
+      case state of
+        NeedsVersionControl i -> Just i
+        StartingVersionControl i -> Just i
+        _ -> Nothing
+    lost = SetupFailed (T.pack "The folder's reviewed contents were not kept. Choose Try again to review them again.")
+    fromColumns status reason reviewed =
       case status of
         StatusAwaitingAccess -> AwaitingAccess
         StatusReady -> SetupReady
         StatusFailed -> SetupFailed (fromMaybe T.empty reason)
+        StatusNeedsVersionControl -> maybe lost NeedsVersionControl reviewed
+        StatusStartingVersionControl -> maybe lost StartingVersionControl reviewed
   in
     fromColumns
       <$> O.marshallField setupStatus setupStatusField
       <*> O.marshallField failure (O.nullableField (O.unboundedTextField "setup_failure"))
+      <*> O.marshallField inventory (O.nullableField (fleeceField inventorySchema "setup_inventory"))
+
+inventorySchema :: FC.Fleece t => FC.Schema t FolderInventory
+inventorySchema =
+  FC.object $
+    FC.constructor FolderInventory
+      #+ FC.required "entries" inventoryEntries (FC.list entrySchema)
+      #+ FC.required "complete" inventoryComplete FC.boolean
+
+entrySchema :: FC.Fleece t => FC.Schema t InventoryEntry
+entrySchema =
+  FC.object $
+    FC.constructor InventoryEntry
+      #+ FC.required "path" entryPath FC.text
+      #+ FC.required "kind" entryKind (FC.validateNamed (FC.unqualifiedName "EntryKind") entryKindText entryKindFromText FC.text)
+      #+ FC.required "bytes" entryBytes FC.integer
+      #+ FC.required "repository" entryRepository FC.boolean
+      #+ FC.optional "content" entryContent contentSchema
+
+contentSchema :: FC.Fleece t => FC.Schema t EntryContent
+contentSchema =
+  FC.object $
+    FC.constructor EntryContent
+      #+ FC.required "blob" contentBlob FC.text
+      #+ FC.required "executable" contentExecutable FC.boolean
 
 -- | What was observed of the repository when it was set up.
 data Inspection

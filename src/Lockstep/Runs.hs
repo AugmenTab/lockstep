@@ -99,7 +99,7 @@ summarize r = do
     O.findFirstEntityBy DB.invocationTable $
       O.where_
         ( O.andExpr
-            (O.fieldEquals DB.invocationRunField (DB.entityKey r))
+            (DB.invocationOfRun (DB.entityKey r))
             (O.fieldEquals E.invocationStateField E.InvocationRunning)
         )
   activity <- liftIO (traverse activityOf running)
@@ -157,7 +157,7 @@ runEvidence project key = do
             <> O.orderBy (O.orderByField DB.contractRevisionField O.ascendingOrder)
       invocations <-
         O.findEntitiesBy DB.invocationTable $
-          O.where_ (O.fieldEquals DB.invocationRunField key)
+          O.where_ (DB.invocationOfRun key)
             <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)
       checks <-
         O.findEntitiesBy DB.checkResultTable $

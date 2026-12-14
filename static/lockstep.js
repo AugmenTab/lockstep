@@ -94,6 +94,49 @@
     applyFilter();
   }
 
-  document.addEventListener('htmx:load', function (event) { initBoard(event.target); });
+  // Importing a document reads the chosen file into the form's text box, where
+  // the person sees it before saving; nothing is sent until they do.
+  document.addEventListener('change', function (event) {
+    var input = event.target;
+    if (!input.matches('input[type=file][data-import-into]')) { return; }
+    var form = input.closest('form');
+    var target = form && form.querySelector('[name="' + input.dataset.importInto + '"]');
+    var file = input.files && input.files[0];
+    if (!target || !file) { return; }
+    var status = form.querySelector('[data-import-status]');
+    if (file.size > 1000000) {
+      if (status) { status.textContent = 'That file is larger than 1 MB; choose a smaller one.'; }
+      input.value = '';
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      target.value = String(reader.result);
+      var name = form.querySelector('[name="file_name"]');
+      if (name) { name.value = file.name; }
+      if (status) { status.textContent = 'Read ' + file.name + '. Review it, then save.'; }
+    };
+    reader.onerror = function () {
+      if (status) { status.textContent = 'The file could not be read.'; }
+    };
+    reader.readAsText(file);
+  });
+
+  // A filter that is a select applies itself once chosen (its Show button does the same without this script).
+  document.addEventListener('change', function (event) {
+    if (event.target.matches('select[data-submit-on-change]')) {
+      var form = event.target.closest('form');
+      if (form) { form.requestSubmit(); }
+    }
+  });
+
+  // The conversation keeps its newest message in view.
+  function scrollTranscript(root) {
+    var transcript = (root.id === 'conversation-transcript') ? root : root.querySelector && root.querySelector('#conversation-transcript');
+    if (transcript) { transcript.scrollTop = transcript.scrollHeight; }
+  }
+
+  document.addEventListener('htmx:load', function (event) { initBoard(event.target); scrollTranscript(event.target); });
+  document.addEventListener('DOMContentLoaded', function () { scrollTranscript(document); });
   document.addEventListener('DOMContentLoaded', function () { initBoard(document); });
 })();

@@ -13,6 +13,11 @@ module Lockstep.Engine.Prompts
   , reviewerSystem
   , reviewerPrompt
   , renderContract
+  , ConversationBrief (..)
+  , conversationSystem
+  , conversationPrompt
+  , planSystem
+  , planPrompt
   ) where
 
 import Data.List qualified as L
@@ -43,6 +48,10 @@ data UnitBrief
   , briefTitle :: T.Text
   , briefDescription :: T.Text
   , briefCriteria :: [(ObligationId, T.Text)]
+  , briefRequirements :: Maybe (Int32, T.Text)
+  -- ^ the project's approved requirements the run started under (R4), if any
+  , briefDecisions :: [(T.Text, T.Text)]
+  -- ^ the decisions agreed when it started
   }
 
 environment :: T.Text
@@ -170,6 +179,105 @@ reviewerPrompt brief contract refinements redRun diff checks outputs =
     , if T.null outputs then "none" else outputs
     ]
 
+-- The Engineer's conversation (R4) ----------------------------------------------------
+
+{- | What the Engineer is told in a conversation: the project as Lockstep
+records it (its approved requirements, agreed decisions, approved plan and
+queue), what the thread is about, the thread so far and the message to
+answer. All of it is assembled by Lockstep from its records, never from an
+earlier conversation's memory.
+-}
+data ConversationBrief
+  = ConversationBrief
+  { talkProject :: T.Text
+  , talkDescription :: T.Text
+  , talkConstraints :: T.Text
+  , talkBuild :: T.Text
+  , talkTest :: T.Text
+  , talkCommit :: T.Text
+  -- ^ the commit its read-only view of the code holds
+  , talkRequirements :: Maybe (Int32, T.Text)
+  -- ^ the approved requirements revision, and its text
+  , talkDraftRequirements :: Maybe T.Text
+  -- ^ a draft being written, if there is one
+  , talkDecisions :: [(T.Text, T.Text)]
+  , talkPlan :: Maybe (Int32, [T.Text])
+  -- ^ the approved plan revision, a line for each Work Unit
+  , talkQueue :: [T.Text]
+  -- ^ a line for each Work Unit in the queue, with its column
+  , talkFocus :: T.Text
+  -- ^ what the thread is about: the project, one Work Unit, or a result under review
+  , talkHistory :: [(T.Text, T.Text)]
+  -- ^ the thread's earlier messages (speaker, text), oldest first
+  , talkMessage :: T.Text
+  }
+
+conversationEnvironment :: T.Text
+conversationEnvironment =
+  T.unlines
+    [ "Your tools (read, list, search) read the project's repository exactly as it is at one commit, the work Lockstep has accepted so far. They cannot change anything, and nothing you say changes the project by itself."
+    , "Paths are relative to the repository root. There is no shell and no network."
+    ]
+
+conversationSystem :: T.Text
+conversationSystem =
+  T.unlines
+    [ "You are the Engineer of a project in Lockstep, talking with the people who own it. Lockstep builds the project through Work Units: each is planned into a binding Contract, implemented, verified in a clean VM and reviewed, one writer at a time."
+    , conversationEnvironment
+    , "Help the person shape what to build and how: answer questions about the project and its code, explain tradeoffs, point out what is ambiguous, and say plainly what you do not know. Read the code before you describe it; never claim the project does something you have not seen."
+    , "You never start, change or accept work yourself. When the conversation produces something worth recording, propose it: text for the product requirements, a decision to agree (with its rationale), or a Work Unit for the queue (with how its result is verified). A person decides whether to record each proposal. Propose only what the conversation calls for; usually nothing."
+    , "Be concise and concrete. Answer only with the structured output."
+    ]
+
+conversationPrompt :: ConversationBrief -> T.Text
+conversationPrompt brief =
+  T.unlines $
+    projectSection brief
+      <> ["## This conversation is about", talkFocus brief]
+      <> ["## The conversation so far" | not (L.null (talkHistory brief))]
+      <> ["**" <> speaker <> ":** " <> text | (speaker, text) <- talkHistory brief]
+      <> ["## The message to answer", talkMessage brief]
+
+planSystem :: T.Text
+planSystem =
+  T.unlines
+    [ "You are the Engineer of a project in Lockstep. You turn the project's approved product requirements into an implementation plan: the Work Units that build them, in order."
+    , conversationEnvironment
+    , "Read the code first: plan from what exists. Each Work Unit is one coherent, independently verifiable change a single engineer can complete and that a reviewer can judge: a clear title, what it builds or changes, and acceptance requirements that say how its result is verified (observable behavior and the project's commands that must pass)."
+    , "Group the units into phases (1, 2, …) and order them inside each phase by subphase (1, 2, 2.1, …). Phases order and group the work; they are not approval gates."
+    , "Name each unit's prerequisites: the units, in the same or an earlier phase, whose accepted result it needs (technical), or that a person must accept first (human). No cycles. A unit with no prerequisites may start at once."
+    , "Give each unit a stable identifier (lowercase letters, digits, '.', '_' or '-'). When a plan is approved already, keep the identifiers of the units you keep, and never drop a unit that is already queued: revise it, or keep it as it is."
+    , "Cover every requirement; add nothing the requirements do not ask for. Prefer a small number of substantial units over many trivial ones."
+    , "Answer only with the structured output."
+    ]
+
+-- | The plan's prompt: the project, and what to plan (the person's message, which may add guidance).
+planPrompt :: ConversationBrief -> T.Text
+planPrompt brief =
+  T.unlines $
+    projectSection brief
+      <> ["## What to plan", talkMessage brief]
+
+projectSection :: ConversationBrief -> [T.Text]
+projectSection brief =
+  [ "# Project: " <> talkProject brief
+  , talkDescription brief
+  , optional "Constraints" (talkConstraints brief)
+  , optional "The project's build command" (talkBuild brief)
+  , optional "The project's test command" (talkTest brief)
+  , "## The code"
+  , "Your tools read the repository at commit " <> talkCommit brief <> "."
+  , "## Product requirements"
+  , maybe "None approved yet." (\(n, text) -> "Approved revision " <> T.pack (show n) <> ":\n" <> text) (talkRequirements brief)
+  ]
+    <> maybe [] (\d -> ["## Requirements draft being written (not approved)", d]) (talkDraftRequirements brief)
+    <> ["## Agreed decisions", if L.null (talkDecisions brief) then "None recorded." else T.unlines ["- " <> t <> ": " <> b | (t, b) <- talkDecisions brief]]
+    <> ["## Implementation plan", maybe "None approved yet." (\(n, units) -> "Approved revision " <> T.pack (show n) <> ":\n" <> T.unlines units) (talkPlan brief)]
+    <> ["## The queue", if L.null (talkQueue brief) then "No Work Units yet." else T.unlines (talkQueue brief)]
+ where
+  optional heading text =
+    if T.null (T.strip text) then T.empty else "## " <> heading <> "\n" <> text
+
 unitSection :: UnitBrief -> T.Text
 unitSection brief =
   T.unlines
@@ -178,6 +286,8 @@ unitSection brief =
     , optional "Constraints" (briefConstraints brief)
     , optional "The project's build command (a binding check)" (briefBuild brief)
     , optional "The project's test command (a binding check)" (briefTest brief)
+    , maybe T.empty (\(n, text) -> "## The product requirements (approved revision " <> T.pack (show n) <> "; context: this Work Unit's own criteria are what binds)\n" <> text) (briefRequirements brief)
+    , if L.null (briefDecisions brief) then T.empty else "## Agreed decisions\n" <> T.unlines ["- " <> t <> ": " <> b | (t, b) <- briefDecisions brief]
     , "# Work Unit: " <> briefTitle brief
     , briefDescription brief
     , "## Criteria"

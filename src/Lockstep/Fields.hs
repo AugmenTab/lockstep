@@ -12,6 +12,7 @@ module Lockstep.Fields
   , repositoryField
   , locationField
   , branchField
+  , cloneSourceField
   , sourcesField
   , providerField
   , environmentField
@@ -47,6 +48,7 @@ module Lockstep.Fields
   , runField
   , resultField
   , contractRevisionField
+  , episodeField
   , renewUsageField
   , modelField
   , effortField
@@ -56,6 +58,7 @@ module Lockstep.Fields
   , tokensField
   , codeField
   , allowWriteField
+  , reviewedField
 
     -- * Shared capacity
   , engineersField
@@ -68,6 +71,29 @@ module Lockstep.Fields
   , renewAllowanceField
   , roleModelField
   , roleEffortField
+
+    -- * Requirements, plans and the conversation (R4)
+  , bodyField
+  , draftField
+  , editsField
+  , shownRequirementsField
+  , shownDecisionField
+  , fileNameField
+  , decisionField
+  , supersedesField
+  , indexField
+  , unitKeyField
+  , phaseField
+  , subphaseField
+  , requiresField
+  , requiresApprovalField
+  , unitField
+  , messageField
+  , proposalField
+  , submissionField
+  , noticeField
+  , filterField
+  , scopeField
   ) where
 
 import Brigid.Types qualified as B
@@ -101,6 +127,9 @@ locationField = name 'l' "ocation"
 
 branchField :: B.Name
 branchField = name 'b' "ranch"
+
+cloneSourceField :: B.Name
+cloneSourceField = name 'c' "lone_from"
 
 sourcesField :: B.Name
 sourcesField = name 's' "ources"
@@ -193,6 +222,10 @@ resultField = name 'r' "esult"
 contractRevisionField :: B.Name
 contractRevisionField = name 'c' "ontract_revision"
 
+-- | The moment the question answered began (its run's stage start): an answer binds to it alone.
+episodeField :: B.Name
+episodeField = name 'e' "pisode"
+
 -- | A person authorizes a new allowance although some of the run's usage is unknown.
 renewUsageField :: B.Name
 renewUsageField = name 'r' "enew_usage"
@@ -220,6 +253,9 @@ codeField = name 'c' "ode"
 
 allowWriteField :: B.Name
 allowWriteField = name 'a' "llow_write"
+
+reviewedField :: B.Name
+reviewedField = name 'r' "eviewed"
 
 engineersField :: B.Name
 engineersField = name 'e' "ngineers"
@@ -255,3 +291,78 @@ roleModelField role = name 'm' ("odel_" <> T.unpack (roleText role))
 -- | One activity's own effort (blank: inherited).
 roleEffortField :: Role -> B.Name
 roleEffortField role = name 'e' ("ffort_" <> T.unpack (roleText role))
+
+-- | A document's text, or a message's.
+bodyField :: B.Name
+bodyField = name 'b' "ody"
+
+-- | The draft a change is made to, as the page showed it.
+draftField :: B.Name
+draftField = name 'd' "raft"
+
+-- | The draft's edit count, as the page showed it.
+editsField :: B.Name
+editsField = name 'e' "dits"
+
+-- | The approved requirements revision the page showed (none: there was none).
+shownRequirementsField :: B.Name
+shownRequirementsField = name 's' "hown_requirements"
+
+-- | Each agreed decision the page showed.
+shownDecisionField :: B.Name
+shownDecisionField = name 's' "hown_decision"
+
+-- | The name of the file a document was imported from.
+fileNameField :: B.Name
+fileNameField = name 'f' "ile_name"
+
+decisionField :: B.Name
+decisionField = name 'd' "ecision"
+
+supersedesField :: B.Name
+supersedesField = name 's' "upersedes"
+
+-- | A plan unit's place in the draft.
+indexField :: B.Name
+indexField = name 'i' "ndex"
+
+-- | A plan unit's stable identifier.
+unitKeyField :: B.Name
+unitKeyField = name 'u' "nit_key"
+
+phaseField :: B.Name
+phaseField = name 'p' "hase"
+
+subphaseField :: B.Name
+subphaseField = name 's' "ubphase"
+
+-- | Plan units that must be technically accepted first.
+requiresField :: B.Name
+requiresField = name 'r' "equires"
+
+-- | Plan units a person must accept first.
+requiresApprovalField :: B.Name
+requiresApprovalField = name 'r' "equires_approval"
+
+unitField :: B.Name
+unitField = name 'u' "nit"
+
+messageField :: B.Name
+messageField = name 'm' "essage"
+
+-- | One of a reply's proposals, by its place.
+proposalField :: B.Name
+proposalField = name 'p' "roposal"
+
+-- | A form's one-time key, so a form sent twice is one message.
+submissionField :: B.Name
+submissionField = name 's' "ubmission"
+
+noticeField :: B.Name
+noticeField = name 'n' "otice"
+
+filterField :: B.Name
+filterField = name 'f' "ilter"
+
+scopeField :: B.Name
+scopeField = name 's' "cope"

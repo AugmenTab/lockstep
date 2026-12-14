@@ -4,12 +4,15 @@ module Lockstep.Database.Schema.WorkUnit
   , workUnitTitleField
   , workUnitDescriptionField
   , workUnitAcceptanceField
+  , workUnitPlanEntryField
+  , workUnitAmendedByField
   , dependencyTable
   , dependencyProjectField
   , dependencyUnitField
   , dependencyPrerequisiteField
   ) where
 
+import Data.Bifunctor (first)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text qualified as T
 import Flipstone.Prelude
@@ -23,6 +26,8 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Human (humanIdField)
 import Lockstep.Database.Schema.Project (projectIdField)
+import Lockstep.Kernel.Identity (MessageId (..), PlanId (..))
+import Lockstep.Kernel.Plan (EntryKey, entryKeyFromText, entryKeyText)
 
 {- | A unit's project and id are unique together so that dependencies can
 refer to both: a dependency cannot join units of different projects.
@@ -31,6 +36,7 @@ workUnitTable :: Entity.Table WorkUnit.WorkUnit
 workUnitTable =
   O.addTableConstraints
     [ O.uniqueConstraint (O.fieldName workUnitProjectField :| [O.fieldName Entity.entityIdField])
+    , O.uniqueConstraint (O.fieldName workUnitProjectField :| [O.fieldName workUnitPlanEntryField])
     ]
     . O.addTableIndexes
       [ O.nonUniqueIndex (O.fieldName workUnitProjectField :| [O.fieldName WorkUnit.columnField, O.fieldName WorkUnit.positionField])
@@ -45,6 +51,12 @@ workUnitTable =
       <*> O.marshallField WorkUnit.workUnitPosition WorkUnit.positionField
       <*> O.marshallField WorkUnit.workUnitRevision WorkUnit.revisionField
       <*> O.marshallNested WorkUnit.workUnitSource sourceMarshaller
+      <*> O.marshallField WorkUnit.workUnitAmendedBy workUnitAmendedByField
+
+-- | The later plan revision that governs a plan's unit ('WorkUnit.governingPlan').
+workUnitAmendedByField :: O.FieldDefinition O.Nullable (Maybe PlanId)
+workUnitAmendedByField =
+  O.nullableField (identityField "amended_by_plan_id")
 
 workUnitProjectField :: O.FieldDefinition O.NotNull ProjectId
 workUnitProjectField =
@@ -62,25 +74,67 @@ workUnitAcceptanceField :: O.FieldDefinition O.NotNull T.Text
 workUnitAcceptanceField =
   O.unboundedTextField "acceptance"
 
--- | Which kind of source, and its reference: for a direct request, the person who made it.
+{- | Which kind of source, and its references: who put the unit in the queue;
+for a plan's entry, the plan revision and the entry's key; for the
+conversation, its message.
+-}
 data SourceKind
   = DirectRequestSource
+  | PlanEntrySource
+  | ConversationMessageSource
   deriving (Bounded, Enum, Eq)
 
 sourceKindText :: SourceKind -> T.Text
 sourceKindText kind =
-  case kind of
-    DirectRequestSource -> T.pack "direct"
+  T.pack $
+    case kind of
+      DirectRequestSource -> "direct"
+      PlanEntrySource -> "plan"
+      ConversationMessageSource -> "conversation"
 
 sourceMarshaller :: O.SqlMarshaller WorkUnit.WorkSource WorkUnit.WorkSource
 sourceMarshaller =
-  let
-    requester (WorkUnit.DirectRequest human) =
-      human
-  in
-    WorkUnit.DirectRequest
-      <$> O.marshallField requester (O.prefixField "requested_by" humanIdField)
-      <* O.marshallField (const DirectRequestSource) (enumField sourceKindText "source_kind")
+  O.marshallPartial $
+    toSource
+      <$> O.marshallField kindOf (enumField sourceKindText "source_kind")
+      <*> O.marshallField WorkUnit.workSourceHuman (O.prefixField "requested_by" humanIdField)
+      <*> O.marshallField planOf (O.nullableField (identityField "source_plan_id"))
+      <*> O.marshallField entryOf workUnitPlanEntryField
+      <*> O.marshallField messageOf (O.nullableField (identityField "source_message_id"))
+ where
+  kindOf source =
+    case source of
+      WorkUnit.DirectRequest _ -> DirectRequestSource
+      WorkUnit.PlanSource {} -> PlanEntrySource
+      WorkUnit.ConversationSource _ _ -> ConversationMessageSource
+  planOf source =
+    case source of
+      WorkUnit.PlanSource _ plan _ -> Just plan
+      _ -> Nothing
+  entryOf source =
+    case source of
+      WorkUnit.PlanSource _ _ key -> Just key
+      _ -> Nothing
+  messageOf source =
+    case source of
+      WorkUnit.ConversationSource _ message -> Just message
+      _ -> Nothing
+  toSource kind human plan entry message =
+    case (kind, plan, entry, message) of
+      (DirectRequestSource, Nothing, Nothing, Nothing) -> Right (WorkUnit.DirectRequest human)
+      (PlanEntrySource, Just p, Just e, Nothing) -> Right (WorkUnit.PlanSource human p e)
+      (ConversationMessageSource, Nothing, Nothing, Just m) -> Right (WorkUnit.ConversationSource human m)
+      _ -> Left "a Work Unit's source does not match its kind"
+
+{- | The plan entry a unit was made from: one unit per entry key per project
+(the table's unique constraint), so approving a plan twice never makes two.
+-}
+workUnitPlanEntryField :: O.FieldDefinition O.Nullable (Maybe EntryKey)
+workUnitPlanEntryField =
+  O.nullableField $
+    O.convertField
+      (O.tryConvertSqlType entryKeyText (first T.unpack . entryKeyFromText))
+      (O.boundedTextField "plan_entry" 64)
 
 dependencyTable :: Entity.Table Dependency.Dependency
 dependencyTable =

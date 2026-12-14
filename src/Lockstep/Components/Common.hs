@@ -46,8 +46,9 @@ import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.Runs (RunSummary (..))
 import Lockstep.Session (Owner (..))
 
-shellFor :: Owner -> [ProjectSummary] -> Active -> T.Text -> [T.Text] -> Shell
-shellFor owner projects active title crumbs =
+-- | The shell, with how many Inbox entries still need a response.
+shellFor :: Owner -> [ProjectSummary] -> Int -> Active -> T.Text -> [T.Text] -> Shell
+shellFor owner projects outstanding active title crumbs =
   Shell
     { shellTitle = title
     , shellActive = active
@@ -55,6 +56,8 @@ shellFor owner projects active title crumbs =
     , shellWorkspaceName = Workspace.workspaceNameToText (Workspace.workspaceName (DB.entity (ownerWorkspace owner)))
     , shellInitial = Human.displayInitial (Human.humanDisplayName (DB.entity (ownerHuman owner)))
     , shellCrumbs = crumbs
+    , shellInbox = outstanding
+    , shellDock = Nothing
     }
 
 navProject :: ProjectSummary -> NavProject
@@ -115,6 +118,8 @@ setupState setup =
   case setup of
     Repository.AwaitingAccess -> SettingUp
     Repository.SetupFailed _ -> SetupNeedsAttention
+    Repository.NeedsVersionControl _ -> SetupNeedsAttention
+    Repository.StartingVersionControl _ -> SettingUp
     Repository.SetupReady -> NotStarted
 
 projectStateClass :: ProjectState -> T.Text

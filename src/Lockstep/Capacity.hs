@@ -37,6 +37,7 @@ module Lockstep.Capacity
   , releaseLease
   , leases
   , admitInvocation
+  , admitGated
   , lockAccount
   , AccountUse (..)
   , accountUse
@@ -63,7 +64,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -249,7 +250,9 @@ openInvocations =
 
 {- | The projects whose repository has a writer now: a run executing, or an
 invocation of one of its runs not known to have ended (whatever its run's
-stage: a potentially live writer is never just a waiting card).
+stage: a potentially live writer is never just a waiting card). A
+conversation's invocation (no run) only reads a commit's objects on the host,
+so it is never a writer.
 -}
 writingProjects :: O.MonadOrville m => m (Set.Set ProjectId)
 writingProjects =
@@ -263,7 +266,7 @@ writingRuns :: O.MonadOrville m => m (Map.Map ProjectId (Maybe Allocation))
 writingRuns = do
   active <- O.findEntitiesBy DB.runTable (O.where_ activeStages)
   open <- O.findEntitiesBy DB.invocationTable (O.where_ openInvocations)
-  owners <- traverse (O.findEntity DB.runTable . E.invocationRunId . DB.entity) open
+  owners <- traverse (O.findEntity DB.runTable) (mapMaybe (E.invocationRunId . DB.entity) open)
   pure (Map.fromListWith largerOf [(E.runProjectId r, E.runAllocation r) | r <- fmap DB.entity (active <> catMaybes owners)])
  where
   largerOf a b = (largerAllocation <$> a <*> b) <|> a <|> b
@@ -735,6 +738,29 @@ admitInvocation account runRemaining invocation =
           (_, Left AllowanceUsed) -> pure (Left (T.pack "Waiting: the account's token allowance is used, or reserved by its invocations running now. Raise or renew it in Settings."))
           (Right (), Right reserved) -> Right <$> O.insertAndReturnEntity DB.invocationTable invocation {E.invocationAccount = Just account, E.invocationReserved = fromIntegral reserved}
 
+{- | 'admitInvocation' for a call that no run's own boundaries hold (a
+conversation reply, R4): the installation's gate (Pause all, an invocation
+whose end is unconfirmed, a folder change draining) is decided at the claim
+itself, in the same transaction, after the account's row is locked and with
+the installation's limits locked: a call that waited for the account (another
+admission or a settlement held it) is decided on the gate as it is when it
+would be admitted, never as it was before it waited. Rows are locked in the
+order every other path takes them (the account, then the limits); refused,
+nothing is recorded or reserved.
+-}
+admitGated :: O.MonadOrville m => FilePath -> ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
+admitGated stateDirectory account runRemaining invocation =
+  O.withTransaction $ do
+    lockAccount account
+    found <- lockInstallationLimit
+    case found of
+      Nothing -> pure (Left (T.pack "Waiting: the installation's limits are not set up yet."))
+      Just row -> do
+        gate <- gateNow stateDirectory (DB.entity row)
+        case gate of
+          Open -> admitInvocation account runRemaining invocation
+          closed -> pure (Left (waitingText (GateClosed closed)))
+
 {- | The account's row, locked for the rest of the caller's transaction, as
 admission locks it: settling an invocation of the account (and recovering
 one), and its policy after a limit, take it first, so an admission sees an
@@ -865,10 +891,10 @@ effectiveRoles setting engineer main =
         , S.configAccount = fromMaybe main ((own >>= S.overrideAccount) <|> (installation >>= S.overrideAccount))
         }
 
--- | The activities a model can be chosen for.
+-- | The activities a model can be chosen for (the conversation's since R4).
 overridableRoles :: [Role]
 overridableRoles =
-  [Planner, Implementer, Reviewer]
+  [Planner, Implementer, Reviewer, Conversation]
 
 overrideFor :: Role -> Maybe [S.RoleOverride] -> Maybe S.RoleOverride
 overrideFor role =

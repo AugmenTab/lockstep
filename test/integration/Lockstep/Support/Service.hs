@@ -22,6 +22,9 @@ module Lockstep.Support.Service
   , withService
   , withServiceUsing
   , withServiceProcess
+  , withServicePrepared
+  , loadStatements
+  , sqlStatements
   , syncDirectory
   , inertMachinery
   , Reply (..)
@@ -185,6 +188,7 @@ inertMachinery =
     , checkIn = \_ _ _ -> pure (Left none)
     , fetchFrom = \_ _ -> pure (Left none)
     , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
+    , converse = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
     , confirmEnded = \_ _ -> pure (Ended True (ReportedFinal noUsage))
     , reached = const (pure ())
     }
@@ -196,7 +200,51 @@ the state directory).
 -}
 withServiceUsing :: (FilePath -> IO Machinery) -> (Service -> IO a) -> IO a
 withServiceUsing makeMachinery =
-  withServiceAs (InProcess makeMachinery)
+  withServiceAs (const (pure ())) (InProcess makeMachinery)
+
+{- | 'withService' on a database first prepared, given a pool on it (with an
+earlier release's database, say): the service starts on it, migrating it as
+it would at an upgrade.
+-}
+withServicePrepared :: (O.ConnectionPool -> IO ()) -> (Service -> IO a) -> IO a
+withServicePrepared prepare =
+  withServiceAs prepare (InProcess (const (pure inertMachinery)))
+
+-- | Runs these SQL statements, in order, on the pool's database.
+loadStatements :: O.ConnectionPool -> [String] -> IO ()
+loadStatements pool statements =
+  O.runOrville pool (traverse_ (O.executeVoid O.OtherQuery . RawSql.fromString) statements)
+
+{- | The statements of a SQL script as @pg_dump --inserts@ writes it, one by
+one: split at each @;@ outside a quoted string, a quoted name and a
+dollar-quoted body; comments and blank statements are left out.
+-}
+sqlStatements :: String -> [String]
+sqlStatements script =
+  L.filter (not . L.all (`L.elem` (" \t\r\n" :: String))) (go [] [] script)
+ where
+  -- The statement so far (reversed), the statements before it (reversed), what is left.
+  go current done text =
+    case text of
+      [] -> L.reverse (L.reverse current : done)
+      ';' : rest -> go [] (L.reverse current : done) rest
+      '-' : '-' : rest -> go current done (L.dropWhile (/= '\n') rest)
+      '\'' : rest -> quoted '\'' ('\'' : current) done rest
+      '"' : rest -> quoted '"' ('"' : current) done rest
+      '$' : '$' : rest -> dollar ('$' : '$' : current) done rest
+      c : rest -> go (c : current) done rest
+  -- Inside a quote; a doubled quote is the quote itself.
+  quoted q current done text =
+    case text of
+      c : d : rest | c == q && d == q -> quoted q (d : c : current) done rest
+      c : rest | c == q -> go (c : current) done rest
+      c : rest -> quoted q (c : current) done rest
+      [] -> go current done []
+  dollar current done text =
+    case text of
+      '$' : '$' : rest -> go ('$' : '$' : current) done rest
+      c : rest -> dollar (c : current) done rest
+      [] -> go current done []
 
 {- | 'withService' with the real service executable (@lockstep serve@, its
 live machinery) as a child process: 'serviceRestart' kills it with SIGKILL,
@@ -205,7 +253,7 @@ as a crash or a power cut would, and starts it again. A test holds it at a
 -}
 withServiceProcess :: (Service -> IO a) -> IO a
 withServiceProcess =
-  withServiceAs AsProcess
+  withServiceAs (const (pure ())) AsProcess
 
 -- | Where a test holds the service started by 'withServiceProcess' (its @LOCKSTEP_SYNC@).
 syncDirectory :: Service -> FilePath
@@ -217,11 +265,13 @@ data Running
   = InProcess (FilePath -> IO Machinery)
   | AsProcess
 
-withServiceAs :: Running -> (Service -> IO a) -> IO a
-withServiceAs running action = do
+-- | The service on a fresh database, first prepared (given a pool on it) as the test needs.
+withServiceAs :: (O.ConnectionPool -> IO ()) -> Running -> (Service -> IO a) -> IO a
+withServiceAs prepare running action = do
   admin <- requireAdmin
   withFreshDatabase admin $ \database ->
     withSystemTempDirectory "lockstep-it" $ \root -> do
+      prepare =<< adminPool admin database
       let
         state = root <> "/data/state"
         home = root <> "/home"

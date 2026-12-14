@@ -13,7 +13,6 @@ module Lockstep.Data.ProjectConfiguration
   , projectKindToText
   , RepositoryChoice (..)
   , repositoryChoiceToText
-  , repositoryChoiceAvailable
   , WorkSourceKind (..)
   , workSourceKindToText
   , workSourceKindLabel
@@ -34,6 +33,7 @@ module Lockstep.Data.ProjectConfiguration
   ) where
 
 import Data.List qualified as L
+import Data.Maybe (isNothing)
 import Data.Text qualified as T
 import Fleece.Core ((#+))
 import Fleece.Core qualified as FC
@@ -41,6 +41,7 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 
 import Lockstep.Data.BranchName (BranchName, branchNameSchema)
+import Lockstep.Data.CloneSource (CloneSource, cloneSourceSchema)
 import Lockstep.Data.Fleece (fleeceField)
 
 data ProjectConfiguration
@@ -55,6 +56,8 @@ data ProjectConfiguration
   , configBuildCommand :: T.Text
   , configTestCommand :: T.Text
   , configDelivery :: Delivery
+  , configCloneSource :: Maybe CloneSource
+  -- ^ a remote repository's: the address it is cloned from
   }
   deriving (Eq)
 
@@ -74,6 +77,7 @@ defaultConfiguration kind =
     , configBuildCommand = T.empty
     , configTestCommand = T.empty
     , configDelivery = KeepLocal
+    , configCloneSource = Nothing
     }
 
 configurationSchema :: FC.Fleece t => FC.Schema t ProjectConfiguration
@@ -90,6 +94,7 @@ configurationSchema =
       #+ FC.required "build_command" configBuildCommand FC.text
       #+ FC.required "test_command" configTestCommand FC.text
       #+ FC.required "delivery" configDelivery (FC.boundedEnum deliveryToText)
+      #+ FC.optional "clone_from" configCloneSource cloneSourceSchema
 
 configurationField :: O.FieldDefinition O.NotNull ProjectConfiguration
 configurationField =
@@ -100,16 +105,16 @@ configurationField =
 -}
 configurationProblem :: ProjectConfiguration -> Maybe (Int, T.Text)
 configurationProblem config
-  | not (repositoryChoiceAvailable (configRepository config)) =
-      Just (1, T.pack "Cloning a remote repository is not available yet. Use a folder on this computer.")
-  | configKind config == NewProject && configRepository config /= CreateFolder =
-      Just (1, T.pack "A new project starts in a new project folder.")
+  | configKind config == NewProject && configRepository config == LocalFolder =
+      Just (1, T.pack "A new project starts in a new project folder, or a clone of a remote repository.")
   | configKind config == ExistingProject && configRepository config == CreateFolder =
-      Just (1, T.pack "An existing project uses a folder that already exists.")
+      Just (1, T.pack "An existing project uses a folder that already exists, or a clone of a remote repository.")
+  | configRepository config == RemoteRepository && isNothing (configCloneSource config) =
+      Just (1, T.pack "Enter the remote repository's HTTPS address.")
   | L.null (configSources config) =
       Just (2, T.pack "Choose at least one work source.")
   | not (L.all workSourceKindAvailable (configSources config)) =
-      Just (2, T.pack "Only direct requests are available as a work source today.")
+      Just (2, T.pack "Only an implementation plan and direct requests are available as work sources today.")
   | not (providerChoiceAvailable (configProvider config)) =
       Just (3, T.pack "Provider accounts are not connected yet; use the installation default.")
   | not (deliveryAvailable (configDelivery config)) =
@@ -145,10 +150,6 @@ repositoryChoiceToText choice =
       CreateFolder -> "create"
       LocalFolder -> "local"
       RemoteRepository -> "remote"
-
-repositoryChoiceAvailable :: RepositoryChoice -> Bool
-repositoryChoiceAvailable =
-  (/= RemoteRepository)
 
 data WorkSourceKind
   = ImplementationPlan
@@ -190,7 +191,7 @@ workSourceKindHint kind =
 
 workSourceKindAvailable :: WorkSourceKind -> Bool
 workSourceKindAvailable =
-  (== DirectRequests)
+  (`L.elem` [ImplementationPlan, DirectRequests])
 
 data ProviderChoice
   = InstallationDefault

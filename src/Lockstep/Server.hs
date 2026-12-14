@@ -41,10 +41,12 @@ import UnliftIO qualified
 import Lockstep.Capacity (ensureInstallation, fromVmAllocation)
 import Lockstep.Components.Page (bareDocument, renderPage)
 import Lockstep.Config qualified as Config
+import Lockstep.Conversation (recoverConversations, runConversations)
 import Lockstep.Data.HostPath (HostPath, hostPathFromText)
 import Lockstep.Database.Migrate (migrate, renderMigrationRefusal)
 import Lockstep.Engine (Engine (..), recoverRuns, runEngine)
 import Lockstep.Engine.Machinery (Machinery, liveMachinery)
+import Lockstep.Notices (backfillNotices)
 import Lockstep.Projects (recheckFolders, reconcile)
 import Lockstep.Routes qualified as Routes
 import Lockstep.Session (ensureOwner, findOwner)
@@ -98,6 +100,10 @@ serveWith makeMachinery config = do
       O.runOrville pool (ensureInstallation vm)
       -- What a stopped service left running is settled before anything else.
       recoverRuns engine
+      -- A conversation reply it left waiting or being answered is never sent again by itself.
+      recoverConversations engine
+      -- Inbox entries for what waits now but began before the Inbox recorded it.
+      O.runOrville pool backfillNotices
       O.runOrville pool (recheckFolders stateDirectory)
       let
         orvilleState = O.newOrvilleState O.defaultErrorDetailLevel pool
@@ -107,8 +113,9 @@ serveWith makeMachinery config = do
             $ Warp.defaultSettings
       UnliftIO.withAsync (reconciler logger pool stateDirectory) $ \_ ->
         UnliftIO.withAsync (runEngine engine) $ \_ ->
-          Warp.runSettings settings (securityHeaders (guard server (app config orvilleState logger pool)))
-            `UnliftIO.finally` finishLogger
+          UnliftIO.withAsync (runConversations engine) $ \_ ->
+            Warp.runSettings settings (securityHeaders (guard server (app config orvilleState logger pool)))
+              `UnliftIO.finally` finishLogger
       pure (Right ())
 
 {- | Prepares repositories whose folders have become available, every two

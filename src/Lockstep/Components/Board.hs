@@ -104,9 +104,9 @@ board returnTo project queue message =
             [ E.input [A.type_ HTML.InputSearch, A.id (elementId 'q' "ueue-search"), ariaLabel (T.pack "Search work"), placeholderText (T.pack "Find work\8230")]
             , E.select
                 [A.id (elementId 'q' "ueue-source"), ariaLabel (T.pack "Filter by work source")]
-                [ E.option [valueText (T.pack "all")] [E.text (T.pack "All sources")]
-                , E.option [valueText (T.pack "Direct request")] [E.text (T.pack "Direct request")]
-                ]
+                ( E.option [valueText (T.pack "all")] [E.text (T.pack "All sources")]
+                    : [E.option [valueText label] [E.text label] | label <- WorkUnit.workSourceLabels]
+                )
             ]
         , E.div
             [classes "actions"]
@@ -215,6 +215,7 @@ workEditor projectName queue unit message =
             [classes "origin-line"]
             [ E.span [classes "small"] [E.text (T.pack "Source")]
             , E.details [] [E.summary [] [E.text (WorkUnit.workSourceLabel source)], E.p [classes "small"] [E.text (WorkUnit.workSourceDetail source)]]
+            , E.a [classes "outline", A.href (Common.unitTalkLink key)] [E.text (T.pack "Discuss with Engineer")]
             ]
         , E.form
             [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.saveWorkUnitLink key), A.id (elementId 'w' "ork-form")]

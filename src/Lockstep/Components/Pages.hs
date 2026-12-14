@@ -12,7 +12,6 @@ module Lockstep.Components.Pages
   , projectPage
   , repositoryPanel
   , settingsPage
-  , inboxPage
   , engineersPage
   , sessionOpeningPage
   , sessionEndedPage
@@ -48,7 +47,10 @@ import Lockstep.Components.Common
   )
 import Lockstep.Components.Engineering (modelSettings, providerSettings, questionPanels, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
+import Lockstep.Components.Inventory (inventoryReview)
+import Lockstep.Components.Planning (planningTab)
 import Lockstep.Data.BranchName (branchNameToText)
+import Lockstep.Data.CloneSource (cloneSourceToText)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.HostPath (hostPathToText)
@@ -71,9 +73,10 @@ import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (ProjectId)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule (Allocation (..), Intent (..), Limits (..))
+import Lockstep.Planning (Documents)
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.ProviderAccount (Account)
-import Lockstep.Routes.Common (SettingsSection (..), settingsSectionLabel)
+import Lockstep.Routes.Common (DocSection (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Runs (RunEvidence, RunSummary)
 import Lockstep.Session (Owner (..))
@@ -236,12 +239,16 @@ repositoryLine setup =
   case setup of
     Repository.AwaitingAccess -> T.pack "Preparing the repository\8230"
     Repository.SetupFailed _ -> T.pack "Repository setup needs attention"
+    Repository.NeedsVersionControl _ -> T.pack "Review the folder to start version control"
+    Repository.StartingVersionControl _ -> T.pack "Starting version control\8230"
     Repository.SetupReady -> T.pack "Repository ready"
 
 -- | The project's tabs; Review & delivery with its runs and the evidence shown.
 data ProjectTab
   = OverviewTab (Maybe Installation)
   | QueueTab
+  | -- | the documents, the section shown, and a one-time key for asking the Engineer for a plan
+    DocumentsTab Documents DocSection T.Text
   | ReviewTab [RunSummary] (Maybe RunEvidence)
   | SettingsTab Inherited
 
@@ -258,14 +265,14 @@ projectPage view tab message =
       , E.div
           [classes "actions"]
           [ statusBadge (projectState view)
-          , E.span [classes "outline unavailable", A.title (T.pack "Talking to the Engineer is not available yet")] [icon Chat, E.text (T.pack " Talk to Engineer"), E.span [classes "unavailable-note"] [E.text (T.pack "Not available yet")]]
+          , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
           ]
       ]
   , E.nav
       [classes "tabs", ariaLabel (T.pack "Project navigation")]
       [ tabLink isOverview (Common.projectLink (projectKey view)) "Overview"
       , tabLink isQueue (Common.projectQueueLink (projectKey view)) "Work queue"
-      , E.span [classes "unavailable", A.title (T.pack "Not available yet")] [E.text (T.pack "Requirements & plan")]
+      , tabLink isDocuments (Common.documentsLink (projectKey view) RequirementsSection) "Requirements & plan"
       , tabLink isReview (Common.projectReviewLink (projectKey view)) "Review & delivery"
       , tabLink isSettings (Common.projectSettingsLink (projectKey view)) "Settings"
       ]
@@ -275,15 +282,17 @@ projectPage view tab message =
       QueueTab ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
           <> board ReturnQueue (projectKey view) (viewQueue view) message
+      DocumentsTab docs section submission -> planningTab view docs section submission message
       ReviewTab runs chosen -> feedback "feedback" message : reviewTab view runs chosen
       SettingsTab inherited -> projectSettings inherited view message
  where
-  (isOverview, isQueue, isReview, isSettings) =
+  (isOverview, isQueue, isDocuments, isReview, isSettings) =
     case tab of
-      OverviewTab _ -> (True, False, False, False)
-      QueueTab -> (False, True, False, False)
-      ReviewTab _ _ -> (False, False, True, False)
-      SettingsTab _ -> (False, False, False, True)
+      OverviewTab _ -> (True, False, False, False, False)
+      QueueTab -> (False, True, False, False, False)
+      DocumentsTab {} -> (False, False, True, False, False)
+      ReviewTab _ _ -> (False, False, False, True, False)
+      SettingsTab _ -> (False, False, False, False, True)
 
 tabLink :: Bool -> B.RelativeURL B.Get -> String -> E.ChildHTML E.Nav E.Division
 tabLink current link label =
@@ -322,7 +331,10 @@ repositoryPanel view =
         setup -> statusBadge (setupState setup)
     origin =
       case Repository.repositoryOrigin repository of
-        Repository.CreatedByLockstep -> T.pack "Created by Lockstep"
+        Repository.CreatedByLockstep ->
+          case configCloneSource (Project.projectConfiguration (DB.entity (viewProject view))) of
+            Just source -> T.pack "Cloned by Lockstep from " <> cloneSourceToText source
+            Nothing -> T.pack "Created by Lockstep"
         Repository.AdoptedExisting -> T.pack "Existing folder, adopted as it was"
     common =
       [ E.div [classes "run-top"] [E.span [classes "label"] [E.text (T.pack "Repository")], badge]
@@ -331,6 +343,24 @@ repositoryPanel view =
       ]
   in
     case Repository.repositorySetup repository of
+      Repository.NeedsVersionControl inventory ->
+        E.section
+          [classes "panel repo-state", A.id (elementId 'r' "epository-status")]
+          (common <> inventoryReview (projectKey view) (generation (Repository.repositoryAwaits repository)) inventory)
+      Repository.StartingVersionControl _ ->
+        E.section
+          [ classes "panel repo-state"
+          , A.id (elementId 'r' "epository-status")
+          , hx "get" (Common.linkText (Common.projectLink (projectKey view)))
+          , hx "trigger" (T.pack "every 2s")
+          , hx "select" (T.pack "#repository-status")
+          , hx "swap" (T.pack "outerHTML")
+          ]
+          ( common
+              <> [ E.progress [ariaLabel (T.pack "Starting version control")] []
+                 , E.p [classes "small"] [E.text (T.pack "Lockstep is being given write access to this folder and is starting version control with the files you reviewed. This page updates by itself.")]
+                 ]
+          )
       Repository.AwaitingAccess ->
         E.section
           [ classes "panel repo-state"
@@ -372,6 +402,10 @@ repositoryPanel view =
                   , summaryRow (T.pack "Uncommitted changes") (T.pack (if Repository.inspectionDirty inspection then "Yes, kept as they are" else "None"))
                   ]
           )
+
+generation :: Repository.MountGeneration -> Int64
+generation (Repository.MountGeneration n) =
+  n
 
 projectSettings :: Inherited -> ProjectView -> Maybe (Bool, T.Text) -> Content
 projectSettings inherited view message =
@@ -564,16 +598,6 @@ settingsBody owner account setting found section =
       _ ->
         [ unavailablePanel (settingsSectionLabel section) (T.pack "This part of Lockstep is not available in this release. Nothing here can be changed yet.")
         ]
-
-inboxPage :: Content
-inboxPage =
-  [ E.div
-      [classes "head"]
-      [E.div [] [E.h1 [] [E.text (T.pack "Inbox")], E.p [] [E.text (T.pack "Questions, updates and briefings from your Engineers.")]]]
-  , E.div
-      [classes "panel setup-no-work"]
-      [E.p [] [E.text (T.pack "No messages. When an Engineer needs you, its project shows Needs your attention and its Overview asks the question.")]]
-  ]
 
 engineersPage :: Eng.ProviderSetting -> Maybe Installation -> Content
 engineersPage setting found =

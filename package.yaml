@@ -68,6 +68,7 @@ library:
     - json-fleece-core
     - memory
     - mtl
+    - network-uri
     - non-empty-text
     - orb
     - orville-postgresql

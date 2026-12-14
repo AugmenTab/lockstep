@@ -16,6 +16,7 @@ module Lockstep.Support.Engine
   , newFixture
   , fixtureMachinery
   , holdAt
+  , releaseHold
   , throughExchange
   , Step
   , script
@@ -40,7 +41,7 @@ module Lockstep.Support.Engine
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, putMVar, takeMVar, withMVar)
 import Control.Exception (bracket_)
-import Control.Monad (forever)
+import Control.Monad (unless)
 import Data.Aeson ((.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as BS
@@ -60,7 +61,7 @@ import Text.Show (show)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), endingConfirmed, invocationEnding, prepareRun, readStream)
 import Lockstep.Effects.Vm (foundPrograms)
-import Lockstep.Engine.Machinery (Checkpoint (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, endingOf)
+import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, converseLive, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Reported (..), Role (..), Usage (..), noUsage)
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -103,6 +104,10 @@ data Fixture
   {- ^ every place shares this container's role accounts, which a VM has to
   itself: what ends their processes waits until no other place's are running
   -}
+  , fixtureReleased :: IORef Bool
+  -- ^ whether the held checkpoint was let go ('releaseHold'); never, a service stopped there
+  , fixtureViews :: IORef [CommitView]
+  -- ^ the commit views conversations were given, in order
   }
 
 {- | The fixture's places are directories in one container, so the role
@@ -166,6 +171,8 @@ newFixture root = do
     <*> newIORef (Right ())
     <*> newIORef 0
     <*> newAccountsLock
+    <*> newIORef False
+    <*> newIORef []
 
 {- | From now on every role goes through the real exchange
 ('Lockstep.Effects.Provider.exchangeRoot') to whatever invoker serves it, and
@@ -187,11 +194,19 @@ script :: Fixture -> [(Role, Step)] -> IO ()
 script fixture steps =
   atomicModifyIORef' (fixtureSteps fixture) (\s -> (s <> steps, ()))
 
--- | Holds the Supervisor at the checkpoint the next time it reaches it.
+{- | Holds the Supervisor at the checkpoint the next time it reaches it: as a
+service stopped there, unless the test lets it go ('releaseHold').
+-}
 holdAt :: Fixture -> Checkpoint -> IO ()
 holdAt fixture checkpoint = do
   atomicModifyIORef' (fixtureHeld fixture) (const (False, ()))
+  atomicModifyIORef' (fixtureReleased fixture) (const (False, ()))
   atomicModifyIORef' (fixtureHoldAt fixture) (const (Just checkpoint, ()))
+
+-- | Lets the Supervisor held at its checkpoint go on.
+releaseHold :: Fixture -> IO ()
+releaseHold fixture =
+  atomicModifyIORef' (fixtureReleased fixture) (const (True, ()))
 
 -- | The prompts the role was given, in order.
 promptsTo :: Fixture -> Role -> IO [T.Text]
@@ -256,7 +271,12 @@ fixtureMachinery fixture =
     , fetchFrom = \slot path -> shared (guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] Nothing)
     , invoke = \place request shouldCancel -> do
         live <- readIORef (fixtureExchange fixture)
-        if live then exchanged request else scripted place request shouldCancel
+        if live then exchanged request else scripted (roleOf request) (workspace fixture place) request shouldCancel
+    , converse = \view request shouldCancel -> do
+        atomicModifyIORef' (fixtureViews fixture) (\v -> (v <> [view], ()))
+        live <- readIORef (fixtureExchange fixture)
+        -- Through the exchange, its tools are answered from the commit as in production.
+        if live then converseLive exchangeDeadlines view request shouldCancel else scripted Conversation (viewRepository view) request shouldCancel
     , confirmEnded = \target name -> do
         atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [name], ()))
         atomicModifyIORef' (fixtureSettles fixture) (\a -> (a <> [target], ()))
@@ -269,8 +289,12 @@ fixtureMachinery fixture =
           if armed == Just checkpoint then (Nothing, True) else (armed, False)
         when hold $ do
           atomicModifyIORef' (fixtureHeld fixture) (const (True, ()))
-          -- Held as a service stopped at this moment is: until its thread is stopped.
-          forever (threadDelay 1000000)
+          -- Held as a service stopped at this moment is (until its thread is stopped), unless let go.
+          let
+            waitForRelease = do
+              released <- readIORef (fixtureReleased fixture)
+              unless released (threadDelay 100000 >> waitForRelease)
+          waitForRelease
     }
  where
   shared :: IO a -> IO a
@@ -294,12 +318,11 @@ fixtureMachinery fixture =
                 | endingConfirmed how -> pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream))
                 | otherwise -> pure (RoleResult (RoleUnsettled "the provider's receipt is no proof that it ended") (streamUsage stream) (streamActivity stream))
         watch
-  scripted place request shouldCancel = do
-    let
-      role
-        | requestSystem request == plannerSystem = Planner
-        | requestSystem request == implementerSystem = Implementer
-        | otherwise = Reviewer
+  roleOf request
+    | requestSystem request == plannerSystem = Planner
+    | requestSystem request == implementerSystem = Implementer
+    | otherwise = Reviewer
+  scripted role directory request shouldCancel = do
     atomicModifyIORef' (fixturePrompts fixture) (\p -> (p <> [(role, requestPrompt request)], ()))
     atomicModifyIORef' (fixtureTools fixture) (\p -> (p <> [(role, requestTools request)], ()))
     next <-
@@ -308,7 +331,7 @@ fixtureMachinery fixture =
           (before, (_, s) : after) -> (before <> after, Just s)
           _ -> (steps, Nothing)
     case next of
-      Just s -> s (workspace fixture place) shouldCancel
+      Just s -> s directory shouldCancel
       Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) (ReportedFinal noUsage) [])
   asRoot =
     guest Nothing

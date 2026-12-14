@@ -50,7 +50,6 @@ import Lockstep.Data.ProjectConfiguration
   , providerChoiceAvailable
   , providerChoiceLabel
   , providerChoiceToText
-  , repositoryChoiceAvailable
   , repositoryChoiceToText
   , workSourceKindAvailable
   , workSourceKindHint
@@ -268,9 +267,10 @@ section advanced step draft =
       , choiceList F.repositoryField (repositoryChoices draft)
       , E.div
           [classes "setup-fields"]
-          [ case draftRepository draft of
+          [ textField F.cloneSourceField (T.pack "Remote repository address (for a remote repository)") (draftCloneSource draft) (T.pack "The HTTPS address of a public repository. Lockstep clones it anonymously into a new folder; it keeps no credentials and never pushes.") (T.pack "https://github.com/owner/project.git") []
+          , case draftRepository draft of
               LocalFolder -> textField F.locationField (T.pack "Existing folder") (draftLocation draft) (T.pack "The full path of a folder on this computer, on any drive. Lockstep is given access to this folder only.") (T.pack "/Users/me/projects/my-app") []
-              _ -> textField F.locationField (T.pack "Project folder (optional)") (draftLocation draft) (T.pack "Leave blank to use the default projects directory, or enter a full path anywhere on this computer.") (T.pack "Default projects directory") []
+              _ -> textField F.locationField (T.pack "Project folder (optional)") (draftLocation draft) (T.pack "Leave blank to use the default projects directory, or enter a full path anywhere on this computer. It must be new or empty.") (T.pack "Default projects directory") []
           , if advanced
               then branchField draft
               else E.details [classes "setup-details"] [E.summary [] [E.text (T.pack "Advanced repository options")], E.div [] [branchField draft]]
@@ -280,7 +280,8 @@ section advanced step draft =
           [ E.text . T.pack $
               case draftRepository draft of
                 CreateFolder -> "Lockstep will establish version control for you, with a first commit. No remote publication is enabled."
-                _ -> "Existing files, uncommitted changes and the current branch are kept as they are. Lockstep only inspects the folder."
+                RemoteRepository -> "Lockstep clones the repository into a new, empty folder over HTTPS, with Git hooks and other transports switched off, and checks out its branch. Nothing is pushed."
+                LocalFolder -> "Existing files, uncommitted changes and the current branch are kept as they are. Lockstep only inspects the folder. If it is not a Git repository yet, you review what it holds before Lockstep starts version control there."
           ]
       ]
     2 ->
@@ -327,7 +328,7 @@ repositoryChoices :: SetupDraft -> [Choice]
 repositoryChoices draft =
   let
     choice c title hint =
-      Choice (repositoryChoiceToText c) (T.pack title) (T.pack hint) (draftRepository draft == c) (repositoryChoiceAvailable c)
+      Choice (repositoryChoiceToText c) (T.pack title) (T.pack hint) (draftRepository draft == c) True
   in
     case draftKind draft of
       NewProject ->
@@ -335,7 +336,7 @@ repositoryChoices draft =
         , choice RemoteRepository "Use a remote repository" "Clone an existing remote repository with your permission."
         ]
       ExistingProject ->
-        [ choice LocalFolder "Use a folder on my computer" "Use an existing Git repository in any folder you choose."
+        [ choice LocalFolder "Use a folder on my computer" "Use an existing Git repository, or files not yet in Git, in any folder you choose."
         , choice RemoteRepository "Use a remote repository" "Bring in an existing repository from GitHub or another Git host."
         ]
 
@@ -347,7 +348,7 @@ carried step draft =
     keep shownIn fields = if step == shownIn then [] else fields
   in
     keep 0 (text F.kindField (projectKindToText (draftKind draft)) <> text F.nameField (draftName draft) <> text F.descriptionField (draftDescription draft))
-      <> keep 1 (text F.repositoryField (repositoryChoiceToText (draftRepository draft)) <> text F.locationField (draftLocation draft) <> text F.branchField (draftBranch draft))
+      <> keep 1 (text F.repositoryField (repositoryChoiceToText (draftRepository draft)) <> text F.cloneSourceField (draftCloneSource draft) <> text F.locationField (draftLocation draft) <> text F.branchField (draftBranch draft))
       <> keep 2 (L.concatMap (text F.sourcesField . workSourceKindToText) (draftSources draft))
       <> keep
         3
@@ -399,4 +400,4 @@ summary full draft =
     case draftRepository draft of
       CreateFolder -> orElse "New local repository \183 default projects directory" (draftLocation draft)
       LocalFolder -> orElse "Folder needed" (draftLocation draft)
-      RemoteRepository -> T.pack "Remote repository (not available yet)"
+      RemoteRepository -> orElse "Remote repository address needed" (draftCloneSource draft) <> T.pack " \183 cloned into " <> orElse "the default projects directory" (draftLocation draft)
