@@ -74,12 +74,15 @@ module Lockstep.Engine
   , approveRevision
   , UsageConsent (..)
   , Decided (..)
+  , lastAccepted
   , acceptWork
+  , acceptGroup
   , correctWork
   , attentionRunOf
   , runKeyField
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar_, readMVar)
 import Control.Exception (SomeAsyncException, SomeException, finally, fromException, throwIO, try)
@@ -119,11 +122,14 @@ import Lockstep.Capacity
   ( Authority (..)
   , EngineerState (..)
   , ScheduleView (..)
+  , accountNeedsPerson
+  , accountOf
   , activeStages
   , admitInvocation
   , claimLease
   , claimRefusal
   , clearProviderLimit
+  , configurationProblems
   , continuationSize
   , developmentHeld
   , developmentReleased
@@ -180,7 +186,7 @@ import Lockstep.Effects.GitSupervisor
   , writeSnapshot
   )
 import Lockstep.Effects.Process (RunResult (..))
-import Lockstep.Effects.Provider (RoleRequest (..))
+import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
 import Lockstep.Engine.Binding (currentBinding, runBindingProblem)
 import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..))
 import Lockstep.Engine.Prompts
@@ -209,6 +215,7 @@ import Lockstep.Kernel.Engineering
   , Scrutiny (..)
   , Stage (..)
   , Usage (..)
+  , activityLabel
   , afterCandidateRefused
   , afterChecks
   , afterImplementer
@@ -237,13 +244,15 @@ import Lockstep.Kernel.Engineering
   )
 import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode (..), commitIdFromText, commitIdText, developmentBranch, treeModeText)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
+import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), Runtime (..), mainRuntime, modelProblem, noOptions)
 import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
-import Lockstep.Notices (Receipt (..), recordAttention, recordReview, resolveRun)
+import Lockstep.Notices (Receipt (..), recordAttention, recordProviderWarning, recordReview, recordStarted, recordWhenFinished, resolveRun)
 import Lockstep.Projects (askAboutFolderAgain, lockFolders)
 import Lockstep.Runs (artifactPath, changeDiff, plainName, sha256Hex)
+import Lockstep.Skills (withSkills)
 import Lockstep.WorkQueue (Queue (..), engineeringMove, loadQueue, nextEligible, queueCards, queueEdges)
 
 data Engine
@@ -293,6 +302,10 @@ runEngine engine =
     case scheduled of
       Left e -> engineLog engine ("engine: scheduling: " <> T.pack (show e))
       Right () -> pure ()
+    published <- trySync (publishRuntimes engine)
+    case published of
+      Left e -> engineLog engine ("engine: provider runtimes: " <> T.pack (show e))
+      Right () -> pure ()
     when (tick `mod` 15 == 14) $ do
       settled <- trySync (settleAbandoned engine >> settleLeases engine)
       case settled of
@@ -310,6 +323,20 @@ runEngine engine =
   stopAll = do
     driving <- readMVar (engineDriving engine)
     for_ (Map.elems driving) killThread
+
+{- | Asks the launcher for the runtime of every account that is connected or
+has an invocation not known to have ended (whichever account it was, even
+one disconnected since): a runtime whose process may still run is never
+stopped.
+-}
+publishRuntimes :: Engine -> IO ()
+publishRuntimes engine = do
+  accounts <- db engine providerAccounts
+  open <- db engine (O.findEntitiesBy DB.invocationTable (O.where_ openInvocations))
+  let
+    running = [Runtime (fromMaybe mainRuntime (E.invocationRuntime i)) (E.invocationProvider i) | i <- fmap DB.entity open]
+    connected = [S.accountRuntime a | a <- fmap DB.entity accounts, S.accountConnected a]
+  wantRuntimes (engineMachinery engine) (L.nub (connected <> running))
 
 {- | One round of scheduling: every Engineer's decision now, in priority
 order. A dispatch is claimed on its own thread (the claim asks the launcher
@@ -456,7 +483,7 @@ settleOpen engine i = do
   case (E.invocationRunId invocation, owner) of
     (Just _, Nothing) -> pure False
     _ -> do
-      ended <- confirmEnded (engineMachinery engine) (maybe SettleProvider (\r -> settleOf (E.runProjectId (DB.entity r)) invocation) owner) (E.invocationExchange invocation)
+      ended <- confirmEnded (engineMachinery engine) (maybe SettleProvider (\r -> settleOf (E.runProjectId (DB.entity r)) invocation) owner) (E.invocationExchangeOf invocation)
       now <- Time.getCurrentTime
       let
         recorded = E.invocationUsage invocation
@@ -499,6 +526,7 @@ settleOpen engine i = do
                 , E.invocationDetail = E.invocationDetail current <> "\nLockstep cancelled it and confirmed it ended" <> settledWhere <> "." <> usageNote
                 , E.invocationFinishedAt = Just now
                 , E.invocationReported = Just report
+                , E.invocationCostMicros = endedCostMicros ended <|> E.invocationCostMicros current
                 }
             for_ owner (\r -> withRun (DB.entityKey r) counted)
           pure True
@@ -512,7 +540,7 @@ settleOpen engine i = do
                 , E.invocationDetail = "Lockstep could not confirm that this invocation, and every process it started, ended. Nothing new runs until it can."
                 , E.invocationReported = Just report
                 }
-            for_ owner (\r -> withRun (DB.entityKey r) counted)
+            for_ owner (\r -> withRun (DB.entityKey r) counted >> recordProviderWarning (DB.entityKey r) unconfirmedEnd)
           pure False
 
 -- | Changes the invocation as it is now, its row locked (what its lease's end recorded is kept).
@@ -1535,6 +1563,7 @@ recordAcceptance key candidate changed = do
       O.updateEntity DB.repositoryTable (DB.entityKey rep) (DB.entity rep) {Repository.repositoryDevelopmentHead = Just candidate}
     engineeringMove (E.runUnitId run) InReview
     recordReview key accepted
+    recordWhenFinished accepted
     for_ previous $ \p ->
       when (candidate /= E.runBasis run) $ do
         later <- reopenLaterResults (E.runProjectId run) (E.runUnitId run) (E.runStageSince (DB.entity p))
@@ -1682,6 +1711,10 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
     config = L.find ((== role) . S.configRole) (fromMaybe [] (E.runRoles run))
     model = maybe (E.runModel run) S.configModel config
     effort = maybe (E.runEffort run) S.configEffort config
+    options = config >>= S.configOptions
+    -- The Skills fixed with the run (none for a run started before R5).
+    skills = fromMaybe "" (config >>= S.configInstructions)
+    nonEmpty t = if T.null t then Nothing else Just t
   account <- maybe (fmap DB.entityKey <$> db engine mainAccount) (pure . Just . S.configAccount) config
   exchange <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString)
   -- A Reviewer works in the verifier as started for the lease its run holds: its processes are only ever ended there.
@@ -1721,10 +1754,18 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
         , E.invocationReserved = 0
         , E.invocationPlaceStopped = Nothing
         , E.invocationMessage = Nothing
+        , E.invocationRuntime = Nothing
+        , E.invocationProvider = ClaudeCode
+        , E.invocationOptions = options
+        , E.invocationBudgetMicros = Nothing
+        , E.invocationCostMicros = Nothing
+        , E.invocationInstructions = nonEmpty (instructionsAdded skills (fromMaybe noOptions options))
         }
-    {- The account admits it (the shared provider's state, its hold, concurrency,
-    cooldown and allowance, its row locked) or the run waits, saying why, until
-    it does or its person stops or pauses it. -}
+    {- The account admits it (its runtime running, the shared provider's state,
+    its hold, concurrency, cooldown and allowance, its row locked) or the run
+    waits, saying why, until it does or its person stops or pauses it. Only an
+    activity's explicitly chosen, compatible subscription fallback is ever used
+    instead, and only while the account itself cannot take the work. -}
     admitted = do
       flags <- db engine (O.findEntity DB.runTable key)
       case (flags, account) of
@@ -1732,14 +1773,63 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
         (Nothing, _) -> pure Nothing
         (_, Nothing) -> Just <$> db engine (O.insertAndReturnEntity DB.invocationTable record)
         (Just f, Just a) -> do
-          result <- db engine (admitInvocation a (fromIntegral (E.runLimitTokens (DB.entity f) - E.runTokens (DB.entity f))) record)
-          case result of
-            Right inserted -> Just inserted <$ setWaiting engine key ""
-            Left reason -> setWaiting engine key reason >> threadDelay 2000000 >> admitted
+          chosen <- chooseAccount engine a (config >>= S.configFallback) model
+          case chosen of
+            Left reason -> waitOn a reason
+            Right (sendOn, note) -> do
+              result <- db engine (admitInvocation sendOn (fromIntegral (E.runLimitTokens (DB.entity f) - E.runTokens (DB.entity f))) record {E.invocationDetail = note})
+              case result of
+                Right inserted -> Just inserted <$ setWaiting engine key ""
+                Left reason -> waitOn sendOn reason
+    -- Waits, saying why; a wait only a person can end (sign in, connect, release, spending) is a provider warning too.
+    waitOn account' reason = do
+      setWaiting engine key reason
+      person <- db engine (accountNeedsPerson account')
+      when person $
+        db engine (recordProviderWarning key reason)
+      threadDelay 2000000
+      admitted
   found <- admitted
   case found of
     Nothing -> pure Nothing
-    Just invocation -> invokeAdmitted engine r role place revision schema system prompt timeout decoder (model, effort, account) invocation
+    Just invocation -> invokeAdmitted engine r role place revision schema system prompt timeout decoder (model, effort, E.invocationAccount (DB.entity invocation)) invocation
+
+{- | The account an invocation is to be admitted on: the configured one, unless
+it cannot take work by its own state (disconnected, signed out, held, resting,
+its runtime not running) and the activity names a fallback that can: a
+connected subscription account of the same provider that offers the same
+model (never a metered one, never another provider's). With a note saying
+why, recorded with the invocation. Otherwise the configured account: its
+admission says why it waits (or, its runtime not running, that).
+-}
+chooseAccount :: Engine -> ProviderAccountId -> Maybe ProviderAccountId -> Model -> IO (Either T.Text (ProviderAccountId, T.Text))
+chooseAccount engine primary fallback model = do
+  now <- Time.getCurrentTime
+  found <- db engine (accountOf primary)
+  case found of
+    -- Admission says it no longer exists.
+    Nothing -> pure (Right (primary, ""))
+    Just p -> do
+      ready <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entity p))
+      let
+        unavailable = S.accountUnavailable now (DB.entity p) <|> either (const (Just ("the runtime of the account " <> S.accountLabel (DB.entity p) <> " is not running"))) (const Nothing) ready
+        own = (primary, "") <$ ready
+      case (unavailable, fallback) of
+        (Nothing, _) -> pure (Right (primary, ""))
+        (Just _, Nothing) -> pure own
+        (Just why, Just other) -> do
+          candidate <- db engine (accountOf other)
+          case candidate of
+            Just o
+              | DB.entityKey o /= primary
+              , S.accountProvider (DB.entity o) == S.accountProvider (DB.entity p)
+              , S.accountAuth (DB.entity o) == Subscription
+              , isNothing (modelProblem (S.accountProvider (DB.entity o)) model) -> do
+                  readyOther <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entity o))
+                  case (S.accountUnavailable now (DB.entity o), readyOther) of
+                    (Nothing, Right ()) -> pure (Right (other, "Sent on the fallback account " <> S.accountLabel (DB.entity o) <> " because " <> why <> "."))
+                    _ -> pure own
+            _ -> pure own
 
 invokeAdmitted ::
   Engine ->
@@ -1759,15 +1849,19 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
   let
     key = DB.entityKey r
     run = DB.entity r
-    exchange = E.invocationExchange (DB.entity invocation)
     request =
       RoleRequest
-        { requestExchange = exchange
+        { -- Its account's exchange, as admission recorded it.
+          requestExchange = E.invocationExchangeOf (DB.entity invocation)
         , requestModel = model
         , requestEffort = effort
+        , requestOptions = fromMaybe noOptions (E.invocationOptions (DB.entity invocation))
+        , requestBudgetMicros = E.invocationBudgetMicros (DB.entity invocation)
         , requestTools = roleTools role
         , requestSchema = schema
         , requestSystem = system
+        , -- The Skills fixed with the run for this activity.
+          requestInstructions = fromMaybe "" (L.find ((== role) . S.configRole) (fromMaybe [] (E.runRoles run)) >>= S.configInstructions)
         , requestPrompt = prompt
         , requestTimeoutSeconds = timeout
         }
@@ -1829,11 +1923,14 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
       (withUsage usage (DB.entity invocation))
         { E.invocationState = if outcome == E.OutcomeUnsettled then E.InvocationUnsettled else E.InvocationSettled
         , E.invocationOutcome = outcome
-        , E.invocationDetail = T.unlines (detail : "" : "Activity:" : roleActivity result)
+        , E.invocationDetail = T.unlines (L.filter (not . T.null) [E.invocationDetail (DB.entity invocation)] <> (detail : "" : "Activity:" : roleActivity result))
         , E.invocationAnswer = answerText
         , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
         , E.invocationReported = Just (E.usageReportOf (roleUsage result))
+        , E.invocationCostMicros = roleCostMicros result
         }
+    when (outcome == E.OutcomeUnsettled) $
+      recordProviderWarning key unconfirmedEnd
     withRun key $ \current ->
       current
         { E.runTokens = E.runTokens current + maybe 0 (fromIntegral . usageTotal) usage
@@ -2312,6 +2409,7 @@ startRun stateDirectory vm authority human workspace project unit = do
             size <- runSize vm project
             run <- O.insertAndReturnEntity DB.runTable =<< newRun human setting configured size project unit (admittedHead a) bound (listToMaybe revalidates)
             engineeringMove unit InProgress
+            recordStarted (DB.entityKey run) (DB.entity run)
             pure (Right (DB.entityKey run))
 
 {- | The size the project's run is given now and keeps ('E.runAllocation'):
@@ -2367,7 +2465,9 @@ newRun human setting configured size project unit basis bound revalidates = do
 
 {- | Each activity's configuration for a new run of the project's Engineer
 ('effectiveRoles'), or why it cannot run: an account chosen for an activity
-that is not connected.
+that is not connected, or a model or option its provider does not offer
+(checked again at the claim, whatever was saved: nothing is moved to another
+account or model by itself).
 -}
 rolesFor :: O.MonadOrville m => WorkspaceId -> ProjectId -> m (Either T.Text [S.RoleConfig])
 rolesFor workspace project = do
@@ -2375,16 +2475,22 @@ rolesFor workspace project = do
   engineer <- engineerOf project
   main <- mainAccount
   accounts <- providerAccounts
-  pure $ case (engineer, main) of
-    (Just e, Just m) ->
-      let
-        configured = effectiveRoles setting (DB.entity e) (DB.entityKey m)
-        unconnected = [S.configRole c | c <- configured, not (L.any (\a -> DB.entityKey a == S.configAccount c && S.accountConnected (DB.entity a)) accounts)]
-      in
-        case unconnected of
-          [] -> Right configured
-          roles -> Left ("The account chosen for " <> T.intercalate ", " (fmap roleLabel roles) <> " is not connected. Choose a connected account in Settings → Models.")
-    _ -> Left "The installation's provider account is not set up yet; try again in a moment."
+  case (engineer, main) of
+    (Just e, Just m) -> do
+      -- Each activity's Skills as they are now, fixed with the run.
+      configured <- withSkills project (effectiveRoles setting accounts (Just (DB.entity e)) (DB.entityKey m))
+      pure $ case L.concatMap (configProblems accounts) configured of
+        [] -> Right configured
+        problems -> Left (T.unwords problems <> " Change it in Settings → Model configuration, or connect the account.")
+    _ -> pure (Left "The installation's provider account is not set up yet; try again in a moment.")
+
+-- | Why an activity's configuration cannot be sent as it is: its account, model or options.
+configProblems :: [DB.Entity S.ProviderAccount] -> S.RoleConfig -> [T.Text]
+configProblems accounts config =
+  case L.find ((== S.configAccount config) . DB.entityKey) accounts of
+    Just a
+      | not (S.accountConnected (DB.entity a)) -> [activityLabel (S.configRole config) <> ": the account " <> S.accountLabel (DB.entity a) <> " is not connected."]
+    _ -> configurationProblems accounts config
 
 {- | Continues a paused run (paused by its person, answered, or interrupted
 by a stop of the service and settled) once capacity admits it, as
@@ -2833,6 +2939,11 @@ lockedUnit unit = do
       lockProjectRow (WorkUnit.workUnitProjectId (DB.entity found))
       O.findEntity DB.workUnitTable unit
 
+-- | The provider warning recorded for a run whose invocation's end could not be confirmed.
+unconfirmedEnd :: T.Text
+unconfirmedEnd =
+  "Lockstep could not confirm that an invocation of this run, and every process it started, ended. Nothing new is sent on any account until it can; the run's invocations say what is known."
+
 -- | The unit's last technically accepted run.
 lastAccepted :: O.MonadOrville m => WorkUnitId -> m (Maybe (DB.Entity E.Run))
 lastAccepted unit =
@@ -2869,6 +2980,50 @@ acceptWork human unit decided =
             resolveRun receipt human "Accepted."
             pure (Right ())
       _ -> pure (Left "Only work in In review can be accepted.")
+
+{- | The person accepts every result of the group they confirmed, or none: in
+one transaction under the project's lock, each must be its Work Unit's current
+result (In review, its last technically accepted run, the exact result
+revision shown), all of the one project. Refused as a whole, naming each
+result that changed, so a different group is never partly accepted. Each is
+then accepted exactly as one accepted alone is ('acceptWork').
+-}
+acceptGroup :: O.MonadOrville m => HumanId -> ProjectId -> [Decided] -> m (Either T.Text Int)
+acceptGroup human project decisions
+  | L.null decisions = pure (Left "Choose the results to accept.")
+  | L.length (L.nub [run | Decided run _ <- decisions]) /= L.length decisions = pure (Left "A result is listed twice.")
+  | otherwise =
+      O.withTransaction $ do
+        lockProjectRow project
+        checked <- traverse check decisions
+        case lefts checked of
+          [] -> do
+            let
+              receipts = [(unit, receipt) | Right (unit, receipt) <- checked]
+              count = L.length receipts
+            for_ receipts $ \(unit, receipt) -> do
+              engineeringMove unit Done
+              resolveRun receipt human ("Accepted, in a group of " <> T.pack (show count) <> ".")
+            pure (Right count)
+          reasons -> pure (Left ("Nothing was accepted: the group is no longer the one you were shown. " <> T.unwords reasons <> " Look at the results again."))
+ where
+  check decided@(Decided run _) = do
+    found <- O.findEntity DB.runTable run
+    case found of
+      Just r | E.runProjectId (DB.entity r) == project -> do
+        let
+          unit = E.runUnitId (DB.entity r)
+        current <- O.findEntity DB.workUnitTable unit
+        let
+          title = maybe "A Work Unit" (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) current
+        case fmap (WorkUnit.workUnitColumn . DB.entity) current of
+          Just InReview -> do
+            receipt <- decidedCurrent unit decided
+            pure $ case receipt of
+              Right r' -> Right (unit, r')
+              Left _ -> Left ("\"" <> title <> "\" has a newer result.")
+          _ -> pure (Left ("\"" <> title <> "\" is no longer In review."))
+      _ -> pure (Left "A result is not this project's.")
 
 {- | The person corrects the accepted result they were shown: the correction
 is added to the Work Unit and it goes back to Ready, to be engineered again on

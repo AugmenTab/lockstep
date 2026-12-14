@@ -17,6 +17,7 @@ module Lockstep.Components.Inbox
 import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Data.List qualified as L
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
@@ -25,12 +26,12 @@ import Text.Show (show)
 import Lockstep.Components.Attributes (ariaLabel, classes, submitType, valueText)
 import Lockstep.Components.Common (feedback, hiddenField, pill)
 import Lockstep.Components.Icon (Icon (..), icon)
-import Lockstep.Data.Notice (Notice (..), NoticeKind (..), episodeText, noticeKindLabel)
+import Lockstep.Data.Notice (Notice (..), NoticeKind (..), episodeText, noticeInformational, noticeKindLabel)
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (NoticeId (..), ProjectId (..), RunId (..), identityText)
 import Lockstep.Notices (InboxEntry (..))
-import Lockstep.Routes.Common (DocSection (..), EngineeringAction (..), InboxAction (..), InboxFilter (..), InboxScope (..), inboxFilterText, inboxScopeText)
+import Lockstep.Routes.Common (DocSection (..), EngineeringAction (..), InboxAction (..), InboxFilter (..), InboxScope (..), SettingsSection (Providers), inboxFilterText, inboxScopeText)
 import Lockstep.Routes.Common qualified as Common
 
 type Content = [E.ChildHTML E.Division E.Main]
@@ -58,7 +59,8 @@ passes filter' e =
     NeedsResponseFilter -> entryOpen e
     UnreadFilter -> not (entryRead e)
     AllFilter -> True
-    AnsweredFilter -> not (entryOpen e)
+    -- Answered or no longer waiting: what once asked for a response (a warning or progress never did).
+    AnsweredFilter -> not (entryOpen e) && not (noticeInformational (noticeKind (DB.entity (entryNotice e))))
 
 -- | The entries shown, newest first.
 matching :: InboxView -> [InboxEntry]
@@ -69,7 +71,7 @@ inboxPage :: InboxView -> Content
 inboxPage v =
   [ E.div
       [classes "head"]
-      [ E.div [] [E.h1 [] [E.text (T.pack "Inbox")], E.p [] [E.text (T.pack "Questions, approvals, results to review and proposed plans from your Engineers.")]]
+      [ E.div [] [E.h1 [] [E.text (T.pack "Inbox")], E.p [] [E.text (T.pack "Questions, approvals, results to review and proposed plans from your Engineers, with provider warnings and, if you chose them in Settings, routine progress.")]]
       , E.span [classes "small"] [E.text (T.pack (show outstanding <> " need a response"))]
       ]
   , feedback "comm-notice" (inboxMessage v)
@@ -151,11 +153,13 @@ stateLabel e =
   let
     n = DB.entity (entryNotice e)
   in
-    if entryOpen e
-      then (if noticeKind n == NoticeReview then "review" else "attention", T.pack "Needs response")
-      else case noticeResolvedAt n of
-        Just _ -> ("done", T.pack "Answered")
-        Nothing -> ("", T.pack "No longer waiting")
+    case noticeKind n of
+      NoticeProvider -> ("attention", T.pack "Warning")
+      NoticeProgress -> ("", T.pack "Update")
+      kind
+        | entryOpen e -> (if kind == NoticeReview then "review" else "attention", T.pack "Needs response")
+        | isJust (noticeResolvedAt n) -> ("done", T.pack "Answered")
+        | otherwise -> ("", T.pack "No longer waiting")
 
 row :: InboxView -> Maybe InboxEntry -> InboxEntry -> E.ChildHTML E.Section grandparent
 row v selected e =
@@ -267,6 +271,15 @@ detail v e =
           (NoticePlan, _, _) ->
             [E.div [classes "actions"] [E.a [classes "primary", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review the plan "), icon Arrow]]]
           _ -> []
+    | noticeKind n == NoticeProvider =
+        [ E.div
+            [classes "comm-reply"]
+            [ E.div [classes "label"] [E.text (T.pack "What to do")]
+            , E.p [] [E.text (T.pack "Only a person can resolve this: in Settings, AI providers, sign the account in again, connect or release it, or set or authorize its spending. Work configured with it waits meanwhile; nothing is moved to another account. The run's own page says whether it still waits.")]
+            , E.div [classes "actions"] [E.a [classes "primary", A.href (Common.settingsSectionLink Providers)] [E.text (T.pack "Open AI providers "), icon Arrow]]
+            ]
+        ]
+    | noticeKind n == NoticeProgress = []
     | otherwise =
         case noticeResolvedAt n of
           Just at ->

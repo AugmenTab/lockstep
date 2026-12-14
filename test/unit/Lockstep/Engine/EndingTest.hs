@@ -33,6 +33,7 @@ answered =
     , streamResult = Just "success"
     , streamResultText = ""
     , streamActivity = []
+    , streamCostMicros = Nothing
     }
 
 isAnswer :: RoleEnding -> Bool

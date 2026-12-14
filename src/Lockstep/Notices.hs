@@ -1,5 +1,6 @@
 {- | The Inbox (R4): every question, approval, result ready for review and
-proposed plan, recorded when it happens ('Lockstep.Data.Notice'), with whether
+proposed plan, and (R5) provider warnings and routine progress, recorded when
+it happens ('Lockstep.Data.Notice'), with whether
 it still needs a response read from the work itself, so the Inbox, a
 project's page and Home never disagree.
 
@@ -16,6 +17,9 @@ module Lockstep.Notices
   ( recordAttention
   , recordReview
   , recordPlanNotice
+  , recordProviderWarning
+  , recordStarted
+  , recordWhenFinished
   , Receipt (..)
   , resolveRun
   , resolvePlan
@@ -42,12 +46,16 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Text.Show (show)
 
+import Lockstep.Data.Bard (EventKind (..))
 import Lockstep.Data.Engineering qualified as E
-import Lockstep.Data.Notice (Notice (..), NoticeKind (..), NoticeRead (..))
+import Lockstep.Data.Human (ProgressNotices (..))
+import Lockstep.Data.Human qualified as Human
+import Lockstep.Data.Notice (Notice (..), NoticeKind (..), NoticeRead (..), noticeInformational)
 import Lockstep.Data.Planning (DocState (..), Plan (..))
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
+import Lockstep.Events (recordEvent)
 import Lockstep.Kernel.Engineering (Stage (..))
 import Lockstep.Kernel.Identity (HumanId, NoticeId, PlanId, ProjectId, RunId, WorkspaceId)
 import Lockstep.Kernel.Queue (Column (..))
@@ -102,7 +110,8 @@ recordReview key run = do
 
 -- | The Engineer proposed a plan, as a draft to review.
 recordPlanNotice :: O.MonadOrville m => ProjectId -> PlanId -> T.Text -> m ()
-recordPlanNotice project plan summary =
+recordPlanNotice project plan summary = do
+  recordEvent project PlanProposed Nothing Nothing (T.pack "Implementation plan proposed. " <> summary)
   void . O.insertEntity DB.noticeTable $
     Notice
       { noticeProjectId = project
@@ -119,7 +128,75 @@ recordPlanNotice project plan summary =
       , noticeResolvedAt = Nothing
       }
 
--- | Once per kind, run and moment.
+{- | The run waits on its provider account for something only a person can
+do, or an invocation of it could not be confirmed ended: a warning, once per
+run and moment (its stage). Every person sees it; no preference hides it.
+-}
+recordProviderWarning :: O.MonadOrville m => RunId -> T.Text -> m ()
+recordProviderWarning key reason = do
+  found <- O.findEntity DB.runTable key
+  for_ found $ \r -> do
+    title <- unitTitle (DB.entity r)
+    record
+      (progress (DB.entity r) NoticeProvider (T.pack "Waiting on a provider account: " <> title) reason)
+        { noticeRun = Just key
+        }
+
+{- | An Engineer started a run on a Work Unit (or revalidates its accepted
+result): routine progress. In the caller's transaction.
+-}
+recordStarted :: O.MonadOrville m => RunId -> E.Run -> m ()
+recordStarted key run = do
+  title <- unitTitle run
+  record
+    (progress run NoticeProgress (T.pack "Started: " <> title) (if isJust (E.runRevalidates run) then T.pack "The Engineer revalidates its accepted result on the new head, with no model call." else T.pack "The Engineer started work on it."))
+      { noticeRun = Just key
+      }
+
+{- | A result went to review: if the project has nothing left in Ready, in
+progress or waiting for a person, that is a milestone, routine progress.
+-}
+recordWhenFinished :: O.MonadOrville m => E.Run -> m ()
+recordWhenFinished run = do
+  units <- O.findEntitiesBy DB.workUnitTable (O.where_ (O.fieldEquals DB.workUnitProjectField (E.runProjectId run)))
+  let
+    columnOf u = WorkUnit.workUnitColumn (DB.entity u)
+    others = [u | u <- units, DB.entityKey u /= E.runUnitId run]
+    unfinished = [u | u <- others, columnOf u `L.elem` [Ready, InProgress, NeedsAttention]]
+    reviewing = L.length [u | u <- units, DB.entityKey u == E.runUnitId run || columnOf u == InReview]
+  when (L.null unfinished) $
+    record
+      ( progress
+          run
+          NoticeProgress
+          (T.pack "Ready work finished")
+          (T.pack "Every Work Unit that was in Ready has a result; " <> T.pack (show reviewing) <> T.pack (if reviewing == 1 then " waits" else " wait") <> T.pack " in review.")
+      )
+        { noticeUnit = Nothing
+        , noticeEpisode = Nothing
+        }
+
+-- | An entry about the run's Work Unit, as of the run's stage.
+progress :: E.Run -> NoticeKind -> T.Text -> T.Text -> Notice
+progress run kind title body =
+  Notice
+    { noticeProjectId = E.runProjectId run
+    , noticeKind = kind
+    , noticeUnit = Just (E.runUnitId run)
+    , noticeRun = Nothing
+    , noticeEpisode = Just (E.runStageSince run)
+    , noticeRevision = Nothing
+    , noticePlan = Nothing
+    , noticeTitle = title
+    , noticeBody = body
+    , noticeResolution = T.empty
+    , noticeResolvedBy = Nothing
+    , noticeResolvedAt = Nothing
+    }
+
+{- | Once per kind, run and moment (an entry without a run, a milestone, each
+time it happens).
+-}
 record :: O.MonadOrville m => Notice -> m ()
 record notice = do
   existing <-
@@ -127,8 +204,23 @@ record notice = do
       O.andExpr
         (O.fieldEquals DB.noticeKindField (noticeKind notice))
         (O.andExpr (O.fieldEquals DB.noticeRunField (noticeRun notice)) (O.fieldEquals DB.noticeEpisodeField (noticeEpisode notice)))
-  when (isNothing existing) $
+  when (isNothing existing || isNothing (noticeRun notice)) $ do
     O.insertEntity DB.noticeTable notice
+    recordEvent
+      (noticeProjectId notice)
+      ( case noticeKind notice of
+          NoticeQuestion -> QuestionAsked
+          NoticeApproval -> ApprovalAsked
+          NoticeReview -> ResultReady
+          NoticePlan -> PlanProposed
+          NoticeProvider -> ProviderWaiting
+          NoticeProgress
+            | isJust (noticeRun notice) -> WorkStarted
+            | otherwise -> WorkFinished
+      )
+      (noticeUnit notice)
+      (noticeRun notice)
+      (noticeTitle notice <> T.pack ": " <> noticeBody notice)
 
 unitTitle :: O.MonadOrville m => E.Run -> m T.Text
 unitTitle run =
@@ -157,6 +249,10 @@ resolveRun receipt human resolution = do
   open <- O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticeRunField (Just (receiptRun receipt))))
   for_ (L.filter (answers . DB.entity) open) $ \n ->
     O.updateEntity DB.noticeTable (DB.entityKey n) (DB.entity n) {noticeResolution = resolution, noticeResolvedBy = Just human, noticeResolvedAt = Just now}
+  run <- O.findEntity DB.runTable (receiptRun receipt)
+  for_ run $ \r -> do
+    title <- unitTitle (DB.entity r)
+    recordEvent (E.runProjectId (DB.entity r)) PersonDecided (Just (E.runUnitId (DB.entity r))) (Just (receiptRun receipt)) (title <> T.pack ": " <> resolution)
  where
   answers n =
     noticeKind n `L.elem` receiptKinds receipt
@@ -168,8 +264,12 @@ resolvePlan :: O.MonadOrville m => PlanId -> HumanId -> T.Text -> m ()
 resolvePlan plan human resolution = do
   now <- liftIO Time.getCurrentTime
   open <- O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticePlanField (Just plan)))
-  for_ [n | n <- open, isNothing (noticeResolvedAt (DB.entity n))] $ \n ->
+  let
+    answered = [n | n <- open, isNothing (noticeResolvedAt (DB.entity n))]
+  for_ answered $ \n ->
     O.updateEntity DB.noticeTable (DB.entityKey n) (DB.entity n) {noticeResolution = resolution, noticeResolvedBy = Just human, noticeResolvedAt = Just now}
+  for_ (L.take 1 answered) $ \n ->
+    recordEvent (noticeProjectId (DB.entity n)) PersonDecided Nothing Nothing (T.pack "Implementation plan: " <> resolution)
 
 {- | Entries for what waits now but was never recorded (it began before the
 Inbox existed): every run in Needs attention, and every Work Unit In review
@@ -224,9 +324,13 @@ loadInbox workspace human = do
           O.where_ (O.fieldIn DB.noticeProjectField (first :| rest))
             <> O.orderBy (O.orderByField DB.insertedAtField O.descendingOrder)
   reads <- O.findEntitiesBy DB.noticeReadTable (O.where_ (O.fieldEquals DB.noticeReadHumanField human))
+  person <- O.findEntity DB.humanTable human
   let
     seen = Set.fromList (fmap (readNotice . DB.entity) reads)
-  for notices $ \n -> do
+    -- Routine progress is an Inbox entry only for a person who asked for it; it is always in their briefing.
+    progressShown = fmap (Human.humanProgressNotices . DB.entity) person == Just ProgressInInbox
+    shown n = noticeKind (DB.entity n) /= NoticeProgress || progressShown
+  for (L.filter shown notices) $ \n -> do
     open <- needsResponse (DB.entity n)
     pure
       InboxEntry
@@ -238,6 +342,7 @@ loadInbox workspace human = do
 
 needsResponse :: O.MonadOrville m => Notice -> m Bool
 needsResponse notice
+  | noticeInformational (noticeKind notice) = pure False
   | isJust (noticeResolvedAt notice) = pure False
   | otherwise =
       case (noticeKind notice, noticeRun notice, noticePlan notice) of

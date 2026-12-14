@@ -28,6 +28,8 @@ module Lockstep.Routes.Engineering
   , runArtifact
   , WorkDecisionPost (..)
   , workDecisionPost
+  , reviewContext
+  , reviewResponse
   ) where
 
 import Beeline.Routing qualified as R
@@ -40,6 +42,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.Char qualified as Char
 import Data.List qualified as L
+import Data.Maybe (listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time qualified as Time
@@ -47,10 +50,11 @@ import Flipstone.Prelude
 import Orb qualified
 import Orville.PostgreSQL qualified as O
 
-import Lockstep.Capacity (configureEngineer)
+import Lockstep.Capacity (configurationProblems, configureEngineer, effectiveRoles, mainAccount, providerAccounts)
 import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
+import Lockstep.Components.Review (ReviewContext (..))
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
@@ -65,6 +69,7 @@ import Lockstep.Engine
   , attentionRunOf
   , cancelUnit
   , correctWork
+  , effectiveSetting
   , movePriority
   , pauseAll
   , pauseEngineer
@@ -77,15 +82,17 @@ import Lockstep.Engine
   )
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
+import Lockstep.Kernel.Engineering (Role (..))
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId (..))
 import Lockstep.Kernel.Schedule (Allocation (..))
 import Lockstep.Projects (ProjectView (..), loadProject)
+import Lockstep.Review (loadResult, reviewable)
 import Lockstep.Routes.Common (EngineeringAction (..), EveryoneAction (..), PriorityMove (..), UnitAction (..), WorkDecision (..))
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, wholeNumber)
 import Lockstep.Routes.Respond (PageResponses, Respond, engineerSettings, formHandler, installation, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
-import Lockstep.Runs (RunSummary (..), artifactPath, projectRuns, runArtifactOf, runEvidence, sha256Hex)
+import Lockstep.Runs (RunEvidence (..), RunSummary (..), artifactPath, projectRuns, runArtifactOf, runEvidence, sha256Hex)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
@@ -272,9 +279,18 @@ instance Orb.HasHandler EngineerConfigurationPost where
           project = configurationProject (Orb.reqRoute req)
           form = Orb.reqBody req
         withProject owner project $ \view -> do
+          accounts <- providerAccounts
+          main <- mainAccount
+          setting <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
           let
-            existing = Engineer.engineerOverrides (DB.entity (viewEngineer view))
-          case (,) <$> roleOverrides existing (engineerRoles form) <*> ownSize form of
+            engineer = DB.entity (viewEngineer view)
+            checked = do
+              (overrides, size) <- (,) <$> roleOverrides (fmap DB.entityKey accounts) (engineerRoles form) <*> ownSize form
+              -- Each activity as this Engineer's next run would get it: its provider must offer what it asks for.
+              case L.concatMap (configurationProblems accounts) (maybe [] (effectiveRoles setting accounts (Just engineer {Engineer.engineerOverrides = overrides}) . DB.entityKey) main) of
+                [] -> Right (overrides, size)
+                problems -> Left (T.unwords problems)
+          case checked of
             Right (overrides, size) -> do
               configureEngineer project overrides size
               redirect (Common.projectSettingsLink project)
@@ -391,7 +407,8 @@ reviewResponse status owner project chosen message =
     found <- traverse (runEvidence project) shown
     case found of
       Just Nothing -> notFound owner
-      _ ->
+      _ -> do
+        context <- reviewContext owner project (join found)
         status
           =<< ownerPage
             owner
@@ -399,7 +416,47 @@ reviewResponse status owner project chosen message =
             (viewName view)
             [T.pack "Projects", viewName view, T.pack "Review & delivery"]
             Nothing
-            (projectPage view (ReviewTab runs (join found)) message)
+            (projectPage view (ReviewTab runs (join found) context) message)
+
+{- | What the run's page shows beside its evidence: its result to review, the
+results waiting, its deliveries, the Contract it was verified against and the
+Reviewer's last answer.
+-}
+reviewContext :: Owner -> ProjectId -> Maybe RunEvidence -> Lockstep ReviewContext
+reviewContext owner project found = do
+  let
+    run = fmap (summaryRun . evidenceSummary) found
+  result <- maybe (pure Nothing) (loadResult (DB.entityKey (ownerHuman owner)) project . DB.entityKey) run
+  waiting <- reviewable project
+  deliveries <-
+    maybe
+      (pure [])
+      ( \r ->
+          O.findEntitiesBy DB.deliveryTable $
+            O.where_ (O.fieldEquals DB.deliveryRunField (DB.entityKey r))
+              <> O.orderBy (O.orderByField DB.insertedAtField O.descendingOrder)
+      )
+      run
+  let
+    contract = fmap Eng.contractBody . listToMaybe . L.reverse . evidenceContracts =<< found
+    reviewer =
+      listToMaybe
+        . L.reverse
+        $ [ answer
+          | i <- maybe [] evidenceInvocations found
+          , Eng.invocationRole i == Reviewer
+          , Eng.invocationOutcome i == Eng.OutcomeAnswered
+          , Just answer <- [Eng.invocationAnswer i]
+          ]
+  pure
+    ReviewContext
+      { contextResult = result
+      , contextWaiting = waiting
+      , contextDeliveries = deliveries
+      , contextContract = contract
+      , contextReviewer = reviewer
+      , contextArtifact = evidenceArtifact =<< found
+      }
 
 -- Accepting or correcting -------------------------------------------------------
 

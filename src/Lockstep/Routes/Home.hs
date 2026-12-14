@@ -11,16 +11,18 @@ module Lockstep.Routes.Home
   ) where
 
 import Beeline.Routing qualified as R
+import Data.List qualified as L
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Orb qualified
 
+import Lockstep.Bard (BardView (..), loadBard)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (engineersPage, homePage)
 import Lockstep.Database qualified as DB
 import Lockstep.Engine (effectiveSetting)
 import Lockstep.Handler (OwnerSession)
-import Lockstep.Projects (listProjectQueues)
+import Lockstep.Projects (ProjectSummary (..), listProjectQueues)
 import Lockstep.Routes.Common (InboxFilter (..), InboxScope (..))
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Inbox (inboxResponse)
@@ -43,7 +45,12 @@ instance Orb.HasHandler Home where
     ownerHandler "Home" $ \_ owner -> do
       projects <- listProjectQueues (DB.entityKey (ownerWorkspace owner))
       found <- installation
-      Orb.return200 =<< ownerPage owner ActiveHome (T.pack "Home") [T.pack "Home"] Nothing (homePage found projects)
+      -- What each project recorded since this person's check-in there (read only: no briefing is asked for).
+      changes <-
+        traverse
+          (\(summary, _) -> (,) (DB.entityKey (summaryProject summary)) . L.length . bardSince <$> loadBard (DB.entityKey (ownerHuman owner)) (DB.entityKey (summaryProject summary)))
+          projects
+      Orb.return200 =<< ownerPage owner ActiveHome (T.pack "Home") [T.pack "Home"] Nothing (homePage found projects changes)
 
 data Inbox = Inbox
 

@@ -51,6 +51,23 @@ module Lockstep.Routes.Common
   , inboxViewPath
   , inboxEntryPath
   , inboxActionPath
+  , skillsPath
+  , skillActionPath
+  , projectSkillsPath
+  , projectSkillUsePath
+  , runFilePath
+  , runMarkPath
+  , runCommentsPath
+  , commentActionPath
+  , groupReviewPath
+  , runDeliveriesPath
+  , deliveryPath
+  , bardPath
+  , briefingPath
+  , briefingTextPath
+  , BriefingAction (..)
+  , briefingActionText
+  , briefingActionPath
 
     -- * Links
   , linkText
@@ -101,6 +118,23 @@ module Lockstep.Routes.Common
   , inboxViewLink
   , inboxEntryLink
   , inboxActionLink
+  , skillsLink
+  , skillActionLink
+  , projectSkillsLink
+  , projectSkillUseLink
+  , runFileLink
+  , runMarkLink
+  , runCommentsLink
+  , commentActionLink
+  , groupReviewLink
+  , groupAcceptLink
+  , runDeliveriesLink
+  , deliveryLink
+  , bardLink
+  , askBriefingLink
+  , briefingLink
+  , briefingTextLink
+  , briefingActionLink
 
     -- * Values in paths
   , setupModeParam
@@ -126,6 +160,11 @@ module Lockstep.Routes.Common
   , InboxScope (..)
   , inboxScopeText
   , InboxAction (..)
+  , SkillAction (..)
+  , skillActionText
+  , SkillUse (..)
+  , skillUseText
+  , CommentAction (..)
   ) where
 
 import Beeline.HTTP.Client qualified as H
@@ -133,11 +172,13 @@ import Beeline.Routing ((/+), (/-))
 import Beeline.Routing qualified as R
 import Brigid.Types qualified as B
 import Data.Text qualified as T
+import Data.Text.Read qualified as TR
 import Flipstone.Prelude
+import Text.Show (show)
 
 import Lockstep.Data.Identity (identityParam)
 import Lockstep.Kernel.Enum (parseEnumText)
-import Lockstep.Kernel.Identity (DependencyId (..), NoticeId (..), ProjectId (..), RunId (..), WorkUnitId (..), identityText, parseIdentity)
+import Lockstep.Kernel.Identity (BriefingId (..), DeliveryId (..), DependencyId (..), NoticeId (..), ProjectId (..), ProviderAccountId (..), ReviewCommentId (..), RunId (..), SkillId (..), WorkUnitId (..), identityText, parseIdentity)
 import Lockstep.Setup (SetupMode, setupModeText)
 
 setupModeParam :: R.ParameterDefinition SetupMode
@@ -261,13 +302,18 @@ workDecisionText decision =
     AcceptDecision -> "accept"
     CorrectDecision -> "correct"
 
--- | The provider account's actions in Settings.
+-- | One provider account's actions in Settings.
 data ProviderAction
   = CheckStatusAction
   | SignInAction
   | SendCodeAction
+  | SignOutAction
   | -- | the person releases the account Lockstep holds after repeated limits
     ReleaseHoldAction
+  | -- | its label and limits
+    SaveAccountAction
+  | DisconnectAction
+  | ReconnectAction
   deriving (Bounded, Enum, Eq)
 
 providerActionText :: ProviderAction -> T.Text
@@ -276,7 +322,37 @@ providerActionText action =
     CheckStatusAction -> "status"
     SignInAction -> "sign-in"
     SendCodeAction -> "code"
+    SignOutAction -> "sign-out"
     ReleaseHoldAction -> "release-hold"
+    SaveAccountAction -> "save"
+    DisconnectAction -> "disconnect"
+    ReconnectAction -> "reconnect"
+
+-- | What a person does to one Skill.
+data SkillAction
+  = SaveSkillAction
+  | EnableSkillAction
+  | DisableSkillAction
+  deriving (Bounded, Enum, Eq)
+
+skillActionText :: SkillAction -> T.Text
+skillActionText action =
+  case action of
+    SaveSkillAction -> "save"
+    EnableSkillAction -> "enable"
+    DisableSkillAction -> "disable"
+
+-- | A project uses an installation Skill, or does not.
+data SkillUse
+  = UseSkill
+  | SkipSkill
+  deriving (Bounded, Enum, Eq)
+
+skillUseText :: SkillUse -> T.Text
+skillUseText use =
+  case use of
+    UseSkill -> "use"
+    SkipSkill -> "skip"
 
 -- | A part of the Requirements & plan tab.
 data DocSection
@@ -572,7 +648,8 @@ projectReviewPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) 
 projectReviewPath =
   projectSubPath "review"
 
-runPath :: R.Router r => (ProjectId -> RunId -> route) -> (route -> ProjectId) -> (route -> RunId) -> R.Builder r route route
+-- | A run's path; longer paths add their own parameters after it.
+runPath :: R.Router r => (ProjectId -> RunId -> rest) -> (route -> ProjectId) -> (route -> RunId) -> R.Builder r route rest
 runPath constructor projectOf runOf =
   R.make constructor
     /- "projects"
@@ -592,9 +669,140 @@ workDecisionPath constructor unitOf decisionOf =
     /- "decision"
     /+ R.Param (enumParam "decision" workDecisionText) decisionOf
 
-providerActionPath :: R.Router r => (ProviderAction -> route) -> (route -> ProviderAction) -> R.Builder r route route
-providerActionPath constructor accessor =
-  R.make constructor /- "settings" /- "provider" /+ R.Param (enumParam "action" providerActionText) accessor
+providerActionPath :: R.Router r => (ProviderAccountId -> ProviderAction -> route) -> (route -> ProviderAccountId) -> (route -> ProviderAction) -> R.Builder r route route
+providerActionPath constructor accountOf actionOf =
+  R.make constructor
+    /- "settings"
+    /- "accounts"
+    /+ R.Param (identityParam "account") accountOf
+    /+ R.Param (enumParam "action" providerActionText) actionOf
+
+-- | A place in a result's list of changed files (from 0).
+indexParam :: T.Text -> R.ParameterDefinition Int
+indexParam name =
+  R.convertParam
+    Nothing
+    ( \t -> case TR.decimal t of
+        Right (n, rest) | T.null rest && T.length t <= 6 -> Right n
+        _ -> Left "not a file number"
+    )
+    (T.pack . show)
+    (R.textParam name)
+
+-- | One changed file of a run's result.
+runFilePath :: R.Router r => (ProjectId -> RunId -> Int -> rest) -> (route -> ProjectId) -> (route -> RunId) -> (route -> Int) -> R.Builder r route rest
+runFilePath constructor projectOf runOf indexOf =
+  runPath constructor projectOf runOf /- "changes" /+ R.Param (indexParam "file") indexOf
+
+-- | The person's review mark on one changed file of a run's result.
+runMarkPath :: R.Router r => (ProjectId -> RunId -> Int -> route) -> (route -> ProjectId) -> (route -> RunId) -> (route -> Int) -> R.Builder r route route
+runMarkPath constructor projectOf runOf indexOf =
+  runFilePath constructor projectOf runOf indexOf /- "mark"
+
+-- | New feedback on a run's result.
+runCommentsPath :: R.Router r => (ProjectId -> RunId -> route) -> (route -> ProjectId) -> (route -> RunId) -> R.Builder r route route
+runCommentsPath constructor projectOf runOf =
+  runPath constructor projectOf runOf /- "comments"
+
+-- | Feedback resolved, or open again.
+data CommentAction
+  = ResolveComment
+  | ReopenComment
+  deriving (Bounded, Enum, Eq)
+
+commentActionText :: CommentAction -> T.Text
+commentActionText action =
+  case action of
+    ResolveComment -> "resolve"
+    ReopenComment -> "reopen"
+
+commentActionPath :: R.Router r => (ProjectId -> RunId -> ReviewCommentId -> CommentAction -> route) -> (route -> ProjectId) -> (route -> RunId) -> (route -> ReviewCommentId) -> (route -> CommentAction) -> R.Builder r route route
+commentActionPath constructor projectOf runOf commentOf actionOf =
+  runPath constructor projectOf runOf
+    /- "comments"
+    /+ R.Param (identityParam "comment") commentOf
+    /+ R.Param (enumParam "action" commentActionText) actionOf
+
+-- | The project's results waiting for a person, to review and accept together.
+groupReviewPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+groupReviewPath constructor accessor =
+  projectReviewPath constructor accessor /- "group"
+
+-- | A delivery prepared of a run's result.
+runDeliveriesPath :: R.Router r => (ProjectId -> RunId -> route) -> (route -> ProjectId) -> (route -> RunId) -> R.Builder r route route
+runDeliveriesPath constructor projectOf runOf =
+  runPath constructor projectOf runOf /- "deliveries"
+
+-- | A prepared delivery, sent once.
+deliveryPath :: R.Router r => (ProjectId -> DeliveryId -> route) -> (route -> ProjectId) -> (route -> DeliveryId) -> R.Builder r route route
+deliveryPath constructor projectOf deliveryOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "deliveries"
+    /+ R.Param (identityParam "delivery") deliveryOf
+
+-- | The project's Bard: its briefings for the person, and asking for one.
+bardPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+bardPath =
+  projectSubPath "bard"
+
+-- | One briefing, as written.
+briefingPath :: R.Router r => (ProjectId -> BriefingId -> rest) -> (route -> ProjectId) -> (route -> BriefingId) -> R.Builder r route rest
+briefingPath constructor projectOf briefingOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "bard"
+    /+ R.Param (identityParam "briefing") briefingOf
+
+-- | One briefing as a plain text file.
+briefingTextPath :: R.Router r => (ProjectId -> BriefingId -> route) -> (route -> ProjectId) -> (route -> BriefingId) -> R.Builder r route route
+briefingTextPath constructor projectOf briefingOf =
+  briefingPath constructor projectOf briefingOf /- "briefing.txt"
+
+-- | What a person does with a briefing of theirs.
+data BriefingAction
+  = CancelBriefing
+  | CheckInBriefing
+  deriving (Bounded, Enum, Eq)
+
+briefingActionText :: BriefingAction -> T.Text
+briefingActionText action =
+  case action of
+    CancelBriefing -> "cancel"
+    CheckInBriefing -> "check-in"
+
+briefingActionPath :: R.Router r => (ProjectId -> BriefingId -> BriefingAction -> route) -> (route -> ProjectId) -> (route -> BriefingId) -> (route -> BriefingAction) -> R.Builder r route route
+briefingActionPath constructor projectOf briefingOf actionOf =
+  briefingPath constructor projectOf briefingOf
+    /+ R.Param (enumParam "action" briefingActionText) actionOf
+
+-- | A new installation Skill.
+skillsPath :: R.Router r => route -> R.Builder r route route
+skillsPath route =
+  R.make route /- "skills"
+
+skillActionPath :: R.Router r => (SkillId -> SkillAction -> route) -> (route -> SkillId) -> (route -> SkillAction) -> R.Builder r route route
+skillActionPath constructor skillOf actionOf =
+  R.make constructor
+    /- "skills"
+    /+ R.Param (identityParam "skill") skillOf
+    /+ R.Param (enumParam "action" skillActionText) actionOf
+
+-- | A new Skill of one project.
+projectSkillsPath :: R.Router r => (ProjectId -> route) -> (route -> ProjectId) -> R.Builder r route route
+projectSkillsPath =
+  projectSubPath "skills"
+
+projectSkillUsePath :: R.Router r => (ProjectId -> SkillId -> SkillUse -> route) -> (route -> ProjectId) -> (route -> SkillId) -> (route -> SkillUse) -> R.Builder r route route
+projectSkillUsePath constructor projectOf skillOf useOf =
+  R.make constructor
+    /- "projects"
+    /+ R.Param (identityParam "project") projectOf
+    /- "skills"
+    /+ R.Param (identityParam "skill") skillOf
+    /+ R.Param (enumParam "use" skillUseText) useOf
 
 documentsPath :: R.Router r => (ProjectId -> DocSection -> route) -> (route -> ProjectId) -> (route -> DocSection) -> R.Builder r route route
 documentsPath constructor projectOf sectionOf =
@@ -858,12 +1066,114 @@ workDecisionLink unit decision =
     (ByDecision unit decision)
     (workDecisionPath ByDecision (\(ByDecision u _) -> u) (\(ByDecision _ d) -> d))
 
-newtype ByProviderAction
-  = ByProviderAction {byProviderAction :: ProviderAction}
+data ByProviderAction
+  = ByProviderAction ProviderAccountId ProviderAction
 
-providerActionLink :: ProviderAction -> B.RelativeURL B.Post
-providerActionLink action =
-  B.post (ByProviderAction action) (providerActionPath ByProviderAction byProviderAction)
+providerActionLink :: ProviderAccountId -> ProviderAction -> B.RelativeURL B.Post
+providerActionLink account action =
+  B.post
+    (ByProviderAction account action)
+    (providerActionPath ByProviderAction (\(ByProviderAction a _) -> a) (\(ByProviderAction _ x) -> x))
+
+data ByRunFile
+  = ByRunFile ProjectId RunId Int
+
+runFileLink :: ProjectId -> RunId -> Int -> B.RelativeURL B.Get
+runFileLink project run index =
+  B.get (ByRunFile project run index) (runFilePath ByRunFile (\(ByRunFile p _ _) -> p) (\(ByRunFile _ r _) -> r) (\(ByRunFile _ _ i) -> i))
+
+runMarkLink :: ProjectId -> RunId -> Int -> B.RelativeURL B.Post
+runMarkLink project run index =
+  B.post (ByRunFile project run index) (runMarkPath ByRunFile (\(ByRunFile p _ _) -> p) (\(ByRunFile _ r _) -> r) (\(ByRunFile _ _ i) -> i))
+
+runCommentsLink :: ProjectId -> RunId -> B.RelativeURL B.Post
+runCommentsLink project run =
+  B.post (ByRun project run) (runCommentsPath ByRun (\(ByRun p _) -> p) (\(ByRun _ r) -> r))
+
+data ByComment
+  = ByComment ProjectId RunId ReviewCommentId CommentAction
+
+commentActionLink :: ProjectId -> RunId -> ReviewCommentId -> CommentAction -> B.RelativeURL B.Post
+commentActionLink project run comment action =
+  B.post
+    (ByComment project run comment action)
+    (commentActionPath ByComment (\(ByComment p _ _ _) -> p) (\(ByComment _ r _ _) -> r) (\(ByComment _ _ c _) -> c) (\(ByComment _ _ _ a) -> a))
+
+groupReviewLink :: ProjectId -> B.RelativeURL B.Get
+groupReviewLink project =
+  B.get (ByProject project) (groupReviewPath ByProject byProject)
+
+groupAcceptLink :: ProjectId -> B.RelativeURL B.Post
+groupAcceptLink project =
+  B.post (ByProject project) (groupReviewPath ByProject byProject)
+
+runDeliveriesLink :: ProjectId -> RunId -> B.RelativeURL B.Post
+runDeliveriesLink project run =
+  B.post (ByRun project run) (runDeliveriesPath ByRun (\(ByRun p _) -> p) (\(ByRun _ r) -> r))
+
+bardLink :: ProjectId -> B.RelativeURL B.Get
+bardLink project =
+  B.get (ByProject project) (bardPath ByProject byProject)
+
+askBriefingLink :: ProjectId -> B.RelativeURL B.Post
+askBriefingLink project =
+  B.post (ByProject project) (bardPath ByProject byProject)
+
+data ByBriefing
+  = ByBriefing ProjectId BriefingId
+
+briefingLink :: ProjectId -> BriefingId -> B.RelativeURL B.Get
+briefingLink project briefing =
+  B.get (ByBriefing project briefing) (briefingPath ByBriefing (\(ByBriefing p _) -> p) (\(ByBriefing _ b) -> b))
+
+briefingTextLink :: ProjectId -> BriefingId -> B.RelativeURL B.Get
+briefingTextLink project briefing =
+  B.get (ByBriefing project briefing) (briefingTextPath ByBriefing (\(ByBriefing p _) -> p) (\(ByBriefing _ b) -> b))
+
+data ByBriefingAction
+  = ByBriefingAction ProjectId BriefingId BriefingAction
+
+briefingActionLink :: ProjectId -> BriefingId -> BriefingAction -> B.RelativeURL B.Post
+briefingActionLink project briefing action =
+  B.post
+    (ByBriefingAction project briefing action)
+    (briefingActionPath ByBriefingAction (\(ByBriefingAction p _ _) -> p) (\(ByBriefingAction _ b _) -> b) (\(ByBriefingAction _ _ a) -> a))
+
+data ByDelivery
+  = ByDelivery ProjectId DeliveryId
+
+deliveryLink :: ProjectId -> DeliveryId -> B.RelativeURL B.Get
+deliveryLink project delivery =
+  B.get (ByDelivery project delivery) (deliveryPath ByDelivery (\(ByDelivery p _) -> p) (\(ByDelivery _ d) -> d))
+
+data BySkills
+  = BySkills
+
+skillsLink :: B.RelativeURL B.Post
+skillsLink =
+  B.post BySkills (skillsPath BySkills)
+
+data BySkillAction
+  = BySkillAction SkillId SkillAction
+
+skillActionLink :: SkillId -> SkillAction -> B.RelativeURL B.Post
+skillActionLink skill action =
+  B.post
+    (BySkillAction skill action)
+    (skillActionPath BySkillAction (\(BySkillAction s _) -> s) (\(BySkillAction _ a) -> a))
+
+projectSkillsLink :: ProjectId -> B.RelativeURL B.Post
+projectSkillsLink project =
+  B.post (ByProject project) (projectSkillsPath ByProject byProject)
+
+data BySkillUse
+  = BySkillUse ProjectId SkillId SkillUse
+
+projectSkillUseLink :: ProjectId -> SkillId -> SkillUse -> B.RelativeURL B.Post
+projectSkillUseLink project skill use =
+  B.post
+    (BySkillUse project skill use)
+    (projectSkillUsePath BySkillUse (\(BySkillUse p _ _) -> p) (\(BySkillUse _ s _) -> s) (\(BySkillUse _ _ u) -> u))
 
 data BySection'
   = BySection' ProjectId DocSection

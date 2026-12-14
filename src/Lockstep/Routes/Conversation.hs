@@ -44,6 +44,7 @@ import Lockstep.Planning (addProposedUnit, approvedPlan, approvedRequirements, c
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
+import Lockstep.Routes.Engineering (reviewContext)
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, installation, notFound, ownerHandler, ownerPageDocked, redirect, viewName, withProject)
 import Lockstep.Runs (projectRuns, runEvidence)
 import Lockstep.Session (Owner (..))
@@ -148,7 +149,8 @@ talkPage status owner view thread message = do
       ReviewThread u r -> do
         runs <- projectRuns project
         evidence <- runEvidence project r
-        pure (ReviewTab runs evidence, T.pack "Review · " <> unitTitle u, Common.runLink project r)
+        context <- reviewContext owner project evidence
+        pure (ReviewTab runs evidence context, T.pack "Review · " <> unitTitle u, Common.runLink project r)
   ThreadView messages <- loadThread project thread
   submission <- liftIO newSubmissionKey
   requirements <- approvedRequirements project

@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-# The provider container's invoker: runs the Claude Code CLI for the Lockstep service.
+# A provider account's invoker: runs that account's CLI (Claude Code or Codex) for the Lockstep
+# service.
 #
-# The service and this container share one volume, /exchange, and nothing else: the service never
-# sees the provider's credentials (the CLI keeps them in /auth, a volume only this container
-# mounts), and this container never sees the database, the owner's folders or the VMs. Each
-# invocation is a directory /exchange/invocations/<id>/ the service prepares:
+# Each provider account has a container of its own (its runtime): this program, the pinned CLIs,
+# the account's own sign-in volume (/auth, which no other container mounts) and the account's own
+# folder of the exchange volume, which it sees as /exchange and which the service sees as
+# /exchange/accounts/<account>. The launcher says which provider the account is of
+# (LOCKSTEP_PROVIDER: "claude-code" or "codex"); a request for another provider is refused. The
+# service never sees a credential, and this container never sees the database, the owner's
+# folders, the VMs or another account's exchange. Each invocation is a directory
+# /exchange/invocations/<id>/ the service prepares:
 #
-#   request.json   what to run (written last, by rename): {"v":1,"kind":"run"|"status"|"login", ...}
+#   request.json   what to run (written last, by rename):
+#                  {"v":1,"kind":"run"|"status"|"login"|"logout","provider":..., ...}
 #   prompt.txt     the CLI's input (kind "run")
 #   channel/       the tool bridge's requests/ and results/ (kind "run")
-#   code           the sign-in code the owner pasted (kind "login"; written when the owner sends it)
+#   code           the sign-in code the owner pasted (Claude Code's "login")
 #   cancel         written by the service: stop the invocation
 #
 # and this program writes:
 #
 #   claimed        the invocation was taken (exclusive create; never run twice)
-#   events.jsonl   the CLI's standard output (stream-json for "run")
+#   events.jsonl   the CLI's standard output (its JSON event stream for "run")
 #   stderr.txt     the CLI's standard error, at most 1 MiB kept
 #   exit.json      how it ended, written only once every process it started is confirmed gone
 #                  ("settled": true): {"outcome":"exited","code":N} | {"outcome":"cancelled"} |
@@ -29,8 +35,16 @@
 #
 # The container has no network. When the launcher names the egress boundary's socket
 # (LOCKSTEP_EGRESS_SOCKET), this program keeps "egress relay" running, which offers that socket on
-# 127.0.0.1:3128, and the CLI uses it as its HTTPS proxy: the boundary connects only to the model
-# provider's hosts (runtime/provider/egress). The CLI reads no settings file (--restricted).
+# 127.0.0.1:3128, and the CLI uses it as its HTTPS proxy: the boundary connects only to the
+# account's provider's hosts (runtime/provider/egress).
+#
+# Neither CLI gets a tool of its own: Claude Code reads no settings file (--restricted) and has no
+# built-in tool (--tools ""); Codex reads no config.toml or rules (--ignore-user-config,
+# --ignore-rules), is given a model catalog without its shell, patch, agent and JavaScript tools,
+# and has every other native feature turned off. The tool bridge (Lockstep's tools, answered by the
+# service) is the only tool either has. A Codex run whose stream shows anything else in use
+# (a command, a file change, a web search, another agent, a question for a person) is stopped at
+# once and refused (CODEX_ALLOWED).
 import json
 import os
 import re
@@ -39,15 +53,35 @@ import subprocess
 import sys
 import time
 
-ROOT = "/exchange/invocations"
+ROOT = os.environ.get("LOCKSTEP_EXCHANGE_ROOT", "/exchange/invocations")
+PROVIDER = os.environ.get("LOCKSTEP_PROVIDER", "claude-code")
 CLI = "/usr/local/bin/claude"
+CODEX = "/usr/local/bin/codex"
+CODEX_CATALOG = "/opt/lockstep/codex-catalog.json"
 BRIDGE = "/opt/lockstep/tool-bridge"
 EGRESS = "/opt/lockstep/egress"
 RELAY = "127.0.0.1:3128"
 TOOLS = ("read", "list", "search", "write", "edit", "exec")
 MODEL = re.compile(r"[a-z0-9][a-z0-9.\-]{0,63}")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VERBOSITIES = ("low", "medium", "high")
+BUDGET = re.compile(r"[0-9]{1,6}\.[0-9]{6}")
 STDERR_LIMIT = 1024 * 1024
+# Codex's native features, every one off: only the tool bridge's tools remain.
+CODEX_DISABLED = ("shell_tool", "unified_exec", "view_image", "image_generation", "apps", "plugins", "hooks",
+                  "browser_use", "browser_use_external", "computer_use", "in_app_browser", "multi_agent",
+                  "multi_agent_v2", "goals", "memories", "tool_suggest", "code_mode_host", "sleep_tool",
+                  "skill_mcp_dependency_install", "remote_plugin", "shell_snapshot", "workspace_dependencies",
+                  "collaboration_modes", "defer_async_user_messaging", "request_permissions_tool",
+                  "tool_call_mcp_elicitation", "daemon_auto_start", "daemon_updates", "pets", "pets_creation",
+                  "guardian_approval", "defer_goal_tools", "auth_elicitation", "fast_mode", "ultrafast_mode",
+                  "mcp_connection_sharing", "in_app_local_automation", "browser_use_full_cdp_access",
+                  "plugin_sharing")
+# The only Codex stream items a run may have: its messages, its reasoning, its plan, a compaction,
+# an error, and calls of the tool bridge's tools. Any other item (a command, a file change, a web
+# search, another agent, a question to a person who is not there) is something Lockstep did not
+# give it: the run is stopped and refused.
+CODEX_ALLOWED = ("agent_message", "reasoning", "todo_list", "context_compaction", "error", "mcp_tool_call")
 
 
 def write_json(directory, name, value):
@@ -65,30 +99,48 @@ def claim(directory):
         return False
 
 
-def environment(name):
+def environment(name, extra):
     home = "/tmp/agent-home"
     os.makedirs(home, mode=0o700, exist_ok=True)
     # The container has no network; its only way out is the egress boundary, through the relay.
     proxy = {"HTTPS_PROXY": "http://" + RELAY} if os.environ.get("LOCKSTEP_EGRESS_SOCKET") else {}
-    return proxy | {
+    common = {
         "HOME": home,
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "LANG": "C.UTF-8",
         # Inherited by everything it starts: whose a process is (invocation_of).
         "LOCKSTEP_INVOCATION": name,
-        "CLAUDE_CONFIG_DIR": "/auth",
-        "DISABLE_AUTOUPDATER": "1",
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
-        "ENABLE_TOOL_SEARCH": "false",
-        "MCP_TOOL_TIMEOUT": "1800000",
     }
+    if PROVIDER == "codex":
+        own = {"CODEX_HOME": "/auth"}
+    else:
+        own = {
+            "CLAUDE_CONFIG_DIR": "/auth",
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+            # The advisor is experimental in 2.1.312: never offered (it is another model's call).
+            "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1",
+            "ENABLE_TOOL_SEARCH": "false",
+            "MCP_TOOL_TIMEOUT": "1800000",
+        }
+    return proxy | common | own | extra
 
 
-def run_argv(directory, request):
-    """The CLI's arguments for a role's run, or a refusal."""
+def number(request, key, low, high):
+    """An optional whole number in range: (value or None, problem or None)."""
+    value = request.get(key)
+    if value is None:
+        return None, None
+    if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+        return None, key
+    return value, None
+
+
+def common_run(request):
+    """What both CLIs' runs need checked: (model, tools, schema, system, effort) or a problem."""
     model = request.get("model")
     tools = request.get("tools")
     schema = request.get("schema")
@@ -102,6 +154,29 @@ def run_argv(directory, request):
         return None, "schema"
     if effort is not None and effort not in EFFORTS:
         return None, "effort"
+    return (model, tools, schema, system, effort), None
+
+
+def claude_argv(directory, request):
+    """Claude Code's arguments and environment for a role's run, or a refusal."""
+    checked, problem = common_run(request)
+    if problem:
+        return None, None, problem
+    model, tools, schema, system, effort = checked
+    context, problem = number(request, "context_tokens", 50000, 1000000)
+    if problem:
+        return None, None, problem
+    compact, problem = number(request, "compact_tokens", 100000, 1000000)
+    if problem:
+        return None, None, problem
+    output, problem = number(request, "output_tokens", 4000, 128000)
+    if problem:
+        return None, None, problem
+    if request.get("verbosity") is not None:
+        return None, None, "verbosity"
+    budget = request.get("max_budget_usd")
+    if budget is not None and (not isinstance(budget, str) or not BUDGET.fullmatch(budget) or float(budget) <= 0):
+        return None, None, "max_budget_usd"
     channel = os.path.join(directory, "channel")
     mcp = {"mcpServers": {"lockstep": {"command": BRIDGE, "args": ["--channel", channel, "--tools", ",".join(tools)]}}}
     write_json(directory, "mcp.json", mcp)
@@ -116,16 +191,135 @@ def run_argv(directory, request):
             "--json-schema", json.dumps(schema), "--append-system-prompt", system]
     if effort is not None:
         argv += ["--effort", effort]
-    return argv, None
+    if compact is not None:
+        argv += ["--autocompact", str(compact)]
+    if budget is not None:
+        argv += ["--max-budget-usd", budget]
+    extra = {}
+    if context is not None:
+        extra["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(context)
+    if output is not None:
+        extra["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(output)
+    return argv, extra, None
+
+
+def toml(value):
+    """A TOML value for Codex's -c: JSON's strings, numbers and arrays of them are TOML too."""
+    return json.dumps(value)
+
+
+def codex_argv(directory, request):
+    """Codex's arguments for a role's run, or a refusal."""
+    checked, problem = common_run(request)
+    if problem:
+        return None, None, problem
+    model, tools, schema, system, effort = checked
+    context, problem = number(request, "context_tokens", 50000, 1000000)
+    if problem:
+        return None, None, problem
+    compact, problem = number(request, "compact_tokens", 20000, 1000000)
+    if problem:
+        return None, None, problem
+    verbosity = request.get("verbosity")
+    if verbosity is not None and verbosity not in VERBOSITIES:
+        return None, None, "verbosity"
+    # Codex has no output limit and no spending bound: a request for either is refused.
+    if request.get("output_tokens") is not None:
+        return None, None, "output_tokens"
+    if request.get("max_budget_usd") is not None:
+        return None, None, "max_budget_usd"
+    channel = os.path.join(directory, "channel")
+    write_json(directory, "schema.json", schema)
+    config = [
+        ("model_catalog_json", toml(CODEX_CATALOG)),
+        ("web_search", toml("disabled")),
+        ("approval_policy", toml("never")),
+        ("forced_login_method", toml("chatgpt")),
+        ("cli_auth_credentials_store", toml("file")),
+        ("check_for_update_on_startup", "false"),
+        ("mcp_servers.lockstep.command", toml(BRIDGE)),
+        ("mcp_servers.lockstep.args", toml(["--channel", channel, "--tools", ",".join(tools)])),
+        ("mcp_servers.lockstep.default_tools_approval_mode", toml("approve")),
+        ("mcp_servers.lockstep.startup_timeout_sec", "30"),
+        ("mcp_servers.lockstep.tool_timeout_sec", "1800"),
+        ("developer_instructions", toml(system)),
+    ]
+    if effort is not None:
+        config.append(("model_reasoning_effort", toml(effort)))
+    if context is not None:
+        config.append(("model_context_window", str(context)))
+    if compact is not None:
+        config.append(("model_auto_compact_token_limit", str(compact)))
+    if verbosity is not None:
+        config.append(("model_verbosity", toml(verbosity)))
+    argv = [CODEX, "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+            "--ignore-rules", "--sandbox", "read-only", "--model", model,
+            "--output-schema", os.path.join(directory, "schema.json")]
+    for feature in CODEX_DISABLED:
+        argv += ["--disable", feature]
+    for key, value in config:
+        argv += ["-c", key + "=" + value]
+    # The prompt is read from standard input.
+    argv.append("-")
+    return argv, {}, None
+
+
+def auth_argv(kind, request):
+    """A status, sign-in or sign-out of the account's own CLI, or a refusal."""
+    method = request.get("method", "subscription")
+    if PROVIDER == "codex":
+        if kind == "status":
+            return [sys.executable, os.path.abspath(__file__), "codex-status"], None
+        if kind == "login":
+            # Codex's metered sign-in is an API key, which Lockstep never takes: refused.
+            if method != "subscription":
+                return None, "method"
+            return [CODEX, "login", "--device-auth", "-c", "forced_login_method=" + toml("chatgpt"),
+                    "-c", "cli_auth_credentials_store=" + toml("file")], None
+        if kind == "logout":
+            return [CODEX, "logout"], None
+    else:
+        if kind == "status":
+            return [CLI, "auth", "status", "--json"], None
+        if kind == "login":
+            if method == "subscription":
+                return [CLI, "auth", "login", "--claudeai"], None
+            if method == "metered":
+                return [CLI, "auth", "login", "--console"], None
+            return None, "method"
+        if kind == "logout":
+            return [CLI, "auth", "logout"], None
+    return None, "kind"
+
+
+def codex_status():
+    """Codex's "login status", said as Claude Code's status says it (no address, no key)."""
+    env = environment("status", {})
+    done = subprocess.run([CODEX, "login", "status"], capture_output=True, env=env, timeout=50)
+    said = (done.stdout + done.stderr).decode(errors="replace")
+    logged = "Logged in" in said and "Not logged in" not in said
+    if "ChatGPT" in said:
+        method = "chatgpt"
+    elif "API key" in said:
+        method = "api-key"
+    else:
+        method = ""
+    print(json.dumps({"loggedIn": logged, "authMethod": method if logged else "", "subscriptionType": ""}))
+    return 0
 
 
 class Running:
-    def __init__(self, directory, process, deadline, stdin=None):
+    def __init__(self, directory, process, deadline, stdin=None, watch=False):
         self.directory = directory
         self.process = process
         self.deadline = deadline
         self.stdin = stdin
         self.outcome = None
+        self.detail = None
+        # A Codex run's stream is read as it grows (watch): a native tool in use stops it.
+        self.watch = watch
+        self.read = 0
+        self.partial = b""
 
 
 def start(directory):
@@ -140,20 +334,31 @@ def start(directory):
     except (OSError, ValueError):
         write_json(directory, "exit.json", {"outcome": "refused", "detail": "unreadable request", "settled": True})
         return None
+    if not isinstance(request, dict):
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": "unreadable request", "settled": True})
+        return None
     kind = request.get("kind")
     timeout = request.get("timeout_seconds")
     if not isinstance(timeout, int) or not 1 <= timeout <= 86400:
         write_json(directory, "exit.json", {"outcome": "refused", "detail": "timeout", "settled": True})
         return None
+    # A request for another provider is never run here (a request of R4 says none: Claude Code).
+    if request.get("provider", "claude-code") != PROVIDER:
+        write_json(directory, "exit.json", {"outcome": "refused", "detail": "provider", "settled": True})
+        return None
     stdin = subprocess.DEVNULL
+    extra = {}
     if kind == "run":
-        argv, problem = run_argv(directory, request)
-        stdin = open(os.path.join(directory, "prompt.txt"), "rb")
-    elif kind == "status":
-        argv, problem = [CLI, "auth", "status", "--json"], None
-    elif kind == "login":
-        argv, problem = [CLI, "auth", "login", "--claudeai"], None
-        stdin = subprocess.PIPE
+        if PROVIDER == "codex":
+            argv, extra, problem = codex_argv(directory, request)
+        else:
+            argv, extra, problem = claude_argv(directory, request)
+        if argv is not None:
+            stdin = open(os.path.join(directory, "prompt.txt"), "rb")
+    elif kind in ("status", "login", "logout"):
+        argv, problem = auth_argv(kind, request)
+        if kind == "login" and PROVIDER != "codex":
+            stdin = subprocess.PIPE
     else:
         argv, problem = None, "kind"
     if argv is None:
@@ -163,14 +368,42 @@ def start(directory):
     err = open(os.path.join(directory, "stderr.txt"), "wb")
     work = os.path.join("/tmp/work", os.path.basename(directory))
     os.makedirs(work, mode=0o700, exist_ok=True)
-    process = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=err, cwd=work, env=environment(os.path.basename(directory)),
+    process = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=err, cwd=work,
+                               env=environment(os.path.basename(directory), extra or {}),
                                start_new_session=True)
     out.close()
     err.close()
     if stdin not in (subprocess.DEVNULL, subprocess.PIPE):
         stdin.close()
     write_json(directory, "started.json", {"pid": process.pid})
-    return Running(directory, process, time.monotonic() + timeout, process.stdin if kind == "login" else None)
+    return Running(directory, process, time.monotonic() + timeout,
+                   process.stdin if stdin == subprocess.PIPE else None,
+                   watch=(kind == "run" and PROVIDER == "codex"))
+
+
+def forbidden_item(running):
+    """The native tool a Codex run's stream shows in use since the last look, or None."""
+    path = os.path.join(running.directory, "events.jsonl")
+    try:
+        with open(path, "rb") as f:
+            f.seek(running.read)
+            chunk = f.read()
+    except OSError:
+        return None
+    running.read += len(chunk)
+    lines = (running.partial + chunk).split(b"\n")
+    running.partial = lines.pop()
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        item = event.get("item") if isinstance(event, dict) else None
+        if isinstance(item, dict) and item.get("type") not in CODEX_ALLOWED:
+            return str(item.get("type"))[:64]
+        if isinstance(item, dict) and item.get("type") == "mcp_tool_call" and item.get("server") not in (None, "lockstep"):
+            return "mcp_tool_call of " + str(item.get("server"))[:64]
+    return None
 
 
 def stop_group(process):
@@ -291,7 +524,11 @@ def tend(running, own_groups, others):
             pass
         running.stdin = None
     if running.process.poll() is None:
-        if os.path.exists(os.path.join(directory, "cancel")):
+        native = forbidden_item(running) if running.watch and running.outcome is None else None
+        if native is not None:
+            running.outcome = "refused"
+            running.detail = "Codex used a native tool (" + native + "), which Lockstep does not allow; the run was stopped."
+        elif os.path.exists(os.path.join(directory, "cancel")):
             running.outcome = "cancelled"
         elif time.monotonic() > running.deadline:
             running.outcome = "timed-out"
@@ -299,6 +536,12 @@ def tend(running, own_groups, others):
             stop_group(running.process)
         else:
             return False
+    elif running.watch and running.outcome is None:
+        # It ended by itself: what it did before it ended is judged all the same.
+        native = forbidden_item(running)
+        if native is not None:
+            running.outcome = "refused"
+            running.detail = "Codex used a native tool (" + native + "), which Lockstep does not allow; nothing it said is used."
     try:
         # The whole process group, including any tool bridge left behind.
         os.killpg(running.process.pid, signal.SIGKILL)
@@ -312,6 +555,8 @@ def tend(running, own_groups, others):
         os.truncate(path, STDERR_LIMIT)
     if running.outcome is None:
         write_json(directory, "exit.json", {"outcome": "exited", "code": running.process.returncode, "settled": True})
+    elif running.detail is not None:
+        write_json(directory, "exit.json", {"outcome": running.outcome, "detail": running.detail, "settled": True})
     else:
         write_json(directory, "exit.json", {"outcome": running.outcome, "settled": True})
     return True
@@ -335,6 +580,11 @@ def relay(previous):
 
 
 def main():
+    if sys.argv[1:] == ["codex-status"]:
+        return codex_status()
+    if PROVIDER not in ("claude-code", "codex"):
+        print("invoker: unknown provider " + PROVIDER, file=sys.stderr)
+        return 2
     os.umask(0o007)
     os.makedirs(ROOT, exist_ok=True)
     become_reaper()

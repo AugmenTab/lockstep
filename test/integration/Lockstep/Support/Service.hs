@@ -187,10 +187,12 @@ inertMachinery =
     , programsAt = \_ _ -> pure (Left none)
     , checkIn = \_ _ _ -> pure (Left none)
     , fetchFrom = \_ _ -> pure (Left none)
-    , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
-    , converse = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [])
-    , confirmEnded = \_ _ -> pure (Ended True (ReportedFinal noUsage))
+    , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [] Nothing)
+    , converse = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [] Nothing)
+    , confirmEnded = \_ _ -> pure (Ended True (ReportedFinal noUsage) Nothing)
     , reached = const (pure ())
+    , wantRuntimes = const (pure ())
+    , runtimeReady = const (pure (Right ()))
     }
  where
   none = T.pack "this test has no engineering machinery"

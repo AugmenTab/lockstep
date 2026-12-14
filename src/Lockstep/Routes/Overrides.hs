@@ -1,9 +1,10 @@
-{- | The form fields that choose a model for each activity, read the same way
-for the installation (Settings) and for one Engineer (its project's Settings),
-and whole numbers within bounds, as typed.
+{- | The form fields that configure each activity, read the same way for the
+installation (Settings) and for one Engineer (its project's Settings), and
+whole numbers within bounds, as typed.
 -}
 module Lockstep.Routes.Overrides
   ( RoleFields
+  , RoleTyped (..)
   , roleFieldsValidator
   , roleOverrides
   , typedEffort
@@ -18,40 +19,102 @@ import Orb qualified
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Capacity (overridableRoles, overrideFor)
+import Lockstep.Capacity (overridableRoles)
 import Lockstep.Data.Schedule qualified as S
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Engineering (Effort, Role, effortText, parseModel, roleLabel)
+import Lockstep.Kernel.Engineering (Effort, Role, activityLabel, effortText, parseModel)
 import Lockstep.Kernel.Enum (parseEnumText)
+import Lockstep.Kernel.Identity (ProviderAccountId, parseIdentity)
+import Lockstep.Kernel.Provider (Options (..), guidanceLimit, noOptions, verbosityText)
 import Lockstep.Validation qualified as V
 
--- | Each activity with its model and effort, as typed.
-type RoleFields = [(Role, T.Text, T.Text)]
+-- | One activity's fields, as typed.
+data RoleTyped
+  = RoleTyped
+  { typedAccount :: T.Text
+  , typedModel :: T.Text
+  , typedEffortLevel :: T.Text
+  , typedContext :: T.Text
+  , typedCompact :: T.Text
+  , typedOutput :: T.Text
+  , typedVerbosity :: T.Text
+  , typedFallback :: T.Text
+  , typedGuidance :: T.Text
+  }
+
+-- | Each activity with its fields, as typed.
+type RoleFields = [(Role, RoleTyped)]
 
 roleFieldsValidator :: V.Validator Orb.Form RoleFields
 roleFieldsValidator =
   traverse
-    (\role -> (,,) role <$> V.optionalText (F.roleModelField role) <*> V.optionalText (F.roleEffortField role))
+    ( \role ->
+        (,) role
+          <$> ( RoleTyped
+                  <$> V.optionalText (F.roleAccountField role)
+                  <*> V.optionalText (F.roleModelField role)
+                  <*> V.optionalText (F.roleEffortField role)
+                  <*> V.optionalText (F.roleContextField role)
+                  <*> V.optionalText (F.roleCompactField role)
+                  <*> V.optionalText (F.roleOutputField role)
+                  <*> V.optionalText (F.roleVerbosityField role)
+                  <*> V.optionalText (F.roleFallbackField role)
+                  <*> V.optionalText (F.roleGuidanceField role)
+              )
+    )
     overridableRoles
 
 {- | The overrides the fields ask for: none for an activity left blank. An
-account already chosen for an activity, which no form shows, is kept.
+account must be one of the installation's; whether its provider offers the
+model and options is checked against the configuration that results
+('Lockstep.Capacity.configurationProblems').
 -}
-roleOverrides :: Maybe [S.RoleOverride] -> RoleFields -> Either T.Text (Maybe [S.RoleOverride])
-roleOverrides existing fields = do
+roleOverrides :: [ProviderAccountId] -> RoleFields -> Either T.Text (Maybe [S.RoleOverride])
+roleOverrides accounts fields = do
   overrides <- traverse override fields
   pure $ case L.filter chosen overrides of
     [] -> Nothing
     some -> Just some
  where
-  chosen o = isJust (S.overrideModel o) || isJust (S.overrideEffort o) || isJust (S.overrideAccount o)
-  override (role, typedModel, effort) = do
+  chosen o = isJust (S.overrideModel o) || isJust (S.overrideEffort o) || isJust (S.overrideAccount o) || isJust (S.overrideOptions o) || isJust (S.overrideFallback o)
+  override (role, typed) = do
+    let
+      named part = activityLabel role <> T.pack (" " <> part)
     model <-
-      if T.null (T.strip typedModel)
+      if T.null (T.strip (typedModel typed))
         then Right Nothing
-        else maybe (Left (roleLabel role <> T.pack ": give a model name or alias Claude Code accepts, or leave it blank.")) (Right . Just) (parseModel (T.strip typedModel))
-    chosenEffort <- typedEffort effort
-    pure (S.RoleOverride role model chosenEffort (overrideFor role existing >>= S.overrideAccount))
+        else maybe (Left (named "model: give a model name or alias, or leave it blank.")) (Right . Just) (parseModel (T.strip (typedModel typed)))
+    chosenEffort <- typedEffort (typedEffortLevel typed)
+    account <- typedAccountOf (named "account") (typedAccount typed)
+    fallback <- typedAccountOf (named "fallback account") (typedFallback typed)
+    context <- optionalNumber (named "context window") (typedContext typed)
+    compact <- optionalNumber (named "compaction threshold") (typedCompact typed)
+    output <- optionalNumber (named "output limit") (typedOutput typed)
+    verbosity <-
+      if T.null (T.strip (typedVerbosity typed))
+        then Right Nothing
+        else maybe (Left (named "verbosity: choose low, medium or high.")) (Right . Just) (parseEnumText verbosityText (T.strip (typedVerbosity typed)))
+    let
+      guidance = T.strip (typedGuidance typed)
+      options = Options context compact output verbosity guidance
+    if T.length guidance > guidanceLimit
+      then Left (named ("guidance can be at most " <> show guidanceLimit <> " characters."))
+      else
+        if isJust fallback && fallback == account
+          then Left (named "fallback must be another account than the activity's own.")
+          else pure (S.RoleOverride role model chosenEffort account (if options == noOptions then Nothing else Just options) fallback)
+  typedAccountOf label typed
+    | T.null (T.strip typed) = Right Nothing
+    | otherwise =
+        case parseIdentity (T.strip typed) of
+          Just key | key `L.elem` accounts -> Right (Just key)
+          _ -> Left (label <> T.pack ": choose one of the accounts, or leave it blank.")
+  optionalNumber label typed
+    | T.null (T.strip typed) = Right Nothing
+    | otherwise =
+        case readMaybe (T.unpack (T.filter (/= ',') (T.strip typed))) :: Maybe Int of
+          Just n | n > 0 -> Right (Just n)
+          _ -> Left (label <> T.pack ": give a whole number of tokens, or leave it blank.")
 
 -- | An effort level; blank is none.
 typedEffort :: T.Text -> Either T.Text (Maybe Effort)

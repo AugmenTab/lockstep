@@ -41,6 +41,10 @@ module Lockstep.Fields
   , setupPreferenceField
   , workspaceNameField
   , displayNameField
+  , progressNoticesField
+  , quietFromField
+  , quietUntilField
+  , briefingTimeField
 
     -- * Engineering
   , answerField
@@ -69,6 +73,30 @@ module Lockstep.Fields
   , concurrencyField
   , allowanceField
   , renewAllowanceField
+  , deliveryKindField
+  , fileField
+  , sideField
+  , lineField
+  , decidedField
+  , confirmField
+  , topicField
+  , skillNameField
+  , skillDescriptionField
+  , skillTextField
+  , activitiesField
+  , accountNameField
+  , accountLabelField
+  , accountProviderField
+  , authKindField
+  , spendLimitField
+  , invocationCapField
+  , roleAccountField
+  , roleFallbackField
+  , roleContextField
+  , roleCompactField
+  , roleOutputField
+  , roleVerbosityField
+  , roleGuidanceField
   , roleModelField
   , roleEffortField
 
@@ -204,6 +232,19 @@ workspaceNameField = name 'w' "orkspace_name"
 displayNameField :: B.Name
 displayNameField = name 'd' "isplay_name"
 
+-- | Where routine progress reaches the person (Settings, Notifications).
+progressNoticesField :: B.Name
+progressNoticesField = name 'p' "rogress_notices"
+
+quietFromField :: B.Name
+quietFromField = name 'q' "uiet_from"
+
+quietUntilField :: B.Name
+quietUntilField = name 'q' "uiet_until"
+
+briefingTimeField :: B.Name
+briefingTimeField = name 'b' "riefing_time"
+
 answerField :: B.Name
 answerField = name 'a' "nswer"
 
@@ -283,6 +324,102 @@ allowanceField = name 'a' "llowance"
 -- | Counts the account's use from now.
 renewAllowanceField :: B.Name
 renewAllowanceField = name 'r' "enew_allowance"
+
+-- | Which delivery is prepared ('Lockstep.Data.Review.DeliveryKind').
+deliveryKindField :: B.Name
+deliveryKindField = name 'd' "elivery_kind"
+
+-- | A changed file's place in its result's list (feedback on its line).
+fileField :: B.Name
+fileField = name 'f' "ile"
+
+-- | The side of a change a line is on.
+sideField :: B.Name
+sideField = name 's' "ide"
+
+-- | A line's number on its side.
+lineField :: B.Name
+lineField = name 'l' "ine"
+
+-- | One result of a group, as @run:result@ (repeated).
+decidedField :: B.Name
+decidedField = name 'd' "ecided"
+
+-- | The person's explicit confirmation of what is listed.
+confirmField :: B.Name
+confirmField = name 'c' "onfirm"
+
+-- | A focused question for the Bard.
+topicField :: B.Name
+topicField = name 't' "opic"
+
+-- | A Skill's name.
+skillNameField :: B.Name
+skillNameField = name 's' "kill_name"
+
+-- | What a Skill is for, in a sentence.
+skillDescriptionField :: B.Name
+skillDescriptionField = name 's' "kill_description"
+
+-- | A Skill's instructions.
+skillTextField :: B.Name
+skillTextField = name 's' "kill_text"
+
+-- | The activities a Skill is given to (repeated).
+activitiesField :: B.Name
+activitiesField = name 'a' "ctivities"
+
+-- | A new provider account's short name (its runtime's, fixed).
+accountNameField :: B.Name
+accountNameField = name 'a' "ccount_name"
+
+-- | A provider account's label, as people read it.
+accountLabelField :: B.Name
+accountLabelField = name 'a' "ccount_label"
+
+-- | A new provider account's CLI: Claude Code or Codex.
+accountProviderField :: B.Name
+accountProviderField = name 'a' "ccount_provider"
+
+-- | How a new provider account pays: subscription or metered.
+authKindField :: B.Name
+authKindField = name 'a' "uth"
+
+-- | A metered account's daily spending limit, in dollars.
+spendLimitField :: B.Name
+spendLimitField = name 's' "pend_limit"
+
+-- | What one invocation of a metered account may spend at most, in dollars.
+invocationCapField :: B.Name
+invocationCapField = name 'i' "nvocation_cap"
+
+-- | One activity's own account (blank: inherited).
+roleAccountField :: Role -> B.Name
+roleAccountField role = name 'a' ("ccount_" <> T.unpack (roleText role))
+
+-- | One activity's fallback account, used only while its own cannot take work.
+roleFallbackField :: Role -> B.Name
+roleFallbackField role = name 'f' ("allback_" <> T.unpack (roleText role))
+
+-- | One activity's context window, in tokens (blank: inherited).
+roleContextField :: Role -> B.Name
+roleContextField role = name 'c' ("ontext_" <> T.unpack (roleText role))
+
+-- | Where one activity's context is compacted, in tokens (blank: inherited).
+roleCompactField :: Role -> B.Name
+roleCompactField role = name 'c' ("ompact_" <> T.unpack (roleText role))
+
+-- | One activity's output limit per response, in tokens (blank: inherited).
+roleOutputField :: Role -> B.Name
+roleOutputField role = name 'o' ("utput_" <> T.unpack (roleText role))
+
+-- | One activity's verbosity (blank: inherited).
+roleVerbosityField :: Role -> B.Name
+roleVerbosityField role = name 'v' ("erbosity_" <> T.unpack (roleText role))
+
+-- | One activity's own guidance, added below its fixed instructions (blank: inherited).
+roleGuidanceField :: Role -> B.Name
+roleGuidanceField role = name 'g' ("uidance_" <> T.unpack (roleText role))
 
 -- | One activity's own model (blank: inherited).
 roleModelField :: Role -> B.Name

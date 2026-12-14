@@ -40,14 +40,17 @@ import Text.Show (show)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (finally, tryAny)
 
+import Lockstep.Bard (BardView (..), acknowledgeBriefing, askBriefing, loadBard)
 import Lockstep.Capacity
   ( AccountUse (..)
   , Authority (..)
   , ScheduleView (..)
   , accountUse
+  , addAccount
   , claimLease
   , configureEngineer
   , developmentHeld
+  , disconnectAccount
   , engineerOf
   , engineersInOrder
   , fromVmAllocation
@@ -58,16 +61,19 @@ import Lockstep.Capacity
   , releaseLease
   , releaseProviderHold
   , saveAccount
+  , saveAccountOf
   , saveInstallationLimit
   , saveLimits
   )
 import Lockstep.Conversation (ThreadView (..), loadThread)
+import Lockstep.Data.Bard (Briefing (..), BriefingState (..), EventKind (..), ProjectEvent (..))
 import Lockstep.Data.CloneSource (cloneSourceToText)
 import Lockstep.Data.Conversation (Message (..), Proposal (..), ReplyState (..), Thread (..), replyOpen, replyStateText)
 import Lockstep.Data.Dependency qualified as Dependency
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathFromText)
+import Lockstep.Data.Human (ProgressNotices (..))
 import Lockstep.Data.Notice (Notice (..), NoticeKind (..), episodeText, noticeKindText)
 import Lockstep.Data.Planning (Decision (..), Plan (..), Requirements (..))
 import Lockstep.Data.Project qualified as Project
@@ -79,16 +85,18 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), viewTool)
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
-import Lockstep.Effects.Provider (exchangeRoot)
+import Lockstep.Effects.Provider (runtimeRoot)
 import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
-import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
 import Lockstep.Engine.Machinery qualified as M
+import Lockstep.Events (currentBoundary)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
-import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..), Stage (..), Usage (..), noUsage, stageText)
+import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..), Stage (..), Usage (..), modelText, noUsage, stageText)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (MessageId (..), NoticeId (..), PlanId (..), ProjectId (..), RequirementsId (..), RunId, WorkUnitId, identityText, uuidFromWords)
 import Lockstep.Kernel.Inventory (InventoryEntry (..), excluded, included)
+import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), mainRuntime)
 import Lockstep.Kernel.Queue (Column (..), DependencyKind (..))
 import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
 import Lockstep.Kernel.Schedule (Allocation (..))
@@ -98,6 +106,7 @@ import Lockstep.Planning (Documents (..), loadDocuments)
 import Lockstep.Projects (ProjectView (..), lockFolders, recheckProjectFolder)
 import Lockstep.Runs (artifactPath, sha256Hex)
 import Lockstep.Session (Owner (..), findOwner)
+import Lockstep.Settings (saveNotifications)
 import Lockstep.Support.Engine
   ( ContractSpec (..)
   , Fixture (..)
@@ -202,6 +211,9 @@ tests =
     , testCase "R4 B3: a Git directory replaced after the launcher answered is never confirmed by that answer" confirmationAfterTheAnswer
     , testCase "R4 B3: a repository swapped in between a tool's authorization and its read is not answered from" readCheckedBeforeAnswer
     , testCase "R4 B4: a clone's checkout through setup and Try again: a diverged index is refused and left; restored, files as committed, no filter run" cloneCheckoutThroughSetup
+    , testCase "R5: results are accepted together or not at all; the Bard briefs from what was recorded up to its boundary, and a check-in moves only to it" togetherAndBriefed
+    , testCase "R5: each project's work goes to its configured account's runtime; one account resting holds only its own work; a fallback is explicit; an edit or a disconnection moves nothing" accountsApart
+    , testCase "R5: metered spending needs a daily limit, carries its bound, counts what it cost, and stops at an unknown cost until authorized again" meteredAuthority
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -1340,7 +1352,7 @@ throughThePages =
     told <- promptsTo (setupFixture setup) Implementer
     assertBool "the Implementer is told the person's answer" (L.any ("Package hello.txt as hello.out" `T.isInfixOf`) told)
     -- Every page of continuous engineering, as the owner sees it.
-    for_ [("/", "Engineers working"), ("/engineers", "Pages Engineer"), ("/settings/resources", "Shared resource limits"), ("/settings/providers", "limits and use"), ("/settings/models", "For one activity"), (page <> "/settings", "Save Engineer configuration")] $ \(at, text) -> do
+    for_ [("/", "Engineers working"), ("/engineers", "Pages Engineer"), ("/settings/resources", "Shared resource limits"), ("/settings/providers", "limits and use"), ("/settings/models", "For each activity"), (page <> "/settings", "Save Engineer configuration")] $ \(at, text) -> do
       reply <- get service cookie at
       assertEqual at 200 (replyStatus reply)
       shows' reply text
@@ -1997,6 +2009,11 @@ groupAlive :: Int -> IO Bool
 groupAlive group =
   isRight <$> tryAny (signalProcessGroup nullSignal (fromIntegral group))
 
+-- | The main account's folder of the exchange, where the service puts its invocations.
+exchangeRoot :: FilePath
+exchangeRoot =
+  runtimeRoot mainRuntime
+
 -- | An empty exchange and no invoker: the test plays the provider by hand.
 withExchange :: IO a -> IO a
 withExchange action = do
@@ -2026,7 +2043,8 @@ withInvoker cliScript action = do
       RunSpec
         { runArgv = ["python3", T.pack invoker]
         , runDirectory = "/"
-        , runEnvironment = runnerEnvironment "/root"
+        , -- It serves the main account's folder, as the main account's runtime does.
+          runEnvironment = runnerEnvironment "/root" <> [("LOCKSTEP_EXCHANGE_ROOT", T.pack exchangeRoot)]
         , runLimits = Limits {limitWallMillis = 600000, limitStdoutBytes = 1048576, limitStderrBytes = 1048576}
         }
   withAsync (runDirect cancel spec) $ \_ ->
@@ -2896,7 +2914,7 @@ allowanceReservation =
     _ <- reaches setup keyB Stopped
     -- A failed call that reported part of its usage.
     renew 1000000
-    script fixture [(Planner, \_ _ -> pure (M.RoleResult (M.RoleFailed "the call timed out") (ReportedPartial (Usage 300 0 0 0)) []))]
+    script fixture [(Planner, \_ _ -> pure (M.RoleResult (M.RoleFailed "the call timed out") (ReportedPartial (Usage 300 0 0 0)) [] Nothing))]
     partial <- started setup a unitA
     _ <- reaches setup partial Attention
     assertEqual "its usage is recorded as partial, whatever its outcome" [Just E.UsagePartial] . fmap E.invocationReported =<< invocationsIn setup partial
@@ -2939,7 +2957,7 @@ holdAfterLimits =
       limited _ _ = do
         atomicModifyIORef' sent (\n -> (n + 1, ()))
         untilWithin 30 "both Planners to be sent" ((>= 2) <$> readIORef sent)
-        pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") (ReportedFinal noUsage) [])
+        pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") (ReportedFinal noUsage) [] Nothing)
     script fixture [(Planner, limited), (Planner, limited)]
     keys <- for [(a, unitA), (b, unitB)] (uncurry (started setup))
     until' "the account to be held" (isJust . S.accountHeldSince . DB.entity <$> theAccount setup)
@@ -2950,7 +2968,8 @@ holdAfterLimits =
     page <- get (setupService setup) (Just (setupCookie setup)) "/settings/providers"
     assertBool "Settings says it is held, and offers to release it" ("Release the hold" `T.isInfixOf` replyBody page)
     script fixture [(Planner, providerFailure "after the release"), (Planner, providerFailure "after the release")]
-    released <- post (setupService setup) (Just (setupCookie setup)) "/settings/provider/release-hold" []
+    held <- theAccount setup
+    released <- post (setupService setup) (Just (setupCookie setup)) ("/settings/accounts/" <> T.unpack (identityText (DB.entityKey held)) <> "/release-hold") []
     assertEqual "the person releases it" 303 (replyStatus released)
     for_ keys $ \k -> do
       after <- reaches setup k Attention
@@ -2993,7 +3012,7 @@ settlementUnderAccountLock =
     -- A partial ending.
     working <- newIORef False
     release <- newIORef False
-    script fixture [(Planner, heldUntil working release (\_ _ -> pure (M.RoleResult (M.RoleFailed "the call timed out") (ReportedPartial (Usage 300 0 0 0)) [])))]
+    script fixture [(Planner, heldUntil working release (\_ _ -> pure (M.RoleResult (M.RoleFailed "the call timed out") (ReportedPartial (Usage 300 0 0 0)) [] Nothing)))]
     partial <- started setup project unit
     until' "A's Planner to work" (readIORef working)
     admitting $ do
@@ -3011,7 +3030,7 @@ settlementUnderAccountLock =
     orville setup (saveAccount (\account -> account {S.accountAllowanceSince = renewed}))
     working' <- newIORef False
     release' <- newIORef False
-    script fixture [(Planner, heldUntil working' release' (\_ _ -> pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") (ReportedFinal noUsage) [])))]
+    script fixture [(Planner, heldUntil working' release' (\_ _ -> pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") (ReportedFinal noUsage) [] Nothing)))]
     limited <- started setup project unit
     until' "A's Planner to work" (readIORef working')
     admitting $ do
@@ -4267,7 +4286,7 @@ existingProjectWork =
       readsTheResult _ _ = do
         view <- lastView fixture
         raw <- viewTool view "read" "{\"seq\": 1, \"op\": \"read\", \"args\": {\"path\": \"greeting.txt\"}}"
-        pure (M.RoleResult (M.RoleAnswered (engineerAnswer (TE.decodeUtf8 raw) [])) (ReportedFinal (Usage 100 20 0 0)) ["read greeting.txt"])
+        pure (M.RoleResult (M.RoleAnswered (engineerAnswer (TE.decodeUtf8 raw) [])) (ReportedFinal (Usage 100 20 0 0)) ["read greeting.txt"] Nothing)
     script fixture [(Conversation, readsTheResult)]
     sent <- talkTo setup project "send" [("body", "What does the greeting say?"), ("submission", "existing-1")]
     assertEqual "the message is sent" 303 (replyStatus sent)
@@ -4298,7 +4317,7 @@ releaseAccount setup =
 -- | The provider's limit, with what it reported of the attempt's usage.
 limitedAfter :: Reported -> Step
 limitedAfter reported _ _ =
-  pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") reported [])
+  pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") reported [] Nothing)
 
 {- | B2: a reply sent again by itself after the account's limit goes on with
 what is left of its one allowance, as its recorded attempts say, on an
@@ -4546,3 +4565,217 @@ cloneCheckoutThroughSetup =
     mode <- fileMode <$> getFileStatus (location <> "/run.sh")
     assertBool "with the executable bit" (intersectFileModes mode ownerExecuteMode /= nullFileMode)
     assertEqual "the clone's filter never ran" False =<< doesFileExist marker
+
+{- | R5: two results waiting for a person are accepted together or not at
+all; the Bard briefs the person on exactly what was recorded up to the
+boundary it captured, from those records alone, and a check-in moves their
+checkpoint to that boundary and no further.
+-}
+togetherAndBriefed :: Assertion
+togetherAndBriefed =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Together"
+    first <- addUnit setup project "Greeting"
+    second <- addUnit setup project "Farewell"
+    script
+      (setupFixture setup)
+      [ (Planner, simpleContract "greeting" "test \"$(cat hello.txt)\" = hello" "tests/greeting.sh" ["hello.txt"])
+      , (Implementer, candidate [("hello.txt", "hello")])
+      , (Reviewer, accept)
+      , (Planner, simpleContract "farewell" "test \"$(cat bye.txt)\" = bye" "tests/farewell.sh" ["bye.txt"])
+      , (Implementer, candidate [("bye.txt", "bye")])
+      , (Reviewer, accept)
+      ]
+    one <- started setup project first
+    resultOne <- acceptedOf =<< reaches setup one Accepted
+    two <- started setup project second
+    resultTwo <- acceptedOf =<< reaches setup two Accepted
+    o <- owner setup
+    let
+      human = DB.entityKey (ownerHuman o)
+    -- The Bard: what was recorded is captured up to the boundary as it is now.
+    boundary <- orville setup currentBoundary
+    script (setupFixture setup) [(Bard, answering (Aeson.object ["summary" Aeson..= ("Two results wait for you." :: T.Text), "sections" Aeson..= [Aeson.object ["title" Aeson..= ("What to review" :: T.Text), "body" Aeson..= ("Greeting and Farewell." :: T.Text)]]]))]
+    asked <- orville setup (askBriefing human project T.empty)
+    key <- either (assertFailure . ("the briefing was refused: " <>) . T.unpack) pure asked
+    again <- orville setup (askBriefing human project T.empty)
+    assertBool "one briefing at a time for a person and project" (either ("still being prepared" `T.isInfixOf`) (const False) again)
+    untilWithin 60 "the briefing to be written" ((== Just BriefingComplete) . fmap (briefingState . DB.entity) <$> orville setup (O.findEntity DB.briefingTable key))
+    briefing <- orville setup (O.findEntity DB.briefingTable key) >>= maybe (assertFailure "the briefing is gone") (pure . DB.entity)
+    assertEqual "it covers everything recorded when it was asked for, from the beginning" (0, boundary) (briefingFrom briefing, briefingTo briefing)
+    assertBool "both results ready for review are in what the Bard was given" (L.all (`T.isInfixOf` briefingSources briefing) ["Result ready for review", "Greeting", "Farewell"])
+    assertBool "the briefing is the Bard's text" (maybe False ("Two results wait for you." `T.isInfixOf`) (briefingOutput briefing))
+    prompts <- promptsTo (setupFixture setup) Bard
+    assertEqual "the Bard was given exactly what was captured" [True] (fmap (briefingSources briefing `T.isInfixOf`) prompts)
+    tools <- readIORef (fixtureTools (setupFixture setup))
+    assertEqual "the Bard is given no tools" [[]] [t | (Bard, t) <- tools]
+    bardCalls <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals E.roleField Bard)))
+    assertBool
+      "one Bard invocation, settled and answered"
+      (fmap ((\i -> E.invocationState i == E.InvocationSettled && E.invocationOutcome i == E.OutcomeAnswered) . DB.entity) bardCalls == [True])
+    -- Accepting together: one result no longer the one shown refuses the whole group.
+    stale <- orville setup (acceptGroup human project [Decided one resultOne, Decided two resultOne])
+    assertBool "a group with a result not shown is refused" (either ("Nothing was accepted" `T.isInfixOf`) (const False) stale)
+    assertEqual "nothing was accepted" [InReview, InReview] =<< traverse (columnOf setup) [first, second]
+    together <- orville setup (acceptGroup human project [Decided one resultOne, Decided two resultTwo])
+    assertEqual "both are accepted together" (Right 2) together
+    assertEqual "both are Done" [Done, Done] =<< traverse (columnOf setup) [first, second]
+    -- The catch-up is acknowledged up to its boundary only: what came after it stays outstanding.
+    assertEqual "acknowledged" (Right ()) =<< orville setup (acknowledgeBriefing human project key)
+    after <- orville setup (loadBard human project)
+    assertEqual "caught up to the briefing's boundary" boundary (bardCheckpoint after)
+    assertEqual "the two decisions, made after it, are still outstanding" [PersonDecided, PersonDecided] (fmap eventKind (bardSince after))
+    assertEqual "acknowledging again changes nothing" (Right ()) =<< orville setup (acknowledgeBriefing human project key)
+    -- A focused briefing answers one question: it does not count as caught up.
+    script (setupFixture setup) [(Bard, answering (Aeson.object ["summary" Aeson..= ("Farewell was accepted." :: T.Text), "sections" Aeson..= ([] :: [Aeson.Value])]))]
+    focused <- orville setup (askBriefing human project "What happened to Farewell?") >>= either (assertFailure . T.unpack) pure
+    untilWithin 60 "the focused briefing to be written" ((== Just BriefingComplete) . fmap (briefingState . DB.entity) <$> orville setup (O.findEntity DB.briefingTable focused))
+    refused <- orville setup (acknowledgeBriefing human project focused)
+    assertBool "a focused briefing is not a catch-up" (either ("focused" `T.isInfixOf`) (const False) refused)
+    assertEqual "the checkpoint stays at the catch-up's boundary" boundary . bardCheckpoint =<< orville setup (loadBard human project)
+
+{- | Each project's work goes to the account its activities are configured
+with, through that account's own runtime: a Codex account's invocations are
+recorded as Codex's, on its runtime, with Codex's model. While the main
+account rests after a limit, a run configured with it waits, saying why, and
+another project on another account goes on meanwhile; a project that named a
+subscription fallback is sent there, and says so. Changing the waiting run's
+Engineer to another account changes only its future runs: the run keeps its
+account and goes on there once it is released. A disconnected account's work
+waits; nothing is moved to another account.
+-}
+accountsApart :: Assertion
+accountsApart =
+  withEngine $ \setup -> do
+    (resting, _) <- readyProject setup "Resting"
+    (onCodex, _) <- readyProject setup "On Codex"
+    (falling, _) <- readyProject setup "Falling back"
+    restingUnit <- addUnit setup resting "Waits"
+    codexUnit <- addUnit setup onCodex "Goes on"
+    fallingUnit <- addUnit setup falling "Goes elsewhere"
+    second <- orville setup (addAccount "second" "Second Claude" ClaudeCode Subscription) >>= either (assertFailure . T.unpack) pure
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    mainId <- orville setup mainAccount >>= maybe (assertFailure "no main account") (pure . DB.entityKey)
+    let
+      everyRole account fallback = fmap (\role -> S.RoleOverride role Nothing Nothing (Just account) Nothing fallback) [Planner, Implementer, Reviewer]
+      work = [(Planner, simpleContract "done" "test -f done.txt" "tests/done.sh" ["done.txt"]), (Implementer, candidate [("done.txt", "done")]), (Reviewer, accept)]
+      invocationsOf r = fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun r)))
+    orville setup (configureEngineer onCodex (Just (everyRole codex Nothing)) Nothing)
+    orville setup (configureEngineer falling (Just (everyRole mainId (Just second))) Nothing)
+    now <- Time.getCurrentTime
+    orville setup (saveAccount (\a -> a {S.accountCooldownUntil = Just (Time.addUTCTime 3600 now), S.accountStrikes = 1}))
+    script (setupFixture setup) (work <> work)
+    restingRun <- started setup resting restingUnit
+    codexRun <- started setup onCodex codexUnit
+    until' "the run on the resting account to say why it waits" (("reached a limit; it is asked again" `T.isInfixOf`) . E.runWaiting <$> runOf setup restingRun)
+    void (reaches setup codexRun Accepted)
+    onCodexCalls <- invocationsOf codexRun
+    assertEqual "the Codex project's three activities were invoked" 3 (L.length onCodexCalls)
+    for_ onCodexCalls $ \i -> do
+      assertEqual "recorded on the Codex account" (Just codex) (E.invocationAccount i)
+      assertEqual "through its own runtime" (Just "codex") (E.invocationRuntime i)
+      assertEqual "as Codex" Codex (E.invocationProvider i)
+      assertEqual "with Codex's own model" "gpt-6.3-astra" (modelText (E.invocationModel i))
+    fallingRun <- started setup falling fallingUnit
+    void (reaches setup fallingRun Accepted)
+    fallingCalls <- invocationsOf fallingRun
+    assertEqual "the fallback project's three activities were invoked" 3 (L.length fallingCalls)
+    for_ fallingCalls $ \i -> do
+      assertEqual "sent on the fallback account" (Just second) (E.invocationAccount i)
+      assertEqual "through the fallback's runtime" (Just "second") (E.invocationRuntime i)
+      assertBool "and says why" ("Sent on the fallback account Second Claude because" `T.isInfixOf` E.invocationDetail i)
+    assertEqual "nothing was sent for the resting account's run" 0 . L.length =<< invocationsOf restingRun
+    -- The waiting run's Engineer moved to another account: the run keeps the account it was started with.
+    orville setup (configureEngineer resting (Just (everyRole second Nothing)) Nothing)
+    threadDelay 3000000
+    assertEqual "a settings edit does not move a waiting run" 0 . L.length =<< invocationsOf restingRun
+    orville setup (saveAccount (\a -> a {S.accountCooldownUntil = Nothing, S.accountStrikes = 0}))
+    script (setupFixture setup) work
+    void (reaches setup restingRun Accepted)
+    restingCalls <- invocationsOf restingRun
+    assertEqual "released, its three activities were invoked" 3 (L.length restingCalls)
+    assertBool "each on the account it was started with" (L.all ((== Just mainId) . E.invocationAccount) restingCalls)
+    -- A run already started on an account that is then disconnected waits; nothing is sent, and none is moved elsewhere.
+    resting' <- Time.getCurrentTime
+    orville setup (saveAccountOf codex (\a -> a {S.accountCooldownUntil = Just (Time.addUTCTime 3600 resting'), S.accountStrikes = 1}))
+    later <- addUnit setup onCodex "Before the disconnection"
+    laterRun <- started setup onCodex later
+    until' "the run to wait for the Codex account's rest" (("reached a limit; it is asked again" `T.isInfixOf`) . E.runWaiting <$> runOf setup laterRun)
+    orville setup (disconnectAccount codex)
+    until' "the run to say its account is not connected" (("Work Codex is not connected" `T.isInfixOf`) . E.runWaiting <$> runOf setup laterRun)
+    o <- owner setup
+    let
+      inbox = orville setup (loadInbox (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)))
+      kindOf = noticeKind . DB.entity . entryNotice
+      warningsFor r entries = [e | e <- entries, kindOf e == NoticeProvider, noticeRun (DB.entity (entryNotice e)) == Just r]
+    until' "the disconnection to be a provider warning" (not . L.null . warningsFor laterRun <$> inbox)
+    threadDelay 3000000
+    assertEqual "nothing was sent for it" 0 . L.length =<< invocationsOf laterRun
+    entries <- inbox
+    assertEqual "a warning, recorded once, never a question to answer" [False] (fmap entryOpen (warningsFor laterRun entries))
+    assertEqual "a rest after a limit passes by itself: no warning" 0 (L.length (warningsFor restingRun entries))
+    assertBool "routine progress waits for the briefing by default" (NoticeProgress `L.notElem` fmap kindOf entries)
+    orville setup (saveNotifications o ProgressInInbox "" "" "")
+    shown <- inbox
+    assertBool
+      "asked for, routine progress is in the Inbox: each run's start"
+      (L.all (\r -> L.any (\e -> kindOf e == NoticeProgress && noticeRun (DB.entity (entryNotice e)) == Just r) shown) [restingRun, codexRun, fallingRun, laterRun])
+    orville setup (requestStop laterRun)
+    void (reaches setup laterRun Stopped)
+    -- New work for that account is not started: the reason is given at once.
+    afterwards <- addUnit setup onCodex "After the disconnection"
+    toTopOfReady setup afterwards
+    start setup onCodex afterwards >>= \refused -> case refused of
+      Left reason -> assertBool ("a start on a disconnected account is refused, naming it: " <> T.unpack reason) ("Work Codex is not connected" `T.isInfixOf` reason)
+      Right _ -> assertFailure "a run started on a disconnected account"
+
+{- | Metered spending needs the person's authority: a metered Codex account
+cannot be added (its cost could not be bounded); a metered Claude account
+sends nothing until its daily spending limit is set; every invocation sent on
+it carries its spending bound; what the CLI said it cost counts against the
+day's limit with what is reserved, and a call that would pass it waits; once
+an invocation's cost is unknown nothing more is sent until the person
+authorizes spending again. Nothing is moved to a subscription account.
+-}
+meteredAuthority :: Assertion
+meteredAuthority =
+  withEngine $ \setup -> do
+    refused <- orville setup (addAccount "codexapi" "Codex API" Codex Metered)
+    assertBool "metered Codex is refused" (either ("Metered Codex is not supported" `T.isInfixOf`) (const False) refused)
+    console <- orville setup (addAccount "console" "Console" ClaudeCode Metered) >>= either (assertFailure . T.unpack) pure
+    (project, _) <- readyProject setup "Metered"
+    unit <- addUnit setup project "Paid"
+    orville setup (configureEngineer project (Just (fmap (\role -> S.RoleOverride role Nothing Nothing (Just console) Nothing Nothing) [Planner, Implementer, Reviewer])) Nothing)
+    let
+      costing micros step directory cancel = (\r -> r {M.roleCostMicros = micros}) <$> step directory cancel
+      invocations = fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationAccountField (Just console)) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
+      waitsSaying text r = until' ("the run to wait: " <> T.unpack text) ((text `T.isInfixOf`) . E.runWaiting <$> runOf setup r)
+    script
+      (setupFixture setup)
+      [ (Planner, costing (Just 650000) (simpleContract "paid" "test -f paid.txt" "tests/paid.sh" ["paid.txt"]))
+      , (Implementer, costing Nothing (candidate [("paid.txt", "paid")]))
+      , (Reviewer, costing (Just 50000) accept)
+      ]
+    r <- started setup project unit
+    waitsSaying "has no daily spending limit, so nothing is sent on it" r
+    assertEqual "nothing is sent without a limit" 0 . L.length =<< invocations
+    -- A daily limit of 1.00 dollar, at most 0.40 dollar an invocation.
+    orville setup (saveAccountOf console (\a -> a {S.accountSpendLimitMicros = Just 1000000, S.accountInvocationCapMicros = Just 400000}))
+    waitsSaying "daily spending limit is spent or reserved by its invocations running now ($0.65 of $1.00" r
+    planned <- invocations
+    assertEqual "the Planner was sent, bounded, and its cost recorded" [(Planner, Just 400000, Just 650000)] (fmap (\i -> (E.invocationRole i, E.invocationBudgetMicros i, E.invocationCostMicros i)) planned)
+    orville setup (saveAccountOf console (\a -> a {S.accountSpendLimitMicros = Just 2000000}))
+    waitsSaying "cost is unknown, so what remains of its spending limit cannot be established" r
+    implemented <- invocations
+    assertEqual "the Implementer was sent; what it cost is unknown, never zero" [(Implementer, Just 400000, Nothing)] [(E.invocationRole i, E.invocationBudgetMicros i, E.invocationCostMicros i) | i <- implemented, E.invocationRole i == Implementer]
+    threadDelay 3000000
+    assertEqual "nothing more is sent while a cost is unknown" 2 . L.length =<< invocations
+    -- The person authorizes spending again (Settings' Start counting again from now).
+    now <- Time.getCurrentTime
+    orville setup (saveAccountOf console (\a -> a {S.accountAllowanceSince = now}))
+    void (reaches setup r Accepted)
+    everything <- invocations
+    assertEqual "every activity was sent on the metered account it was configured with" [Planner, Implementer, Reviewer] (fmap E.invocationRole everything)
+    assertBool "each with its bound" (L.all ((== Just 400000) . E.invocationBudgetMicros) everything)
+    others <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun r)))
+    assertEqual "none of the run's invocations went to another account" 3 (L.length others)

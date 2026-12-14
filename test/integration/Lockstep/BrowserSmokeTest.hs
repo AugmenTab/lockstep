@@ -49,7 +49,96 @@ tests =
     [ testCase "open, drag, refuse, keyboard controls, themes and a narrow window" smoke
     , testCase "continuous engineering: Pause all, Engineers, limits, providers, models, and a question answered beside the live panel" capacityPages
     , testCase "R4: Talk to Engineer, Requirements & plan, the Inbox, and a folder without Git reviewed and started" conversationPages
+    , testCase "R5: notification preferences, integrations, Skills, an Engineer's current work, progress in the Inbox and Catch me up" r5Pages
     ]
+
+{- | The R5 pages that need no model's answer (the service's machinery refuses
+every call, so a started Engineer asks about each Ready unit): the owner
+chooses routine progress in the Inbox, the Engineer's current work is shown
+with its step, attempts, tokens and account, each run's start reaches the
+Inbox, and the project's Catch me up and Home count what was recorded since
+the owner's last check-in, without starting a briefing.
+-}
+r5Pages :: Assertion
+r5Pages =
+  withAtlas $ \service project grant shots -> do
+    let
+      base = "http://127.0.0.1:" <> show (servicePort service)
+      projectPath = "/projects/" <> T.unpack (identityText project)
+      shot name = step "screenshot" [str "path" (shots <> "/r5-" <> name <> ".png")]
+      waitFor label expression = step "wait_for" [str "label" label, str "expression" expression]
+      open label path = step "open" [str "label" label, str "url" (base <> path)]
+      press selector = step "press" [str "selector" selector]
+      shows' text = "document.body.innerText.includes('" <> text <> "')"
+      reloading condition = "(" <> condition <> ") || (location.reload(), false)"
+      viewport width height mobile = step "viewport" [num "width" width, num "height" height, Key.fromString "mobile" .= mobile]
+      steps =
+        [ viewport 1440 1000 False
+        , open "session" ("/session/new#" <> T.unpack grant)
+        , waitFor "home" (shows' "Atlas")
+        , open "notifications" "/settings/notifications"
+        , waitFor "notifications_ready" (shows' "Routine progress")
+        , step "eval" [str "label" "chosen", str "expression" "(function(){var s=document.querySelector('select[name=\"progress_notices\"]');s.value='inbox';return s.value;})()"]
+        , step "type" [str "selector" "input[name='quiet_from']", str "text" "22:00"]
+        , step "type" [str "selector" "input[name='quiet_until']", str "text" "07:00"]
+        , press "form[action='/settings/notifications'] .setting-footer button"
+        , waitFor "notifications_saved" "document.querySelector('select[name=\"progress_notices\"]').value === 'inbox' && document.querySelector('input[name=\"quiet_from\"]').value === '22:00'"
+        , shot "settings-notifications"
+        , open "integrations" "/settings/integrations"
+        , waitFor "integrations_ready" (shows' "Nothing here is connected")
+        , shot "settings-integrations"
+        , open "skills" "/settings/engineering"
+        , waitFor "skills_ready" (shows' "Minimal implementation")
+        , shot "settings-skills"
+        , open "overview" projectPath
+        , press ("form[action='" <> projectPath <> "/engineering/start'] button")
+        , waitFor "working" (shows' "Pause")
+        , open "engineers" "/engineers"
+        , waitFor "current_work" (reloading (shows' "attempt "))
+        , shot "engineers-current-work"
+        , open "inbox" "/inbox/all/all"
+        , waitFor "progress_in_inbox" (reloading (shows' "Started: Bravo"))
+        , shot "inbox-progress"
+        , open "catch_up" (projectPath <> "/bard")
+        , waitFor "catch_up_ready" (shows' "Catch me up")
+        , shot "catch-me-up"
+        , open "home_catch_up" "/"
+        , waitFor "home_counts_changes" (shows' "since your last check-in")
+        , shot "home-catch-up"
+        , viewport 390 844 True
+        ]
+          <> L.concat
+            [ [ open ("narrow_" <> name) path
+              , waitFor ("fits_" <> name) "document.documentElement.scrollWidth <= window.innerWidth + 1"
+              , shot ("narrow-" <> name)
+              ]
+            | (name, path) <- [("notifications", "/settings/notifications"), ("engineers", "/engineers"), ("catch-up", projectPath <> "/bard")]
+            ]
+          <> [step "errors" [str "label" "page_error"]]
+    observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
+    [ key
+      | key <-
+          [ "home"
+          , "notifications_ready"
+          , "notifications_saved"
+          , "integrations_ready"
+          , "skills_ready"
+          , "working"
+          , "current_work"
+          , "progress_in_inbox"
+          , "catch_up_ready"
+          , "home_counts_changes"
+          , "fits_notifications"
+          , "fits_engineers"
+          , "fits_catch-up"
+          ]
+      , L.lookup key observed /= Just "true"
+      ]
+      @?= []
+    [v | ("page_error", v) <- observed] @?= []
+    -- Nothing on these pages asked the Bard for anything.
+    briefings <- O.runOrville (servicePool service) (O.findEntitiesBy DB.briefingTable mempty)
+    L.length briefings @?= 0
 
 {- | The R4 pages. The service's machinery refuses every model call, so a
 message's reply fails honestly and can be sent again; a folder without Git is
@@ -174,7 +263,7 @@ capacityPages =
         , waitFor "providers_ready" (shows' "Invocations at once")
         , shot "providers-light"
         , open "models" "/settings/models"
-        , waitFor "models_ready" (shows' "Planner model")
+        , waitFor "models_ready" (shows' "Planning model")
         , shot "models-light"
         , open "project_settings" (projectPath <> "/settings")
         , waitFor "project_settings_ready" (shows' "Development VM CPUs")

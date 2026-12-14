@@ -52,6 +52,7 @@ import Lockstep.Data.Fleece (fleeceField)
 import Lockstep.Data.Identity (identityField)
 import Lockstep.Data.Roles (storedContractSchema)
 import Lockstep.Data.Schedule (allocationFieldNamed, roleConfigsField, roleOverridesField)
+import Lockstep.Data.Schedule qualified as Schedule
 import Lockstep.Data.Text (enumField)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Database.Schema.Conversation (invocationMessageField)
@@ -245,6 +246,12 @@ invocationTable =
       <*> O.marshallField Engineering.invocationReserved (O.setDefaultValue (O.integerDefault 0) (O.integerField "reserved_tokens"))
       <*> O.marshallField Engineering.invocationPlaceStopped (O.nullableField (O.utcTimestampField "place_stopped_at"))
       <*> O.marshallField Engineering.invocationMessage invocationMessageField
+      <*> O.marshallField Engineering.invocationRuntime (O.nullableField (O.boundedTextField "runtime" 32))
+      <*> O.marshallField Engineering.invocationProvider Schedule.providerField
+      <*> O.marshallField Engineering.invocationOptions (Schedule.optionsField "options")
+      <*> O.marshallField Engineering.invocationBudgetMicros (O.nullableField (O.bigIntegerField "budget_micros"))
+      <*> O.marshallField Engineering.invocationCostMicros (O.nullableField (O.bigIntegerField "cost_micros"))
+      <*> O.marshallField Engineering.invocationInstructions (O.nullableField (O.unboundedTextField "instructions"))
  where
   tokens name = O.nullableField (O.integerField name)
 

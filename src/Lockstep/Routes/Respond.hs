@@ -41,7 +41,7 @@ import Orb qualified
 import Shrubbery qualified
 import System.IO (FilePath)
 
-import Lockstep.Capacity (Installation, fromVmAllocation, loadInstallation)
+import Lockstep.Capacity (Installation, fromVmAllocation, loadInstallation, providerAccounts)
 import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Capacity (Inherited (..))
 import Lockstep.Components.Common (shellFor)
@@ -56,6 +56,7 @@ import Lockstep.Notices (outstandingCount)
 import Lockstep.Projects (ProjectView (..), listProjectSummaries, loadProject)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Session (Owner (..))
+import Lockstep.Skills (allSkills, allSkillsOff)
 import Lockstep.Types (Lockstep, getConfig)
 import Lockstep.Validation qualified as V
 
@@ -216,7 +217,7 @@ engineerSettings :: Owner -> Lockstep Inherited
 engineerSettings owner = do
   setting <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
   vm <- getConfig (Config.vmAllocation . Config.serverConfig)
-  pure (Inherited setting (fromVmAllocation vm))
+  Inherited setting (fromVmAllocation vm) <$> providerAccounts <*> allSkills <*> allSkillsOff
 
 -- | The owner's home directory on the host, for paths written with @~@.
 hostHome :: Lockstep (Maybe T.Text)

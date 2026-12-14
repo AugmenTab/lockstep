@@ -81,21 +81,25 @@ case $port in
 esac
 address=http://127.0.0.1:$port
 tab=$(printf '\t')
-# The provider (runtime/provider): the Claude Code CLI with the owner's sign-in
-# volume, which only this container mounts, and the exchange it shares with the
-# service (owned by the group exchange_gid, which both join).
+# The providers (runtime/provider): one container per provider account (its
+# runtime), running that account's CLI (Claude Code or Codex) with the account's
+# own sign-in volume, which only that container mounts, and the account's own
+# folder of the exchange it shares with the service (owned by the group
+# exchange_gid, which both join). The main account (the one R2 signed in) keeps
+# its container's and its volume's names; another account's are named after its
+# runtime name, which the service fixes when the account is made.
 provider=lockstep-$instance-provider
-provider_image=lockstep-provider:r2
-provider_auth=lockstep-provider-auth-main
+provider_image=lockstep-provider:r5
 provider_user=2000000000:2000000000
-# The provider has no network at all; its only way out is the egress container
-# (on Docker's default network), through a socket in a volume the two share,
-# which connects to exactly these hosts and nothing else
+# A provider has no network at all; its only way out is its provider kind's
+# egress container (on Docker's default network), through a socket in a volume
+# the two share, which connects to exactly these hosts and nothing else
 # (runtime/provider/egress): the model API, and the sign-in service that
-# renews the owner's subscription sign-in.
+# renews the account's subscription sign-in.
 egress=lockstep-$instance-egress
 egress_volume=lockstep-$instance-egress
-provider_hosts=api.anthropic.com:443,platform.claude.com:443,claude.ai:443
+claude_hosts=api.anthropic.com:443,platform.claude.com:443,claude.ai:443
+codex_hosts=chatgpt.com:443,auth.openai.com:443,api.openai.com:443
 exchange=lockstep-$instance-exchange
 exchange_gid=4380
 
@@ -406,66 +410,205 @@ run_app() { # LIST_FILE
     "$image" /opt/lockstep/lockstep serve > "$log_dir/docker-run.log" 2>&1
 }
 
-# The exchange volume: group exchange_gid, setgid, no access for others.
+# The exchange volume: group exchange_gid, setgid, no access for others; one
+# folder per account (accounts/RUNTIME), the only one its runtime mounts. The
+# exchange of R4 and before (one folder of invocations, the main account's) is
+# moved into the main account's folder once, while no provider of that layout
+# runs (run_provider replaces one first).
 prepare_exchange() {
   docker run --rm --network none --volume "$exchange:/exchange" "$provider_image" \
-    sh -c "mkdir -p /exchange/invocations && chgrp -R $exchange_gid /exchange && chmod 2770 /exchange /exchange/invocations" \
+    sh -c "mkdir -p /exchange/accounts/main/invocations \
+      && if [ -d /exchange/invocations ]; then find /exchange/invocations -mindepth 1 -maxdepth 1 -exec mv -t /exchange/accounts/main/invocations {} + && rmdir /exchange/invocations; fi \
+      && chgrp -R $exchange_gid /exchange && chmod 2770 /exchange /exchange/accounts /exchange/accounts/main /exchange/accounts/main/invocations" \
     >> "$log_dir/docker-run.log" 2>&1
 }
 
-provider_running() {
-  [ "$(docker container inspect -f '{{.State.Running}}' "$provider" 2>/dev/null || echo false)" = true ]
+container_running() { # NAME
+  [ "$(docker container inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" = true ]
 }
 
-egress_running() {
-  [ "$(docker container inspect -f '{{.State.Running}}' "$egress" 2>/dev/null || echo false)" = true ]
+label_of() { # CONTAINER LABEL
+  docker container inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null || true
 }
 
-# The provider container and its egress boundary, each started if it is not
-# running (they are independent of the service's folders, so a folder change
-# never interrupts an invocation). The provider has no network: it reaches
-# nothing of Lockstep's but the exchange, and nothing outside but the allowed
-# hosts, through the egress container's socket. Both run without
-# capabilities, read-only, the provider as the sign-in volume's owner and the
-# egress boundary as nobody, which alone may write the socket's folder.
+# The main account's runtime and the Claude Code egress boundary (diagnose).
+provider_running() { container_running "$provider"; }
+egress_running() { container_running "$egress"; }
+
+runtime_container() { # RUNTIME
+  if [ "$1" = main ]; then printf '%s' "$provider"; else printf '%s' "$provider-$1"; fi
+}
+
+egress_of() { # PROVIDER
+  if [ "$1" = codex ]; then printf '%s' "$egress-codex"; else printf '%s' "$egress"; fi
+}
+
+egress_volume_of() { # PROVIDER
+  if [ "$1" = codex ]; then printf '%s' "$egress_volume-codex"; else printf '%s' "$egress_volume"; fi
+}
+
+hosts_of() { # PROVIDER
+  if [ "$1" = codex ]; then printf '%s' "$codex_hosts"; else printf '%s' "$claude_hosts"; fi
+}
+
+# A runtime's name and provider as the service gives them: nothing else reaches a Docker name.
+runtime_valid() { # RUNTIME PROVIDER
+  [[ $1 =~ ^[a-z][a-z0-9]{0,23}$ ]] && { [ "$2" = claude-code ] || [ "$2" = codex ]; }
+}
+
+# The provider kind's egress boundary, started if it is not running: it runs
+# without capabilities, read-only, as nobody, which alone may write the
+# socket's folder, and connects only to the provider's hosts.
+ensure_egress() { # PROVIDER
+  local name volume
+  name=$(egress_of "$1")
+  volume=$(egress_volume_of "$1")
+  container_running "$name" && return 0
+  docker run --rm --network none --volume "$volume:/egress" "$provider_image" \
+    sh -c "chown 65534:65534 /egress && chmod 0711 /egress" >> "$log_dir/egress-run.log" 2>&1 || return 1
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker run -d \
+    --name "$name" \
+    --label "lockstep.instance=$instance" \
+    --network bridge \
+    --user 65534:65534 \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --read-only \
+    --volume "$volume:/egress" \
+    "$provider_image" /opt/lockstep/egress serve --listen unix:/egress/egress.sock --allow "$(hosts_of "$1")" \
+    >> "$log_dir/egress-run.log" 2>&1
+}
+
+# An account's runtime, started if it is not running as this layout and
+# provider (a running one is never restarted otherwise: that would end its
+# invocations). It has no network: it reaches nothing of Lockstep's but its own
+# folder of the exchange, and nothing outside but its provider's hosts, through
+# its egress boundary's socket. It runs without capabilities, read-only, as its
+# sign-in volume's owner; a new account's volume is made empty, for it alone.
+ensure_runtime() { # RUNTIME PROVIDER
+  local runtime=$1 kind=$2 container auth
+  runtime_valid "$runtime" "$kind" || return 1
+  container=$(runtime_container "$runtime")
+  auth=lockstep-provider-auth-$runtime
+  if container_running "$container" && [ "$(label_of "$container" lockstep.layout)" = r5 ]; then
+    # An account never changes provider; a runtime of another provider is not this account's.
+    [ "$(label_of "$container" lockstep.provider)" = "$kind" ] && return 0
+    return 1
+  fi
+  ensure_egress "$kind" || return 1
+  if ! docker volume inspect "$auth" >/dev/null 2>&1; then
+    docker volume create "$auth" >/dev/null 2>&1 || return 1
+    docker run --rm --network none --volume "$auth:/auth" "$provider_image" \
+      sh -c "chown ${provider_user} /auth && chmod 0700 /auth" >> "$log_dir/provider-run.log" 2>&1 || return 1
+  fi
+  docker run --rm --network none --volume "$exchange:/exchange" "$provider_image" \
+    sh -c "mkdir -p /exchange/accounts/$runtime/invocations && chgrp -R $exchange_gid /exchange/accounts/$runtime && chmod 2770 /exchange/accounts /exchange/accounts/$runtime /exchange/accounts/$runtime/invocations" \
+    >> "$log_dir/provider-run.log" 2>&1 || return 1
+  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker run -d \
+    --name "$container" \
+    --label "lockstep.instance=$instance" \
+    --label lockstep.layout=r5 \
+    --label "lockstep.provider=$kind" \
+    --label "lockstep.runtime=$runtime" \
+    --network none \
+    --env LOCKSTEP_EGRESS_SOCKET=/egress/egress.sock \
+    --env "LOCKSTEP_PROVIDER=$kind" \
+    --volume "$(egress_volume_of "$kind"):/egress:ro" \
+    --user "$provider_user" \
+    --group-add "$exchange_gid" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --read-only \
+    --tmpfs /tmp:rw,mode=1777 \
+    --volume "$auth:/auth" \
+    --mount "type=volume,source=$exchange,target=/exchange,volume-subpath=accounts/$runtime" \
+    "$provider_image" >> "$log_dir/provider-run.log" 2>&1
+}
+
+# The runtimes of this installation, by their runtime names.
+runtimes() {
+  docker ps -a --filter "label=lockstep.instance=$instance" --filter label=lockstep.layout=r5 --format '{{.Label "lockstep.runtime"}}' 2>/dev/null || true
+}
+
+# The main account's runtime (and the accounts the service last asked for),
+# started if they are not running; they are independent of the service's
+# folders, so a folder change never interrupts an invocation. A main provider
+# of R4's layout (the whole exchange mounted) is replaced first: whatever it
+# was running is recorded as lost by its successor.
 run_provider() {
-  provider_running && egress_running && return 0
   # Cached when nothing changed: an image from before a change is rebuilt.
   "$root/scripts/provider-image" > "$log_dir/provider-image.log" 2>&1 || fail "The provider image could not be built; see $log_dir/provider-image.log"
-  if ! egress_running; then
-    docker run --rm --network none --volume "$egress_volume:/egress" "$provider_image" \
-      sh -c "chown 65534:65534 /egress && chmod 0711 /egress" > "$log_dir/egress-run.log" 2>&1 ||
-      fail "The provider's egress could not be prepared; see $log_dir/egress-run.log"
-    docker rm -f "$egress" >/dev/null 2>&1 || true
-    docker run -d \
-      --name "$egress" \
-      --network bridge \
-      --user 65534:65534 \
-      --cap-drop ALL \
-      --security-opt no-new-privileges \
-      --read-only \
-      --volume "$egress_volume:/egress" \
-      "$provider_image" /opt/lockstep/egress serve --listen unix:/egress/egress.sock --allow "$provider_hosts" \
-      >> "$log_dir/egress-run.log" 2>&1 || fail "The provider's egress did not start; see $log_dir/egress-run.log"
-  fi
-  if ! provider_running; then
-    prepare_exchange
+  if docker container inspect "$provider" >/dev/null 2>&1 && [ "$(label_of "$provider" lockstep.layout)" != r5 ]; then
     docker rm -f "$provider" >/dev/null 2>&1 || true
-    docker run -d \
-      --name "$provider" \
-      --network none \
-      --env LOCKSTEP_EGRESS_SOCKET=/egress/egress.sock \
-      --volume "$egress_volume:/egress:ro" \
-      --user "$provider_user" \
-      --group-add "$exchange_gid" \
-      --cap-drop ALL \
-      --security-opt no-new-privileges \
-      --read-only \
-      --tmpfs /tmp:rw,mode=1777 \
-      --volume "$provider_auth:/auth" \
-      --volume "$exchange:/exchange" \
-      "$provider_image" > "$log_dir/provider-run.log" 2>&1 || fail "The provider did not start; see $log_dir/provider-run.log"
   fi
+  prepare_exchange || fail "The provider exchange could not be prepared; see $log_dir/docker-run.log"
+  ensure_runtime main claude-code || fail "The provider did not start; see $log_dir/provider-run.log and $log_dir/egress-run.log"
+  if [ -f "$state_dir/providers.desired" ]; then
+    apply_providers
+  fi
+}
+
+# Whether the service has asked for provider runtimes it has not been answered about.
+providers_changed() {
+  [ -f "$state_dir/providers.desired" ] || return 1
+  [ "$(request_of "$state_dir/providers.desired")" != "$(cat "$state_dir/providers.applied" 2>/dev/null || true)" ]
+}
+
+# Whether a runtime the service asked for is not running (it stopped by
+# itself, or Docker was restarted): it is started again, and its invoker then
+# records what was running in it as lost.
+providers_down() {
+  [ -f "$state_dir/providers.desired" ] || return 1
+  local running kind runtime name
+  running=" $(docker ps --filter "label=lockstep.instance=$instance" --filter label=lockstep.layout=r5 --format '{{.Label "lockstep.runtime"}}' 2>/dev/null | tr '\n' ' ') "
+  while IFS="$tab" read -r kind runtime name; do
+    [ "$kind" = runtime ] && runtime_valid "$runtime" "$name" || continue
+    case "$running" in
+      *" $runtime "*) ;;
+      *) return 0 ;;
+    esac
+  done < "$state_dir/providers.desired"
+  return 1
+}
+
+# Decides one request for provider runtimes (request TAB id, then runtime TAB
+# NAME TAB PROVIDER per account): each is started if it is not running, and
+# every runtime of the installation not named is stopped (the service names
+# every account that is connected or has an invocation not known to have
+# ended, so no runtime is stopped while its process may still run). The answer
+# (ok TAB NAME, or error TAB NAME TAB REASON) is published for exactly the
+# request decided.
+apply_providers() {
+  local snapshot status request kind runtime name wanted=" "
+  snapshot=$(mktemp "$state_dir/providers.snapshot.XXXXXX")
+  status=$(mktemp "$state_dir/providers.status.XXXXXX")
+  cp "$state_dir/providers.desired" "$snapshot"
+  request=$(request_of "$snapshot")
+  printf 'request\t%s\n' "$request" > "$status"
+  while IFS="$tab" read -r kind runtime name; do
+    [ "$kind" = runtime ] || continue
+    if ! runtime_valid "$runtime" "$name"; then
+      printf 'error\t%s\t%s\n' "$runtime" "not a runtime name or provider" >> "$status"
+      continue
+    fi
+    wanted="$wanted$runtime "
+    if ensure_runtime "$runtime" "$name"; then
+      printf 'ok\t%s\n' "$runtime" >> "$status"
+    else
+      printf 'error\t%s\t%s\n' "$runtime" "its runtime did not start (./lockstep diagnose)" >> "$status"
+    fi
+  done < "$snapshot"
+  for runtime in $(runtimes); do
+    case "$wanted" in
+      *" $runtime "*) ;;
+      *) docker rm -f "$(runtime_container "$runtime")" >/dev/null 2>&1 || true ;;
+    esac
+  done
+  mv "$status" "$state_dir/providers.status"
+  printf '%s\n' "$request" > "$snapshot"
+  mv "$snapshot" "$state_dir/providers.applied"
 }
 
 running() {
@@ -729,6 +872,13 @@ cmd_tick() {
     say "$(date -u +%FT%TZ) applying VM request $(request_of "$state_dir/vms.desired")"
     apply_vms
   fi
+  if providers_changed; then
+    say "$(date -u +%FT%TZ) applying provider request $(request_of "$state_dir/providers.desired")"
+    apply_providers
+  elif providers_down; then
+    say "$(date -u +%FT%TZ) starting a provider runtime that stopped"
+    apply_providers
+  fi
   measure_vms
 }
 
@@ -801,8 +951,12 @@ cmd_folders() {
 cmd_stop() {
   own_installation
   docker rm -f "$app" >/dev/null 2>&1 || true
+  local runtime
+  for runtime in $(runtimes); do
+    docker rm -f "$(runtime_container "$runtime")" >/dev/null 2>&1 || true
+  done
   docker rm -f "$provider" >/dev/null 2>&1 || true
-  docker rm -f "$egress" >/dev/null 2>&1 || true
+  docker rm -f "$egress" "$egress-codex" >/dev/null 2>&1 || true
   stop_vms
   scripts/db down >/dev/null 2>&1 || true
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
@@ -860,9 +1014,18 @@ cmd_diagnose() {
   check "the service container is running" running
   check "the service answers at $address/health" sh -c "curl -fsS '$address/health' | grep -qx ok"
   check "the folder watcher is running" watcher_running
-  check "the provider container is running" provider_running
-  check "the provider's egress boundary is running" egress_running
+  check "the main account's provider container is running" provider_running
+  check "Claude Code's egress boundary is running" egress_running
   check "QEMU is installed (qemu-system-aarch64)" command -v qemu-system-aarch64
+  if [ -f "$state_dir/providers.status" ]; then
+    say "Provider accounts:"
+    while IFS="$tab" read -r verdict path reason; do
+      case $verdict in
+        ok) say "  ok      $path is running" ;;
+        error) say "  PROBLEM $path: $reason" ;;
+      esac
+    done < "$state_dir/providers.status"
+  fi
   if [ -f "$state_dir/mounts.status" ]; then
     say "Project folders:"
     while IFS="$tab" read -r verdict path reason; do

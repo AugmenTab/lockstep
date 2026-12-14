@@ -70,7 +70,7 @@ ensureOwner projectsDirectory =
     case existing of
       Just owner -> pure owner
       Nothing -> do
-        human <- O.insertAndReturnEntity DB.humanTable (Human.Human Human.defaultDisplayName)
+        human <- O.insertAndReturnEntity DB.humanTable (Human.newHuman Human.defaultDisplayName)
         workspace <-
           O.insertAndReturnEntity DB.workspaceTable $
             Workspace.Workspace

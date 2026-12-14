@@ -82,6 +82,7 @@ import Lockstep.Capacity
   , installationLimit
   , lockAccount
   , mainAccount
+  , providerAccounts
   , recordProviderLimit
   , recordSignInNeeded
   )
@@ -112,23 +113,26 @@ import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Roles (Contract (..))
 import Lockstep.Data.Schedule qualified as S
+import Lockstep.Data.Skill (Instructions (..))
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (..))
 import Lockstep.Effects.GitSupervisor (branchCommit, holdsCommit)
-import Lockstep.Effects.Provider (RoleRequest (..))
+import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
 import Lockstep.Engine (Engine (..), effectiveSetting, settleOpen, trySync, withUsage)
 import Lockstep.Engine.Machinery (Checkpoint (..), Machinery (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conversationSystem, planPrompt, planSystem)
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText, commitIdText)
 import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId)
+import Lockstep.Kernel.Provider (Provider (..), noOptions)
 import Lockstep.Kernel.Queue (columnLabel)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
 import Lockstep.Notices (recordPlanNotice)
 import Lockstep.Planning (PlanBasis (..), agreedDecisions, approvedPlan, approvedRequirements, basisChanges, currentBasis, draftSeen, recordProposedPlan)
 import Lockstep.Projects (lockFolders, seenGitDirectory)
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), runEvidence)
+import Lockstep.Skills (instructionsOf)
 import Lockstep.WorkQueue (Queue (..), loadQueue)
 
 -- | A form's one-time key: the same form sent twice is one message.
@@ -394,7 +398,8 @@ settleLeftOpen engine busy = do
   open <-
     db engine . O.findEntitiesBy DB.invocationTable . O.where_ $
       O.andExpr (O.fieldIsNull DB.invocationRunField) (O.fieldIn E.invocationStateField (E.InvocationRunning :| [E.InvocationUnsettled]))
-  for_ open $ \i ->
+  -- A Bard's briefing is settled by its own worker ('Lockstep.Bard').
+  for_ (L.filter ((/= Bard) . E.invocationRole . DB.entity) open) $ \i ->
     unless (maybe False (`L.elem` busy) (E.invocationMessage (DB.entity i))) $
       void (settleOpen engine i)
 
@@ -558,12 +563,17 @@ prepareChecked engine key reply = do
       case (found, main) of
         (Just project, Just account) -> do
           setting <- db engine (effectiveSetting (Project.projectWorkspaceId (DB.entity project)))
+          accounts <- db engine providerAccounts
           let
-            roles = maybe [] (\e -> effectiveRoles setting (DB.entity e) (DB.entityKey account)) engineer
-            config = L.find ((== Conversation) . S.configRole) roles
+            roles = effectiveRoles setting accounts (fmap DB.entity engineer) (DB.entityKey account)
+            -- A proposed plan is planning work: it is routed as Planning is, a reply as Conversation.
+            activity = if messageAsked reply == AskedPlan then Planner else Conversation
+            config = L.find ((== activity) . S.configRole) roles
             model = maybe (E.settingModel setting) S.configModel config
             effort = maybe (E.settingEffort setting) S.configEffort config
             accountKey = maybe (DB.entityKey account) S.configAccount config
+          -- The activity's Skills for the project as they are now.
+          skills <- instructionsText <$> db engine (instructionsOf (messageProjectId reply) activity)
           exchange <- newSubmissionKey
           let
             record =
@@ -591,29 +601,48 @@ prepareChecked engine key reply = do
                 , E.invocationReserved = 0
                 , E.invocationPlaceStopped = Nothing
                 , E.invocationMessage = Just key
+                , E.invocationRuntime = Nothing
+                , E.invocationProvider = ClaudeCode
+                , E.invocationOptions = config >>= S.configOptions
+                , E.invocationBudgetMicros = Nothing
+                , E.invocationCostMicros = Nothing
+                , E.invocationInstructions =
+                    let
+                      added = instructionsAdded skills (fromMaybe noOptions (config >>= S.configOptions))
+                    in
+                      if T.null added then Nothing else Just added
                 }
-          admitted <- db engine (admitReply (engineState engine) key (preparedBasis p) accountKey record)
+          -- Nothing is sent on an account whose runtime is not running: the reply waits, saying so.
+          ready <- case L.find ((== accountKey) . DB.entityKey) accounts of
+            Just a -> runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entity a))
+            Nothing -> pure (Right ())
+          admitted <- case ready of
+            Left reason -> pure (Waits reason)
+            Right () -> db engine (admitReply (engineState engine) key (preparedBasis p) accountKey record)
           case admitted of
             Waits reason -> waitingBecause engine key reason
             NotResent reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
             NoLongerWaiting -> pure ()
-            Admitted invocation stored left -> invokeReply engine key reply p {preparedBasis = stored} left (model, effort) invocation
+            Admitted invocation stored left -> invokeReply engine key reply p {preparedBasis = stored} left (model, effort, skills) invocation
         _ -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = "The project or its provider account no longer exists."})
 
 -- | The model call and how it ended, recorded on the invocation and the reply.
-invokeReply :: Engine -> MessageId -> Message -> Prepared -> Int -> (Model, Maybe Effort) -> DB.Entity E.Invocation -> IO ()
-invokeReply engine key reply p allowance (model, effort) invocation = do
+invokeReply :: Engine -> MessageId -> Message -> Prepared -> Int -> (Model, Maybe Effort, T.Text) -> DB.Entity E.Invocation -> IO ()
+invokeReply engine key reply p allowance (model, effort, skills) invocation = do
   let
     plan = messageAsked reply == AskedPlan
     timeout = if plan then 1800 else 900
     request =
       RoleRequest
-        { requestExchange = E.invocationExchange (DB.entity invocation)
+        { requestExchange = E.invocationExchangeOf (DB.entity invocation)
         , requestModel = model
         , requestEffort = effort
+        , requestOptions = fromMaybe noOptions (E.invocationOptions (DB.entity invocation))
+        , requestBudgetMicros = E.invocationBudgetMicros (DB.entity invocation)
         , requestTools = roleTools Conversation
         , requestSchema = if plan then jsonSchema planDocumentSchema else jsonSchema engineerAnswerSchema
         , requestSystem = if plan then planSystem else conversationSystem
+        , requestInstructions = skills
         , requestPrompt = if plan then planPrompt (preparedBrief p) else conversationPrompt (preparedBrief p)
         , requestTimeoutSeconds = timeout
         }
@@ -657,6 +686,7 @@ invokeReply engine key reply p allowance (model, effort) invocation = do
         , E.invocationAnswer = TE.decodeUtf8With lenientDecode . LBS.toStrict . Aeson.encode <$> raw
         , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
         , E.invocationReported = Just (E.usageReportOf (roleUsage result))
+        , E.invocationCostMicros = roleCostMicros result
         }
     when signedOut (for_ account recordSignInNeeded)
     case account of

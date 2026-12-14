@@ -1,10 +1,11 @@
 {-# LANGUAGE TypeFamilies #-}
 
 {- | Installation settings. General (the default projects directory, how
-project creation starts), AI providers (Claude Code's sign-in), Model
-configuration (the model, effort and limits of new runs) and People (the
-workspace's and owner's names) can be
-changed; the other sections say they are not available yet.
+project creation starts), AI providers (each account's sign-in and limits),
+Model configuration (each activity's account, model and options), Resource
+limits, Engineering & Skills, Notifications (where routine progress goes) and
+People (the workspace's and owner's names) can be changed; Integrations says
+truthfully that nothing outside this computer is connected.
 -}
 module Lockstep.Routes.Settings
   ( SettingsGet (..)
@@ -15,17 +16,21 @@ module Lockstep.Routes.Settings
   , settingsSectionPost
   , ProviderActionPost (..)
   , providerActionPost
+  , settingsResponse
   ) where
 
 import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
+import Data.Char (isDigit)
 import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orb qualified
+import Text.Read (readMaybe)
+import Text.Show (show)
 
-import Lockstep.Capacity (Installation (..), releaseProviderHold, saveAccount, saveLimits)
+import Lockstep.Capacity (Installation (..), accountOf, addAccount, configurationProblems, disconnectAccount, effectiveRoles, mainAccount, providerAccounts, reconnectAccount, releaseHoldOf, saveAccountOf, saveLimits)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (settingsPage)
 import Lockstep.Data.Engineering qualified as Eng
@@ -39,14 +44,18 @@ import Lockstep.Engine (effectiveSetting, saveSetting)
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Engineering (parseModel)
+import Lockstep.Kernel.Enum (parseEnumText)
+import Lockstep.Kernel.Identity (ProviderAccountId)
+import Lockstep.Kernel.Provider (AuthKind (..), authKindText, providerText)
 import Lockstep.Kernel.Schedule (HostSize (..))
-import Lockstep.ProviderAccount (checkStatus, readAccount, sendSignInCode, startSignIn)
+import Lockstep.ProviderAccount (checkStatus, readAccount, runtimeOf, sendSignInCode, signOut, startSignIn)
 import Lockstep.Routes.Common (ProviderAction (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, typedEffort, wholeNumber)
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, hostHome, installation, notFound, ownerHandler, ownerPage, redirect, stateDirectory)
 import Lockstep.Session (Owner (..))
-import Lockstep.Settings (saveGeneral, saveProfile)
+import Lockstep.Settings (saveGeneral, saveNotifications, saveProfile)
+import Lockstep.Skills (allSkills)
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
 
@@ -100,9 +109,14 @@ data SettingsForm
   , formCpus :: T.Text
   , formMemory :: T.Text
   , formDisk :: T.Text
-  , formConcurrency :: T.Text
-  , formAllowance :: T.Text
-  , formRenewAllowance :: Bool
+  , formAccountName :: T.Text
+  , formAccountLabel :: T.Text
+  , formAccountProvider :: T.Text
+  , formAuthKind :: T.Text
+  , formProgress :: T.Text
+  , formQuietFrom :: T.Text
+  , formQuietUntil :: T.Text
+  , formBriefing :: T.Text
   }
 
 newtype SettingsSectionPost
@@ -138,9 +152,14 @@ instance Orb.HasHandler SettingsSectionPost where
           <*> V.optionalText F.cpusField
           <*> V.optionalText F.memoryField
           <*> V.optionalText F.diskField
-          <*> V.optionalText F.concurrencyField
-          <*> V.optionalText F.allowanceField
-          <*> V.checkbox F.renewAllowanceField
+          <*> V.optionalText F.accountNameField
+          <*> V.optionalText F.accountLabelField
+          <*> V.optionalText F.accountProviderField
+          <*> V.optionalText F.authKindField
+          <*> V.optionalText F.progressNoticesField
+          <*> V.optionalText F.quietFromField
+          <*> V.optionalText F.quietUntilField
+          <*> V.optionalText F.briefingTimeField
       )
       $ \req owner -> do
         let
@@ -164,13 +183,24 @@ instance Orb.HasHandler SettingsSectionPost where
               (Right name, Right display) -> do
                 saveProfile owner name display
                 redirect (Common.settingsSectionLink People)
-          Models -> do
-            existing <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
-            case modelSetting owner (Eng.settingRoles existing) form of
+          Notifications ->
+            case notificationChoices form of
               Left problem -> refused problem
-              Right setting -> do
-                saveSetting setting
-                redirect (Common.settingsSectionLink Models)
+              Right (progress, quietFrom, quietUntil, briefing) -> do
+                saveNotifications owner progress quietFrom quietUntil briefing
+                redirect (Common.settingsSectionLink Notifications)
+          Models -> do
+            accounts <- providerAccounts
+            main <- mainAccount
+            case modelSetting owner (fmap DB.entityKey accounts) form of
+              Left problem -> refused problem
+              Right setting ->
+                -- Each activity as every Engineer without its own configuration would get it: its provider must offer what it asks for.
+                case L.concatMap (configurationProblems accounts) (maybe [] (effectiveRoles setting accounts Nothing . DB.entityKey) main) of
+                  [] -> do
+                    saveSetting setting
+                    redirect (Common.settingsSectionLink Models)
+                  problems -> refused (T.unwords problems)
           Resources -> do
             found <- installation
             case found of
@@ -188,18 +218,27 @@ instance Orb.HasHandler SettingsSectionPost where
                       Left problem -> refused problem
                       Right () -> redirect (Common.settingsSectionLink Resources)
           Providers ->
-            case accountLimits form of
-              Left problem -> refused problem
-              Right (concurrency, allowance) -> do
-                now <- liftIO Time.getCurrentTime
-                saveAccount $ \account ->
-                  account
-                    { S.accountConcurrency = concurrency
-                    , S.accountAllowance = allowance
-                    , S.accountAllowanceSince = if formRenewAllowance form then now else S.accountAllowanceSince account
-                    }
-                redirect (Common.settingsSectionLink Providers)
+            case (parseEnumText providerText (formAccountProvider form), parseEnumText authKindText (formAuthKind form)) of
+              (Nothing, _) -> refuse "Choose Claude Code or Codex."
+              (_, Nothing) -> refuse "Choose how the account pays."
+              (Just provider, Just kind) -> do
+                added <- addAccount (T.strip (formAccountName form)) (formAccountLabel form) provider kind
+                case added of
+                  Left problem -> refused problem
+                  Right _ -> redirect (Common.settingsSectionLink Providers)
           _ -> notFound owner
+
+{- | Where routine progress goes, and the quiet hours and briefing time as
+typed (each HH:MM or empty; quiet hours both or neither).
+-}
+notificationChoices :: SettingsForm -> Either T.Text (Human.ProgressNotices, T.Text, T.Text, T.Text)
+notificationChoices form = do
+  progress <- maybe (Left (T.pack "Choose where routine progress goes.")) Right (parseEnumText Human.progressNoticesText (formProgress form))
+  quietFrom <- Human.clockTimeFromText "When quiet hours begin" (formQuietFrom form)
+  quietUntil <- Human.clockTimeFromText "When quiet hours end" (formQuietUntil form)
+  briefing <- Human.clockTimeFromText "The briefing time" (formBriefing form)
+  when (T.null quietFrom /= T.null quietUntil) (Left (T.pack "Give both when quiet hours begin and when they end, or neither."))
+  pure (progress, quietFrom, quietUntil, briefing)
 
 -- | The shared limits as typed, as a change to the stored ones (Pause all is kept).
 resourceLimits :: SettingsForm -> Either T.Text (S.InstallationLimit -> S.InstallationLimit)
@@ -218,22 +257,74 @@ resourceLimits form = do
       , S.limitDiskGib = disk
       }
 
--- | The account's invocations at once and its allowance (blank: none).
-accountLimits :: SettingsForm -> Either T.Text (Int32, Maybe Int64)
-accountLimits form = do
-  concurrency <- wholeNumber "Invocations at once" 1 5 (formConcurrency form)
+{- | An account's label, invocations at once, allowance (blank: none) and, when
+metered, its daily spending limit (blank: none, so nothing is sent) and what
+one invocation may spend; as a change to the stored account.
+-}
+accountLimits :: S.ProviderAccount -> ProviderForm -> Either T.Text (Time.UTCTime -> S.ProviderAccount -> S.ProviderAccount)
+accountLimits stored form = do
+  let
+    label = T.strip (providerFormLabel form)
+  when (T.null label || T.length label > 80) (Left (T.pack "Give the account a label of at most 80 characters."))
+  concurrency <- wholeNumber "Invocations at once" 1 5 (providerFormConcurrency form)
   allowance <-
-    if T.null (T.strip (formAllowance form))
+    if T.null (T.strip (providerFormAllowance form))
       then Right Nothing
-      else Just <$> wholeNumber "The token allowance" 10000 1000000000 (formAllowance form)
-  pure (concurrency, allowance)
+      else Just <$> wholeNumber "The token allowance" 10000 1000000000 (providerFormAllowance form)
+  (spend, cap) <-
+    case S.accountAuth stored of
+      Subscription -> Right (S.accountSpendLimitMicros stored, S.accountInvocationCapMicros stored)
+      Metered -> do
+        limit <-
+          if T.null (T.strip (providerFormSpendLimit form))
+            then Right Nothing
+            else Just <$> dollarsTyped "The daily spending limit" 1 100000000 (providerFormSpendLimit form)
+        perInvocation <- dollarsTyped "What one invocation may spend" 1 50000000 (providerFormInvocationCap form)
+        case limit of
+          Just l | perInvocation > l -> Left (T.pack "What one invocation may spend cannot be more than the daily spending limit.")
+          _ -> Right (limit, Just perInvocation)
+  pure $ \now account ->
+    account
+      { S.accountLabel = label
+      , S.accountConcurrency = concurrency
+      , S.accountAllowance = allowance
+      , S.accountAllowanceSince = if providerFormRenew form then now else S.accountAllowanceSince account
+      , S.accountSpendLimitMicros = spend
+      , S.accountInvocationCapMicros = cap
+      }
+
+{- | Dollars as typed ("2", "2.5" or "2.50"), in millionths, from low to high
+cents.
+-}
+dollarsTyped :: String -> Int64 -> Int64 -> T.Text -> Either T.Text Int64
+dollarsTyped label low high typed =
+  let
+    (whole, rest) = T.breakOn (T.pack ".") (T.dropWhile (== '$') (T.strip typed))
+    fraction = T.drop 1 rest
+    cents = do
+      w <- readMaybe (T.unpack whole) :: Maybe Int64
+      f <-
+        case T.length fraction of
+          0 -> Just 0
+          1 -> (* 10) <$> (readMaybe (T.unpack fraction) :: Maybe Int64)
+          2 -> readMaybe (T.unpack fraction) :: Maybe Int64
+          _ -> Nothing
+      if T.all isDigit whole && T.all isDigit fraction then Just (w * 100 + f) else Nothing
+  in
+    case cents of
+      Just c | c >= low && c <= high -> Right (c * 10000)
+      _ -> Left (T.pack (label <> " must be an amount in dollars, such as 5 or 2.50, from $" <> centsText low <> " to $" <> centsText high <> "."))
+ where
+  centsText c = show (c `div` 100) <> "." <> (if c `mod` 100 < 10 then "0" else "") <> show (c `mod` 100)
 
 settingsResponse :: (E.HTML -> Respond) -> Owner -> SettingsSection -> Maybe (Bool, T.Text) -> Respond
 settingsResponse status owner section message = do
   directory <- stateDirectory
-  account <- liftIO (readAccount directory)
+  accounts <- providerAccounts
+  signIns <- liftIO (traverse (\a -> (,) (DB.entityKey a) <$> readAccount directory (runtimeOf (DB.entity a))) accounts)
   setting <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
   found <- installation
+  skills <- allSkills
   status
     =<< ownerPage
       owner
@@ -241,10 +332,10 @@ settingsResponse status owner section message = do
       (T.pack "Settings")
       [T.pack "Settings", settingsSectionLabel section]
       Nothing
-      (settingsPage owner account setting found section message)
+      (settingsPage owner signIns skills setting found section message)
 
 -- | The model and limits as typed; every one is checked before anything is saved.
-modelSetting :: Owner -> Maybe [S.RoleOverride] -> SettingsForm -> Either T.Text Eng.ProviderSetting
+modelSetting :: Owner -> [ProviderAccountId] -> SettingsForm -> Either T.Text Eng.ProviderSetting
 modelSetting owner existing form = do
   model <- maybe (Left (T.pack "Give a model name or alias Claude Code accepts, such as opus or claude-opus-5-5.")) Right (parseModel (T.strip (formModel form)))
   effort <- typedEffort (formEffort form)
@@ -265,36 +356,80 @@ modelSetting owner existing form = do
       , Eng.settingRoles = roles
       }
 
--- The provider account -------------------------------------------------------------
+-- The provider accounts -------------------------------------------------------------
 
-newtype ProviderActionPost
-  = ProviderActionPost {providerActionOf :: ProviderAction}
+data ProviderActionPost
+  = ProviderActionPost
+  { providerAccountOf :: ProviderAccountId
+  , providerActionOf :: ProviderAction
+  }
 
 providerActionPost :: R.Router r => R.Builder r ProviderActionPost ProviderActionPost
 providerActionPost =
-  Common.providerActionPath ProviderActionPost providerActionOf
+  Common.providerActionPath ProviderActionPost providerAccountOf providerActionOf
+
+-- | What a provider account's forms send: a sign-in code, or its label and limits.
+data ProviderForm
+  = ProviderForm
+  { providerFormCode :: T.Text
+  , providerFormLabel :: T.Text
+  , providerFormConcurrency :: T.Text
+  , providerFormAllowance :: T.Text
+  , providerFormRenew :: Bool
+  , providerFormSpendLimit :: T.Text
+  , providerFormInvocationCap :: T.Text
+  }
 
 instance Orb.HasHandler ProviderActionPost where
-  type HandlerRequestBody ProviderActionPost = T.Text
+  type HandlerRequestBody ProviderActionPost = ProviderForm
   type HandlerResponses ProviderActionPost = PageResponses
   type HandlerPermissionAction ProviderActionPost = OwnerSession
   type HandlerMonad ProviderActionPost = Lockstep
 
   routeHandler =
-    formHandler "Settings.Provider" (V.optionalText F.codeField) $ \req owner -> do
-      directory <- stateDirectory
-      let
-        action = providerActionOf (Orb.reqRoute req)
-      done <-
-        case action of
-          CheckStatusAction -> liftIO (checkStatus directory)
-          SignInAction -> liftIO (startSignIn directory)
-          SendCodeAction -> liftIO (sendSignInCode directory (Orb.reqBody req))
-          ReleaseHoldAction -> Right () <$ releaseProviderHold
-      case done of
-        Right () -> do
-          -- A person checks the sign-in: what was held for it may be tried again (and is held again if it is still refused).
-          when (action `L.elem` [CheckStatusAction, SendCodeAction]) $
-            saveAccount (\account -> account {S.accountSignInNeeded = Nothing})
-          redirect (Common.settingsSectionLink Providers)
-        Left problem -> settingsResponse Orb.return409 owner Providers (Just (True, problem))
+    formHandler
+      "Settings.Provider"
+      ( ProviderForm
+          <$> V.optionalText F.codeField
+          <*> V.optionalText F.accountLabelField
+          <*> V.optionalText F.concurrencyField
+          <*> V.optionalText F.allowanceField
+          <*> V.checkbox F.renewAllowanceField
+          <*> V.optionalText F.spendLimitField
+          <*> V.optionalText F.invocationCapField
+      )
+      $ \req owner -> do
+        directory <- stateDirectory
+        let
+          key = providerAccountOf (Orb.reqRoute req)
+          action = providerActionOf (Orb.reqRoute req)
+          form = Orb.reqBody req
+        found <- accountOf key
+        case found of
+          Nothing -> notFound owner
+          Just entity -> do
+            let
+              stored = DB.entity entity
+              runtime = runtimeOf stored
+            done <-
+              case action of
+                CheckStatusAction -> liftIO (checkStatus directory runtime)
+                SignInAction -> liftIO (startSignIn directory runtime (S.accountAuth stored))
+                SendCodeAction -> liftIO (sendSignInCode directory runtime (providerFormCode form))
+                SignOutAction -> liftIO (signOut directory runtime)
+                ReleaseHoldAction -> Right () <$ releaseHoldOf key
+                DisconnectAction -> Right () <$ disconnectAccount key
+                ReconnectAction -> Right () <$ reconnectAccount key
+                SaveAccountAction ->
+                  case accountLimits stored form of
+                    Left problem -> pure (Left problem)
+                    Right change -> do
+                      now <- liftIO Time.getCurrentTime
+                      Right () <$ saveAccountOf key (change now)
+            case done of
+              Right () -> do
+                -- A person checks the sign-in: what was held for it may be tried again (and is held again if it is still refused).
+                when (action `L.elem` [CheckStatusAction, SendCodeAction]) $
+                  saveAccountOf key (\account -> account {S.accountSignInNeeded = Nothing})
+                redirect (Common.settingsSectionLink Providers)
+              Left problem -> settingsResponse Orb.return409 owner Providers (Just (True, problem))

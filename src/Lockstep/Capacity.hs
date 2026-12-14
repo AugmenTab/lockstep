@@ -41,6 +41,9 @@ module Lockstep.Capacity
   , lockAccount
   , AccountUse (..)
   , accountUse
+  , Spend (..)
+  , accountSpend
+  , microsText
   , recordProviderLimit
   , releaseProviderHold
   , clearProviderLimit
@@ -53,6 +56,14 @@ module Lockstep.Capacity
   , overridableRoles
   , overrideFor
   , saveAccount
+  , saveAccountOf
+  , configurationProblems
+  , releaseHoldOf
+  , addAccount
+  , disconnectAccount
+  , reconnectAccount
+  , accountOf
+  , accountNeedsPerson
   , configureEngineer
   ) where
 
@@ -83,8 +94,10 @@ import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Vm qualified as Vm
-import Lockstep.Kernel.Engineering (Role (..), Stage (..), roleLabel, usageTotal)
+import Lockstep.Events (ensureCounter)
+import Lockstep.Kernel.Engineering (Role (..), Stage (..), activityLabel, parseModel, usageTotal)
 import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId)
+import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), authSupported, defaultModelFor, effortProblem, mergeOptions, modelProblem, noOptions, optionsProblem, providerLabel, runtimeNameValid)
 import Lockstep.Kernel.Queue (Edge, skippedAhead)
 import Lockstep.Kernel.Schedule
   ( Allocation (..)
@@ -116,6 +129,7 @@ import Lockstep.Kernel.Schedule
   )
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (folderChangeWaiting)
+import Lockstep.Skills (seedSkills)
 import Lockstep.WorkQueue (Queue (..), loadQueue, nextEligible, queueCards, queueEdges)
 
 -- Installation ----------------------------------------------------------------------
@@ -133,7 +147,9 @@ ensureInstallation vm =
     main <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals DB.accountNameField S.mainAccountName))
     now <- liftIO Time.getCurrentTime
     when (isNothing main) $
-      O.insertEntity DB.providerAccountTable (S.newAccount S.mainAccountName (T.pack "Claude subscription") now)
+      O.insertEntity DB.providerAccountTable (S.newAccount S.mainAccountName (T.pack "Claude subscription") ClaudeCode Subscription now)
+    seedSkills
+    ensureCounter
     for_ [1, 2] $ \slot -> do
       found <- O.findFirstEntityBy DB.verifierLeaseTable (O.where_ (O.fieldEquals DB.leaseSlotField slot))
       when (isNothing found) $
@@ -204,6 +220,32 @@ providerAccounts =
 mainAccount :: O.MonadOrville m => m (Maybe (DB.Entity S.ProviderAccount))
 mainAccount =
   O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals DB.accountNameField S.mainAccountName))
+
+accountOf :: O.MonadOrville m => ProviderAccountId -> m (Maybe (DB.Entity S.ProviderAccount))
+accountOf =
+  O.findEntity DB.providerAccountTable
+
+{- | Whether what the account waits for only a person can do: it is gone or
+disconnected, its sign-in was refused, it is held after repeated limits, or,
+metered, it has no daily spending limit or an invocation's cost is unknown. A
+rest after a limit, or all its invocations at once running, passes by itself.
+-}
+accountNeedsPerson :: O.MonadOrville m => ProviderAccountId -> m Bool
+accountNeedsPerson key = do
+  found <- accountOf key
+  case found of
+    Nothing -> pure True
+    Just row -> do
+      now <- liftIO Time.getCurrentTime
+      let
+        a = DB.entity row
+        metered = S.accountAuth a == Metered
+      unknownCost <- if metered then (> 0) . spendUnknown <$> accountSpend row now else pure False
+      pure $
+        not (S.accountConnected a)
+          || isJust (S.accountSignInNeeded a)
+          || isJust (S.accountHeldSince a)
+          || (metered && (isNothing (S.accountSpendLimitMicros a) || unknownCost))
 
 engineerOf :: O.MonadOrville m => ProjectId -> m (Maybe (DB.Entity Engineer.Engineer))
 engineerOf project =
@@ -723,11 +765,36 @@ admitInvocation account runRemaining invocation =
               , allowanceReserved = useReserved use
               , allowanceUnknown = useUnknown use
               }
+        spend <- accountSpend row now
+        let
+          cap = fromMaybe S.defaultInvocationCap (S.accountInvocationCapMicros a)
+          metered = S.accountAuth a == Metered
+          spendRefusal =
+            case S.accountSpendLimitMicros a of
+              _ | not metered -> Nothing
+              Nothing -> Just (T.pack "Waiting: the metered account " <> S.accountLabel a <> T.pack " has no daily spending limit, so nothing is sent on it. Set one in Settings, AI providers.")
+              Just _
+                | spendUnknown spend > 0 ->
+                    Just (T.pack "Waiting: what an invocation of the metered account " <> S.accountLabel a <> T.pack " cost is unknown, so what remains of its spending limit cannot be established. Authorize spending again in Settings, AI providers.")
+              Just limit
+                | spendKnown spend + spendReserved spend + cap > limit ->
+                    Just (T.pack "Waiting: the metered account " <> S.accountLabel a <> T.pack "'s daily spending limit is spent or reserved by its invocations running now (" <> microsText (spendKnown spend + spendReserved spend) <> T.pack " of " <> microsText limit <> T.pack "; each invocation may spend up to " <> microsText cap <> T.pack ").")
+              Just _ -> Nothing
+          admitted reserved =
+            invocation
+              { E.invocationAccount = Just account
+              , E.invocationReserved = fromIntegral reserved
+              , -- The account it was admitted on, as its row says now: its runtime is the only one that may run it.
+                E.invocationRuntime = Just (S.accountName a)
+              , E.invocationProvider = S.accountProvider a
+              , E.invocationBudgetMicros = if metered then Just cap else Nothing
+              }
         case (providerAdmits now state, reserveAllowance allowance runRemaining) of
-          _ | not (S.accountConnected a) -> pure (Left (T.pack "Waiting: the account " <> S.accountLabel a <> T.pack " is not connected, so nothing is sent on it. Stop the run and choose a connected account in Settings."))
+          _ | not (S.accountConnected a) -> pure (Left (T.pack "Waiting: the account " <> S.accountLabel a <> T.pack " is not connected, so nothing is sent on it. Connect it, or choose another account in Settings."))
+          _ | Just reason <- spendRefusal -> pure (Left reason)
           (Left ProviderUnsettled, _) -> pure (Left (waitingText (GateClosed ProviderUncertain)))
           (Left ProviderHeld, _) -> pure (Left (T.pack "Waiting: the provider kept saying the account reached a limit, so Lockstep holds it. Release it in Settings, AI providers, once it has capacity again."))
-          (Left ProviderSignedOut, _) -> pure (Left (T.pack "Waiting: Claude's sign-in has expired. Sign in again in Settings, AI providers, then press Check again."))
+          (Left ProviderSignedOut, _) -> pure (Left (T.pack "Waiting: " <> S.accountLabel a <> T.pack ": its sign-in has expired. Sign in again in Settings, AI providers, then press Check again."))
           (Left (ProviderBusy n), _) -> pure (Left (T.pack ("Waiting for the provider: " <> show n <> " invocations of the account may run at once.")))
           (Left (ProviderCoolingDown until'), _) -> pure (Left (T.pack "Waiting: the provider said the account reached a limit; it is asked again after " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M UTC" until') <> T.pack "."))
           -- Usage the allowance does not cover yet (an invocation admitted before it was set) is not counted against it until that invocation ends.
@@ -736,7 +803,50 @@ admitInvocation account runRemaining invocation =
                 pure (Left (T.pack "Waiting: an invocation admitted before the account's token allowance was set is still running, and what it uses is not covered by the allowance; nothing more is sent on the account until it ends."))
           (_, Left AllowanceUnknown) -> pure (Left (T.pack "Waiting: some of the account's usage is unknown, so what remains of its allowance cannot be established. Renew the allowance in Settings."))
           (_, Left AllowanceUsed) -> pure (Left (T.pack "Waiting: the account's token allowance is used, or reserved by its invocations running now. Raise or renew it in Settings."))
-          (Right (), Right reserved) -> Right <$> O.insertAndReturnEntity DB.invocationTable invocation {E.invocationAccount = Just account, E.invocationReserved = fromIntegral reserved}
+          (Right (), Right reserved) -> Right <$> O.insertAndReturnEntity DB.invocationTable (admitted reserved)
+
+-- | What a metered account spent and reserved today (UTC), in millionths of a dollar.
+data Spend
+  = Spend
+  { spendKnown :: Int64
+  -- ^ what its invocations that ended today said they cost
+  , spendReserved :: Int64
+  -- ^ the bound of each of its invocations not known to have ended
+  , spendUnknown :: Int
+  {- ^ its metered invocations that ended without saying what they cost,
+  since its spending was last authorized
+  -}
+  }
+
+accountSpend :: O.MonadOrville m => DB.Entity S.ProviderAccount -> Time.UTCTime -> m Spend
+accountSpend account now = do
+  let
+    day = Time.UTCTime (Time.utctDay now) 0
+    since = S.accountAllowanceSince (DB.entity account)
+    ours = O.fieldEquals DB.invocationAccountField (Just (DB.entityKey account))
+  rows <-
+    fmap DB.entity
+      <$> O.findEntitiesBy
+        DB.invocationTable
+        (O.where_ (O.andExpr ours (O.orExpr (O.fieldGreaterThanOrEqualTo DB.invocationFinishedField (Just (min day since))) (O.orExpr (O.fieldIsNull DB.invocationFinishedField) openInvocations))))
+  let
+    open i = E.invocationState i `L.elem` [E.InvocationRunning, E.InvocationUnsettled]
+    endedAfter t i = not (open i) && maybe False (>= t) (E.invocationFinishedAt i)
+  pure
+    Spend
+      { spendKnown = L.sum [c | i <- rows, endedAfter day i, Just c <- [E.invocationCostMicros i]]
+      , spendReserved = L.sum [b | i <- rows, open i, Just b <- [E.invocationBudgetMicros i]]
+      , spendUnknown = L.length [i | i <- rows, endedAfter since i, isJust (E.invocationBudgetMicros i), isNothing (E.invocationCostMicros i)]
+      }
+
+-- | Millionths of a dollar, as a person reads them.
+microsText :: Int64 -> T.Text
+microsText micros =
+  let
+    cents = (micros + 9999) `div` 10000
+    (whole, part) = cents `divMod` 100
+  in
+    T.pack ("$" <> show whole <> "." <> (if part < 10 then "0" else "") <> show part)
 
 {- | 'admitInvocation' for a call that no run's own boundaries hold (a
 conversation reply, R4): the installation's gate (Pause all, an invocation
@@ -837,6 +947,62 @@ saveAccount change =
     for_ found $ \row ->
       O.updateEntity DB.providerAccountTable (DB.entityKey row) (change (DB.entity row))
 
+{- | Changes one account, its row locked as admission locks it: what an
+admission or settlement decides on it is decided before or after, never
+during. Its name, provider and identity never change.
+-}
+saveAccountOf :: O.MonadOrville m => ProviderAccountId -> (S.ProviderAccount -> S.ProviderAccount) -> m ()
+saveAccountOf account change =
+  O.withTransaction $ do
+    found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
+    for_ found $ \row ->
+      let
+        before = DB.entity row
+        after = change before
+      in
+        O.updateEntity DB.providerAccountTable (DB.entityKey row) after {S.accountName = S.accountName before, S.accountProvider = S.accountProvider before}
+
+-- | A person releases the account held after repeated limits ('releaseProviderHold', for any account).
+releaseHoldOf :: O.MonadOrville m => ProviderAccountId -> m ()
+releaseHoldOf account =
+  saveAccountOf account (\a -> a {S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
+
+{- | A new account record: its runtime name (fixed: its credentials volume,
+runtime and exchange folder), its label, provider and how it pays. It is not
+signed in: its runtime starts once it is recorded, and a person signs in with
+the CLI's own flow. A metered account sends nothing until a person sets its
+daily spending limit.
+-}
+addAccount :: O.MonadOrville m => T.Text -> T.Text -> Provider -> AuthKind -> m (Either T.Text ProviderAccountId)
+addAccount name label provider auth =
+  O.withTransaction $ do
+    existing <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals DB.accountNameField name))
+    now <- liftIO Time.getCurrentTime
+    let
+      cleanLabel = T.strip label
+    case authSupported provider auth of
+      Left reason -> pure (Left reason)
+      Right ()
+        | not (runtimeNameValid name) -> pure (Left (T.pack "The account's short name must be lowercase letters and digits, starting with a letter, at most 24 (for example claude2 or codexwork)."))
+        | isJust existing -> pure (Left (T.pack "Another account already has the short name " <> name <> T.pack "."))
+        | T.null cleanLabel || T.length cleanLabel > 80 -> pure (Left (T.pack "Give the account a label of at most 80 characters."))
+        | otherwise -> Right . DB.entityKey <$> O.insertAndReturnEntity DB.providerAccountTable (S.newAccount name cleanLabel provider auth now)
+
+{- | A person disconnects the account: nothing more is admitted on it (work
+configured with it waits, saying why; nothing is moved to another account).
+What runs on it now ends as it would; its runtime is stopped only once none of
+its invocations may still run, and its credentials are kept until a person
+signs it out. Its history and attribution are kept.
+-}
+disconnectAccount :: O.MonadOrville m => ProviderAccountId -> m ()
+disconnectAccount account = do
+  now <- liftIO Time.getCurrentTime
+  saveAccountOf account (\a -> a {S.accountDisconnectedAt = S.accountDisconnectedAt a <|> Just now})
+
+reconnectAccount :: O.MonadOrville m => ProviderAccountId -> m ()
+reconnectAccount account =
+  saveAccountOf account (\a -> a {S.accountDisconnectedAt = Nothing})
+
 {- | The project's development VM is being asked for at this size: reserved
 from now (before it starts) until 'developmentReleased'. While a VM held at
 another size is still there, the larger of the two is reserved.
@@ -871,30 +1037,72 @@ configureEngineer project overrides size =
 
 -- Model configuration ---------------------------------------------------------------------
 
-{- | Each activity's model, effort and account for a run of the Engineer: its
-own override, else the installation's for the activity, else the
-installation's default (and the main account).
+{- | Each activity's account, model, effort and options for a run of the
+Engineer (or for the installation, with no Engineer): its own override, else
+the installation's for the activity, else the installation's default (and the
+main account), each part separately; options merge part by part, the more
+specific first. A model inherited from a level that chose another provider's
+account is not that provider's: the account's provider's own default is used
+instead, and the origin says so. Each configuration says where it came from.
 -}
-effectiveRoles :: E.ProviderSetting -> Engineer.Engineer -> ProviderAccountId -> [S.RoleConfig]
-effectiveRoles setting engineer main =
+effectiveRoles :: E.ProviderSetting -> [DB.Entity S.ProviderAccount] -> Maybe Engineer.Engineer -> ProviderAccountId -> [S.RoleConfig]
+effectiveRoles setting accounts engineer main =
   fmap resolve overridableRoles
  where
   resolve role =
     let
-      own = overrideFor role (Engineer.engineerOverrides engineer)
+      own = engineer >>= overrideFor role . Engineer.engineerOverrides
       installation = overrideFor role (E.settingRoles setting)
+      account = fromMaybe main ((own >>= S.overrideAccount) <|> (installation >>= S.overrideAccount))
+      provider = maybe ClaudeCode (S.accountProvider . DB.entity) (L.find ((== account) . DB.entityKey) accounts)
+      chosen = fromMaybe (E.settingModel setting) ((own >>= S.overrideModel) <|> (installation >>= S.overrideModel))
+      (model, substituted) =
+        case modelProblem provider chosen of
+          Nothing -> (chosen, False)
+          Just _ -> (fromMaybe chosen (parseModel (defaultModelFor provider)), True)
+      effort = (own >>= S.overrideEffort) <|> (installation >>= S.overrideEffort) <|> E.settingEffort setting
+      options = mergeOptions (fromMaybe noOptions (own >>= S.overrideOptions)) (fromMaybe noOptions (installation >>= S.overrideOptions))
     in
       S.RoleConfig
         { S.configRole = role
-        , S.configModel = fromMaybe (E.settingModel setting) ((own >>= S.overrideModel) <|> (installation >>= S.overrideModel))
-        , S.configEffort = (own >>= S.overrideEffort) <|> (installation >>= S.overrideEffort) <|> E.settingEffort setting
-        , S.configAccount = fromMaybe main ((own >>= S.overrideAccount) <|> (installation >>= S.overrideAccount))
+        , S.configModel = model
+        , -- An effort the provider does not take is left to the CLI's default.
+          S.configEffort = effort >>= \e -> if isNothing (effortProblem provider e) then Just e else Nothing
+        , S.configAccount = account
+        , S.configOptions = if options == noOptions then Nothing else Just options
+        , S.configOrigin =
+            Just
+              ( roleOrigin setting engineer role
+                  <> (if substituted then T.pack "; the inherited model is not offered by " <> providerLabel provider <> T.pack ", so its default " <> defaultModelFor provider <> T.pack " is used" else T.empty)
+              )
+        , S.configFallback = (own >>= S.overrideFallback) <|> (installation >>= S.overrideFallback)
+        , -- The Skills are given by 'Lockstep.Skills.withSkills', where they are known.
+          S.configInstructions = Nothing
+        , S.configSkills = Nothing
         }
 
--- | The activities a model can be chosen for (the conversation's since R4).
+{- | Why an activity's configuration cannot be sent as it is, whether or not
+its account is connected now: its account is gone, or its provider does not
+offer its model or options.
+-}
+configurationProblems :: [DB.Entity S.ProviderAccount] -> S.RoleConfig -> [T.Text]
+configurationProblems accounts config =
+  case L.find ((== S.configAccount config) . DB.entityKey) accounts of
+    Nothing -> [activity <> T.pack ": its account no longer exists."]
+    Just a ->
+      let
+        provider = S.accountProvider (DB.entity a)
+      in
+        [ activity <> T.pack " (" <> providerLabel provider <> T.pack "): " <> p
+        | Just p <- [modelProblem provider (S.configModel config), S.configOptions config >>= optionsProblem provider (S.configModel config)]
+        ]
+ where
+  activity = activityLabel (S.configRole config)
+
+-- | The activities a model can be chosen for (the conversation's since R4, the Bard's since R5).
 overridableRoles :: [Role]
 overridableRoles =
-  [Planner, Implementer, Reviewer, Conversation]
+  [Conversation, Planner, Implementer, Reviewer, Bard]
 
 overrideFor :: Role -> Maybe [S.RoleOverride] -> Maybe S.RoleOverride
 overrideFor role =
@@ -904,5 +1112,5 @@ overrideFor role =
 roleOrigin :: E.ProviderSetting -> Maybe Engineer.Engineer -> Role -> T.Text
 roleOrigin setting engineer role
   | isJust (engineer >>= overrideFor role . Engineer.engineerOverrides) = T.pack "This Engineer's override"
-  | isJust (overrideFor role (E.settingRoles setting)) = T.pack "Installation default for " <> T.toLower (roleLabel role)
+  | isJust (overrideFor role (E.settingRoles setting)) = T.pack "Installation default for " <> T.toLower (activityLabel role)
   | otherwise = T.pack "Installation default"

@@ -58,8 +58,9 @@ import System.IO (FilePath)
 import System.Posix.Files (setFileMode)
 import Text.Show (show)
 
+import Lockstep.Bard (bardSystem)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
-import Lockstep.Effects.Provider (RoleRequest (..), Stream (..), endingConfirmed, invocationEnding, prepareRun, readStream)
+import Lockstep.Effects.Provider (Exchange (..), RoleRequest (..), Stream (..), endingConfirmed, invocationEnding, prepareRun, readStream)
 import Lockstep.Effects.Vm (foundPrograms)
 import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, converseLive, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
@@ -276,14 +277,16 @@ fixtureMachinery fixture =
         atomicModifyIORef' (fixtureViews fixture) (\v -> (v <> [view], ()))
         live <- readIORef (fixtureExchange fixture)
         -- Through the exchange, its tools are answered from the commit as in production.
-        if live then converseLive exchangeDeadlines view request shouldCancel else scripted Conversation (viewRepository view) request shouldCancel
+        if live then converseLive exchangeDeadlines view request shouldCancel else scripted (if requestSystem request == bardSystem then Bard else Conversation) (viewRepository view) request shouldCancel
     , confirmEnded = \target name -> do
-        atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [name], ()))
+        atomicModifyIORef' (fixtureEnded fixture) (\a -> (a <> [exchangeName name], ()))
         atomicModifyIORef' (fixtureSettles fixture) (\a -> (a <> [target], ()))
         live <- readIORef (fixtureExchange fixture)
         if live
-          then (`Ended` ReportedNone) <$> confirmProviderEnded exchangeDeadlines name
-          else (`Ended` ReportedNone) <$> readIORef (fixtureConfirms fixture)
+          then (\confirmed -> Ended confirmed ReportedNone Nothing) <$> confirmProviderEnded exchangeDeadlines name
+          else (\confirmed -> Ended confirmed ReportedNone Nothing) <$> readIORef (fixtureConfirms fixture)
+    , wantRuntimes = \_ -> pure ()
+    , runtimeReady = \_ -> pure (Right ())
     , reached = \checkpoint -> do
         hold <- atomicModifyIORef' (fixtureHoldAt fixture) $ \armed ->
           if armed == Just checkpoint then (Nothing, True) else (armed, False)
@@ -305,7 +308,7 @@ fixtureMachinery fixture =
   exchanged request = do
     prepared <- prepareRun request
     case prepared of
-      Left reason -> pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [])
+      Left reason -> pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [] Nothing)
       Right () -> do
         let
           name = requestExchange request
@@ -315,8 +318,8 @@ fixtureMachinery fixture =
             case ending of
               Nothing -> threadDelay 200000 >> watch
               Just how
-                | endingConfirmed how -> pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream))
-                | otherwise -> pure (RoleResult (RoleUnsettled "the provider's receipt is no proof that it ended") (streamUsage stream) (streamActivity stream))
+                | endingConfirmed how -> pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream) (streamCostMicros stream))
+                | otherwise -> pure (RoleResult (RoleUnsettled "the provider's receipt is no proof that it ended") (streamUsage stream) (streamActivity stream) (streamCostMicros stream))
         watch
   roleOf request
     | requestSystem request == plannerSystem = Planner
@@ -332,7 +335,7 @@ fixtureMachinery fixture =
           _ -> (steps, Nothing)
     case next of
       Just s -> s directory shouldCancel
-      Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) (ReportedFinal noUsage) [])
+      Nothing -> pure (RoleResult (RoleFailed ("the test scripted no step for the " <> T.pack (show role))) (ReportedFinal noUsage) [] Nothing)
   asRoot =
     guest Nothing
   guest account args input = do
@@ -363,17 +366,17 @@ usage =
 -- | Answers at once with this value.
 answering :: Aeson.Value -> Step
 answering value _ _ =
-  pure (RoleResult (RoleAnswered value) (ReportedFinal usage) ["answered"])
+  pure (RoleResult (RoleAnswered value) (ReportedFinal usage) ["answered"] Nothing)
 
 -- | Answers at once, reporting this many output tokens.
 answeringCostly :: Int -> Aeson.Value -> Step
 answeringCostly tokens value _ _ =
-  pure (RoleResult (RoleAnswered value) (ReportedFinal (Usage 0 tokens 0 0)) ["answered"])
+  pure (RoleResult (RoleAnswered value) (ReportedFinal (Usage 0 tokens 0 0)) ["answered"] Nothing)
 
 -- | Answers at once, the provider reporting no usage.
 answeringUnmetered :: Aeson.Value -> Step
 answeringUnmetered value _ _ =
-  pure (RoleResult (RoleAnswered value) ReportedNone ["answered"])
+  pure (RoleResult (RoleAnswered value) ReportedNone ["answered"] Nothing)
 
 -- | Writes the files into the workspace (as the Implementer's tools would), then answers.
 writing :: [(FilePath, T.Text)] -> Aeson.Value -> Step
@@ -398,18 +401,18 @@ waitingForCancel started _ shouldCancel = do
     loop = do
       stop <- shouldCancel (Just usage)
       -- Cancelled before its result: only part of its usage was reported.
-      if stop then pure (RoleResult RoleCancelled (ReportedPartial usage) []) else threadDelay 100000 >> loop
+      if stop then pure (RoleResult RoleCancelled (ReportedPartial usage) [] Nothing) else threadDelay 100000 >> loop
   loop
 
 -- | The provider could not run the role (its result says so, and that nothing was used).
 providerFailure :: T.Text -> Step
 providerFailure reason _ _ =
-  pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [])
+  pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [] Nothing)
 
 -- | The invocation's end could not be confirmed (the provider, or a process it started, did not stop).
 unsettledEnd :: Step
 unsettledEnd _ _ =
-  pure (RoleResult (RoleUnsettled "a process of the role did not end") (ReportedPartial usage) [])
+  pure (RoleResult (RoleUnsettled "a process of the role did not end") (ReportedPartial usage) [] Nothing)
 
 {- | A Contract as a test writes it. With protected tests, its one
 requirement (fulfilling the Work Unit's first criterion) is a behavior change

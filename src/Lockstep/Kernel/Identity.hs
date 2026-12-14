@@ -29,6 +29,15 @@ module Lockstep.Kernel.Identity
   , PlanId (..)
   , NoticeId (..)
   , NoticeReadId (..)
+  , SkillId (..)
+  , SkillOffId (..)
+  , ReviewCommentId (..)
+  , ReviewMarkId (..)
+  , DeliveryId (..)
+  , ProjectEventId (..)
+  , EventCounterId (..)
+  , BriefingId (..)
+  , CheckpointId (..)
   , parseUuid
   , uuidText
   , uuidFromWords
@@ -141,6 +150,51 @@ newtype NoticeId
 
 newtype NoticeReadId
   = NoticeReadId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One Skill: reusable instruction material a person manages.
+newtype SkillId
+  = SkillId UUID
+  deriving (Eq, Ord, Show)
+
+-- | A project's choice not to use one installation-wide Skill.
+newtype SkillOffId
+  = SkillOffId UUID
+  deriving (Eq, Ord, Show)
+
+-- | A person's feedback on one result, anchored to a line or general.
+newtype ReviewCommentId
+  = ReviewCommentId UUID
+  deriving (Eq, Ord, Show)
+
+-- | A person's mark that they reviewed one file of one result.
+newtype ReviewMarkId
+  = ReviewMarkId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One local delivery of an accepted result.
+newtype DeliveryId
+  = DeliveryId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One recorded event of a project, in the order events were committed.
+newtype ProjectEventId
+  = ProjectEventId UUID
+  deriving (Eq, Ord, Show)
+
+-- | The one row that numbers events.
+newtype EventCounterId
+  = EventCounterId UUID
+  deriving (Eq, Ord, Show)
+
+-- | One Bard briefing a person asked for.
+newtype BriefingId
+  = BriefingId UUID
+  deriving (Eq, Ord, Show)
+
+-- | How far one person has caught up with one project.
+newtype CheckpointId
+  = CheckpointId UUID
   deriving (Eq, Ord, Show)
 
 {- | The canonical form only: lowercase hex in 8-4-4-4-12 groups. The library
