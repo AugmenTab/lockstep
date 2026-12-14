@@ -254,6 +254,7 @@ authorizeProject human workspace setup =
             , Repository.repositoryWriteGrant = Nothing
             , Repository.repositoryDevelopmentHead = Nothing
             , Repository.repositorySeenGitDirectory = Nothing
+            , Repository.repositoryCandidateGitDirectory = Nothing
             }
         syncPoint AuthorizationOpen
         pure (Right (DB.entityKey project))
@@ -384,6 +385,7 @@ authorizeChange project repository setup =
                 Repository.repositoryWriteGrant = Nothing
               , Repository.repositoryDevelopmentHead = Nothing
               , Repository.repositorySeenGitDirectory = Nothing
+              , Repository.repositoryCandidateGitDirectory = Nothing
               }
         pure (Right ())
 
@@ -428,7 +430,9 @@ recheckFolders stateDirectory = do
     request <- newRequest
     O.updateFields
       DB.repositoryTable
-      (O.setField Repository.mountGenerationField request :| [O.setField DB.repositorySeenGitDirectoryField Nothing])
+      ( O.setField Repository.mountGenerationField request
+          :| [O.setField DB.repositorySeenGitDirectoryField Nothing, O.setField DB.repositoryCandidateGitDirectoryField Nothing]
+      )
       Nothing
   publishFolders stateDirectory
 
@@ -731,18 +735,13 @@ settleSetup seen answer = do
                   Just (MountRefused reason) -> recordFailure r (T.pack "The folder is no longer available. " <> reason)
                   Just (MountReady git _) -> do
                     present <- liftIO (doesPathExist (hostPathToFilePath path <> "/.git"))
-                    -- Confirmed by this answer: the Git directory as this service sees it now.
                     seenHere <- liftIO (seenGitDirectory path)
                     case (Repository.repositoryGitIdentity repository, git) of
                       _ | not present -> recordFailure r (T.pack "The folder is not available, or no longer holds the repository. Connect the drive or restore the folder, then try again.")
                       (Just recognized, Just seenNow) | recognized /= seenNow -> recordFailure r differentRepository
-                      (Nothing, Just seenNow) -> O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositoryGitIdentity = Just seenNow, Repository.repositorySeenGitDirectory = seenHere}
-                      {- Once per confirmation: this answer stays current until the
-                      next request, so what is seen later (a replacement, even)
-                      is never taken as confirmed by it. -}
+                      (Nothing, Just seenNow) -> confirmSeen r repository {Repository.repositoryGitIdentity = Just seenNow} seenHere
                       (Just _, Just _)
-                        | isNothing (Repository.repositorySeenGitDirectory repository) ->
-                            O.updateEntity DB.repositoryTable (DB.entityKey r) repository {Repository.repositorySeenGitDirectory = seenHere}
+                        | isNothing (Repository.repositorySeenGitDirectory repository) -> confirmSeen r repository seenHere
                       _ -> pure ()
                   Nothing -> pure ()
               Repository.SetupFailed _ -> pure NothingMore
@@ -784,6 +783,29 @@ setupAttempt x =
   , Repository.setupStatus (Repository.repositorySetup x)
   )
 
+{- | An answer confirming the recognized Git directory, taken while this
+service does not yet know which directory it sees there
+('Repository.SeenGitDirectory'). It confirms what the service sees now only if
+the service saw that same directory before the answered request was made
+('Repository.repositoryCandidateGitDirectory'): the launcher then measured
+that directory too, since it stayed in place throughout. Otherwise what is
+seen now becomes the candidate and the folder is asked about again. A directory
+replaced after the launcher answered is so never taken as confirmed by that
+answer. Where the service cannot see the directory at all, nothing is
+confirmed and nothing is asked again: nothing reads the repository without
+the launcher ('Lockstep.Conversation').
+-}
+confirmSeen :: O.MonadOrville m => DB.Entity Repository.Repository -> Repository.Repository -> Maybe Repository.SeenGitDirectory -> m ()
+confirmSeen r changed seenHere =
+  case (Repository.repositoryCandidateGitDirectory changed, seenHere) of
+    (_, Nothing) ->
+      O.updateEntity DB.repositoryTable (DB.entityKey r) changed {Repository.repositorySeenGitDirectory = Nothing, Repository.repositoryCandidateGitDirectory = Nothing}
+    (Just before, Just now)
+      | before == now ->
+          O.updateEntity DB.repositoryTable (DB.entityKey r) changed {Repository.repositorySeenGitDirectory = Just now, Repository.repositoryCandidateGitDirectory = Nothing}
+    (_, Just now) ->
+      waitForAnswer r changed {Repository.repositorySeenGitDirectory = Nothing, Repository.repositoryCandidateGitDirectory = Just now}
+
 -- | Records the repository as changed, waiting for the launcher's answer to a new request.
 waitForAnswer :: O.MonadOrville m => DB.Entity Repository.Repository -> Repository.Repository -> m ()
 waitForAnswer r changed = do
@@ -824,6 +846,11 @@ fillPublished fill path =
 fillFailed :: Fill -> T.Text -> T.Text
 fillFailed fill reason =
   case fill of
+    CheckOut
+      | T.pack "checkout-index-diverged" `T.isPrefixOf` reason ->
+          T.pack "The repository was cloned, but its index no longer matches the cloned commit ("
+            <> reason
+            <> T.pack "). Lockstep does not change what is staged: restore the index to the cloned commit (for example with git reset), then choose Try again."
     CheckOut ->
       T.pack "The repository was cloned, but its files could not all be checked out into the folder ("
         <> reason
@@ -1028,14 +1055,20 @@ register r observation git = do
         Right worktree -> do
           let
             recognized = git <|> Repository.repositoryGitIdentity repository
-          awaits <- maybe newRequest (const (pure (Repository.repositoryAwaits repository))) recognized
-          -- Confirmed by this answer (it named the Git directory), as this service sees it now.
-          seen <- maybe (pure Nothing) (const (liftIO (seenGitDirectory (Repository.repositoryPath repository)))) git
+          {- The Git directory as this service sees it now: a candidate, confirmed
+          only by the answer to the new request made with it ('confirmSeen'). An
+          answer that did not name the Git directory is asked again too. -}
+          candidate <- maybe (pure Nothing) (const (liftIO (seenGitDirectory (Repository.repositoryPath repository)))) git
+          awaits <-
+            if isNothing recognized || isJust candidate
+              then newRequest
+              else pure (Repository.repositoryAwaits repository)
           O.updateEntity DB.repositoryTable (DB.entityKey r) $
             repository
               { Repository.repositorySetup = Repository.SetupReady
               , Repository.repositoryGitIdentity = recognized
-              , Repository.repositorySeenGitDirectory = seen
+              , Repository.repositorySeenGitDirectory = Nothing
+              , Repository.repositoryCandidateGitDirectory = candidate
               , Repository.repositoryAwaits = awaits
               , Repository.repositoryInspection =
                   Just

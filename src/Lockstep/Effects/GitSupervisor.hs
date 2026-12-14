@@ -58,6 +58,7 @@ module Lockstep.Effects.GitSupervisor
   ) where
 
 import Control.Exception (IOException, finally, onException, try)
+import Control.Monad (filterM)
 import Crypto.Hash (Context, SHA1 (SHA1), hashFinalize, hashInit, hashUpdate, hashWith)
 import Crypto.Random (getRandomBytes)
 import Data.Bits ((.&.))
@@ -65,6 +66,7 @@ import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Char qualified as Char
+import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -92,9 +94,12 @@ import System.Posix.Files
   , fileMode
   , fileSize
   , getSymbolicLinkStatus
+  , intersectFileModes
   , isDirectory
   , isRegularFile
   , isSymbolicLink
+  , nullFileMode
+  , ownerExecuteMode
   , readSymbolicLink
   , setFdMode
   )
@@ -157,7 +162,8 @@ protectedGitExit :: FilePath -> [String] -> IO (Either T.Text (Int, BS.ByteStrin
 protectedGitExit =
   gitExit []
 
-{- | Runs @git -C repo@ with the safety options through the finite runner
+{- | Runs @git -C repo@ with the safety options, never following replacement
+refs (@--no-replace-objects@: a commit is read as itself), through the finite runner
 (C-P4.2 R2): its own process group, no input, no inherited descriptors, 60 s,
 at most 32 MiB of output (so no blob over the snapshot limit is ever held),
 and only these variables: a fixed search path, the caller's home (for the
@@ -199,7 +205,7 @@ gitExitWithin millis extra repo args = do
     runDirect
       cancel
       RunSpec
-        { runArgv = fmap T.pack ("git" : "--no-pager" : "-C" : repo : safety <> args)
+        { runArgv = fmap T.pack ("git" : "--no-pager" : "--no-replace-objects" : "-C" : repo : safety <> args)
         , runDirectory = T.pack "/"
         , runEnvironment = env
         , runLimits = Limits {limitWallMillis = millis, limitStdoutBytes = 33554432, limitStderrBytes = 65536}
@@ -945,37 +951,112 @@ cloneRepository repo token address branch = do
     Right result -> result
     Left (e :: IOException) -> Left (T.pack "clone-failed: " <> T.take 200 (T.pack (show e)))
 
-{- | Fills the working tree of a published clone from its @HEAD@, and says
-whether it is complete. Safe to repeat after an interruption, at any point:
-the index is made from @HEAD@ only while there is none; every file it names
-that is missing from the folder is written, and a file already there is never
-overwritten (Git's @checkout-index@ without @--force@). Complete only when
-every file the index names is in the folder exactly as committed; otherwise
-(@checkout-incomplete@, naming some) the files in the way are the owner's,
-left as they are. An index without the folder's files (a checkout that was
-interrupted) is therefore never taken for a finished one. The repository's
-own programs stay switched off.
+{- | Fills the working tree of a published clone with its @HEAD@'s files, and
+says whether it is complete. Every file is written by Lockstep itself from the
+commit's own objects, as a snapshot is ('writeEntry'): no checkout program,
+content filter, line-ending or encoding conversion of any configuration
+(global, system or the repository's) runs, so the bytes are exactly as
+committed; nothing is written through a link, and a file already there is
+never overwritten. Safe to repeat after an interruption, at any point.
+
+The index is made from @HEAD@ only while there is none, without touching the
+folder. An index naming anything else than @HEAD@ (staged work, or an index
+emptied or changed during the setup) is refused (@checkout-index-diverged@,
+naming some) and left as it is, before anything is written. Complete only when
+every file of @HEAD@ is in the folder exactly as committed (its bytes, its
+executable bit, a link's target) and the index still matches @HEAD@;
+otherwise (@checkout-incomplete@, naming some) the files in the way are the
+owner's, left as they are. Within the snapshot limits ('defaultSnapshotLimits';
+a file over 16 MiB is @file-too-large@). The index's record of the files is
+then refreshed with every configured filter switched off ('filtersOff') and
+no global or system configuration.
 -}
 checkOutPublished :: FilePath -> IO (Either T.Text ())
 checkOutPublished repo = do
-  indexed <- doesPathExist (repo <> "/.git/index")
-  read' <- if indexed then pure (Right ()) else void <$> git [] repo ["read-tree", "HEAD"]
-  case read' of
-    Left code -> pure (Left code)
-    Right () -> do
-      -- Its status is not the answer: a file already there is skipped, and the check below decides.
-      written <- gitExit [] repo ["checkout-index", "--all", "--quiet"]
-      refreshed <- either (pure . Left) (const (gitExit [] repo ["update-index", "-q", "--refresh"])) written
-      differing <- either (pure . Left) (const (git [] repo ["diff-files", "--name-only", "-z"])) refreshed
-      pure $ case differing of
-        Left code -> Left code
-        Right out
-          | BS.null out -> Right ()
-          | otherwise ->
-              let
-                names = L.filter (not . T.null) (T.splitOn (T.pack "\NUL") (TE.decodeUtf8With lenientDecode out))
-              in
-                Left (T.pack "checkout-incomplete: " <> T.intercalate (T.pack ", ") (L.take 5 names) <> (if L.length names > 5 then T.pack ", ..." else T.empty))
+  found <- gitText repo ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+  case found of
+    Right commit | isCommitId commit -> do
+      indexed <- doesPathExist (repo <> "/.git/index")
+      prepared <- if indexed then indexMatches commit else void <$> git [] repo ["read-tree", T.unpack commit]
+      listed <- either (pure . Left) (const (treeEntries repo commit)) prepared
+      case listed of
+        Left code -> pure (Left code)
+        Right (entries, submodules)
+          | L.length entries > limitFiles defaultSnapshotLimits -> pure (Left (T.pack "snapshot-too-many-files"))
+          | otherwise -> do
+              -- Probed inside the clone's own Git directory, never among the owner's files.
+              folds <- foldsCase (repo <> "/.git")
+              if folds && pathsFoldTogether (fmap entryPath entries <> submodules)
+                then pure (Left (T.pack "tree-path-collision"))
+                else do
+                  written <- fill 0 entries
+                  for_ submodules emptyDirectoryFor
+                  differing <- either (pure . Left) (const (Right <$> filterM differs entries)) written
+                  missing <- filterM (fmap not . isDirectoryHere) submodules
+                  case differing of
+                    Left code -> pure (Left code)
+                    Right wrong
+                      | not (L.null wrong && L.null missing) -> pure (named "checkout-incomplete" (fmap entryPath wrong <> missing))
+                      | otherwise -> do
+                          still <- indexMatches commit
+                          off <- filtersOff repo
+                          either (pure . Left) (\o -> void <$> gitExit isolated repo (o <> ["update-index", "-q", "--refresh"])) (still >> off)
+    _ -> pure (Left (T.pack "no-commit"))
+ where
+  isolated =
+    [(T.pack "GIT_CONFIG_GLOBAL", T.pack "/dev/null"), (T.pack "GIT_CONFIG_NOSYSTEM", T.pack "1")]
+  at path =
+    repo <> "/" <> T.unpack path
+  indexMatches commit = do
+    staged <- git [] repo ["diff-index", "--cached", "--name-only", "-z", T.unpack commit, "--"]
+    pure $ case staged of
+      Left code -> Left code
+      Right out
+        | BS.null out -> Right ()
+        | otherwise -> named "checkout-index-diverged" (TE.decodeUtf8With lenientDecode <$> L.filter (not . BS.null) (BS.split 0 out))
+  named code names =
+    Left (T.pack code <> T.pack ": " <> T.intercalate (T.pack ", ") (L.take 5 names) <> (if L.length names > 5 then T.pack ", ..." else T.empty))
+  present path =
+    either (\(_ :: IOException) -> False) (const True) <$> try (getSymbolicLinkStatus path)
+  -- Only what is missing is written; what is there is checked below.
+  fill written entries =
+    case entries of
+      [] -> pure (Right ())
+      entry : rest -> do
+        there <- present (at (entryPath entry))
+        if there
+          then fill written rest
+          else do
+            one <- writeEntry repo repo (limitBytes defaultSnapshotLimits - written) entry
+            either (pure . Left) (\n -> fill (written + n) rest) one
+  emptyDirectoryFor path = do
+    safe <- safeParents repo (T.unpack path)
+    there <- present (at path)
+    when (safe && not there) (void (try (createDirectoryIfMissing True (at path)) :: IO (Either IOException ())))
+  isDirectoryHere path =
+    either (\(_ :: IOException) -> False) isDirectory <$> try (getSymbolicLinkStatus (at path))
+  differs entry = do
+    let
+      target = at (entryPath entry)
+    found <-
+      try $ do
+        status <- getSymbolicLinkStatus target
+        case entryMode entry of
+          ModeSymlink
+            | isSymbolicLink status -> Just . blobId . TE.encodeUtf8 . T.pack <$> readSymbolicLink target
+          mode
+            | mode /= ModeSymlink
+                && isRegularFile status
+                && fileSize status <= 16777216
+                && executable status == (mode == ModeExecutable) ->
+                Just . blobId <$> BS.readFile target
+          _ -> pure Nothing
+    pure $ case found of
+      Right (Just blob) -> blob /= entryBlob entry
+      Right Nothing -> True
+      Left (_ :: IOException) -> True
+  executable status =
+    intersectFileModes (fileMode status) ownerExecuteMode /= nullFileMode
 
 -- | Where 'stageRepository' builds the repository for the token, inside the directory.
 startingDirectory :: FilePath -> T.Text -> FilePath

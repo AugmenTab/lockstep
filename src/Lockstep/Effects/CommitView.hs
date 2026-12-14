@@ -7,11 +7,13 @@ conversation are answered here, in the same form the development VM answers
 them ("runtime/vm/guest-exec"), so the same bridge carries them. Nothing here
 can write: every command is Git plumbing that reads objects ('protectedGit').
 
-Reading is authorized as writing is, without a write grant: every call asks
-again whether the repository is still the one authorized ('viewAuthorized':
-the folder's authorization, its setup, and the very Git directory confirmed
-for it), and once it is not, nothing more is read and the call says why. A
-saved commit id authorizes nothing by itself.
+Reading is authorized as writing is, without a write grant: every call asks,
+before it reads and again before it answers, whether the repository is still
+the one authorized ('viewAuthorized': the folder's authorization, its setup,
+and the very Git directory confirmed for it), and once it is not, nothing more
+is read or answered and the call says why. A saved commit id authorizes
+nothing by itself. Git reads the commit's own objects: replacement refs
+(@git replace@) are never followed ('Lockstep.Effects.GitSupervisor.git').
 -}
 module Lockstep.Effects.CommitView
   ( CommitView (..)
@@ -43,7 +45,7 @@ data CommitView
   { viewRepository :: FilePath
   , viewCommit :: CommitId
   , viewAuthorized :: IO (Either T.Text ())
-  -- ^ asked before every read: why the repository may no longer be read, if so
+  -- ^ asked before every read and before its answer: why the repository may no longer be read, if so
   }
 
 -- | The most text one call answers with.
@@ -77,7 +79,12 @@ viewTool view op request =
       | requestOp /= op -> pure (encode (refused (Just sequenceNumber) (T.pack "op-mismatch")))
       | otherwise -> do
           authorized <- viewAuthorized view
-          answer <- either (pure . Left) (const (operate view op args)) authorized
+          read' <- either (pure . Left) (const (operate view op args)) authorized
+          {- Asked again once it is read: what a repository put in its place while
+          Git read it gave is never answered with. -}
+          still <- either (pure . Left) (const (viewAuthorized view)) authorized
+          let
+            answer = still >> read'
           pure . encode $ case answer of
             Left detail -> statusOf sequenceNumber (T.pack "failed") ["detail" .= detail]
             Right (out, cut) -> statusOf sequenceNumber (T.pack "ok") ["stdout" .= out, "truncated" .= cut]

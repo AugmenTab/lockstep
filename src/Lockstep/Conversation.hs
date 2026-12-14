@@ -127,7 +127,7 @@ import Lockstep.Kernel.Queue (columnLabel)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
 import Lockstep.Notices (recordPlanNotice)
 import Lockstep.Planning (PlanBasis (..), agreedDecisions, approvedPlan, approvedRequirements, basisChanges, currentBasis, draftSeen, recordProposedPlan)
-import Lockstep.Projects (seenGitDirectory)
+import Lockstep.Projects (lockFolders, seenGitDirectory)
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), runEvidence)
 import Lockstep.WorkQueue (Queue (..), loadQueue)
 
@@ -446,48 +446,99 @@ data Prepared
 
 -- | How a reply's admission ended.
 data Admission
-  = -- | admitted: the reply is being answered, against this basis
-    Admitted (DB.Entity E.Invocation) Basis
+  = -- | admitted: the reply is being answered, against this basis, within what is left of its allowance
+    Admitted (DB.Entity E.Invocation) Basis Int
   | -- | not admitted (nothing recorded or reserved): why it waits
     Waits T.Text
+  | -- | not sent again by itself: why (the reply ends; a person may send it again)
+    NotResent T.Text
   | -- | cancelled or ended meanwhile: nothing is sent
     NoLongerWaiting
 
-{- | Admits a waiting reply, in one transaction: the reply's row first (a
-cancellation is decided before admission or after it, never in between), then
-the account and the installation's gate at the claim itself
-('admitGated'): a reply that waited for the account while Pause all was
-pressed is not sent. Admitted, it is being answered, with the basis of its
-brief (and, for a plan, the plan draft its request found).
+{- | What a reply's earlier attempts used, from their durable record: the
+tokens known, or Nothing once any attempt's whole usage is unknown (what it
+may still use then cannot be known).
 -}
-admitReply :: O.MonadOrville m => FilePath -> MessageId -> Basis -> ProviderAccountId -> Int -> E.Invocation -> m Admission
-admitReply stateDirectory key basis account allowance record =
+replyLedger :: [E.Invocation] -> Maybe Int
+replyLedger attempts
+  | L.all E.usageComplete attempts = Just (L.sum (maybe 0 usageTotal . E.invocationUsage <$> attempts))
+  | otherwise = Nothing
+
+-- | The tokens one reply may use in all, across every automatic attempt.
+replyAllowance :: Asked -> Int
+replyAllowance asked =
+  if asked == AskedPlan then planAllowance else discussionAllowance
+
+-- | Why a reply is not sent again by itself, and what sending it again means.
+notResent :: Asked -> T.Text -> T.Text
+notResent asked why =
+  why
+    <> " so Lockstep does not send it again by itself. Send it again to start it anew, with a new allowance of "
+    <> T.pack (show (replyAllowance asked))
+    <> " tokens."
+
+{- | Admits a waiting reply, in one transaction, taking what a run's claim
+takes in the same order: folder authorization first ('lockFolders': a change
+of folders is published either before this decision, so the gate sees it
+waiting, or after the invocation is recorded, so publication sees it running
+and defers), then the reply's row (a cancellation is decided before admission
+or after it, never in between), then the account and the installation's gate
+at the claim itself ('admitGated'): a reply that waited for the account while
+Pause all was pressed is not sent. Admitted, it is being answered, with the
+basis of its brief (and, for a plan, the plan draft its request found).
+
+An automatic attempt (after the account's limit or its sign-in) goes on with
+what is left of the reply's one allowance ('replyAllowance'), as the reply's
+earlier attempts recorded it ('replyLedger'), whatever the account's own cap:
+a reply whose allowance is used up, or whose earlier attempt's whole usage is
+unknown, is not sent again by itself ('NotResent').
+-}
+admitReply :: O.MonadOrville m => FilePath -> MessageId -> Basis -> ProviderAccountId -> E.Invocation -> m Admission
+admitReply stateDirectory key basis account record =
   O.withTransaction $ do
+    lockFolders
     current <- lockedMessage key
     case current of
       Just m
         | messageState (DB.entity m) == Just ReplyWaiting && not (messageCancelRequested (DB.entity m)) -> do
-            admitted <- admitGated stateDirectory account allowance record
-            case admitted of
-              Left reason -> pure (Waits reason)
-              Right invocation -> do
-                let
-                  stored = basis {basisDraft = basisDraft =<< messageBasis (DB.entity m)}
-                O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyAnswering, messageDetail = "", messageBasis = Just stored}
-                pure (Admitted invocation stored)
+            attempts <- fmap DB.entity <$> O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just key)))
+            let
+              asked = messageAsked (DB.entity m)
+              allowance = replyAllowance asked
+            case replyLedger attempts of
+              Nothing -> pure (NotResent (notResent asked "An earlier attempt at this reply ended without its whole usage reported, so what it may still use cannot be known;"))
+              Just used
+                | used >= allowance -> pure (NotResent (notResent asked ("Its attempts used its whole allowance of " <> T.pack (show allowance) <> " tokens,")))
+                | otherwise -> do
+                    admitted <- admitGated stateDirectory account (allowance - used) record {E.invocationAttempt = fromIntegral (L.length attempts)}
+                    case admitted of
+                      Left reason -> pure (Waits reason)
+                      Right invocation -> do
+                        let
+                          stored = basis {basisDraft = basisDraft =<< messageBasis (DB.entity m)}
+                        O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyAnswering, messageDetail = "", messageBasis = Just stored}
+                        pure (Admitted invocation stored (allowance - used))
       _ -> pure NoLongerWaiting
 
 prepare :: Engine -> MessageId -> Message -> IO ()
 prepare engine key reply = do
   repository <- db engine (repositoryOf (messageProjectId reply))
-  if maybe False (awaitsFolderCheck . DB.entity) repository
-    then waitingBecause engine key "Waiting for Lockstep to check the project's folder again (as it does after a restart) before the Engineer reads it."
-    else prepareChecked engine key reply
+  case repository of
+    Just r | awaitsFolderCheck (DB.entity r) -> do
+      visible <- seenGitDirectory (Repository.repositoryPath (DB.entity r))
+      if isJust visible
+        then waitingBecause engine key "Waiting for Lockstep to check the project's folder again (as it does after a restart) before the Engineer reads it."
+        else finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = unobservable})
+    _ -> prepareChecked engine key reply
+ where
+  unobservable =
+    "Lockstep cannot see the project's Git directory from where it runs, so it cannot confirm that the repository the Engineer would read is the one you authorized. The Engineer reads nothing of it. Open the project to check its folder."
 
 {- | A repository set up and recognized, whose Git directory Lockstep has not
-confirmed since its folders were last asked about (after a restart): a reply
-waits for that answer rather than failing. One whose directory was confirmed
-and has changed since is refused by 'readAuthorized'.
+confirmed since its folders were last asked about (after a restart, or since
+it was set up): a reply waits for that confirmation rather than failing
+('Lockstep.Projects.confirmSeen'). One whose directory was confirmed and has
+changed since is refused by 'readAuthorized'.
 -}
 awaitsFolderCheck :: Repository.Repository -> Bool
 awaitsFolderCheck repository =
@@ -515,7 +566,6 @@ prepareChecked engine key reply = do
             accountKey = maybe (DB.entityKey account) S.configAccount config
           exchange <- newSubmissionKey
           let
-            allowance = if messageAsked reply == AskedPlan then planAllowance else discussionAllowance
             record =
               E.Invocation
                 { E.invocationRunId = Nothing
@@ -542,11 +592,12 @@ prepareChecked engine key reply = do
                 , E.invocationPlaceStopped = Nothing
                 , E.invocationMessage = Just key
                 }
-          admitted <- db engine (admitReply (engineState engine) key (preparedBasis p) accountKey allowance record)
+          admitted <- db engine (admitReply (engineState engine) key (preparedBasis p) accountKey record)
           case admitted of
             Waits reason -> waitingBecause engine key reason
+            NotResent reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
             NoLongerWaiting -> pure ()
-            Admitted invocation stored -> invokeReply engine key reply p {preparedBasis = stored} allowance (model, effort) invocation
+            Admitted invocation stored left -> invokeReply engine key reply p {preparedBasis = stored} left (model, effort) invocation
         _ -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = "The project or its provider account no longer exists."})
 
 -- | The model call and how it ended, recorded on the invocation and the reply.
@@ -585,7 +636,7 @@ invokeReply engine key reply p allowance (model, effort) invocation = do
     (outcome, detail) =
       case roleEnding result of
         RoleUnsettled d -> (E.OutcomeUnsettled, d)
-        _ | over usage -> (E.OutcomeOverLimit, "It used more than the " <> T.pack (show allowance) <> " tokens a reply may use, so it was cancelled.")
+        _ | over usage -> (E.OutcomeOverLimit, "It used more than the " <> T.pack (show allowance) <> " tokens left of the reply's allowance, so it was cancelled.")
         RoleAnswered _ | not complete -> (E.OutcomeUsageUnknown, "The provider did not report the reply's whole usage, so its answer was not used.")
         RoleAnswered _ -> (E.OutcomeAnswered, "")
         RoleMalformed d -> (E.OutcomeMalformed, d)
@@ -636,7 +687,12 @@ invokeReply engine key reply p allowance (model, effort) invocation = do
             _
               | messageCancelRequested (DB.entity m) ->
                   finish (\x -> x {messageState = Just ReplyCancelled, messageDetail = cancelledDetail})
-            -- The account's limit, or its sign-in: the reply waits and is sent again once the account admits it.
+            {- The account's limit, or its sign-in: the reply waits and is sent again
+            once the account admits it, with what is left of its allowance
+            ('admitReply'); but not when the refusal left its usage unknown. -}
+            _
+              | (limited || signedOut) && not complete ->
+                  failed (notResent (messageAsked reply) ("The provider refused it (" <> T.take 300 detail <> ") without reporting its whole usage, so what it may still use cannot be known;"))
             _
               | limited || signedOut ->
                   O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyWaiting, messageDetail = "Waiting: " <> T.take 300 detail}

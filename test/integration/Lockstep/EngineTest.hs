@@ -31,7 +31,7 @@ import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, do
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (createSymbolicLink, setFileMode)
+import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, intersectFileModes, nullFileMode, ownerExecuteMode, setFileMode)
 import System.Posix.Signals (nullSignal, signalProcessGroup)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
@@ -67,6 +67,7 @@ import Lockstep.Data.Conversation (Message (..), Proposal (..), ReplyState (..),
 import Lockstep.Data.Dependency qualified as Dependency
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
+import Lockstep.Data.HostPath (hostPathFromText)
 import Lockstep.Data.Notice (Notice (..), NoticeKind (..), episodeText, noticeKindText)
 import Lockstep.Data.Planning (Decision (..), Plan (..), Requirements (..))
 import Lockstep.Data.Project qualified as Project
@@ -83,6 +84,7 @@ import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, r
 import Lockstep.Engine (Decided (..), UsageConsent (..), acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
 import Lockstep.Engine.Machinery qualified as M
+import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..), Stage (..), Usage (..), noUsage, stageText)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (MessageId (..), NoticeId (..), PlanId (..), ProjectId (..), RequirementsId (..), RunId, WorkUnitId, identityText, uuidFromWords)
@@ -93,7 +95,7 @@ import Lockstep.Kernel.Schedule (Allocation (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (InboxEntry (..), loadInbox, outstandingCount, recordAttention)
 import Lockstep.Planning (Documents (..), loadDocuments)
-import Lockstep.Projects (ProjectView (..), recheckProjectFolder)
+import Lockstep.Projects (ProjectView (..), lockFolders, recheckProjectFolder)
 import Lockstep.Runs (artifactPath, sha256Hex)
 import Lockstep.Session (Owner (..), findOwner)
 import Lockstep.Support.Engine
@@ -195,6 +197,11 @@ tests =
     , testCase "R4 B5: a review entry is open only for the unit's latest result, through correction and revalidation; counts and read state follow" reviewNoticesFollowTheResult
     , testCase "R4 B5: a question's entry is answered only by its own moment; duplicates, superseded entries and unknown-usage consent are recorded exactly" questionReceipts
     , testCase "R4: an existing repository takes direct work on Lockstep's branch, and a conversation reads the accepted result" existingProjectWork
+    , testCase "R4 B2: a reply sent again by itself keeps one allowance across attempts; used up or unknown, it is not resent; Send again starts anew" replyAllowanceAcrossAttempts
+    , testCase "R4 B2: a reply's admission takes the folders' lock first: a folder change committed meanwhile holds it" admissionAfterFolderChange
+    , testCase "R4 B3: a Git directory replaced after the launcher answered is never confirmed by that answer" confirmationAfterTheAnswer
+    , testCase "R4 B3: a repository swapped in between a tool's authorization and its read is not answered from" readCheckedBeforeAnswer
+    , testCase "R4 B4: a clone's checkout through setup and Try again: a diverged index is refused and left; restored, files as committed, no filter run" cloneCheckoutThroughSetup
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -4270,3 +4277,257 @@ existingProjectWork =
     assertEqual "its tools read the accepted result" (commitIdText result) (commitIdText (viewCommit view))
     assertBool ("what its tool read is the file as accepted: " <> T.unpack (messageBody (DB.entity reply))) ("hello from Lockstep" `T.isInfixOf` messageBody (DB.entity reply))
     assertEqual "still nothing of the owner's changed" before =<< checkout path
+
+-- R4 second review: residual B2, B3 and B4 cases ---------------------------------------------
+
+-- | The project's repository row as it is now.
+repositoryRow :: Setup -> ProjectId -> IO (DB.Entity Repository.Repository)
+repositoryRow setup project =
+  viewRepository <$> loadView (setupService setup) project
+
+-- | Waits until Lockstep has confirmed the Git directory it sees in the project's folder.
+confirmedSeen :: Setup -> ProjectId -> Assertion
+confirmedSeen setup project =
+  untilWithin 30 "the folder's Git directory to be confirmed" (isJust . Repository.repositorySeenGitDirectory . DB.entity <$> repositoryRow setup project)
+
+-- | Lets the account go again after a limit (its cool-down, strikes and hold).
+releaseAccount :: Setup -> Assertion
+releaseAccount setup =
+  orville setup (saveAccount (\a -> a {S.accountCooldownUntil = Nothing, S.accountStrikes = 0, S.accountSignInNeeded = Nothing, S.accountHeldSince = Nothing}))
+
+-- | The provider's limit, with what it reported of the attempt's usage.
+limitedAfter :: Reported -> Step
+limitedAfter reported _ _ =
+  pure (M.RoleResult (M.RoleFailed "You have hit your usage limit.") reported [])
+
+{- | B2: a reply sent again by itself after the account's limit goes on with
+what is left of its one allowance, as its recorded attempts say, on an
+account with no cap of its own: known usage counts against it, a used-up
+allowance is not renewed, and an attempt whose usage is unknown is not sent
+again by itself. A person's Send again starts a new allowance.
+-}
+replyAllowanceAcrossAttempts :: Assertion
+replyAllowanceAcrossAttempts =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+    (project, _) <- readyProject setup "Allowance"
+    assertEqual "the account has no cap of its own" Nothing . S.accountAllowance . DB.entity =<< theAccount setup
+    probe <- newIORef Nothing
+    let
+      probing _ cancel = do
+        over <- cancel (Just (Usage 100001 0 0 0))
+        within <- cancel (Just (Usage 100000 0 0 0))
+        atomicModifyIORef' probe (const (Just (over, within), ()))
+        limitedAfter (ReportedFinal (Usage 100000 0 0 0)) "" cancel
+      waitsAgain n = do
+        untilWithin 30 "the attempt to be recorded" ((== n) . L.length <$> (replyCalls setup =<< currentReply setup project))
+        untilWithin 30 "the reply to wait for the account" ((== replyText ReplyWaiting) . stateIn <$> currentReply setup project)
+    script fixture [(Conversation, limitedAfter (ReportedFinal (Usage 300000 0 0 0))), (Conversation, probing)]
+    sent <- talkTo setup project "send" [("body", "A long question?"), ("submission", "ledger-1")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    waitsAgain 1
+    releaseAccount setup
+    waitsAgain 2
+    assertEqual "the second attempt may use only what the first left: 100000 tokens" (Just (True, False)) =<< readIORef probe
+    releaseAccount setup
+    used <- lastReply =<< replied setup project ProjectThread
+    assertEqual "with its allowance used up, the reply ends" (replyText ReplyFailed) (stateIn used)
+    assertBool ("and says so, and what sending it again means: " <> T.unpack (messageDetail (DB.entity used))) ("whole allowance of 400000 tokens" `T.isInfixOf` messageDetail (DB.entity used) && "new allowance" `T.isInfixOf` messageDetail (DB.entity used))
+    assertEqual "it was not sent a third time" 2 . L.length =<< promptsTo fixture Conversation
+    assertEqual
+      "both attempts are recorded with their usage"
+      [(E.OutcomeFailed, E.invocationStateText E.InvocationSettled, Just 300000), (E.OutcomeFailed, E.invocationStateText E.InvocationSettled, Just 100000)]
+      =<< replyCalls setup used
+    -- A refusal whose usage is unknown: never sent again by itself.
+    script fixture [(Conversation, limitedAfter (ReportedPartial (Usage 1000 0 0 0)))]
+    again <- talkTo setup project "send" [("body", "Another?"), ("submission", "ledger-2")]
+    assertEqual "the message is sent" 303 (replyStatus again)
+    unknown <- lastReply =<< replied setup project ProjectThread
+    assertEqual "it ends at once" (replyText ReplyFailed) (stateIn unknown)
+    assertBool ("saying why: " <> T.unpack (messageDetail (DB.entity unknown))) ("without reporting its whole usage" `T.isInfixOf` messageDetail (DB.entity unknown))
+    releaseAccount setup
+    assertEqual "it stays ended once the account is free" (replyText ReplyFailed) . stateIn =<< currentReply setup project
+    assertEqual "and was sent once" 3 . L.length =<< promptsTo fixture Conversation
+    -- The person sends it again: a new reply, with a new allowance.
+    script fixture [(Conversation, answering (engineerAnswer "Here it is." []))]
+    retried <- talkTo setup project "send-again" [("message", T.unpack (identityText (DB.entityKey unknown)))]
+    assertEqual "it is sent again" 303 (replyStatus retried)
+    answered <- lastReply =<< replied setup project ProjectThread
+    assertEqual "and answered" ("Here it is.", replyText ReplyAnswered) (messageBody (DB.entity answered), stateIn answered)
+
+{- | B2: a reply's admission takes folder authorization's lock first, as a
+run's claim does: a folder change committed while it waited is seen by its
+gate (it waits for the change to be applied, nothing sent or reserved), never
+admitted beside it.
+-}
+admissionAfterFolderChange :: Assertion
+admissionAfterFolderChange =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+    (project, _) <- readyProject setup "Talks"
+    (busy, _) <- readyProject setup "Busy"
+    (moving, _) <- readyProject setup "Moving"
+    confirmedSeen setup project
+    unit <- addUnit setup busy "Busy work"
+    working <- newIORef False
+    release <- newIORef False
+    script
+      fixture
+      [ (Planner, heldUntil working release (simpleContract "busy" "test -f busy.txt" "tests/busy.sh" ["busy.txt"]))
+      , (Implementer, candidate [("busy.txt", "busy")])
+      , (Reviewer, accept)
+      , (Conversation, answering (engineerAnswer "After the change." []))
+      ]
+    run <- started setup busy unit
+    until' "the other project's Planner to work" (readIORef working)
+    r <- repositoryRow setup moving
+    let
+      elsewhere = serviceHome service <> "/Moved"
+    createDirectory elsewhere
+    moved <- either assertFailure pure (hostPathFromText Nothing (T.pack elsewhere))
+    holdingLock setup (lockFolders >> O.updateEntity DB.repositoryTable (DB.entityKey r) (DB.entity r) {Repository.repositoryPath = moved}) $ \letGo -> do
+      sent <- talkTo setup project "send" [("body", "Now?"), ("submission", "folders-1")]
+      assertEqual "the message is sent" 303 (replyStatus sent)
+      untilWithin 10 "the reply's admission to wait for the folders" ((>= 1) <$> lockWaiters setup)
+      letGo
+    untilWithin 30 "the reply to wait for the folder change" (("folder change" `T.isInfixOf`) . messageDetail . DB.entity <$> currentReply setup project)
+    waiting <- currentReply setup project
+    assertEqual "it still waits" (replyText ReplyWaiting) (stateIn waiting)
+    assertEqual "nothing was sent or reserved" [] =<< replyCalls setup waiting
+    atomicModifyIORef' release (const (True, ()))
+    _ <- reaches setup run Accepted
+    after <- lastReply =<< replied setup project ProjectThread
+    assertEqual "once the change is applied, it is answered" ("After the change.", replyText ReplyAnswered) (messageBody (DB.entity after), stateIn after)
+
+{- | B3: the launcher's answer confirms only the Git directory it measured. A
+directory put in its place after the launcher answered and before the service
+took that answer (as at a restart) is never confirmed by it: it is asked about
+again, found different and refused; nothing reads it.
+-}
+confirmationAfterTheAnswer :: Assertion
+confirmationAfterTheAnswer =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      published = BS.takeWhile (/= 10) <$> BS.readFile (serviceState service <> "/mounts.desired")
+      failedNow state = case state of Repository.SetupFailed _ -> True; _ -> False
+    (project, path) <- readyProject setup "Confirmed"
+    confirmedSeen setup project
+    script fixture [(Conversation, answering (engineerAnswer "Read." []))]
+    sent <- talkTo setup project "send" [("body", "What is there?"), ("submission", "bracket-1")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    _ <- replied setup project ProjectThread
+    view <- lastView fixture
+    holdFolderAnswers setup True
+    before <- published
+    serviceRestart service
+    untilWithin 30 "the request made at the restart" ((/= before) <$> published)
+    -- The launcher answers about the directory there; it is replaced before the service takes the answer.
+    holdingLock setup lockFolders $ \letGo -> do
+      _ <- applyFolders service
+      renameDirectory (path <> "/.git") (path <> "/.git-original")
+      copyTree (path <> "/.git-original") (path <> "/.git")
+      letGo
+    holdFolderAnswers setup False
+    untilWithin 30 "the replacement to be refused" (failedNow <$> setupState service project)
+    reason <- setupState service project
+    assertBool ("as a different repository: " <> describeSetup reason) ("different repository" `L.isInfixOf` describeSetup reason)
+    assertBool "the replacement was never confirmed" . isNothing . Repository.repositorySeenGitDirectory . DB.entity =<< repositoryRow setup project
+    refused <- viewAuthorized view
+    assertBool "a view of it reads nothing" (either (const True) (const False) refused)
+    asked <- L.length <$> promptsTo fixture Conversation
+    again <- talkTo setup project "send" [("body", "And now?"), ("submission", "bracket-2")]
+    assertEqual "the message is sent" 303 (replyStatus again)
+    reply <- lastReply =<< replied setup project ProjectThread
+    assertEqual "its reply is refused" (replyText ReplyFailed) (stateIn reply)
+    assertEqual "no model call was made" asked . L.length =<< promptsTo fixture Conversation
+
+{- | B3: a tool's answer is the authorized repository's: one put in its place
+between the call's authorization and its read is noticed before the answer,
+which is then refused.
+-}
+readCheckedBeforeAnswer :: Assertion
+readCheckedBeforeAnswer =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      call v = TE.decodeUtf8 <$> viewTool v "list" "{\"seq\": 1, \"op\": \"list\", \"args\": {\"path\": \"\"}}"
+    (project, path) <- readyProject setup "Raced"
+    confirmedSeen setup project
+    script fixture [(Conversation, answering (engineerAnswer "Read." []))]
+    sent <- talkTo setup project "send" [("body", "What is there?"), ("submission", "race-read-1")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    _ <- replied setup project ProjectThread
+    view <- lastView fixture
+    swapped <- newIORef False
+    let
+      racing =
+        view
+          { viewAuthorized = do
+              allowed <- viewAuthorized view
+              already <- readIORef swapped
+              unless already $ do
+                atomicModifyIORef' swapped (const (True, ()))
+                renameDirectory (path <> "/.git") (path <> "/.git-original")
+                copyTree (path <> "/.git-original") (path <> "/.git")
+              pure allowed
+          }
+    raced <- call racing
+    assertBool ("a repository swapped in after the check is not answered from: " <> T.unpack raced) ("has not confirmed" `T.isInfixOf` raced && not ("\"ok\"" `T.isInfixOf` raced))
+    removePathForcibly (path <> "/.git")
+    renameDirectory (path <> "/.git-original") (path <> "/.git")
+    restored <- call view
+    assertBool ("the authorized repository is read again: " <> T.unpack restored) ("\"ok\"" `T.isInfixOf` restored)
+
+{- | B4: a cloned repository's checkout, through the service's setup and its
+Try again: an index that does not match the cloned commit is refused, with
+nothing written and the index left; restored, the files are written exactly
+as committed, with the clone's configured filter never run.
+-}
+cloneCheckoutThroughSetup :: Assertion
+cloneCheckoutThroughSetup =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      cookie = setupCookie setup
+      location = serviceHome service <> "/Cloned"
+      source = serviceHome service <> "/source"
+      marker = serviceHome service <> "/MARKER"
+      failedNow state = case state of Repository.SetupFailed _ -> True; _ -> False
+    project <- createProject service cookie (setupForm [("name", "Cloned"), ("kind", "new"), ("repository", "remote"), ("clone_from", "https://github.com/lockstep-test/absent.git"), ("location", location)])
+    untilWithin 60 "the offline clone to fail" (failedNow <$> setupState service project)
+    let
+      retry = do
+        retried <- post service (Just cookie) (projectPath project <> "/repository/retry") []
+        assertEqual "Try again is taken" 303 (replyStatus retried)
+        waitForSetup service project
+    -- As a clone that was published and then interrupted: its Git directory is bound, its files are not there.
+    createDirectory source
+    _ <- git source ["init", "-q", "-b", "main"]
+    BS.writeFile (source <> "/.gitattributes") "*.txt filter=demo\n"
+    BS.writeFile (source <> "/a.txt") "alpha\n"
+    BS.writeFile (source <> "/run.sh") "#!/bin/sh\necho run\n"
+    setFileMode (source <> "/run.sh") 0o755
+    _ <- git source ["add", "-A"]
+    _ <- git source ["-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "The source"]
+    _ <- git source ["clone", "--bare", "-q", source, location <> "/.git"]
+    _ <- git (location <> "/.git") ["config", "core.bare", "false"]
+    for_ ["smudge", "clean"] $ \key -> git (location <> "/.git") ["config", "filter.demo." <> key, "sh -c 'echo ran >> " <> marker <> "; cat'"]
+    _ <- git location ["read-tree", "--empty"]
+    identity <- directoryIdentity (location <> "/.git")
+    r <- repositoryRow setup project
+    orville setup (O.updateEntity DB.repositoryTable (DB.entityKey r) (DB.entity r) {Repository.repositoryGitIdentity = Repository.GitIdentity <$> identity})
+    diverged <- retry
+    assertBool ("an index that does not match the commit is refused: " <> describeSetup diverged) ("index no longer matches" `L.isInfixOf` describeSetup diverged)
+    assertEqual "nothing was written in the folder" [".git"] =<< listDirectory location
+    assertEqual "the index is left as it was" "" =<< git location ["ls-files"]
+    _ <- git location ["read-tree", "HEAD"]
+    assertReady "the restored clone" =<< retry
+    assertEqual "the files are as committed" "alpha\n" =<< BS.readFile (location <> "/a.txt")
+    mode <- fileMode <$> getFileStatus (location <> "/run.sh")
+    assertBool "with the executable bit" (intersectFileModes mode ownerExecuteMode /= nullFileMode)
+    assertEqual "the clone's filter never ran" False =<< doesFileExist marker

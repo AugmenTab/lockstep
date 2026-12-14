@@ -24,6 +24,8 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import Text.Show (Show, show)
 
+import Data.Text.Encoding qualified as TE
+import Lockstep.Effects.CommitView (CommitView (..), viewTool)
 import Lockstep.Effects.GitSupervisor
   ( Basis (..)
   , CommitMeta (..)
@@ -69,6 +71,9 @@ tests =
     , testCase "R4-B4: a published clone's checkout is complete only with every file as committed; an interrupted one is finished on retry" cloneCheckout
     , testCase "R4-B4: a clone's checkout never overwrites a file the owner put in the folder; once it is moved away, the retry completes" cloneCheckoutConflict
     , testCase "R4-B4: an adoption commits only the reviewed contents and modes: a same-size edit or a mode change is refused, nothing left" adoptionBoundToContents
+    , testCase "R4-B4: a clone's index that does not match its commit is refused and left as it is; restored, the checkout completes" cloneCheckoutDivergedIndex
+    , testCase "R4-B4: a clone's checkout runs no configured filter and converts nothing" cloneCheckoutInert
+    , testCase "R4-B3: the conversation's read, list and search never follow a replacement ref" replacementRefsIgnored
     ]
 
 -- Fixtures ------------------------------------------------------------------------
@@ -550,6 +555,96 @@ cloneCheckoutConflict =
     ready (checkOutPublished folder)
     BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
     BS.readFile (folder <> "/notes.txt") >>= (@?= "the owner's notes\n")
+
+{- | R4 B4: an index that does not name the cloned commit (emptied during the
+setup, or changed by its owner) is refused before anything is written, and
+left as it is; once it matches again, the checkout completes.
+-}
+cloneCheckoutDivergedIndex :: Assertion
+cloneCheckoutDivergedIndex =
+  withRepo $ \tmp repo -> do
+    let
+      folder = tmp <> "/clone"
+    createDirectory folder
+    publishedClone repo folder
+    void (gitIn folder ["read-tree", "--empty"])
+    emptied <- refusal (checkOutPublished folder)
+    assertBool ("an emptied index is refused: " <> T.unpack emptied) ("checkout-index-diverged" `T.isPrefixOf` emptied)
+    listDirectory folder >>= (@?= [".git"])
+    void (gitIn folder ["read-tree", "HEAD"])
+    void (gitIn folder ["rm", "--cached", "-q", "a.txt"])
+    staged <- refusal (checkOutPublished folder)
+    assertBool ("a staged change is refused, and named: " <> T.unpack staged) ("checkout-index-diverged: a.txt" `T.isPrefixOf` staged)
+    staying <- gitIn folder ["diff-index", "--cached", "--name-only", "HEAD"]
+    staying @?= "a.txt\n"
+    listDirectory folder >>= (@?= [".git"])
+    void (gitIn folder ["reset", "-q"])
+    ready (checkOutPublished folder)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "alpha\n")
+    status <- gitIn folder ["status", "--porcelain"]
+    status @?= ""
+
+{- | R4 B4: a clone's checkout runs no configured filter (in any scope the
+repository can name it) and converts nothing: the files are the committed
+bytes, and the filter's program never runs.
+-}
+cloneCheckoutInert :: Assertion
+cloneCheckoutInert =
+  withSystemTempDirectory "lockstep-inert" $ \tmp -> do
+    let
+      repo = tmp <> "/repo"
+      folder = tmp <> "/clone"
+      marker = tmp <> "/MARKER"
+      program = "sh -c 'echo ran >> " <> marker <> "; cat'"
+    createDirectory repo
+    void (gitIn repo ["init", "-q", "-b", "main"])
+    writeFile (repo <> "/.gitattributes") "*.txt filter=demo text eol=crlf\n"
+    writeFile (repo <> "/a.txt") "one\ntwo\n"
+    void (gitIn repo ["add", "-A"])
+    void (gitIn repo ["commit", "-q", "-m", "filtered"])
+    createDirectory folder
+    publishedClone repo folder
+    traverse_ (\key -> gitIn (folder <> "/.git") ["config", "filter.demo." <> key, program]) ["smudge", "clean", "process"]
+    void (gitIn (folder <> "/.git") ["config", "filter.demo.required", "true"])
+    ready (checkOutPublished folder)
+    doesFileExist marker >>= (@?= False)
+    BS.readFile (folder <> "/a.txt") >>= (@?= "one\ntwo\n")
+    BS.readFile (folder <> "/.gitattributes") >>= (@?= "*.txt filter=demo text eol=crlf\n")
+
+{- | R4 B3: the conversation's tools read a commit's own objects: a
+replacement ref for it (@git replace@) is not followed by read, list or
+search.
+-}
+replacementRefsIgnored :: Assertion
+replacementRefsIgnored =
+  withSystemTempDirectory "lockstep-replace" $ \tmp -> do
+    let
+      repo = tmp <> "/repo"
+      head' = L.takeWhile (/= '\n') <$> gitIn repo ["rev-parse", "HEAD"]
+    createDirectory repo
+    void (gitIn repo ["init", "-q", "-b", "main"])
+    writeFile (repo <> "/a.txt") "original\n"
+    void (gitIn repo ["add", "a.txt"])
+    void (gitIn repo ["commit", "-q", "-m", "original"])
+    first <- head'
+    removeFile (repo <> "/a.txt")
+    writeFile (repo <> "/b.txt") "replacement\n"
+    void (gitIn repo ["add", "-A"])
+    void (gitIn repo ["commit", "-q", "-m", "replacement"])
+    second <- head'
+    void (gitIn repo ["replace", first, second])
+    followed <- gitIn repo ["ls-tree", "--name-only", first]
+    followed @?= "b.txt\n"
+    commit <- maybe (assertFailure "not a commit id") pure (commitIdFromText (T.pack first))
+    let
+      view = CommitView {viewRepository = repo, viewCommit = commit, viewAuthorized = pure (Right ())}
+      call op args = TE.decodeUtf8 <$> viewTool view (T.pack op) (TE.encodeUtf8 (T.pack ("{\"seq\": 1, \"op\": \"" <> op <> "\", \"args\": " <> args <> "}")))
+    readOne <- call "read" "{\"path\": \"a.txt\"}"
+    assertBool ("read gives the commit's own file: " <> T.unpack readOne) ("original" `T.isInfixOf` readOne && "\"ok\"" `T.isInfixOf` readOne)
+    listed <- call "list" "{\"path\": \"\"}"
+    assertBool ("list gives the commit's own tree: " <> T.unpack listed) ("a.txt" `T.isInfixOf` listed && not ("b.txt" `T.isInfixOf` listed))
+    found <- call "search" "{\"pattern\": \"replacement|original\", \"path\": \"\"}"
+    assertBool ("search finds only the commit's own content: " <> T.unpack found) ("a.txt" `T.isInfixOf` found && "original" `T.isInfixOf` found && not ("b.txt" `T.isInfixOf` found))
 
 adoptionBoundToContents :: Assertion
 adoptionBoundToContents =

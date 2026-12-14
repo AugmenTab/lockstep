@@ -12,6 +12,7 @@ module Lockstep.Database.Schema.Project
   , repositoryEngineerField
   , repositoryPathField
   , repositorySeenGitDirectoryField
+  , repositoryCandidateGitDirectoryField
   , mountRequestSequence
   ) where
 
@@ -113,6 +114,7 @@ repositoryTable =
       <*> O.marshallField Repository.repositoryWriteGrant (O.nullableField (O.prefixField "write_granted_by" humanIdField))
       <*> O.marshallField Repository.repositoryDevelopmentHead Repository.developmentHeadField
       <*> O.marshallField Repository.repositorySeenGitDirectory repositorySeenGitDirectoryField
+      <*> O.marshallField Repository.repositoryCandidateGitDirectory repositoryCandidateGitDirectoryField
       <* O.marshallField (keyOf (Repository.physicalKey . observedPhysical . Repository.inspectionObservation)) (uniqueKeyField "physical_key")
       <* O.marshallField (keyOf (observedCommonDir . Repository.inspectionObservation)) (uniqueKeyField "common_dir")
       <* O.marshallField (Repository.repositoryInspection >=> Repository.remoteKey) (uniqueKeyField "remote_key")
@@ -120,6 +122,10 @@ repositoryTable =
 repositorySeenGitDirectoryField :: O.FieldDefinition O.Nullable (Maybe Repository.SeenGitDirectory)
 repositorySeenGitDirectoryField =
   Repository.seenGitDirectoryField
+
+repositoryCandidateGitDirectoryField :: O.FieldDefinition O.Nullable (Maybe Repository.SeenGitDirectory)
+repositoryCandidateGitDirectoryField =
+  Repository.candidateGitDirectoryField
 
 -- | One repository per Engineer.
 repositoryEngineerField :: O.FieldDefinition O.NotNull Engineer.EngineerId

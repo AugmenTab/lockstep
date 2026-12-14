@@ -36,6 +36,7 @@ module Lockstep.Data.Repository
   , developmentHeadField
   , SeenGitDirectory (..)
   , seenGitDirectoryField
+  , candidateGitDirectoryField
   , writable
   ) where
 
@@ -82,17 +83,23 @@ data Repository
   -}
   , repositoryDevelopmentHead :: Maybe CommitId
   , repositorySeenGitDirectory :: Maybe SeenGitDirectory
+  , repositoryCandidateGitDirectory :: Maybe SeenGitDirectory
+  {- ^ the Git directory as this service saw it before the request now awaited
+  was made, to be confirmed by that request's answer
+  -}
   }
 
 type instance Entity.EntityKey Repository = RepositoryId
 
 {- | The repository's Git directory as this service sees it
-('Lockstep.Foundation.Filesystem.directoryIdentity'), recorded only at the
-moment the launcher's answer confirmed that the folder holds the recognized
-Git directory ('GitIdentity'), and forgotten whenever the service starts
-(these numbers need not survive a restart) until an answer confirms it again.
-What reads the repository without the launcher (the conversation, R4) reads
-only the Git directory that is still this one.
+('Lockstep.Foundation.Filesystem.directoryIdentity'), recorded only once the
+service saw the same directory before a request was made and again when the
+launcher's answer to it, confirming that the folder holds the recognized Git
+directory ('GitIdentity'), was taken: the answer is then about that directory.
+Forgotten whenever the service starts (these numbers need not survive a
+restart) until it is confirmed again. What reads the repository without the
+launcher (the conversation, R4) reads only the Git directory that is still
+this one.
 -}
 newtype SeenGitDirectory
   = SeenGitDirectory T.Text
@@ -101,6 +108,11 @@ newtype SeenGitDirectory
 seenGitDirectoryField :: O.FieldDefinition O.Nullable (Maybe SeenGitDirectory)
 seenGitDirectoryField =
   O.nullableField (O.coerceField (O.unboundedTextField "git_directory_seen"))
+
+-- | The Git directory seen before the request awaited now ('repositoryCandidateGitDirectory').
+candidateGitDirectoryField :: O.FieldDefinition O.Nullable (Maybe SeenGitDirectory)
+candidateGitDirectoryField =
+  O.nullableField (O.coerceField (O.unboundedTextField "git_directory_candidate"))
 
 {- | The directory in which Lockstep built a new project's repository and has
 not yet published it, identified as the service sees it
