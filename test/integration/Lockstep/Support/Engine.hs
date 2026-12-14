@@ -60,7 +60,7 @@ import Text.Show (show)
 
 import Lockstep.Bard (bardSystem)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
-import Lockstep.Effects.Provider (Exchange (..), RoleRequest (..), Stream (..), endingConfirmed, invocationEnding, prepareRun, readStream)
+import Lockstep.Effects.Provider (Exchange (..), RoleRequest (..), Stream (..), endingConfirmed, endingUsage, invocationEnding, invocationStarted, prepareRun, readStream)
 import Lockstep.Effects.Vm (foundPrograms)
 import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, converseLive, endingOf)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
@@ -315,10 +315,11 @@ fixtureMachinery fixture =
           watch = do
             ending <- invocationEnding name
             stream <- readStream name
+            started <- invocationStarted name
             case ending of
               Nothing -> threadDelay 200000 >> watch
               Just how
-                | endingConfirmed how -> pure (RoleResult (endingOf how stream) (streamUsage stream) (streamActivity stream) (streamCostMicros stream))
+                | endingConfirmed how -> pure (RoleResult (endingOf how stream) (endingUsage how started (streamUsage stream)) (streamActivity stream) (streamCostMicros stream))
                 | otherwise -> pure (RoleResult (RoleUnsettled "the provider's receipt is no proof that it ended") (streamUsage stream) (streamActivity stream) (streamCostMicros stream))
         watch
   roleOf request

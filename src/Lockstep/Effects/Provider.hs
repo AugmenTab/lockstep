@@ -28,6 +28,8 @@ module Lockstep.Effects.Provider
   , Ending (..)
   , endingConfirmed
   , invocationEnding
+  , invocationStarted
+  , endingUsage
   , Stream (..)
   , readStream
   , strictSchema
@@ -62,7 +64,7 @@ import System.Posix.Files (setFileMode)
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Kernel.Engineering (Effort, Model, Reported (..), Usage (..), effortText, modelText)
+import Lockstep.Kernel.Engineering (Effort, Model, Reported (..), Usage (..), effortText, modelText, noUsage)
 import Lockstep.Kernel.Provider (Exchange (..), Options (..), Provider (..), providerText, verbosityText)
 
 -- | The folder of the exchange the account's runtime sees as its own (@/exchange/invocations@ there).
@@ -309,6 +311,25 @@ invocationEnding exchange = do
                   | t == T.pack "refused" -> EndedRefused (fromMaybe T.empty (textAt "detail" o))
                 _ -> EndedUnknown
         _ -> EndedUnknown
+
+{- | Whether the invoker started the CLI (@started.json@, written once its
+process exists): an invocation it refused without starting one used nothing.
+-}
+invocationStarted :: Exchange -> IO Bool
+invocationStarted exchange =
+  doesFileExist (exchangeDirectory exchange <> "/started.json")
+
+{- | What an ended invocation is known to have used: a request the invoker
+refused before starting the CLI used nothing, and that is known (else an
+account would wait on usage that cannot be unknown). One refused after the
+CLI ran (Codex using a native tool), or any other ending, used what its
+stream reported, which may be partial or nothing.
+-}
+endingUsage :: Ending -> Bool -> Reported -> Reported
+endingUsage ending started streamed =
+  case ending of
+    EndedRefused _ | not started -> ReportedFinal noUsage
+    _ -> streamed
 
 -- | What the CLI's stream says so far.
 data Stream

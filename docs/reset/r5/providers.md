@@ -36,6 +36,10 @@ The existing main account keeps its names (`lockstep-<instance>-provider`, volum
 with the same account id.
 
 Every invocation records its account, runtime, provider, effective options, budget and cost.
+Seen live: Claude Code reports a `total_cost_usd` on a subscription too, a notional figure (the
+first R5 Conversation reply said about $0.08). Lockstep records it with the invocation as the CLI
+said it. It shows and enforces cost only for a metered account, so nothing on a subscription
+account is presented as spending.
 Settlement, cancellation and recovery use the recorded account's runtime, never a current default.
 
 ## Authentication

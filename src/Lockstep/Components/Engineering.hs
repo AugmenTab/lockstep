@@ -16,6 +16,7 @@ module Lockstep.Components.Engineering
   , reviewTab
   , providerSettings
   , modelSettings
+  , roleModelRows
   ) where
 
 import Brigid.HTML.Attributes qualified as A
@@ -47,6 +48,8 @@ import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Engineering
   ( AcceptanceCase (..)
   , ContractTest (..)
+  , Effort
+  , Model
   , Requirement (..)
   , Stage (..)
   , Supersession (..)
@@ -211,12 +214,18 @@ workingBody view summary =
     , E.div [classes "actions"] [E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence so far"]]
     ]
 
--- | The model of each activity, as the run started with it.
+{- | The model of each activity, as the run started with it: its fixed role
+configurations, or for a run older than them, the one model it recorded.
+-}
 modelRows :: Eng.Run -> [(T.Text, T.Text)]
 modelRows run =
-  case Eng.runRoles run of
+  roleModelRows (Eng.runRoles run) (Eng.runModel run) (Eng.runEffort run)
+
+roleModelRows :: Maybe [S.RoleConfig] -> Model -> Maybe Effort -> [(T.Text, T.Text)]
+roleModelRows fixed recorded recordedEffort =
+  case fixed of
     Just roles -> fmap (\c -> (roleLabel (S.configRole c) <> " model", described (S.configModel c) (S.configEffort c))) roles
-    Nothing -> [("Model", described (Eng.runModel run) (Eng.runEffort run))]
+    Nothing -> [("Model", described recorded recordedEffort)]
  where
   described model effort = modelText model <> maybe "" ((" \183 effort " <>) . effortText) effort
 
@@ -368,7 +377,8 @@ evidence view context found =
         , summaryRow "Candidate" (maybe "None yet" (T.take 12 . commitIdText) (Eng.runCandidate run))
         , summaryRow "Result revision" (maybe "Not accepted" (\c -> commitIdText c <> " on lockstep/development") (Eng.runAccepted run))
         , summaryRow "Tokens" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
-        , summaryRow "Model" (modelText (Eng.runModel run) <> maybe "" ((" \183 effort " <>) . effortText) (Eng.runEffort run))
+        , -- Each activity's model as the run started with it: a run routed to Codex says Codex's model.
+          E.div [] (fmap (uncurry summaryRow) (modelRows run))
         , case (evidenceArtifact found, Eng.runArtifact run) of
             -- Kept only once every check passed on the candidate, bound to that verification by its digest.
             (Just artifact, _) ->
@@ -510,7 +520,7 @@ in or out with the CLI's own flow, in the account's own runtime.
 providerSettings :: DB.Entity S.ProviderAccount -> Account -> [Child grandparent]
 providerSettings entity account =
   [ E.div
-      ([classes "panel", A.id (panelId "account")] <> polling (panelId "account") (anyRunning && not waitingForCode))
+      ([classes "panel", A.id (panelId "account")] <> polling (panelId "account") (anyRunning && not standingStill))
       ( [ E.div
             [classes "run-top"]
             [ E.h2 [] [E.text (S.accountLabel stored)]
@@ -519,7 +529,7 @@ providerSettings entity account =
         , summaryRow "Provider" (providerLabel provider <> " \183 " <> authKindLabel (S.accountAuth stored) <> " \183 short name " <> S.accountName stored)
         , E.p [classes "settings-intro"] [E.text intro]
         , E.div
-            ([A.id (panelId "status")] <> polling (panelId "status") (running (accountStatus account) && waitingForCode))
+            ([A.id (panelId "status")] <> polling (panelId "status") (running (accountStatus account) && standingStill))
             [ summaryRow "Signed in" (signedInText (accountSignedIn account) (accountStatus account))
             , postForm (action CheckStatusAction) [E.button [submitType, classes "outline"] [E.text "Check again"]]
             ]
@@ -559,12 +569,14 @@ providerSettings entity account =
       Codex -> "Starts Codex's own device sign-in. Open the page it names, sign in with your ChatGPT account and enter the code it printed there; this page notices when it is done."
   running = maybe False ((== Nothing) . checkEnding)
   anyRunning = running (accountStatus account) || running (accountSignIn account)
-  {- While a Claude Code sign-in waits for its code the panel stands still, so
-  the link and the code field are not replaced under the person; only a
-  running check's line is refreshed. A Codex sign-in takes nothing here: its
-  panel refreshes until it ends.
+  {- Once the CLI has printed its sign-in address the panel stands still, so
+  what the person reads, selects or types (the link, Claude Code's code field,
+  Codex's one-time code) is not replaced under them; only a running check's
+  line is refreshed, and for Codex, which takes nothing here, one line saying
+  whether its sign-in is still waiting.
   -}
-  waitingForCode = provider == ClaudeCode && maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check))) (accountSignIn account)
+  standingStill = maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check))) (accountSignIn account)
+  progressId = panelId "signin-progress"
   polling target refreshing =
     if refreshing
       then
@@ -576,7 +588,7 @@ providerSettings entity account =
       else []
   signInBody check =
     case (checkEnding check, signInAddress (checkOutput check)) of
-      (Just ending, _) -> [E.p [classes "small"] [E.text ("This sign-in has ended: " <> endingText ending <> ". \"Signed in\" above shows the result.")]]
+      (Just ending, _) -> [E.p [classes "small", A.id progressId] [E.text ("This sign-in has ended: " <> endingText ending <> ". Press Check again above to see whether the account is signed in.")]]
       (Nothing, Nothing) -> [E.pre [classes "signin-output"] [E.text (if T.null (checkOutput check) then "Starting\8230" else checkOutput check)]]
       (Nothing, Just address) ->
         E.p [] [E.a [classes "primary", A.href (B.mkRawURL address), A.target HTML.Blank, A.rel HTML.Rel_NoOpener] [E.text ("Open " <> providerLabel provider <> "'s sign-in page")]]
@@ -588,7 +600,12 @@ providerSettings entity account =
                   , E.button [submitType, classes "primary"] [E.text "Send code"]
                   ]
               ]
-            Codex -> [E.pre [classes "signin-output"] [E.text (checkOutput check)]]
+            Codex ->
+              [ E.pre [classes "signin-output"] [E.text (checkOutput check)]
+              , E.p
+                  ([classes "small", A.id progressId] <> polling progressId True)
+                  [E.text "Waiting for you to finish on OpenAI's page. This line updates by itself; the code above stays as it is."]
+              ]
 
 {- | The sign-in page's address in what the CLI printed: its first word that
 begins with @https://@. Nothing until the CLI has printed it. The link's
@@ -603,7 +620,8 @@ signedInText :: Maybe SignedIn -> Maybe Check -> T.Text
 signedInText signed status =
   case (signed, status) of
     (Just s, _)
-      | signedIn s -> "Yes \183 " <> nonEmpty (signedInMethod s) <> " \183 " <> nonEmpty (signedInSubscription s) <> " subscription"
+      -- Codex names no plan: then none is said.
+      | signedIn s -> "Yes \183 " <> nonEmpty (signedInMethod s) <> (if T.null (signedInSubscription s) then "" else " \183 " <> signedInSubscription s <> " subscription")
       | otherwise -> "No \183 sign in below"
     (Nothing, Nothing) -> "Not checked yet"
     (Nothing, Just check) ->

@@ -99,7 +99,7 @@ def claim(directory):
         return False
 
 
-def environment(name, extra):
+def environment(name, extra, provider=PROVIDER):
     home = "/tmp/agent-home"
     os.makedirs(home, mode=0o700, exist_ok=True)
     # The container has no network; its only way out is the egress boundary, through the relay.
@@ -111,7 +111,7 @@ def environment(name, extra):
         # Inherited by everything it starts: whose a process is (invocation_of).
         "LOCKSTEP_INVOCATION": name,
     }
-    if PROVIDER == "codex":
+    if provider == "codex":
         own = {"CODEX_HOME": "/auth"}
     else:
         own = {
@@ -148,7 +148,8 @@ def common_run(request):
     effort = request.get("effort")
     if not isinstance(model, str) or not MODEL.fullmatch(model):
         return None, "model"
-    if not isinstance(tools, list) or not tools or any(t not in TOOLS for t in tools):
+    # An empty list is a role with no tools (the Bard): the CLI is then given no tool server at all.
+    if not isinstance(tools, list) or any(t not in TOOLS for t in tools):
         return None, "tools"
     if not isinstance(schema, dict) or not isinstance(system, str):
         return None, "schema"
@@ -177,18 +178,19 @@ def claude_argv(directory, request):
     budget = request.get("max_budget_usd")
     if budget is not None and (not isinstance(budget, str) or not BUDGET.fullmatch(budget) or float(budget) <= 0):
         return None, None, "max_budget_usd"
-    channel = os.path.join(directory, "channel")
-    mcp = {"mcpServers": {"lockstep": {"command": BRIDGE, "args": ["--channel", channel, "--tools", ",".join(tools)]}}}
-    write_json(directory, "mcp.json", mcp)
     argv = [CLI, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
-            "--model", model, "--tools", "", "--strict-mcp-config",
-            "--mcp-config", os.path.join(directory, "mcp.json"),
-            "--allowedTools", ",".join("mcp__lockstep__" + t for t in tools),
-            # --restricted: no settings file is read (not the sign-in volume's own settings.json
-            # either), so no hook, env, apiKeyHelper or plugin a person put there applies; the
-            # sign-in itself is not a setting and still works.
-            "--permission-mode", "dontAsk", "--restricted", "--disable-slash-commands",
-            "--json-schema", json.dumps(schema), "--append-system-prompt", system]
+            "--model", model, "--tools", "", "--strict-mcp-config"]
+    if tools:
+        channel = os.path.join(directory, "channel")
+        mcp = {"mcpServers": {"lockstep": {"command": BRIDGE, "args": ["--channel", channel, "--tools", ",".join(tools)]}}}
+        write_json(directory, "mcp.json", mcp)
+        argv += ["--mcp-config", os.path.join(directory, "mcp.json"),
+                 "--allowedTools", ",".join("mcp__lockstep__" + t for t in tools)]
+    # --restricted: no settings file is read (not the sign-in volume's own settings.json either),
+    # so no hook, env, apiKeyHelper or plugin a person put there applies; the sign-in itself is
+    # not a setting and still works.
+    argv += ["--permission-mode", "dontAsk", "--restricted", "--disable-slash-commands",
+             "--json-schema", json.dumps(schema), "--append-system-prompt", system]
     if effort is not None:
         argv += ["--effort", effort]
     if compact is not None:
@@ -228,7 +230,6 @@ def codex_argv(directory, request):
         return None, None, "output_tokens"
     if request.get("max_budget_usd") is not None:
         return None, None, "max_budget_usd"
-    channel = os.path.join(directory, "channel")
     write_json(directory, "schema.json", schema)
     config = [
         ("model_catalog_json", toml(CODEX_CATALOG)),
@@ -237,13 +238,17 @@ def codex_argv(directory, request):
         ("forced_login_method", toml("chatgpt")),
         ("cli_auth_credentials_store", toml("file")),
         ("check_for_update_on_startup", "false"),
-        ("mcp_servers.lockstep.command", toml(BRIDGE)),
-        ("mcp_servers.lockstep.args", toml(["--channel", channel, "--tools", ",".join(tools)])),
-        ("mcp_servers.lockstep.default_tools_approval_mode", toml("approve")),
-        ("mcp_servers.lockstep.startup_timeout_sec", "30"),
-        ("mcp_servers.lockstep.tool_timeout_sec", "1800"),
-        ("developer_instructions", toml(system)),
     ]
+    if tools:
+        channel = os.path.join(directory, "channel")
+        config += [
+            ("mcp_servers.lockstep.command", toml(BRIDGE)),
+            ("mcp_servers.lockstep.args", toml(["--channel", channel, "--tools", ",".join(tools)])),
+            ("mcp_servers.lockstep.default_tools_approval_mode", toml("approve")),
+            ("mcp_servers.lockstep.startup_timeout_sec", "30"),
+            ("mcp_servers.lockstep.tool_timeout_sec", "1800"),
+        ]
+    config.append(("developer_instructions", toml(system)))
     if effort is not None:
         config.append(("model_reasoning_effort", toml(effort)))
     if context is not None:
@@ -293,8 +298,13 @@ def auth_argv(kind, request):
 
 
 def codex_status():
-    """Codex's "login status", said as Claude Code's status says it (no address, no key)."""
-    env = environment("status", {})
+    """Codex's "login status", said as Claude Code's status says it (no address, no key).
+
+    It runs as the status invocation's own process, whose environment is the CLIs' (it has no
+    LOCKSTEP_PROVIDER), so Codex's own environment is asked for by name: with the default, Codex
+    would look for its sign-in in an empty home and always say it is not logged in.
+    """
+    env = environment("status", {}, "codex")
     done = subprocess.run([CODEX, "login", "status"], capture_output=True, env=env, timeout=50)
     said = (done.stdout + done.stderr).decode(errors="replace")
     logged = "Logged in" in said and "Not logged in" not in said

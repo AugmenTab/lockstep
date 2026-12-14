@@ -54,7 +54,9 @@ import Lockstep.Effects.Provider
   , answerToolCall
   , cancelInvocation
   , endingConfirmed
+  , endingUsage
   , invocationEnding
+  , invocationStarted
   , pendingToolCalls
   , prepareRun
   , readStream
@@ -524,13 +526,15 @@ invokeWith deadlines place request shouldCancel = do
       outcome <- loop deadline inFlight cancelled `onException` (cancelInvocation name >> stopAll)
       settled <- stopAll
       stream <- readStream name
+      started <- invocationStarted name
       let
         ending =
           case (outcome, settled) of
             (Nothing, _) -> RoleUnsettled (T.pack "The provider did not confirm that the invocation and every process it started ended, even after it was cancelled.")
             (Just _, Left reason) -> RoleUnsettled (T.pack "A process the role started could not be confirmed ended (" <> reason <> T.pack ").")
             (Just how, Right ()) -> endingOf how stream
-      pure (RoleResult ending (streamUsage stream) (streamActivity stream) (streamCostMicros stream))
+        usage = maybe (streamUsage stream) (\how -> endingUsage how started (streamUsage stream)) outcome
+      pure (RoleResult ending usage (streamActivity stream) (streamCostMicros stream))
  where
   name = requestExchange request
   {- Just how the invoker says it ended, every process gone; Nothing if it

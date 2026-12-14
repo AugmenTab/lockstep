@@ -15,10 +15,11 @@ import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import Lockstep.Components.Engineering (providerSettings)
 import Lockstep.Data.Schedule qualified as S
 import Lockstep.Database qualified as DB
-import Lockstep.Effects.Provider (Ending (..))
+import Lockstep.Effects.Provider (Ending (..), endingUsage)
+import Lockstep.Kernel.Engineering (Reported (..), Usage (..), noUsage)
 import Lockstep.Kernel.Identity (parseIdentity)
 import Lockstep.Kernel.Provider (AuthKind (..), Provider (..))
-import Lockstep.ProviderAccount (Account (..), Check (..))
+import Lockstep.ProviderAccount (Account (..), Check (..), withoutEscapes)
 
 address :: T.Text
 address =
@@ -61,7 +62,41 @@ tests :: TestTree
 tests =
   testGroup
     "Lockstep.Components.Engineering provider panel"
-    [ testCase "a sign-in that has not printed its address yet: the panel refreshes and shows what was printed" $
+    [ testCase "a provider request refused before its CLI started used nothing, and that is known; one refused after it ran used what it reported" $ do
+        let
+          reported = ReportedPartial (Usage 900 40 0 0)
+          refused = EndedRefused (T.pack "tools")
+        -- Seen live: a refused Bard request counted as unknown usage, and its account's next briefing waited for good.
+        endingUsage refused False ReportedNone @?= ReportedFinal noUsage
+        endingUsage refused True reported @?= reported
+        endingUsage refused True ReportedNone @?= ReportedNone
+        endingUsage (EndedExited 0) False ReportedNone @?= ReportedNone
+        endingUsage EndedLost True reported @?= reported
+    , testCase "Codex's coloured sign-in output, as read, is plain text: its address becomes the sign-in link" $ do
+        let
+          esc = T.singleton '\ESC'
+          coloured =
+            T.pack "Welcome to Codex [v"
+              <> esc
+              <> T.pack "[90m0.177.4"
+              <> esc
+              <> T.pack "[0m]\n   "
+              <> esc
+              <> T.pack "[94mhttps://auth.openai.com/codex/device"
+              <> esc
+              <> T.pack "[0m\n   "
+              <> esc
+              <> T.pack "[94m1RS1-KHEB2"
+              <> esc
+              <> T.pack "[0m\n"
+          plain = withoutEscapes coloured
+        plain @?= T.pack "Welcome to Codex [v0.177.4]\n   https://auth.openai.com/codex/device\n   1RS1-KHEB2\n"
+        withAccount (T.pack "codex1") Codex $ \account -> do
+          let
+            html = render account Nothing (Just (signIn plain Nothing))
+          assertBool "the address is a link" (T.pack "href=\"https://auth.openai.com/codex/device\"" `T.isInfixOf` html)
+          assertBool "the code is shown" (T.pack "1RS1-KHEB2" `T.isInfixOf` html)
+    , testCase "a sign-in that has not printed its address yet: the panel refreshes and shows what was printed" $
         panel Nothing (Just (signIn (T.pack "Opening browser to sign in\8230") Nothing)) $ \html -> do
           occurrences "hx-trigger=\"every 2s\"" html @?= 1
           occurrences "hx-select=\"#provider-account\"" html @?= 1
@@ -97,7 +132,7 @@ tests =
           occurrences "hx-select=\"#provider-account-claude2\"" html @?= 1
           occurrences "id=\"provider-account\"" html @?= 0
           occurrences "/settings/accounts/6f1c1a52-4a51-4c1e-9b51-2a8a3c1d0e11/sign-in" html @?= 1
-    , testCase "a Codex device sign-in: the page and the printed code are shown, nothing is typed here, and the panel refreshes until it ends" $
+    , testCase "a Codex device sign-in: the page and the printed code stand still to be copied; only the line saying it waits refreshes" $
         withAccount (T.pack "codex1") Codex $ \a -> do
           let
             html = render a Nothing (Just (signIn (T.pack "Open https://auth.openai.com/codex/device and enter ABCD-1234") Nothing))
@@ -105,4 +140,19 @@ tests =
           occurrences "href=\"https://auth.openai.com/codex/device\"" html @?= 1
           occurrences "ABCD-1234" html @?= 1
           occurrences "hx-trigger=\"every 2s\"" html @?= 1
+          occurrences "hx-select=\"#provider-account-codex1\"" html @?= 0
+          occurrences "hx-select=\"#provider-signin-progress-codex1\"" html @?= 1
+          occurrences "id=\"provider-signin-progress-codex1\"" html @?= 1
+    , testCase "a Codex sign-in that has ended: the line that was refreshing says so, refreshes no more, and asks for a check" $
+        withAccount (T.pack "codex1") Codex $ \a -> do
+          let
+            html = render a Nothing (Just (signIn (T.pack "Open https://auth.openai.com/codex/device and enter ABCD-1234") (Just (EndedExited 0))))
+          occurrences "hx-trigger" html @?= 0
+          occurrences "id=\"provider-signin-progress-codex1\"" html @?= 1
+          assertBool "it asks for a check" (occurrences "Press Check again" html == 1)
+    , testCase "a Codex sign-in that has not printed its address yet: the panel refreshes until it does" $
+        withAccount (T.pack "codex1") Codex $ \a -> do
+          let
+            html = render a Nothing (Just (signIn (T.pack "Welcome to Codex") Nothing))
+          occurrences "hx-select=\"#provider-account-codex1\"" html @?= 1
     ]

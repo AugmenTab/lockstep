@@ -17,6 +17,7 @@ module Lockstep.ProviderAccount
   , Check (..)
   , SignedIn (..)
   , readAccount
+  , withoutEscapes
   , checkStatus
   , startSignIn
   , sendSignInCode
@@ -101,7 +102,25 @@ readAccount stateDirectory runtime = do
       , accountSignIn = signIn
       }
  where
-  look name = Check name <$> rawOutput (exchangeOf runtime name) <*> invocationEnding (exchangeOf runtime name)
+  look name = Check name . withoutEscapes <$> rawOutput (exchangeOf runtime name) <*> invocationEnding (exchangeOf runtime name)
+
+{- | What a CLI printed, without its terminal control sequences (colours and
+cursor moves; Codex colours its sign-in address and code): a control
+sequence introducer (ESC [), its parameter and intermediate bytes and its
+final byte, or ESC and the one character after it. Shown on a page, they
+would be noise, and an address wrapped in them would not be recognized.
+-}
+withoutEscapes :: T.Text -> T.Text
+withoutEscapes output =
+  case T.breakOn (T.singleton '\ESC') output of
+    (before, rest)
+      | T.null rest -> before
+      | otherwise -> before <> withoutEscapes (afterEscape (T.drop 1 rest))
+ where
+  afterEscape rest =
+    case T.uncons rest of
+      Just ('[', sequence') -> T.drop 1 (T.dropWhile (\c -> c >= ' ' && c <= '?') sequence')
+      _ -> T.drop 1 rest
 
 -- | The status's JSON answer (Claude Code's own, or the invoker's for Codex).
 signedInOf :: Check -> Maybe SignedIn

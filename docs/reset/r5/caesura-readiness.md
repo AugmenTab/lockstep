@@ -1,7 +1,8 @@
 # Caesura readiness: a note for the dogfood after R5
 
 Status: **prepared; nothing run.** In R5 nothing was fetched, built or changed for Caesura, no
-provider budget was spent on it, and no earlier halted Caesura result was used. This note reads
+provider budget was spent on it, and no earlier halted Caesura result was used. The section on
+R5's live demo below records what the demo (not Caesura) showed. This note reads
 only Lockstep's own tooling in this repository. A successful R5 demonstration does not qualify
 Caesura.
 
@@ -60,6 +61,26 @@ Android build, if its PRD requires one) must run in the isolated environment.
 - Before Caesura's launch, run a **zero-token check** in a real VM: provision, then
   `flutter --version`, `flutter analyze` and `flutter test` on a trivial template project, offline.
   This shows availability without a provider call.
+
+## What R5's live demo showed that bears on a Caesura run
+
+The R5 demo (two Python projects, one on Claude Code and one on Codex) ran on subscriptions only.
+These points come from it, not from Caesura:
+
+- **Cost per Work Unit.** One small Work Unit (Planner, Implementer, Reviewer) took about 85k to 120k
+  tokens on either provider, most of it cached input the model re-read. A Caesura milestone of
+  many units needs an account allowance sized from that, not from output tokens.
+- **Shared protected test files cascade.** When a later Work Unit's Contract rewrote a test file an
+  earlier, accepted unit's Contract protects (`test_tally.py`), Lockstep correctly re-planned the
+  earlier unit, and its new Contract proposed dropping all four accepted checks. Lockstep held that
+  weakening for a person; it was answered, not approved. That cost about 180k tokens before the
+  question. For Caesura, a plan whose units each own their test files (or whose shared test file
+  only grows) avoids this. It is a planning convention to state in the Planner's Skills, not a
+  code change.
+- **Fixed during the demo.** The invoker refused every tool-less request, so the Bard could not run
+  on either provider; a refused request was recorded as unknown usage and held its account; the
+  run evidence named the installation's model for a Codex run; Codex's status check read an empty
+  home; and the Codex sign-in panel refreshed under the person. Each has a regression test.
 
 Open questions for the owner, with Caesura's PRD: whether an Android artifact is required for the
 first milestone, and, if it is and the arm64 tools do not run, whether to use an x86-64 Linux

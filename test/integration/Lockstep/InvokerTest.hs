@@ -27,7 +27,7 @@ import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, test
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Effects.Process (Cancel, cancelRun, newCancel, runDirect)
+import Lockstep.Effects.Process (Cancel, RunResult (..), cancelRun, newCancel, runDirect)
 import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
 
 tests :: TestTree
@@ -40,7 +40,40 @@ tests =
       , testCase "an invocation cancelled before it was taken never starts" neverLate
       , testCase "a process that left the CLI's group is ended before the receipt says the invocation settled" escaped
       , testCase "a receipt a stopped container left unsettled or unreadable is replaced: lost, settled, never started" unsettledReceipts
+      , testCase "R5: a role with no tools (the Bard) is run with no tool server, not refused" toolless
+      , testCase "R5: a Codex account's status, run as the status invocation's own process, reads that account's sign-in" codexStatus
       ]
+
+{- | A Codex status runs the invoker again as the invocation's process, with
+the environment the CLIs get (no LOCKSTEP_PROVIDER): it must still give Codex
+its own sign-in folder. Seen live: it did not, and a signed-in account was
+said to be signed out. The stand-in @codex@ says it is logged in only when it
+is pointed at @/auth@.
+-}
+codexStatus :: Assertion
+codexStatus = do
+  present <- doesFileExist codex
+  when present $ assertFailure "this container has a real Codex at the invoker's path; the test will not replace it"
+  BS.writeFile codex "#!/bin/sh\nif [ \"$CODEX_HOME\" = /auth ]; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; fi\n"
+  setFileMode codex 0o755
+  invoker <- makeAbsolute "runtime/provider/invoker"
+  cancel <- newCancel
+  result <-
+    runDirect
+      cancel
+      RunSpec
+        { runArgv = ["python3", T.pack invoker, "codex-status"]
+        , runDirectory = "/"
+        , runEnvironment = runnerEnvironment "/root"
+        , runLimits = Limits {limitWallMillis = 60000, limitStdoutBytes = 65536, limitStderrBytes = 65536}
+        }
+  removePathForcibly codex
+  said <- either (assertFailure . ("the status did not run: " <>) . T.unpack) (pure . TE.decodeUtf8 . resultStdout) result
+  assertEqual "the account is said to be signed in, with ChatGPT" "{\"loggedIn\": true, \"authMethod\": \"chatgpt\", \"subscriptionType\": \"\"}\n" said
+
+codex :: FilePath
+codex =
+  "/usr/local/bin/codex"
 
 root :: FilePath
 root =
@@ -70,6 +103,9 @@ startInvoker = do
     \case \"$PWD\" in\n\
     \  */escaping) setsid sleep 302 > /dev/null 2>&1 < /dev/null & echo $! > "
       <> TE.encodeUtf8 (T.pack escapedRecord)
+      <> "; exit 0 ;;\n\
+         \  */toolless) printf '%s\\n' \"$@\" > "
+      <> TE.encodeUtf8 (T.pack toollessRecord)
       <> "; exit 0 ;;\n\
          \esac\n\
          \sleep 300 &\n\
@@ -103,16 +139,25 @@ request :: Int -> BS.ByteString
 request seconds =
   TE.encodeUtf8 (T.pack ("{\"v\":1,\"kind\":\"status\",\"timeout_seconds\":" <> show seconds <> "}"))
 
--- | A new invocation, its request written last (as the service writes it, by rename).
+-- | A new status invocation, its request written last (as the service writes it, by rename).
 submit :: String -> Int -> [String] -> IO FilePath
-submit name seconds before = do
+submit name seconds before =
+  submitRequest name before (request seconds)
+
+submitRequest :: String -> [String] -> BS.ByteString -> IO FilePath
+submitRequest name before body = do
   let
     directory = root <> "/" <> name
   createDirectoryIfMissing True directory
   for_ before $ \file -> BS.writeFile (directory <> "/" <> file) ""
-  BS.writeFile (directory <> "/.request.tmp") (request seconds)
+  BS.writeFile (directory <> "/.request.tmp") body
   renameFile (directory <> "/.request.tmp") (directory <> "/request.json")
   pure directory
+
+-- | Where the stand-in CLI of the invocation @toolless@ writes its arguments, one per line.
+toollessRecord :: FilePath
+toollessRecord =
+  "/tmp/lockstep-invoker-toolless.args"
 
 exitOf :: FilePath -> IO T.Text
 exitOf directory = do
@@ -204,6 +249,27 @@ escaped = do
   recorded <- TE.decodeUtf8 <$> BS.readFile escapedRecord
   pid <- maybe (assertFailure ("no process number: " <> T.unpack recorded)) pure (readMaybe (T.unpack (T.strip recorded)))
   assertBool "the process it left was ended before the receipt" . not =<< running pid
+
+{- | A role with no tools (the Bard) is run, not refused, and its CLI is given
+no tool server: nothing but the answer's shape. Seen live: the invoker refused
+every tool-less request, so no briefing could be written on either provider.
+-}
+toolless :: Assertion
+toolless = do
+  removePathForcibly toollessRecord
+  directory <-
+    submitRequest
+      "toolless"
+      ["prompt.txt"]
+      "{\"v\":1,\"kind\":\"run\",\"provider\":\"claude-code\",\"timeout_seconds\":60,\"model\":\"opus\",\"tools\":[],\"schema\":{\"type\":\"object\"},\"system\":\"Answer.\"}"
+  outcome <- exitOf directory
+  assertBool ("it ran and exited: " <> T.unpack outcome) ("\"exited\"" `T.isInfixOf` outcome)
+  arguments <- T.lines . TE.decodeUtf8 <$> BS.readFile toollessRecord
+  assertBool ("no tool server is configured: " <> show arguments) ("--mcp-config" `L.notElem` arguments && "--allowedTools" `L.notElem` arguments)
+  assertBool "and no other may load" ("--strict-mcp-config" `L.elem` arguments)
+  assertBool "no built-in tool either" (["--tools", ""] `L.isInfixOf` arguments)
+  mcp <- doesFileExist (directory <> "/mcp.json")
+  assertBool "no tool server file is written" (not mcp)
 
 unsettledReceipts :: Assertion
 unsettledReceipts =

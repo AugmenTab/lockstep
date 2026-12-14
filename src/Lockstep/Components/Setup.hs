@@ -297,7 +297,7 @@ section advanced step draft =
       , E.p [classes "setup-intro"] [E.text (T.pack "Use the recommended setup. Your Engineer will be responsible for this repository.")]
       , E.div
           [classes "setup-fields"]
-          ( [ selectField F.providerField (T.pack "AI provider") (providerChoiceToText (draftProvider draft)) (fmap (\p -> Option (providerChoiceToText p) (providerChoiceLabel p) (providerChoiceAvailable p)) (enumerate :: [ProviderChoice])) (T.pack "Provider accounts are configured in application Settings.") []
+          ( [ selectField F.providerField (T.pack "AI provider") (providerChoiceToText (draftProvider draft)) (fmap (\p -> Option (providerChoiceToText p) (providerChoiceLabel p) True) (L.filter providerChoiceAvailable (enumerate :: [ProviderChoice]))) (T.pack "Each activity uses the installation's account (Settings, Model configuration). Once the project exists, its Settings can choose another account, Claude Code or Codex, for any activity.") []
             , selectField F.environmentField (T.pack "Development environment") (environmentChoiceToText (draftEnvironment draft)) (fmap (\e -> Option (environmentChoiceToText e) (environmentChoiceLabel e) True) (enumerate :: [EnvironmentChoice])) (T.pack "Routine preparation happens within delegated authority.") []
             ]
               <> [ areaField F.constraintsField (T.pack "Technical requirements (optional)") (draftConstraints draft) (T.pack "Languages, libraries, tooling or other constraints the Engineer must respect.") (T.pack "e.g. Flutter, Android first; reuse existing scripts") []

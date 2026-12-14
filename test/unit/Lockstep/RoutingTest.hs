@@ -11,6 +11,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 
 import Lockstep.Capacity (configurationProblems, effectiveRoles)
+import Lockstep.Components.Engineering (roleModelRows)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.Schedule qualified as S
@@ -123,6 +124,13 @@ tests =
           assertBool "the origin says the inherited model was replaced" (contains "is not offered by" origin && contains "gpt-6.3-astra" origin)
           fmap S.configAccount implementation @?= Just (mainId f)
           fmap S.configModel implementation @?= Just (opus f)
+    , testCase "a run's evidence names each activity's model as the run fixed it: Codex's for planning routed there, never the installation's one model" $
+        withFixture $ \f -> do
+          let
+            roles = [(override Planner) {S.overrideAccount = Just (codexId f)}]
+            fixed = traverse (configFor f roles Nothing) [Planner, Implementer]
+          roleModelRows fixed (opus f) Nothing @?= [(T.pack "Planner model", T.pack "gpt-6.3-astra \183 effort high"), (T.pack "Implementer model", T.pack "opus \183 effort high")]
+          roleModelRows Nothing (opus f) (Just EffortHigh) @?= [(T.pack "Model", T.pack "opus \183 effort high")]
     , testCase "an Engineer's override wins part by part; what it leaves out (account, options, guidance, fallback) is inherited" $
         withFixture $ \f -> do
           let

@@ -65,7 +65,6 @@ import Lockstep.Data.ProjectConfiguration
   , ProjectKind (..)
   , deliveryLabel
   , environmentChoiceLabel
-  , providerChoiceLabel
   , workSourceKindLabel
   )
 import Lockstep.Data.Repository qualified as Repository
@@ -470,7 +469,6 @@ projectSettings inherited view message =
               , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
               , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
               , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
-              , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
               , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
               , summaryRow (T.pack "Delivery") (deliveryLabel (configDelivery config))
               ]
