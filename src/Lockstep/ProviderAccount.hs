@@ -9,9 +9,10 @@ invocation there; the service only reads what the CLI printed, and never sees
 a credential. The latest check's and sign-in's names are kept in the state
 directory per account (the main account's under the names R2 gave them), so
 the page finds them again. A sign-in or sign-out is begun only by
-'Lockstep.Capacity.beginAuthChange', which names it and records it on the
-account, once the one before it has ended (a person's new sign-in first ends
-one still running, 'endAuth'); an ended one's files are removed.
+'Lockstep.Capacity.beginAuthChange', which names it and commits it on the
+account, once the one before it was closed (a person's new sign-in first ends
+one still running, 'endAuth'), and only then published
+('Lockstep.Capacity.publishAuthChange'); an ended one's files are removed.
 -}
 module Lockstep.ProviderAccount
   ( runtimeOf
@@ -27,6 +28,8 @@ module Lockstep.ProviderAccount
   , AuthOperation (..)
   , authName
   , launchAuth
+  , exchangeOf
+  , authProgress
   , authEnded
   , endAuth
   , awaitAuth
@@ -52,7 +55,7 @@ import System.IO (FilePath)
 import Lockstep.Data.Schedule (ProviderAccount, accountRuntime)
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Provider (Ending (..), Exchange (..), Login (..), cancelInvocation, endingConfirmed, exchangeDirectory, invocationEnding, prepareLogin, prepareLogout, prepareStatus, rawOutput, removeInvocation, sendLoginCode)
-import Lockstep.Kernel.Provider (AuthKind (..), Provider, Runtime (..), mainRuntime, signInMatches)
+import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider, Runtime (..), mainRuntime, signInMatches)
 
 runtimeOf :: DB.Entity ProviderAccount -> Runtime
 runtimeOf account =
@@ -223,8 +226,10 @@ open and reads the code the page shows; Codex prints an address and a code to
 enter there; a metered Claude Code account signs in to the Claude Console, a
 metered Codex account cannot be signed in to,
 'Lockstep.Kernel.Provider.authSupported'), or its sign-out (only its own
-credentials). Begun only by 'Lockstep.Capacity.beginAuthChange', once the one
-before it has ended: that one's record is removed, nothing is cancelled.
+credentials). Published only by 'Lockstep.Capacity.publishAuthChange', once
+its authority is committed and while it is the account's open last one; the
+one before it was closed: its files are removed if it ended, nothing is
+cancelled.
 -}
 launchAuth :: FilePath -> Runtime -> AuthKind -> AuthOperation -> T.Text -> IO (Either T.Text ())
 launchAuth stateDirectory runtime kind operation name = do
@@ -239,18 +244,27 @@ launchAuth stateDirectory runtime kind operation name = do
     Left problem -> pure (Left problem)
     Right () -> Right () <$ record file name
 
-{- | Whether the sign-in or sign-out of that name has ended, confirmed: its
-receipt says it settled, or it is gone (an invocation is removed only once it
-has ended, and one never handed over never ran).
+{- | Where the sign-in or sign-out of that name stands in the exchange: its
+receipt confirms it ended; or its request is not there (never published, or
+removed once it had ended); or it may run. Whether an unpublished one may
+still be published is the account's to say ('Lockstep.Capacity.closeAuthChange').
 -}
-authEnded :: Runtime -> T.Text -> IO Bool
-authEnded runtime name = do
+authProgress :: Runtime -> T.Text -> IO AuthProgress
+authProgress runtime name = do
   let
     exchange = exchangeOf runtime name
   ending <- invocationEnding exchange
-  case ending of
-    Just how -> pure (endingConfirmed how)
-    Nothing -> not <$> doesFileExist (exchangeDirectory exchange <> "/request.json")
+  published <- doesFileExist (exchangeDirectory exchange <> "/request.json")
+  pure $ case ending of
+    Just how | endingConfirmed how -> AuthEnded
+    _
+      | published -> AuthRunning
+      | otherwise -> AuthUnpublished
+
+-- | Whether the sign-in or sign-out of that name is not running: ended, confirmed, or not published.
+authEnded :: Runtime -> T.Text -> IO Bool
+authEnded runtime name =
+  (/= AuthRunning) <$> authProgress runtime name
 
 {- | Ends the sign-in or sign-out of that name if it has not ended: cancelled,
 then waited for (30 seconds at most). Whether it has ended, confirmed: until

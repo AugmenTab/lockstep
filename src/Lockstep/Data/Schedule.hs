@@ -165,9 +165,14 @@ data ProviderAccount
   -}
   , accountAuthChange :: Maybe T.Text
   {- ^ the last sign-in or sign-out begun on it (its invocation's name in the
-  exchange): its sign-in gate is lifted only by a check made after that one
-  ended, and while it was still the last; no other may begin before it has
-  ended
+  exchange), recorded before its request is published: its sign-in gate is
+  lifted only by a check made after that one was closed, and while it was
+  still the last; no other may begin before it is closed
+  -}
+  , accountAuthClosedAt :: Maybe Time.UTCTime
+  {- ^ when that sign-in or sign-out was closed: confirmed ended, or abandoned
+  before its request was published (then it never will be). None while it is
+  open: it may be published, or may still run.
   -}
   }
 
@@ -234,6 +239,7 @@ newAccount name label provider auth now =
     , accountSpendLimitMicros = Nothing
     , accountInvocationCapMicros = Nothing
     , accountAuthChange = Nothing
+    , accountAuthClosedAt = Nothing
     }
 
 providerField :: O.FieldDefinition O.NotNull Provider

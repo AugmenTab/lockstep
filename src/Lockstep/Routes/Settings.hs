@@ -31,7 +31,7 @@ import Orb qualified
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Capacity (Installation (..), accountOf, addAccount, beginAuthChange, configurationProblems, disconnectAccount, effectiveRoles, mainAccount, providerAccounts, reconnectAccount, releaseHoldOf, saveAccountOf, saveLimits, settleSignIn)
+import Lockstep.Capacity (Installation (..), accountOf, addAccount, beginAuthChange, closeAuthChange, configurationProblems, disconnectAccount, effectiveRoles, mainAccount, providerAccounts, publishAuthChange, reconnectAccount, releaseHoldOf, saveAccountOf, saveLimits, settleSignIn)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (settingsPage)
 import Lockstep.Data.Engineering qualified as Eng
@@ -49,7 +49,7 @@ import Lockstep.Kernel.Enum (parseEnumText)
 import Lockstep.Kernel.Identity (ProviderAccountId)
 import Lockstep.Kernel.Provider (AuthKind (..), authKindText, providerText)
 import Lockstep.Kernel.Schedule (HostSize (..))
-import Lockstep.ProviderAccount (AuthOperation (..), authEnded, authName, awaitAuth, checkSignIn, endAuth, launchAuth, readAccount, runtimeOf, sendSignInCode)
+import Lockstep.ProviderAccount (AuthOperation (..), authName, authProgress, awaitAuth, checkSignIn, endAuth, launchAuth, readAccount, runtimeOf, sendSignInCode)
 import Lockstep.Routes.Common (ProviderAction (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, typedEffort, wholeNumber)
@@ -416,39 +416,49 @@ instance Orb.HasHandler ProviderActionPost where
               stored = DB.entity entity
               runtime = runtimeOf entity
               kind = S.accountAuth stored
-              lastChange = (>>= S.accountAuthChange . DB.entity) <$> accountOf key
+              -- The last sign-in or sign-out, closed if it may be ('closeAuthChange').
+              closing = closeAuthChange key (authProgress runtime)
               {- A check is made only once the account's last sign-in or
-              sign-out has ended, and what it said is applied with the
-              account's row locked: only a confirmed sign-in of its method,
-              with that one still the last, lifts its gate ('settleSignIn'). -}
+              sign-out is closed (ended, confirmed, or abandoned before it was
+              published), and what it said is applied with the account's row
+              locked: only a confirmed sign-in of its method, with that one
+              still the last, lifts its gate ('settleSignIn'). -}
               checked = do
-                after <- lastChange
-                ended <- liftIO (maybe (pure True) (authEnded runtime) after)
-                if not ended
+                (after, closed) <- closing
+                if not closed
                   then pure (Left (T.pack "A sign-in or sign-out of this account is still running; finish it, or wait for it to end, then press Check again."))
                   else do
                     said <- liftIO (checkSignIn directory runtime kind)
                     for_ said (settleSignIn key after)
                     pure (void said)
               {- Its credentials change only while nothing runs on it, and once
-              the last sign-in or sign-out has ended (one still running is
-              cancelled first, and its end confirmed); the new one is named,
-              recorded and its gate set as it is handed over ('beginAuthChange'). -}
+              the last sign-in or sign-out is closed (one still running is
+              cancelled first, and closed once its end is confirmed). The new
+              one is named, and committed with its gate set
+              ('beginAuthChange'), before its request is published
+              ('publishAuthChange'). -}
               changing operation = do
-                prior <- lastChange
-                for_ prior (liftIO . endAuth runtime)
+                (prior, closed) <- closing
+                if closed then pure () else for_ prior (liftIO . void . endAuth runtime) >> void closing
                 name <- liftIO (authName operation)
-                begun <- beginAuthChange key (authEnded runtime) (launchAuth directory runtime kind operation) name
-                pure (name <$ begun)
+                begun <- beginAuthChange key name
+                case begun of
+                  Left problem -> pure (Left problem)
+                  Right () -> (name <$) <$> publishAuthChange key name (launchAuth directory runtime kind operation)
             done <-
               case action of
                 CheckStatusAction -> checked
                 SignInAction -> void <$> changing SigningIn
-                -- The code goes only to the sign-in the page showed it from, while that is still the account's last and running.
+                {- The code goes only to the sign-in the page showed it from,
+                while that is still the account's last, published and not
+                closed (an abandoned one is closed here, never sent to). -}
                 SendCodeAction -> do
-                  current <- lastChange
-                  sent <- liftIO (sendSignInCode runtime current (providerFormSignIn form) (providerFormCode form))
-                  either (pure . Left) (const checked) sent
+                  (current, closed) <- closing
+                  if closed
+                    then pure (Left (T.pack "That sign-in has ended. Start signing in again."))
+                    else do
+                      sent <- liftIO (sendSignInCode runtime current (providerFormSignIn form) (providerFormCode form))
+                      either (pure . Left) (const checked) sent
                 -- Then whether it is signed in is checked, once the sign-out has ended.
                 SignOutAction -> do
                   begun <- changing SigningOut

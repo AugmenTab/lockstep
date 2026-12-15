@@ -84,6 +84,21 @@ before a sign-out cannot lift that sign-out's gate. The code form carries the na
 it was shown for. A code is given only to that sign-in, while it runs and is still the account's
 current one. Disconnecting, reconnecting and recovery never clear the gate or the recorded change.
 
+A change's authority is durable before anything is handed over:
+
+- **Begin:** one locked transaction records the change's name and the closed gate on the
+  account, marks it open (`auth_change_closed_at` empty), and commits. Nothing has been written
+  to the exchange yet.
+- **Publish:** a second locked transaction writes its request, but only while it is still the
+  account's last change and still open.
+- **Close:** a check or a new change first closes the last change under the same lock. It is
+  closed when its receipt confirms it ended, or abandoned when its request was never written.
+  A change that was abandoned is never published late. One whose request was written stays open,
+  and may be running, until its end is confirmed.
+
+So a crash or failure at any point leaves either an open change that holds the account, or an
+abandoned one that never runs. It never leaves a credential-changing process that nothing tracks.
+
 ## What each CLI may do
 
 - Claude Code runs with `--restricted` (no settings file), `--tools ""` (no built-in tool), with

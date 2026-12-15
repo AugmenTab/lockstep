@@ -50,6 +50,8 @@ module Lockstep.Capacity
   , clearProviderLimit
   , recordSignInNeeded
   , beginAuthChange
+  , publishAuthChange
+  , closeAuthChange
   , settleSignIn
   , holdingDevelopment
   , developmentReleased
@@ -101,7 +103,7 @@ import Lockstep.Effects.Vm qualified as Vm
 import Lockstep.Events (ensureCounter)
 import Lockstep.Kernel.Engineering (Role (..), Stage (..), activityLabel, parseModel, usageTotal)
 import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId)
-import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), authSupported, defaultModelFor, effortProblem, mergeOptions, modelProblem, noOptions, optionsProblem, providerLabel, runtimeNameValid)
+import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider (..), authSupported, defaultModelFor, effortProblem, mergeOptions, modelProblem, noOptions, optionsProblem, providerLabel, runtimeNameValid)
 import Lockstep.Kernel.Queue (Edge, skippedAhead)
 import Lockstep.Kernel.Schedule
   ( Allocation (..)
@@ -978,51 +980,105 @@ recordSignInNeeded account =
       now <- liftIO Time.getCurrentTime
       O.updateEntity DB.providerAccountTable (DB.entityKey row) (DB.entity row) {S.accountSignInNeeded = Just now}
 
-{- | A person changes the account's credentials (a sign-in or a sign-out,
-named: its invocation in the exchange), decided and begun with its row locked
-as admission locks it. Refused while any invocation on it may still run (its
-CLI may be using the credentials), and while the last sign-in or sign-out
-begun on it is not confirmed ended (the first argument says whether one has):
-two never run at once. Otherwise it is handed to the provider ('launch') in
-the same transaction, recorded as the account's last ('S.accountAuthChange'),
-and its sign-in gate set: nothing is admitted on it from now until a check
-made after this one ended confirms the method it is authorized for
-('settleSignIn').
+{- | A person changes the account's credentials: a sign-in or a sign-out,
+named (its invocation in the exchange). Its authority is made durable first:
+decided with the account's row locked as admission locks it, it is recorded
+as the account's last ('S.accountAuthChange'), open, with its sign-in gate
+set, and committed, before anything is published ('publishAuthChange').
+Refused while any invocation on the account may still run (its CLI may be
+using the credentials), and while the last sign-in or sign-out is not closed
+('closeAuthChange'): two never run at once. From then on nothing is admitted
+on the account until a check made after this one was closed confirms the
+method it is authorized for ('settleSignIn').
 -}
-beginAuthChange :: O.MonadOrville m => ProviderAccountId -> (T.Text -> IO Bool) -> (T.Text -> IO (Either T.Text ())) -> T.Text -> m (Either T.Text ())
-beginAuthChange account ended launch name =
+beginAuthChange :: O.MonadOrville m => ProviderAccountId -> T.Text -> m (Either T.Text ())
+beginAuthChange account name =
   O.withTransaction $ do
-    found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
+    found <- lockedAccount account
     case found of
       Nothing -> pure (Left (T.pack "That account no longer exists."))
       Just row -> do
+        let
+          stored = DB.entity row
         open <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.andExpr (O.fieldEquals DB.invocationAccountField (Just account)) openInvocations))
-        priorEnded <- liftIO (maybe (pure True) ended (S.accountAuthChange (DB.entity row)))
         case open of
           Just _ ->
-            pure (Left (T.pack "Work is running on the account " <> S.accountLabel (DB.entity row) <> T.pack " (or its end is not confirmed yet). Its sign-in is changed only once that has ended, so no credentials change under a running invocation; pause its work or wait, then try again."))
+            pure (Left (T.pack "Work is running on the account " <> S.accountLabel stored <> T.pack " (or its end is not confirmed yet). Its sign-in is changed only once that has ended, so no credentials change under a running invocation; pause its work or wait, then try again."))
           Nothing
-            | not priorEnded ->
-                pure (Left (T.pack "A sign-in or sign-out of the account " <> S.accountLabel (DB.entity row) <> T.pack " is still running, or its end is not confirmed yet; another begins only once it has ended. Wait a moment and try again."))
+            | not (authClosed stored) ->
+                pure (Left (T.pack "A sign-in or sign-out of the account " <> S.accountLabel stored <> T.pack " is still running, or its end is not confirmed yet; another begins only once it has ended. Wait a moment and try again."))
             | otherwise -> do
                 now <- liftIO Time.getCurrentTime
-                launched <- liftIO (launch name)
-                case launched of
-                  Left problem -> pure (Left problem)
-                  Right () ->
-                    Right ()
-                      <$ O.updateEntity
-                        DB.providerAccountTable
-                        (DB.entityKey row)
-                        (DB.entity row) {S.accountSignInNeeded = S.accountSignInNeeded (DB.entity row) <|> Just now, S.accountAuthChange = Just name}
+                Right ()
+                  <$ O.updateEntity
+                    DB.providerAccountTable
+                    (DB.entityKey row)
+                    stored
+                      { S.accountSignInNeeded = S.accountSignInNeeded stored <|> Just now
+                      , S.accountAuthChange = Just name
+                      , S.accountAuthClosedAt = Nothing
+                      }
+
+{- | Publishes the sign-in or sign-out of that name ('publish': its request in
+the exchange), with the account's row locked, and only while it is the
+account's last and still open: one begun after it, or closed as abandoned
+('closeAuthChange'), is never published late. Nothing is recorded here; its
+authority was committed when it began. A failure, or an interruption after
+its request was written, leaves it open (and the gate set): it is then
+closed only once its end is confirmed.
+-}
+publishAuthChange :: O.MonadOrville m => ProviderAccountId -> T.Text -> (T.Text -> IO (Either T.Text ())) -> m (Either T.Text ())
+publishAuthChange account name publish =
+  O.withTransaction $ do
+    found <- lockedAccount account
+    case found of
+      Just row
+        | S.accountAuthChange (DB.entity row) == Just name && not (authClosed (DB.entity row)) -> liftIO (publish name)
+      _ -> pure (Left (T.pack "That sign-in or sign-out was given up before it was handed over; start it again."))
+
+{- | Closes the account's last sign-in or sign-out if it may be closed, with
+the account's row locked (so it is not being published at that moment), and
+says which it is and whether it is closed. One whose request is not there was
+never published, or was removed once it had ended: closed (abandoned, it is
+never published late). One published is closed only once its receipt
+confirms it ended; until then it may run, and stays open.
+-}
+closeAuthChange :: O.MonadOrville m => ProviderAccountId -> (T.Text -> IO AuthProgress) -> m (Maybe T.Text, Bool)
+closeAuthChange account progress =
+  O.withTransaction $ do
+    found <- lockedAccount account
+    case found of
+      Nothing -> pure (Nothing, False)
+      Just row -> do
+        let
+          stored = DB.entity row
+        case S.accountAuthChange stored of
+          Nothing -> pure (Nothing, True)
+          Just name
+            | authClosed stored -> pure (Just name, True)
+            | otherwise -> do
+                now <- liftIO Time.getCurrentTime
+                seen <- liftIO (progress name)
+                case seen of
+                  AuthRunning -> pure (Just name, False)
+                  _ -> (Just name, True) <$ O.updateEntity DB.providerAccountTable (DB.entityKey row) stored {S.accountAuthClosedAt = Just now}
+
+-- | Whether the account's last sign-in or sign-out is closed (none begun: yes).
+authClosed :: S.ProviderAccount -> Bool
+authClosed stored =
+  isNothing (S.accountAuthChange stored) || isJust (S.accountAuthClosedAt stored)
+
+lockedAccount :: O.MonadOrville m => ProviderAccountId -> m (Maybe (DB.Entity S.ProviderAccount))
+lockedAccount account =
+  O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
 
 {- | What a sign-in check said, applied with the account's row locked. The
-check was made after the sign-in or sign-out named first had ended (Nothing:
+check was made after the sign-in or sign-out named first was closed (Nothing:
 before any was begun): the gate is lifted only when the CLI was confirmed
-signed in with the method the account is authorized for and that is still
-the account's last, so a check that began before a later sign-in or sign-out
-never lifts the gate that one set. A check that did not confirm the sign-in
-sets the gate (or it stays).
+signed in with the method the account is authorized for, and that one is
+still the account's last and closed, so a check that began before a later
+sign-in or sign-out never lifts the gate that one set. A check that did not
+confirm the sign-in sets the gate (or it stays).
 -}
 settleSignIn :: O.MonadOrville m => ProviderAccountId -> Maybe T.Text -> Bool -> m ()
 settleSignIn account after confirmed = do
@@ -1030,7 +1086,7 @@ settleSignIn account after confirmed = do
   saveAccountOf account $ \a ->
     a
       { S.accountSignInNeeded =
-          if confirmed && S.accountAuthChange a == after
+          if confirmed && S.accountAuthChange a == after && authClosed a
             then Nothing
             else S.accountSignInNeeded a <|> (if confirmed then Nothing else Just now)
       }

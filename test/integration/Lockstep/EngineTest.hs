@@ -38,7 +38,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
 import Text.Show (show)
 import UnliftIO.Async (concurrently, wait, withAsync)
-import UnliftIO.Exception (finally, tryAny)
+import UnliftIO.Exception (finally, throwString, tryAny)
 
 import Lockstep.Bard (BardScope (..), BardView (..), Covered (..), acknowledgeBriefing, askBriefing, briefingCovers, briefingOf, legacyRefusal, loadBard, sourceLimit)
 import Lockstep.Capacity
@@ -63,6 +63,7 @@ import Lockstep.Capacity
   , loadSchedule
   , lockAccount
   , mainAccount
+  , publishAuthChange
   , releaseLease
   , releaseProviderHold
   , saveAccount
@@ -92,7 +93,7 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), viewTool)
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
-import Lockstep.Effects.Provider (Ending (..), Stream (..), runtimeRoot, streamFrom)
+import Lockstep.Effects.Provider (Ending (..), Stream (..), prepareLogout, runtimeRoot, streamFrom)
 import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
 import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
@@ -103,7 +104,7 @@ import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (BriefingId, DeliveryId (..), HumanId (..), MessageId (..), NoticeId (..), PlanId (..), ProjectId (..), RequirementsId (..), RunId, WorkUnitId, identityText, uuidFromWords)
 import Lockstep.Kernel.Inventory (InventoryEntry (..), excluded, included)
-import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), mainRuntime)
+import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider (..), mainRuntime)
 import Lockstep.Kernel.Queue (Column (..), DependencyKind (..))
 import Lockstep.Kernel.Review (FileChange (..), MarkState (..), Side (..), fileIdentity, markState)
 import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
@@ -112,6 +113,7 @@ import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (InboxEntry (..), loadInbox, outstandingCount, recordAttention)
 import Lockstep.Planning (Documents (..), loadDocuments)
 import Lockstep.Projects (ProjectView (..), lockFolders, recheckProjectFolder)
+import Lockstep.ProviderAccount (authProgress, exchangeOf, runtimeOf)
 import Lockstep.Review (CommentInput (..), Result (..), Shown (..), addComment, loadResult, toggleMark)
 import Lockstep.Runs (artifactPath, sha256Hex)
 import Lockstep.Session (Owner (..), findOwner)
@@ -229,6 +231,7 @@ tests =
     , testCase "R5 review B3: a reply, a plan and a briefing follow the same fallback policy as a run; explicit Off, an invalid fallback or an explicit incompatible model makes it wait, saying why" fallbackEverywhere
     , testCase "R5 review B5: a briefing gives whole events that fit and covers only those, says what it left out, never covers a late commit; first check-ins at once, failed and cancelled briefings, and all projects with per-project checkpoints and sources; a briefing saved before covers were kept is readable but never checked in" bardBoundaries
     , testCase "R5 review 2 B1: through Settings, a check from before a sign-out never lifts its gate, nothing is admitted while it runs, a new sign-in ends it first, and a code goes only to the sign-in the page named" authChangeIdentity
+    , testCase "R5 review 3 B1: a sign-in change's authority is committed before it is handed over; interrupted before or after publication, it survives a restart, holds the account, is never published late, and only its confirmed end or abandonment lets a check lift the gate" authHandoffDurable
     , testCase "R5 review 2 B2: a refusal before the CLI started is known to have used and cost nothing when settled after a stop; one that started stays unknown" recoveredRefusal
     , testCase "R5 review 2 B2: a metered invocation that reports costing more than its bound is not used, and holds its account until spending is authorized again, for a run and a briefing alike; another account's work goes on" costOverrunHeld
     , testCase "R5 review B4: marks and feedback bind the exact result and file shown; a delivery is offered (again) only while its result is current and accepted, and its receipt is the person's word" reviewBoundAndDelivered
@@ -2035,7 +2038,7 @@ waiting on the account goes on.
 -}
 authChangeIdentity :: Assertion
 authChangeIdentity =
-  withEngine $ \setup -> withInvoker standIn $ do
+  withEngine $ \setup -> withInvoker authStandIn $ do
     for_ [holdStatus, holdLogin, holdLogout, statusSaid, codeGiven] removePathForcibly
     account <- DB.entityKey <$> theAccount setup
     (project, _) <- readyProject setup "Credentials"
@@ -2125,37 +2128,137 @@ authChangeIdentity =
         until' "the work waiting on the account to go on" (not . L.null <$> promptsTo fixture Planner)
         orville setup (requestStop r)
         void (reaches setup r Stopped)
- where
-  holdStatus = "/tmp/lockstep-hold-status"
-  holdLogin = "/tmp/lockstep-hold-login"
-  holdLogout = "/tmp/lockstep-hold-logout"
-  statusSaid = "/tmp/lockstep-status"
-  codeGiven = "/tmp/lockstep-login-code"
-  signedIn' = "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}"
-  signedOut' = "{\"loggedIn\": false, \"authMethod\": \"none\"}"
-  {- Its status answers what was said when it was asked, held while that is
-  the answer being held; its sign-in reads a code; each waits while held. -}
-  standIn =
-    "#!/bin/sh\n\
-    \if [ \"$1\" = auth ]; then\n\
-    \  case \"$2\" in\n\
-    \    status)\n\
-    \      said=$(cat /tmp/lockstep-status)\n\
-    \      while [ \"$(cat /tmp/lockstep-hold-status 2>/dev/null)\" = \"$said\" ]; do sleep 0.1; done\n\
-    \      echo \"$said\"; exit 0 ;;\n\
-    \    login)\n\
-    \      echo 'Open https://claude.ai/oauth/authorize?code=true and paste the code'\n\
-    \      read code\n\
-    \      printf '%s' \"$code\" > /tmp/lockstep-login-code\n\
-    \      while [ -f /tmp/lockstep-hold-login ]; do sleep 0.1; done\n\
-    \      exit 0 ;;\n\
-    \    logout)\n\
-    \      while [ -f /tmp/lockstep-hold-logout ]; do sleep 0.1; done\n\
-    \      exit 0 ;;\n\
-    \  esac\n\
-    \fi\n\
-    \sleep 300 &\n\
-    \sleep 301\n"
+
+-- The stand-in CLI's controls, for the sign-in tests: what its status says, and what holds it.
+holdStatus, holdLogin, holdLogout, statusSaid, codeGiven :: FilePath
+holdStatus = "/tmp/lockstep-hold-status"
+holdLogin = "/tmp/lockstep-hold-login"
+holdLogout = "/tmp/lockstep-hold-logout"
+statusSaid = "/tmp/lockstep-status"
+codeGiven = "/tmp/lockstep-login-code"
+
+signedIn', signedOut' :: BS.ByteString
+signedIn' = "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}"
+signedOut' = "{\"loggedIn\": false, \"authMethod\": \"none\"}"
+
+{- | A stand-in CLI for the sign-in tests: its status answers what was said
+when it was asked, held while that is the answer being held; its sign-in reads
+a code; each waits while held.
+-}
+authStandIn :: BS.ByteString
+authStandIn =
+  "#!/bin/sh\n\
+  \if [ \"$1\" = auth ]; then\n\
+  \  case \"$2\" in\n\
+  \    status)\n\
+  \      said=$(cat /tmp/lockstep-status)\n\
+  \      while [ \"$(cat /tmp/lockstep-hold-status 2>/dev/null)\" = \"$said\" ]; do sleep 0.1; done\n\
+  \      echo \"$said\"; exit 0 ;;\n\
+  \    login)\n\
+  \      echo 'Open https://claude.ai/oauth/authorize?code=true and paste the code'\n\
+  \      read code\n\
+  \      printf '%s' \"$code\" > /tmp/lockstep-login-code\n\
+  \      while [ -f /tmp/lockstep-hold-login ]; do sleep 0.1; done\n\
+  \      exit 0 ;;\n\
+  \    logout)\n\
+  \      while [ -f /tmp/lockstep-hold-logout ]; do sleep 0.1; done\n\
+  \      exit 0 ;;\n\
+  \  esac\n\
+  \fi\n\
+  \sleep 300 &\n\
+  \sleep 301\n"
+
+{- | R5 review 3 (B1): a sign-in or sign-out's authority is durable before it
+is handed over. One begun and committed but interrupted before its request
+was published survives a restart as the account's open last one, holding the
+account; a check made before it never lifts its gate. Check again closes it as
+abandoned and only then may lift the gate, and its late publication is refused,
+so it never starts late. One interrupted after its request was published,
+before the action returned, survives a restart too: while it may run, Check
+again and another sign-in or sign-out are refused, nothing is admitted on the
+account, and a stale check never lifts the gate. A person's new sign-in ends
+it, confirmed, before it begins; its own check lifts the gate, and the work
+waiting on the account goes on.
+-}
+authHandoffDurable :: Assertion
+authHandoffDurable =
+  withEngine $ \setup -> withInvoker authStandIn $ do
+    for_ [holdStatus, holdLogin, holdLogout, statusSaid, codeGiven] removePathForcibly
+    entity <- theAccount setup
+    (project, _) <- readyProject setup "Handoff"
+    unit <- addUnit setup project "Waiting"
+    let
+      account = DB.entityKey entity
+      runtime = runtimeOf entity
+      service = setupService setup
+      fixture = setupFixture setup
+      act name = post service (Just (setupCookie setup)) ("/settings/accounts/" <> T.unpack (identityText account) <> "/" <> name)
+      stored = orville setup (accountOf account) >>= maybe (assertFailure "the account is gone") (pure . DB.entity)
+      gate = S.accountSignInNeeded <$> stored
+      change = (\a -> (S.accountAuthChange a, S.accountAuthClosedAt a)) <$> stored
+      published name = doesFileExist (exchangeRoot <> "/" <> T.unpack name <> "/request.json")
+      restart = serviceRestart service >> void (applyFolders service)
+      failed = either (const True) (const False)
+    BS.writeFile statusSaid signedIn'
+    confirmed <- act "status" []
+    assertEqual "the sign-in is confirmed first" 303 (replyStatus confirmed)
+    assertBool "nothing holds the account" . isNothing =<< gate
+    -- Interrupted before publication: begun and committed, never handed over.
+    assertEqual "a sign-in is begun" (Right ()) =<< orville setup (beginAuthChange account "signin-unpublished")
+    restart
+    assertEqual "after a restart it is the account's last, open" (Just "signin-unpublished", Nothing) =<< change
+    assertBool "and it holds the account" . isJust =<< gate
+    orville setup (settleSignIn account Nothing True)
+    assertBool "a check made before it does not lift the gate" . isJust =<< gate
+    checked <- act "status" []
+    assertEqual "Check again is answered" 303 (replyStatus checked)
+    assertBool "it is closed, as abandoned" . isJust . snd =<< change
+    assertBool "and only then does the check lift the gate" . isNothing =<< gate
+    late <- newIORef (0 :: Int)
+    lateLaunch <- orville setup (publishAuthChange account "signin-unpublished" (const (Right () <$ atomicModifyIORef' late (\n -> (n + 1, ())))))
+    assertBool "its late publication is refused" (failed lateLaunch)
+    assertEqual "nothing was handed over late" 0 =<< readIORef late
+    assertBool "and no request of it appeared" . not =<< published "signin-unpublished"
+    -- Interrupted after publication: the sign-out's request is written, then the action fails before it returns.
+    BS.writeFile holdLogout ""
+    assertEqual "a sign-out is begun" (Right ()) =<< orville setup (beginAuthChange account "signout-interrupted")
+    interrupted <- tryAny (orville setup (publishAuthChange account "signout-interrupted" (\name -> prepareLogout (exchangeOf runtime name) >> throwString "interrupted after publication")))
+    assertBool "the handoff was interrupted" (failed interrupted)
+    until' "the sign-out's CLI to run" (doesFileExist (exchangeRoot <> "/signout-interrupted/started.json"))
+    restart
+    assertEqual "after a restart it is the account's last, open" (Just "signout-interrupted", Nothing) =<< change
+    assertBool "and it holds the account" . isJust =<< gate
+    orville setup (settleSignIn account (Just "signin-unpublished") True)
+    assertBool "a check made before it does not lift the gate" . isJust =<< gate
+    refused <- act "status" []
+    assertEqual "Check again is refused while it may run" 409 (replyStatus refused)
+    assertBool ("saying why: " <> T.unpack (replyBody refused)) ("still running" `T.isInfixOf` replyBody refused)
+    another <- orville setup (beginAuthChange account "signin-another")
+    assertBool ("another sign-in or sign-out is refused while it may run: " <> show another) (either ("is still running" `T.isInfixOf`) (const False) another)
+    assertBool "and none was published" . not =<< published "signin-another"
+    script
+      fixture
+      [ (Planner, simpleContract "waiting" "test -f waiting.txt" "tests/waiting.sh" ["waiting.txt"])
+      , (Implementer, candidate [("waiting.txt", "waiting")])
+      , (Reviewer, accept)
+      ]
+    r <- started setup project unit
+    until' "the run to wait for the sign-in" (("sign-in has expired or is not confirmed" `T.isInfixOf`) . E.runWaiting <$> runOf setup r)
+    threadDelay 2000000
+    assertEqual "nothing is sent on the account while it may run" 0 . L.length =<< promptsTo fixture Planner
+    -- A person's new sign-in ends it, confirmed, then begins; its own check lifts the gate.
+    signingIn <- act "sign-in" []
+    assertEqual "the sign-in is begun" 303 (replyStatus signingIn)
+    signIn <- change >>= maybe (assertFailure "no sign-in recorded") pure . fst
+    assertBool "it is a new one" ("signin-" `T.isPrefixOf` signIn && signIn /= "signin-unpublished")
+    assertEqual "the interrupted sign-out ended, confirmed, before it began" AuthEnded =<< authProgress runtime "signout-interrupted"
+    assertBool "it was still held: only its cancellation ended it" =<< doesFileExist holdLogout
+    right <- act "code" [("code", "123456"), ("sign_in", T.unpack signIn)]
+    assertEqual "the code for the current sign-in is taken" 303 (replyStatus right)
+    assertBool "its own check, once it ended, lifts the gate" . isNothing =<< gate
+    until' "the work waiting on the account to go on" (not . L.null <$> promptsTo fixture Planner)
+    orville setup (requestStop r)
+    void (reaches setup r Stopped)
 
 -- | The run's invocation that is not one of these, once its request is in the exchange (up to 60 s).
 requested :: Setup -> RunId -> IO [E.Invocation] -> [T.Text] -> IO T.Text
@@ -5125,7 +5228,11 @@ signInAuthority =
     until' "the Planner to be asked again" (readIORef planning)
     launched <- newIORef (0 :: Int)
     let
-      begin = orville setup (beginAuthChange second (const (pure True)) (const (Right () <$ atomicModifyIORef' launched (\n -> (n + 1, ())))) "signin-direct")
+      begin = do
+        begun <- orville setup (beginAuthChange second "signin-direct")
+        case begun of
+          Left problem -> pure (Left problem)
+          Right () -> orville setup (publishAuthChange second "signin-direct" (const (Right () <$ atomicModifyIORef' launched (\n -> (n + 1, ())))))
     changing <- begin
     assertBool ("a sign-in change is refused while it runs: " <> show changing) (either ("Work is running on the account Second Claude" `T.isInfixOf`) (const False) changing)
     assertBool "and the account is not held by the refused change" . isNothing =<< gate

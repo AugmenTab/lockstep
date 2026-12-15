@@ -39,6 +39,7 @@ module Lockstep.Kernel.Provider
   , Exchange (..)
   , Runtime (..)
   , signInMatches
+  , AuthProgress (..)
   , mainRuntime
   ) where
 
@@ -378,6 +379,18 @@ signInMatches provider kind method keySource =
     (ClaudeCode, Metered) -> method == T.pack "api_key" && keySource == T.pack "/login managed key"
     (Codex, Subscription) -> method == T.pack "chatgpt"
     (Codex, Metered) -> False
+
+{- | Where a sign-in or sign-out stands in its account's exchange, as seen
+with the account's row locked (so it is not being published at that moment).
+-}
+data AuthProgress
+  = -- | its request is not there: never published, or removed once it had ended
+    AuthUnpublished
+  | -- | published and not confirmed ended: it may run
+    AuthRunning
+  | -- | its receipt confirms it ended
+    AuthEnded
+  deriving (Eq, Show)
 
 -- | The runtime of the account R2 signed in, and of every invocation recorded before R5.
 mainRuntime :: T.Text
