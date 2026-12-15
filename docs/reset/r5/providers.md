@@ -14,8 +14,10 @@ ran).
 
 The image is built locally by `scripts/provider-image` and never published. Licenses: Codex is
 OpenAI's, under Apache-2.0. Claude Code is Anthropic's, under Anthropic's commercial terms. Neither
-is redistributed: each person's build downloads both from their publishers. No Haskell dependency
-was added in R5, so `scripts/licenses` reports the same inventory as R4.
+is redistributed: each person's build downloads both from their publishers. The R5 review added
+two Haskell libraries, `tar` and `zlib`, so the source archive is written from the commit's own
+tree rather than by `git archive`. Their licenses and the inventory on the reviewed head are in
+`review-1.md`.
 
 ## One runtime per account
 

@@ -2,10 +2,10 @@
 a basis and a result, one file's change as hunks of numbered lines, where a
 comment's anchor lies, and whether a person's review mark still holds.
 
-A review mark is carried to another result only when the file is exactly the
-same before and after there (the same path and the same old and new blobs):
-the content and all of its context unchanged. Anything else is shown as the
-older mark it is, never moved onto changed content.
+A review mark is carried to another result only when the file's change is
+exactly the same there ('fileIdentity': the same path and origin, kind, modes
+and old and new blobs): the content and all of its context unchanged. Anything
+else is shown as the older mark it is, never moved onto changed content.
 -}
 module Lockstep.Kernel.Review
   ( Side (..)
@@ -25,6 +25,7 @@ module Lockstep.Kernel.Review
   , lineAt
   , contextAround
   , blobIdValid
+  , fileIdentity
   , Marked (..)
   , MarkState (..)
   , markState
@@ -35,11 +36,11 @@ module Lockstep.Kernel.Review
 
 import Data.Char (isHexDigit)
 import Data.List qualified as L
-import Data.Maybe (isNothing, listToMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isNothing, listToMaybe, maybeToList)
 import Data.Text qualified as T
 import Data.Text.Read qualified as TR
 import Flipstone.Prelude
-import Text.Show (Show)
+import Text.Show (Show, show)
 
 import Lockstep.Kernel.GitBasis (CommitId)
 
@@ -243,13 +244,30 @@ contextAround :: Int -> [T.Text] -> T.Text
 contextAround n lines' =
   T.intercalate (T.pack "\n") (L.take (min n 3 + 2) (L.drop (max 0 (n - 3)) lines'))
 
--- | A person's mark that they reviewed one file of one result: the file before and after.
+{- | Everything that makes one file's change what it is: its kind, where it
+was (a rename's or copy's origin), its mode and blob before and after, and its
+path. Each part is prefixed with its length, so no two changes share it. A
+form names the file it was shown by this, so a change that differs in any part
+(the same index, path or blobs in a different result) is refused, not taken
+for it; and a review mark is carried only to a change with the same identity.
+-}
+fileIdentity :: FileChange -> T.Text
+fileIdentity change =
+  T.concat (fmap part [T.singleton (changeStatus change), fromMaybe T.empty (changeOldPath change), changeOldMode change, changeNewMode change, changeOldBlob change, changeNewBlob change, changePath change])
+ where
+  part t = T.pack (show (T.length t)) <> T.singleton ':' <> t
+
+{- | A person's mark that they reviewed one file of one result: the file
+before and after, and its whole identity ('fileIdentity'; none for a mark
+recorded before R5's review fixes, which is never carried to another result).
+-}
 data Marked
   = Marked
   { markedResult :: CommitId
   , markedPath :: T.Text
   , markedOldBlob :: T.Text
   , markedNewBlob :: T.Text
+  , markedIdentity :: Maybe T.Text
   }
 
 data MarkState
@@ -262,15 +280,24 @@ data MarkState
   | Unmarked
   deriving (Eq, Show)
 
--- | What the person's marks (of this Work Unit's results) say of this file of this result.
+{- | What the person's marks (of this Work Unit's results) say of this file of
+this result. A mark on this result holds when it is of this very change (its
+identity, or for an older mark its blobs). A mark on another result is carried
+only when its change has exactly this identity: the same kind, origin, modes,
+blobs and path; a mode, rename or copy that differs, or an older mark that did
+not record them, is to be reviewed again.
+-}
 markState :: CommitId -> FileChange -> [Marked] -> MarkState
 markState shown change marks =
   let
     samePath = L.filter ((== changePath change) . markedPath) marks
-    identical m = markedOldBlob m == changeOldBlob change && markedNewBlob m == changeNewBlob change
+    identity = fileIdentity change
+    sameBlobs m = markedOldBlob m == changeOldBlob change && markedNewBlob m == changeNewBlob change
+    here m = maybe (sameBlobs m) (== identity) (markedIdentity m)
+    identical m = markedIdentity m == Just identity
   in
     case (L.find ((== shown) . markedResult) samePath, L.find identical samePath, samePath) of
-      (Just m, _, _) | identical m -> MarkedHere
+      (Just m, _, _) | here m -> MarkedHere
       (_, Just m, _) -> CarriedFrom (markedResult m)
       (_, _, m : _) -> ChangedSince (markedResult m)
       _ -> Unmarked

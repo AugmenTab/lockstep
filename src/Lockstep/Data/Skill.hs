@@ -23,6 +23,7 @@ module Lockstep.Data.Skill
   , skillProblems
   , Instructions (..)
   , instructionsFor
+  , instructionsWithin
   , skillLabel
   , seededSkills
   ) where
@@ -118,12 +119,19 @@ by name; a Skill that would take the text past 'instructionsLimit' is left out
 and named.
 -}
 instructionsFor :: Role -> ProjectId -> [(SkillId, Skill)] -> [SkillId] -> Instructions
-instructionsFor role project skills off =
+instructionsFor role project =
+  instructionsWithin role (Just project)
+
+{- | As 'instructionsFor'; with no project (the Bard of all projects), only
+the installation's Skills apply.
+-}
+instructionsWithin :: Role -> Maybe ProjectId -> [(SkillId, Skill)] -> [SkillId] -> Instructions
+instructionsWithin role project skills off =
   let
     applies (key, s) =
       skillEnabled s
         && role `L.elem` skillActivities s
-        && maybe (key `L.notElem` off) (== project) (skillProject s)
+        && maybe (key `L.notElem` off) ((== project) . Just) (skillProject s)
     chosen = L.sortOn (T.toLower . skillName) (fmap snd (L.filter applies skills))
     section s = T.pack "## " <> skillName s <> T.pack "\n" <> T.strip (skillText s)
     step (kept, size) s =

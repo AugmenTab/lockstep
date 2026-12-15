@@ -13,6 +13,9 @@
 #
 #   request.json   what to run (written last, by rename):
 #                  {"v":1,"kind":"run"|"status"|"login"|"logout","provider":..., ...}
+#                  A run names how the account is authorized to pay ("auth": "subscription" or
+#                  "metered"); before it starts, the CLI's own status must say it is signed in with
+#                  that method (method_matches), or it is refused, never run.
 #   prompt.txt     the CLI's input (kind "run")
 #   channel/       the tool bridge's requests/ and results/ (kind "run")
 #   code           the sign-in code the owner pasted (Claude Code's "login")
@@ -297,15 +300,10 @@ def auth_argv(kind, request):
     return None, "kind"
 
 
-def codex_status():
-    """Codex's "login status", said as Claude Code's status says it (no address, no key).
-
-    It runs as the status invocation's own process, whose environment is the CLIs' (it has no
-    LOCKSTEP_PROVIDER), so Codex's own environment is asked for by name: with the default, Codex
-    would look for its sign-in in an empty home and always say it is not logged in.
-    """
+def codex_login(timeout):
+    """Codex's "login status": (logged in, method), said without address or key."""
     env = environment("status", {}, "codex")
-    done = subprocess.run([CODEX, "login", "status"], capture_output=True, env=env, timeout=50)
+    done = subprocess.run([CODEX, "login", "status"], capture_output=True, env=env, timeout=timeout)
     said = (done.stdout + done.stderr).decode(errors="replace")
     logged = "Logged in" in said and "Not logged in" not in said
     if "ChatGPT" in said:
@@ -314,8 +312,57 @@ def codex_status():
         method = "api-key"
     else:
         method = ""
-    print(json.dumps({"loggedIn": logged, "authMethod": method if logged else "", "subscriptionType": ""}))
+    return logged, (method if logged else "")
+
+
+def codex_status():
+    """Codex's "login status", said as Claude Code's status says it (no address, no key).
+
+    It runs as the status invocation's own process, whose environment is the CLIs' (it has no
+    LOCKSTEP_PROVIDER), so Codex's own environment is asked for by name: with the default, Codex
+    would look for its sign-in in an empty home and always say it is not logged in.
+    """
+    logged, method = codex_login(50)
+    print(json.dumps({"loggedIn": logged, "authMethod": method, "subscriptionType": ""}))
     return 0
+
+
+def method_matches(provider, auth, method):
+    """Whether the CLI's sign-in method is the one the account is authorized for: a subscription
+    is Claude Code's "claude.ai" or Codex's "chatgpt" sign-in, exactly; metered Claude Code is any
+    other method it says it is logged in with (the Anthropic Console); metered Codex never. The
+    service applies the same rule (Lockstep.Kernel.Provider.signInMatches)."""
+    if provider == "codex":
+        return auth == "subscription" and method == "chatgpt"
+    if auth == "subscription":
+        return method == "claude.ai"
+    return auth == "metered" and method not in ("", "claude.ai", "none")
+
+
+def sign_in_problem(auth, name):
+    """Before a run: why the account's CLI is not signed in as the account is authorized
+    (subscription or metered), or None. Asked of the CLI itself (Claude Code's "auth status", which
+    reads only its own sign-in; Codex's "login status"); an answer that cannot be had or read is a
+    problem too: nothing is sent unless the method is confirmed. Every problem says "not logged in",
+    so the service holds the account for a person (Lockstep.Kernel.Schedule.signInRequired)."""
+    try:
+        if PROVIDER == "codex":
+            logged, method = codex_login(30)
+        else:
+            done = subprocess.run([CLI, "auth", "status", "--json"], capture_output=True,
+                                  env=environment(name, {}), timeout=30)
+            text = done.stdout.decode(errors="replace")
+            said = json.loads(text[text.index("{"):text.rindex("}") + 1])
+            logged = said.get("loggedIn") is True
+            method = said.get("authMethod") if isinstance(said.get("authMethod"), str) else ""
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        return "the CLI's sign-in could not be checked, so it is treated as not logged in"
+    if not logged:
+        return "the CLI is not logged in"
+    if not method_matches(PROVIDER, auth, method):
+        return ("the CLI is signed in with " + (method or "an unknown method")[:40] + ", not the account's "
+                + auth + " sign-in, so it is treated as not logged in")
+    return None
 
 
 class Running:
@@ -359,10 +406,21 @@ def start(directory):
     stdin = subprocess.DEVNULL
     extra = {}
     if kind == "run":
+        auth = request.get("auth")
+        metered = request.get("max_budget_usd") is not None
         if PROVIDER == "codex":
             argv, extra, problem = codex_argv(directory, request)
         else:
             argv, extra, problem = claude_argv(directory, request)
+        # The account's authorized way of paying, as the service admitted it: a metered run is
+        # always bounded, a subscription run never carries a spending bound.
+        if argv is not None and (auth not in ("subscription", "metered") or metered != (auth == "metered")):
+            argv, problem = None, "auth"
+        # The CLI's own sign-in must be that method, now: otherwise nothing is sent.
+        if argv is not None:
+            unsigned = sign_in_problem(auth, os.path.basename(directory))
+            if unsigned is not None:
+                argv, problem = None, "sign-in: " + unsigned
         if argv is not None:
             stdin = open(os.path.join(directory, "prompt.txt"), "rb")
     elif kind in ("status", "login", "logout"):

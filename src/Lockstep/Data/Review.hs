@@ -71,6 +71,10 @@ data ReviewMark
   -- ^ the file before (all zeros: it did not exist)
   , markNewBlob :: T.Text
   -- ^ the file after (all zeros: it was deleted)
+  , markIdentity :: Maybe T.Text
+  {- ^ the change's whole identity ('Lockstep.Kernel.Review.fileIdentity');
+  none on a mark recorded before it was kept, which is never carried
+  -}
   }
 
 type instance Entity.EntityKey ReviewMark = ReviewMarkId
@@ -98,8 +102,11 @@ deliveryKindLabel kind =
       VerifiedArtifact -> "Verified artifact"
 
 {- | One local delivery: prepared by a person for one exact human-accepted
-result, then sent once in full to their browser (its digest and size), or
-failed (why). A prepared delivery that was never sent is not delivered.
+result, then offered to their browser (its digest and size), as often as they
+download it while that result is still the one accepted; or refused (why).
+Lockstep records only what it knows: that the response was offered, never that
+it arrived in full. That the person received it is recorded only when they say
+so. A delivery never offered is not delivered.
 -}
 data Delivery
   = Delivery
@@ -112,9 +119,16 @@ data Delivery
   , deliveryName :: T.Text
   -- ^ the file name it is given
   , deliverySha256 :: Maybe T.Text
+  -- ^ the bytes offered (every offer is of these bytes)
   , deliveryBytes :: Maybe Int64
-  , deliverySentAt :: Maybe Time.UTCTime
+  , deliveryOfferedAt :: Maybe Time.UTCTime
+  -- ^ when the response was last offered (before R5's review fixes, "sent")
   , deliveryFailure :: Maybe T.Text
+  -- ^ why the last attempt was refused or failed (cleared by a later offer)
+  , deliveryOffers :: Maybe Int32
+  -- ^ how many times the response was offered (none recorded before R5's review fixes)
+  , deliveryReceivedAt :: Maybe Time.UTCTime
+  -- ^ when the person said they received it in full
   }
 
 type instance Entity.EntityKey Delivery = DeliveryId

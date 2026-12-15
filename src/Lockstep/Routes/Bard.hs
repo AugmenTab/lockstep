@@ -1,9 +1,9 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE TypeFamilies #-}
 
-{- | The project's Bard, for the person signed in: their catch-up page,
-asking for a briefing, one briefing, cancelling it, checking in, and the
-briefing as a text file.
+{- | The Bard, for the person signed in, of one project or of all their
+projects: their catch-up page, asking for a briefing, one briefing,
+cancelling it, checking in, and the briefing as a text file.
 -}
 module Lockstep.Routes.Bard
   ( BardGet (..)
@@ -16,6 +16,16 @@ module Lockstep.Routes.Bard
   , briefingActionPost
   , BriefingTextGet (..)
   , briefingTextGet
+  , AllBardGet (..)
+  , allBardGet
+  , AllBriefingsPost (..)
+  , allBriefingsPost
+  , AllBriefingGet (..)
+  , allBriefingGet
+  , AllBriefingActionPost (..)
+  , allBriefingActionPost
+  , AllBriefingTextGet (..)
+  , allBriefingTextGet
   ) where
 
 import Beeline.Routing qualified as R
@@ -28,9 +38,12 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
 import Orb qualified
+import Shrubbery qualified
 import Text.Show (show)
 
-import Lockstep.Bard (acknowledgeBriefing, askBriefing, briefingOf, cancelBriefing, loadBard)
+import Lockstep.Bard (BardScope (..), Covered (..), acknowledgeBriefing, askBriefing, briefingCovers, briefingOf, cancelBriefing, loadAllBard, loadBard)
+import Lockstep.Components.Bard (allBardPage, allBriefingPage)
+import Lockstep.Components.Common (feedback)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Data.Bard (Briefing (..))
@@ -68,12 +81,45 @@ briefingResponse status owner project key message =
   withProject owner project $ \view -> do
     let
       human = DB.entityKey (ownerHuman owner)
-    found <- briefingOf human project key
+    found <- briefingOf human (OneProject project) key
     case found of
       Nothing -> notFound owner
       Just briefing -> do
         bard <- loadBard human project
-        bardPage status owner view (BriefingTab bard briefing) message
+        covers <- briefingCovers human briefing
+        bardPage status owner view (BriefingTab bard covers briefing) message
+
+-- | The Bard of all the person's projects (their workspace's).
+allScope :: Owner -> BardScope
+allScope owner =
+  AllProjects (DB.entityKey (ownerWorkspace owner))
+
+allPage :: (E.HTML -> Respond) -> Owner -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Division E.Division] -> Respond
+allPage status owner message content =
+  status
+    =<< ownerPage
+      owner
+      ActiveHome
+      (T.pack "Catch me up")
+      [T.pack "Home", T.pack "Catch me up"]
+      Nothing
+      [E.div [] (feedback "feedback" message : content)]
+
+allBardResponse :: (E.HTML -> Respond) -> Owner -> Maybe (Bool, T.Text) -> Respond
+allBardResponse status owner message = do
+  view <- loadAllBard (DB.entityKey (ownerHuman owner)) (DB.entityKey (ownerWorkspace owner))
+  allPage status owner message (allBardPage view)
+
+allBriefingResponse :: (E.HTML -> Respond) -> Owner -> BriefingId -> Maybe (Bool, T.Text) -> Respond
+allBriefingResponse status owner key message = do
+  let
+    human = DB.entityKey (ownerHuman owner)
+  found <- briefingOf human (allScope owner) key
+  case found of
+    Nothing -> notFound owner
+    Just briefing -> do
+      covers <- briefingCovers human briefing
+      allPage status owner message (allBriefingPage covers briefing)
 
 newtype BardGet
   = BardGet {bardProject :: ProjectId}
@@ -109,7 +155,7 @@ instance Orb.HasHandler BriefingsPost where
       let
         project = briefingsProject (Orb.reqRoute req)
       withProject owner project $ \_ -> do
-        asked <- askBriefing (DB.entityKey (ownerHuman owner)) project (Orb.reqBody req)
+        asked <- askBriefing (DB.entityKey (ownerHuman owner)) (OneProject project) (Orb.reqBody req)
         case asked of
           Right key -> redirect (Common.briefingLink project key)
           Left reason -> bardResponse Orb.return409 owner project (Just (True, reason))
@@ -163,7 +209,7 @@ instance Orb.HasHandler BriefingActionPost where
         done <-
           case actionChoice route of
             CancelBriefing -> cancelBriefing human key
-            CheckInBriefing -> acknowledgeBriefing human project key
+            CheckInBriefing -> acknowledgeBriefing human (OneProject project) key
         case done of
           Right () -> redirect (Common.briefingLink project key)
           Left reason -> briefingResponse Orb.return409 owner project key (Just (True, reason))
@@ -210,20 +256,144 @@ instance Orb.HasHandler BriefingTextGet where
             route = Orb.reqRoute req
             project = textProject route
           view <- loadProject (DB.entityKey (ownerWorkspace owner)) project
-          found <- maybe (pure Nothing) (const (briefingOf (DB.entityKey (ownerHuman owner)) project (textBriefing route))) view
-          case (view, fmap DB.entity found) of
-            (Just v, Just b) | Just text <- briefingOutput b -> do
-              let
-                heading =
-                  T.unlines
-                    [ (if T.null (briefingTopic b) then T.pack "Catch-up briefing: " else T.pack "Briefing (" <> briefingTopic b <> T.pack "): ") <> viewName v
-                    , T.pack "Covers events " <> number (briefingFrom b + 1) <> T.pack " to " <> number (briefingTo b) <> T.pack ", as captured when it was asked for."
-                    , T.pack ""
-                    ]
-              Orb.return200WithHeaders
-                [(CI.mk (BS8.pack "Content-Disposition"), BS8.pack "attachment; filename=\"briefing.txt\"")]
-                (LBS.fromStrict (TE.encodeUtf8 (heading <> text)))
+          found <- maybe (pure Nothing) (const (briefingOf (DB.entityKey (ownerHuman owner)) (OneProject project) (textBriefing route))) view
+          case (view, found) of
+            (Just v, Just b) -> textFile owner (viewName v) b
             _ -> Orb.return404 =<< missing owner
+      }
+
+-- | A complete briefing as a text file: what it covered of each project, what it left out, then its text.
+textFile :: Owner -> T.Text -> DB.Entity Briefing -> Lockstep (Shrubbery.TaggedUnion TextResponses)
+textFile owner name entity =
+  case briefingOutput (DB.entity entity) of
+    Nothing -> Orb.return404 =<< missing owner
+    Just text -> do
+      let
+        b = DB.entity entity
+      covers <- briefingCovers (DB.entityKey (ownerHuman owner)) entity
+      let
+        heading =
+          T.unlines $
+            [(if T.null (briefingTopic b) then T.pack "Catch-up briefing: " else T.pack "Briefing (" <> briefingTopic b <> T.pack "): ") <> name]
+              <> [T.pack "Covers " <> coveredName c <> T.pack ": events " <> number (coveredFrom c + 1) <> T.pack " to " <> number (coveredTo c) <> T.pack ", as captured when it was asked for." | c <- covers]
+              <> maybe [] (\o -> T.pack "Not included:" : T.lines o) (briefingOmitted b)
+              <> [T.pack ""]
+      Orb.return200WithHeaders
+        [(CI.mk (BS8.pack "Content-Disposition"), BS8.pack "attachment; filename=\"briefing.txt\"")]
+        (LBS.fromStrict (TE.encodeUtf8 (heading <> text)))
+
+-- The Bard of all projects --------------------------------------------------------------
+
+data AllBardGet = AllBardGet
+
+allBardGet :: R.Router r => R.Builder r AllBardGet AllBardGet
+allBardGet =
+  Common.allBardPath AllBardGet
+
+instance Orb.HasHandler AllBardGet where
+  type HandlerResponses AllBardGet = PageResponses
+  type HandlerPermissionAction AllBardGet = OwnerSession
+  type HandlerMonad AllBardGet = Lockstep
+
+  routeHandler =
+    ownerHandler "Bard.AllPage" $ \_ owner ->
+      allBardResponse Orb.return200 owner Nothing
+
+data AllBriefingsPost = AllBriefingsPost
+
+allBriefingsPost :: R.Router r => R.Builder r AllBriefingsPost AllBriefingsPost
+allBriefingsPost =
+  Common.allBardPath AllBriefingsPost
+
+instance Orb.HasHandler AllBriefingsPost where
+  type HandlerRequestBody AllBriefingsPost = T.Text
+  type HandlerResponses AllBriefingsPost = PageResponses
+  type HandlerPermissionAction AllBriefingsPost = OwnerSession
+  type HandlerMonad AllBriefingsPost = Lockstep
+
+  routeHandler =
+    formHandler "Bard.AskAll" (V.optionalText F.topicField) $ \req owner -> do
+      asked <- askBriefing (DB.entityKey (ownerHuman owner)) (allScope owner) (Orb.reqBody req)
+      case asked of
+        Right key -> redirect (Common.allBriefingLink key)
+        Left reason -> allBardResponse Orb.return409 owner (Just (True, reason))
+
+newtype AllBriefingGet
+  = AllBriefingGet {allBriefingGetBriefing :: BriefingId}
+
+allBriefingGet :: R.Router r => R.Builder r AllBriefingGet AllBriefingGet
+allBriefingGet =
+  Common.allBriefingPath AllBriefingGet allBriefingGetBriefing
+
+instance Orb.HasHandler AllBriefingGet where
+  type HandlerResponses AllBriefingGet = PageResponses
+  type HandlerPermissionAction AllBriefingGet = OwnerSession
+  type HandlerMonad AllBriefingGet = Lockstep
+
+  routeHandler =
+    ownerHandler "Bard.AllBriefing" $ \req owner ->
+      allBriefingResponse Orb.return200 owner (allBriefingGetBriefing (Orb.reqRoute req)) Nothing
+
+data AllBriefingActionPost
+  = AllBriefingActionPost
+  { allActionBriefing :: BriefingId
+  , allActionChoice :: BriefingAction
+  }
+
+allBriefingActionPost :: R.Router r => R.Builder r AllBriefingActionPost AllBriefingActionPost
+allBriefingActionPost =
+  Common.allBriefingActionPath AllBriefingActionPost allActionBriefing allActionChoice
+
+instance Orb.HasHandler AllBriefingActionPost where
+  type HandlerRequestBody AllBriefingActionPost = ()
+  type HandlerResponses AllBriefingActionPost = PageResponses
+  type HandlerPermissionAction AllBriefingActionPost = OwnerSession
+  type HandlerMonad AllBriefingActionPost = Lockstep
+
+  routeHandler =
+    formHandler "Bard.AllAction" (V.valid ()) $ \req owner -> do
+      let
+        route = Orb.reqRoute req
+        key = allActionBriefing route
+        human = DB.entityKey (ownerHuman owner)
+      done <-
+        case allActionChoice route of
+          CancelBriefing -> cancelBriefing human key
+          CheckInBriefing -> acknowledgeBriefing human (allScope owner) key
+      case done of
+        Right () -> redirect (Common.allBriefingLink key)
+        Left reason -> allBriefingResponse Orb.return409 owner key (Just (True, reason))
+
+newtype AllBriefingTextGet
+  = AllBriefingTextGet {allTextBriefing :: BriefingId}
+
+allBriefingTextGet :: R.Router r => R.Builder r AllBriefingTextGet AllBriefingTextGet
+allBriefingTextGet =
+  Common.allBriefingTextPath AllBriefingTextGet allTextBriefing
+
+-- | A complete briefing of all projects of the person's, as a plain text file with what it covered.
+instance Orb.HasHandler AllBriefingTextGet where
+  type HandlerResponses AllBriefingTextGet = TextResponses
+  type HandlerPermissionAction AllBriefingTextGet = OwnerSession
+  type HandlerMonad AllBriefingTextGet = Lockstep
+
+  routeHandler =
+    Orb.Handler
+      { Orb.handlerId = "Bard.AllText"
+      , Orb.requestBody = Orb.EmptyRequestBody
+      , Orb.requestQuery = Orb.EmptyRequestQuery
+      , Orb.requestHeaders = Orb.EmptyRequestHeaders
+      , Orb.handlerResponseBodies =
+          Orb.responseBodies
+            . Orb.addResponseBody200 (BS8.pack "text/plain; charset=utf-8") id
+            . Orb.addResponseBody303 Orb.textPlain (const mempty)
+            . Orb.addResponseBody404 Orb.textHtml renderLazyHTML
+            . Orb.addResponseSchema500 Orb.internalServerErrorSchema
+            $ Orb.noResponseBodies
+      , Orb.mkPermissionAction = mkOwnerSession
+      , Orb.handleRequest = \req owner -> do
+          found <- briefingOf (DB.entityKey (ownerHuman owner)) (allScope owner) (allTextBriefing (Orb.reqRoute req))
+          maybe (Orb.return404 =<< missing owner) (textFile owner (T.pack "all your projects")) found
       }
 
 number :: Integral a => a -> T.Text

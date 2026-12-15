@@ -76,6 +76,7 @@ import UnliftIO.Async qualified as Async
 import Lockstep.Capacity
   ( admitGated
   , clearProviderLimit
+  , configurationProblems
   , effectiveRoles
   , engineerOf
   , gateNow
@@ -119,7 +120,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (..))
 import Lockstep.Effects.GitSupervisor (branchCommit, holdsCommit)
 import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
-import Lockstep.Engine (Engine (..), effectiveSetting, settleOpen, trySync, withUsage)
+import Lockstep.Engine (Engine (..), chooseAccount, effectiveSetting, settleOpen, trySync, withUsage)
 import Lockstep.Engine.Machinery (Checkpoint (..), Machinery (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conversationSystem, planPrompt, planSystem)
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
@@ -612,13 +613,20 @@ prepareChecked engine key reply = do
                     in
                       if T.null added then Nothing else Just added
                 }
-          -- Nothing is sent on an account whose runtime is not running: the reply waits, saying so.
-          ready <- case L.find ((== accountKey) . DB.entityKey) accounts of
-            Just a -> runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entity a))
-            Nothing -> pure (Right ())
-          admitted <- case ready of
-            Left reason -> pure (Waits reason)
-            Right () -> db engine (admitReply (engineState engine) key (preparedBasis p) accountKey record)
+          {- Its configuration as it is now is checked again at the claim (an
+          explicit model, effort or option the provider does not offer, or a
+          fallback it may not use, is never sent), and the account is chosen by
+          the same policy as a run's ('chooseAccount'): only an explicitly
+          chosen, compatible subscription fallback, only while the account
+          itself cannot take the work; nothing is sent on an account whose
+          runtime is not running. The reply waits, saying why. -}
+          admitted <- case maybe [] (configurationProblems accounts) config of
+            problems@(_ : _) -> pure (Waits (T.unwords problems <> " Change it in Settings, Model configuration."))
+            [] -> do
+              chosen <- chooseAccount engine accountKey (config >>= S.configFallback) model
+              case chosen of
+                Left reason -> pure (Waits reason)
+                Right (sendOn, note) -> db engine (admitReply (engineState engine) key (preparedBasis p) sendOn record {E.invocationAccount = Just sendOn, E.invocationDetail = note})
           case admitted of
             Waits reason -> waitingBecause engine key reason
             NotResent reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
@@ -682,7 +690,8 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
       (withUsage usage (DB.entity invocation))
         { E.invocationState = if outcome == E.OutcomeUnsettled then E.InvocationUnsettled else E.InvocationSettled
         , E.invocationOutcome = outcome
-        , E.invocationDetail = T.unlines (detail : "" : "Activity:" : roleActivity result)
+        , -- What admission noted (a fallback, and why) is kept first.
+          E.invocationDetail = T.unlines (L.filter (not . T.null) [E.invocationDetail (DB.entity invocation)] <> (detail : "" : "Activity:" : roleActivity result))
         , E.invocationAnswer = TE.decodeUtf8With lenientDecode . LBS.toStrict . Aeson.encode <$> raw
         , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
         , E.invocationReported = Just (E.usageReportOf (roleUsage result))

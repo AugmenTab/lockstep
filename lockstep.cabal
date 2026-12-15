@@ -203,6 +203,7 @@ library
     , scientific
     , shrubbery
     , string-interpolate
+    , tar
     , text
     , time
     , unix
@@ -211,6 +212,7 @@ library
     , vector
     , wai
     , warp
+    , zlib
   default-language: GHC2021
 
 executable lockstep

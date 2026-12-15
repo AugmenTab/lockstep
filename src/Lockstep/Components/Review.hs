@@ -47,6 +47,7 @@ import Lockstep.Kernel.Review
   , changeExecutable
   , changeKindLabel
   , changeLink
+  , fileIdentity
   , markState
   , sideText
   , walkSection
@@ -152,14 +153,18 @@ walkthrough project context result =
               Nothing -> E.p [classes "small"] [E.text "No Contract was recorded for this run."]
               Just c -> E.ul [] [E.li [] [E.text (obligationIdText (requirementId r) <> ": " <> requirementText r)] | r <- contractRequirements c]
           , E.h3 [] [E.text "How it was checked"]
-          , E.p
-              []
-              [ E.text
-                  ( if isJust (Eng.runAccepted run)
-                      then "Every check of the Contract passed in a clean verifier on this exact result, and the independent Reviewer approved it. The checks and their output are under Evidence below."
-                      else "This result was not accepted technically; see the checks and the Reviewer under Evidence below."
-                  )
-              ]
+          , case (Eng.runRevalidates run, Eng.runAccepted run) of
+              -- Revalidated with no change: no new review was made; the approval is the earlier run's.
+              (Just prior, Just accepted)
+                | accepted == Eng.runBasis run ->
+                    E.p
+                      []
+                      [ E.text "Revalidated: every check of its unchanged Contract passed again in a clean verifier on this exact result, the current development head. Nothing changed, so no Reviewer was asked again: the independent review is the one of "
+                      , E.a [A.href (Common.runLink project prior)] [E.text "the run this revalidates"]
+                      , E.text ". The checks and their output are under Evidence below."
+                      ]
+              (_, Just _) -> E.p [] [E.text "Every check of the Contract passed in a clean verifier on this exact result, and the independent Reviewer approved it in this run. The checks and their output are under Evidence below."]
+              (_, Nothing) -> E.p [] [E.text "This result was not accepted technically; see the checks and the Reviewer under Evidence below."]
           , maybe E.noElement (\answer -> E.details [] [E.summary [] [E.text "The independent Reviewer's answer"], E.pre [] [E.text answer]]) (contextReviewer context)
           , E.h3 [] [E.text "What changed"]
           ]
@@ -246,7 +251,7 @@ commentRow :: ProjectId -> Result -> DB.Entity ReviewComment -> Child grandparen
 commentRow project result entity =
   let
     c = DB.entity entity
-    here = commentRun c == DB.entityKey (resultRun result)
+    here = commentResult c == resultOf result
     anchor =
       case (commentPath c, commentSide c, commentLine c) of
         (Just path, Just side, Just line) -> path <> ", " <> sideText side <> " line " <> number line
@@ -275,7 +280,8 @@ feedbackSection :: ProjectId -> Result -> [Child grandparent]
 feedbackSection project result =
   let
     key = DB.entityKey (resultRun result)
-    (here, earlier) = L.partition ((== key) . commentRun . DB.entity) (resultComments result)
+    -- This exact result's; a run's earlier candidates' are earlier results, shown as theirs.
+    (here, earlier) = L.partition ((== resultOf result) . commentResult . DB.entity) (resultComments result)
   in
     [ E.div [classes "section"] [E.h2 [] [E.text "Feedback"], E.span [] [E.text (number (L.length here) <> " on this result")]]
     , E.div
@@ -283,7 +289,8 @@ feedbackSection project result =
         ( fmap (commentRow project result) here
             <> [ E.form
                    [A.customAttribute "method" "post", A.action (Common.runCommentsLink project key)]
-                   [ E.div [] [areaField F.bodyField "General feedback on this result" "" "Kept with this exact result. It does not change the work by itself: to have it changed, send it back with a correction." "" [A.required]]
+                   [ hiddenField F.resultField (commitIdText (resultOf result))
+                   , E.div [] [areaField F.bodyField "General feedback on this result" "" "Kept with this exact result. It does not change the work by itself: to have it changed, send it back with a correction." "" [A.required]]
                    , E.button [submitType, classes "outline"] [E.text "Add feedback"]
                    ]
                ]
@@ -333,10 +340,10 @@ trySection project context result =
                            F.deliveryKindField
                            "Deliver"
                            (deliveryKindText SourceArchive)
-                           [ Option (deliveryKindText SourceArchive) (deliveryKindLabel SourceArchive <> " (.tar.gz of the commit)") True
+                           [ Option (deliveryKindText SourceArchive) (deliveryKindLabel SourceArchive <> " (.tar.gz of the commit's files, exactly as committed)") True
                            , Option (deliveryKindText VerifiedArtifact) (deliveryKindLabel VerifiedArtifact) (isJust (contextArtifact context))
                            ]
-                           "Prepared for this exact result, then downloaded once by your browser to the folder you choose. Nothing is pushed, merged, published or deployed, and your checkout is not touched."
+                           "Prepared for this exact result, then downloaded by your browser to the folder you choose, again if it did not arrive, while this result is the one accepted. Nothing is pushed, merged, published or deployed, nothing is run, and your checkout is not touched."
                            []
                        ]
                    , E.button [submitType, classes "primary"] [E.text "Prepare the delivery"]
@@ -363,16 +370,29 @@ deliveryRow project entity =
               [ E.text
                   ( "result "
                       <> short (deliveryResult d)
-                      <> case (deliverySentAt d, deliveryFailure d) of
-                        (Just at, _) -> " \183 sent in full " <> when' at <> maybe "" (" \183 SHA-256 " <>) (deliverySha256 d) <> maybe "" (\b -> " \183 " <> number b <> " bytes") (deliveryBytes d)
-                        (Nothing, Just why) -> " \183 failed: " <> why
-                        (Nothing, Nothing) -> " \183 prepared, not downloaded yet"
+                      <> case deliveryOfferedAt d of
+                        Just at ->
+                          " \183 offered to your browser "
+                            <> maybe "" (\n -> number n <> (if n == 1 then " time" else " times") <> ", last ") (deliveryOffers d)
+                            <> when' at
+                            <> maybe "" (" \183 SHA-256 " <>) (deliverySha256 d)
+                            <> maybe "" (\b -> " \183 " <> number b <> " bytes") (deliveryBytes d)
+                            <> maybe
+                              ". Lockstep cannot know whether it arrived in full: compare the file's SHA-256, and download it again if it did not."
+                              (\r -> " \183 you said you received it " <> when' r)
+                              (deliveryReceivedAt d)
+                        Nothing -> " \183 prepared, not offered yet"
+                      <> maybe "" (" \183 last attempt refused: " <>) (deliveryFailure d)
                   )
               ]
           ]
-      , if isNothing (deliverySentAt d) && isNothing (deliveryFailure d)
-          then E.a [classes "outline", A.href (Common.deliveryLink project (DB.entityKey entity))] [E.text "Download"]
-          else E.noElement
+      , E.div
+          []
+          [ E.a [classes "outline", A.href (Common.deliveryLink project (DB.entityKey entity))] [E.text (if isJust (deliveryOfferedAt d) then "Download again" else "Download")]
+          , if isJust (deliveryOfferedAt d) && isNothing (deliveryReceivedAt d)
+              then postForm (Common.deliveryReceivedLink project (DB.entityKey entity)) [E.button [submitType, classes "outline"] [E.text "I received it in full"]]
+              else E.noElement
+          ]
       ]
 
 -- | One changed file of the result: its diff with the feedback on its lines, its exact source, and the person's mark.
@@ -382,9 +402,12 @@ filePage project result view message =
     key = DB.entityKey (resultRun result)
     change = fileChange view
     state = markState (resultOf result) change (resultMarks result)
-    mine = L.filter (\c -> commentRun (DB.entity c) == key && commentPath (DB.entity c) == Just (changePath change)) (resultComments result)
+    -- Placed on lines only when made on this exact result: an earlier result's (even the same run's) lines are not these.
+    onFile = L.filter (\c -> commentPath (DB.entity c) == Just (changePath change)) (resultComments result)
+    (mine, older) = L.partition ((== resultOf result) . commentResult . DB.entity) onFile
     onLine side line = [c | c <- mine, commentSide (DB.entity c) == Just side, fmap fromIntegral (commentLine (DB.entity c)) == Just line]
     unplaced = [c | c <- mine, isNothing (commentLine (DB.entity c))]
+    shownFields = [hiddenField F.resultField (commitIdText (resultOf result)), hiddenField F.fileIdentityField (fileIdentity change)]
   in
     [ E.div
         [classes "run-top"]
@@ -400,7 +423,7 @@ filePage project result view message =
         , summaryRow "Your review" (markText state)
         , postForm
             (Common.runMarkLink project key (fileIndex view))
-            [E.button [submitType, classes "outline"] [E.text (if state == MarkedHere then "Take back my review mark" else "Mark this file reviewed")]]
+            (shownFields <> [E.button [submitType, classes "outline"] [E.text (if state == MarkedHere then "Take back my review mark" else "Mark this file reviewed")]])
         ]
     , E.div [classes "section"] [E.h2 [] [E.text "Diff"]]
     , E.div
@@ -417,16 +440,22 @@ filePage project result view message =
         ( fmap (commentRow project result) unplaced
             <> [ E.form
                    [A.customAttribute "method" "post", A.action (Common.runCommentsLink project key)]
-                   [ hiddenField F.fileField (number (fileIndex view))
-                   , E.div
-                       [classes "setting-fields"]
-                       [ selectField F.sideField "Side" (sideText NewSide) [Option (sideText NewSide) "As it is in the result" True, Option (sideText OldSide) "As it was at the basis" True] "" []
-                       , textField F.lineField "Line" "" "The line's number on that side, as the diff and the source show it." "" [A.required]
-                       ]
-                   , E.div [] [areaField F.bodyField "Feedback" "" "Kept with this exact line of this exact result." "" [A.required]]
-                   , E.button [submitType, classes "outline"] [E.text "Add feedback"]
-                   ]
+                   ( shownFields
+                       <> [ hiddenField F.fileField (number (fileIndex view))
+                          , E.div
+                              [classes "setting-fields"]
+                              [ selectField F.sideField "Side" (sideText NewSide) [Option (sideText NewSide) "As it is in the result" True, Option (sideText OldSide) "As it was at the basis" True] "" []
+                              , textField F.lineField "Line" "" "The line's number on that side, as the diff and the source show it." "" [A.required]
+                              ]
+                          , E.div [] [areaField F.bodyField "Feedback" "" "Kept with this exact line of this exact result." "" [A.required]]
+                          , E.button [submitType, classes "outline"] [E.text "Add feedback"]
+                          ]
+                   )
                ]
+            <> ( if L.null older
+                   then []
+                   else E.h3 [] [E.text "On earlier results of this file (historical: their lines are not placed here)"] : fmap (commentRow project result) older
+               )
         )
     , E.div [classes "section"] [E.h2 [] [E.text "Source"]]
     , E.div

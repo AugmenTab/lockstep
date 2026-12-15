@@ -11,6 +11,7 @@ module Lockstep.GitSupervisorTest
   ) where
 
 import Data.ByteString qualified as BS
+import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.Text qualified as T
 import Flipstone.Prelude
@@ -18,13 +19,14 @@ import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExis
 import System.Exit (ExitCode (ExitSuccess))
 import System.IO (FilePath, writeFile)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus, readSymbolicLink, setFileMode)
+import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus, getSymbolicLinkStatus, intersectFileModes, isDirectory, isSymbolicLink, nullFileMode, ownerExecuteMode, readSymbolicLink, setFileMode)
 import System.Process qualified as Process
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import Text.Show (Show, show)
 
 import Data.Text.Encoding qualified as TE
+import Lockstep.Effects.Changes (sourceArchive)
 import Lockstep.Effects.CommitView (CommitView (..), viewTool)
 import Lockstep.Effects.GitSupervisor
   ( Basis (..)
@@ -75,7 +77,86 @@ tests =
     , testCase "R4-B4: a clone's checkout runs no configured filter and converts nothing" cloneCheckoutInert
     , testCase "R4-B4: a clone's checkout reads nothing through a linked folder, and its case probe leaves what is already there" cloneCheckoutConfined
     , testCase "R4-B3: the conversation's read, list and search never follow a replacement ref" replacementRefsIgnored
+    , testCase "R5 review B4: a source archive is the commit's tree literally: export-ignore, export-subst and eol attributes change nothing; modes and links kept; a submodule refused" exactArchive
     ]
+
+{- | Every regular file, executable and link under the directory (paths
+relative to it), as an independent reader (the system's tar) extracted them.
+-}
+extracted :: FilePath -> IO [(String, Either String (BS.ByteString, Bool))]
+extracted root =
+  go ""
+ where
+  go relative = do
+    names <- listDirectory (root <> relative)
+    L.concat
+      <$> traverse
+        ( \name -> do
+            let
+              path = relative <> "/" <> name
+              full = root <> path
+            status <- getSymbolicLinkStatus full
+            if isSymbolicLink status
+              then (\target -> [(L.drop 1 path, Left target)]) <$> readSymbolicLink full
+              else
+                if isDirectory status
+                  then go path
+                  else (\bytes -> [(L.drop 1 path, Right (bytes, intersectFileModes (fileMode status) ownerExecuteMode /= nullFileMode))]) <$> BS.readFile full
+        )
+        names
+
+exactArchive :: Assertion
+exactArchive =
+  withRepo $ \tmp repo -> do
+    writeFile (repo <> "/needed.txt") "needed\n"
+    writeFile (repo <> "/subst.txt") "commit $Format:%H$\n"
+    writeFile (repo <> "/crlf.txt") "one\ntwo\n"
+    writeFile (repo <> "/.gitattributes") "needed.txt export-ignore\nsubst.txt export-subst\ncrlf.txt text eol=crlf\n"
+    void (gitIn repo ["add", "-A"])
+    void (gitIn repo ["commit", "-q", "-m", "attributes"])
+    commit <- headOf repo
+    c <- maybe (assertFailure "the commit id does not parse") pure (commitIdFromText commit)
+    -- What git archive would have delivered: needed.txt left out, subst.txt rewritten (the review's reproduction).
+    void (gitIn repo ["archive", "--format=tar", "-o", tmp <> "/git-archive.tar", "HEAD"])
+    (_, members, _) <- Process.readCreateProcessWithExitCode ((Process.proc "tar" ["-tf", tmp <> "/git-archive.tar"]) {Process.env = Just gitEnv}) ""
+    assertBool ("git archive itself honours export-ignore (the fixture is real): " <> members) ("needed.txt" `L.notElem` L.lines members && "a.txt" `L.elem` L.lines members)
+    bytes <- either (assertFailure . ("refused: " <>) . T.unpack) pure =<< sourceArchive repo c (T.pack "project-1")
+    again <- either (assertFailure . T.unpack) pure =<< sourceArchive repo c (T.pack "project-1")
+    assertBool "the same commit gives the same bytes" (bytes == again)
+    BS.writeFile (tmp <> "/out.tar.gz") bytes
+    createDirectory (tmp <> "/out")
+    (code, _, err) <- Process.readCreateProcessWithExitCode ((Process.proc "tar" ["-xzf", tmp <> "/out.tar.gz", "-C", tmp <> "/out"]) {Process.env = Just gitEnv}) ""
+    assertBool ("the system's tar reads it: " <> err) (code == ExitSuccess)
+    assertEqualText "one folder, as named" ["project-1"] =<< listDirectory (tmp <> "/out")
+    files <- extracted (tmp <> "/out/project-1")
+    (entries, _) <- ready (treeEntries repo commit)
+    -- The manifest: exactly the tree's paths.
+    L.sort (fmap fst files) @?= L.sort (fmap (T.unpack . entryPath) entries)
+    for_ entries $ \entry -> do
+      blob <- gitBytes repo ["cat-file", "blob", T.unpack (entryBlob entry)]
+      case (entryMode entry, L.lookup (T.unpack (entryPath entry)) files) of
+        (ModeSymlink, Just (Left target)) -> assertBool ("the link's target: " <> target) (BS.pack (fmap (fromIntegral . fromEnum) target) == blob)
+        (ModeExecutable, Just (Right (content, executable))) -> assertBool ("exact and executable: " <> T.unpack (entryPath entry)) (content == blob && executable)
+        (ModeFile, Just (Right (content, executable))) -> assertBool ("exact and not executable: " <> T.unpack (entryPath entry)) (content == blob && not executable)
+        _ -> assertFailure ("not delivered as committed: " <> T.unpack (entryPath entry))
+    assertBool "needed.txt is there" (L.any ((== "needed.txt") . fst) files)
+    assertBool "subst.txt is not rewritten" (L.lookup "subst.txt" files == Just (Right (TE.encodeUtf8 (T.pack "commit $Format:%H$\n"), False)))
+    assertBool "crlf.txt is not converted" (L.lookup "crlf.txt" files == Just (Right (TE.encodeUtf8 (T.pack "one\ntwo\n"), False)))
+    -- A submodule's source is in another repository: refused, not left out.
+    void (gitIn repo ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack commit <> ",vendor/lib"])
+    void (gitIn repo ["commit", "-q", "-m", "submodule"])
+    withSub <- headOf repo
+    s <- maybe (assertFailure "the commit id does not parse") pure (commitIdFromText withSub)
+    refused <- sourceArchive repo s (T.pack "project-2")
+    assertBool "a tree with a submodule is refused" (either ("submodule (vendor/lib)" `T.isInfixOf`) (const False) refused)
+ where
+  assertEqualText label expected actual = assertBool (label <> ": " <> show actual) (expected == actual)
+
+-- | Runs git in the directory; its stdout as bytes, or the test fails.
+gitBytes :: FilePath -> [String] -> IO BS.ByteString
+gitBytes dir args = do
+  (code, out, err) <- Process.readCreateProcessWithExitCode ((Process.proc "git" ("-C" : dir : args)) {Process.env = Just gitEnv}) ""
+  if code == ExitSuccess then pure (TE.encodeUtf8 (T.pack out)) else assertFailure ("git " <> L.unwords args <> ": " <> err)
 
 -- Fixtures ------------------------------------------------------------------------
 

@@ -51,6 +51,7 @@ module Lockstep.Engine
   , runEngine
   , recoverRuns
   , settleOpen
+  , chooseAccount
   , withUsage
   , trySync
   , driveRun
@@ -244,7 +245,7 @@ import Lockstep.Kernel.Engineering
   )
 import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode (..), commitIdFromText, commitIdText, developmentBranch, treeModeText)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
-import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), Runtime (..), mainRuntime, modelProblem, noOptions)
+import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), mainRuntime, modelProblem, noOptions)
 import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
@@ -334,8 +335,10 @@ publishRuntimes engine = do
   accounts <- db engine providerAccounts
   open <- db engine (O.findEntitiesBy DB.invocationTable (O.where_ openInvocations))
   let
-    running = [Runtime (fromMaybe mainRuntime (E.invocationRuntime i)) (E.invocationProvider i) | i <- fmap DB.entity open]
-    connected = [S.accountRuntime a | a <- fmap DB.entity accounts, S.accountConnected a]
+    -- An invocation recorded before R3 names no account: it was the main account's.
+    using a = L.any (\i -> E.invocationAccount i == Just (DB.entityKey a) || (isNothing (E.invocationAccount i) && S.accountName (DB.entity a) == mainRuntime)) (fmap DB.entity open)
+    running = [S.accountRuntime (DB.entityKey a) (DB.entity a) | a <- accounts, using a]
+    connected = [S.accountRuntime (DB.entityKey a) (DB.entity a) | a <- accounts, S.accountConnected (DB.entity a)]
   wantRuntimes (engineMachinery engine) (L.nub (connected <> running))
 
 {- | One round of scheduling: every Engineer's decision now, in priority
@@ -1810,7 +1813,7 @@ chooseAccount engine primary fallback model = do
     -- Admission says it no longer exists.
     Nothing -> pure (Right (primary, ""))
     Just p -> do
-      ready <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entity p))
+      ready <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entityKey p) (DB.entity p))
       let
         unavailable = S.accountUnavailable now (DB.entity p) <|> either (const (Just ("the runtime of the account " <> S.accountLabel (DB.entity p) <> " is not running"))) (const Nothing) ready
         own = (primary, "") <$ ready
@@ -1825,7 +1828,7 @@ chooseAccount engine primary fallback model = do
               , S.accountProvider (DB.entity o) == S.accountProvider (DB.entity p)
               , S.accountAuth (DB.entity o) == Subscription
               , isNothing (modelProblem (S.accountProvider (DB.entity o)) model) -> do
-                  readyOther <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entity o))
+                  readyOther <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entityKey o) (DB.entity o))
                   case (S.accountUnavailable now (DB.entity o), readyOther) of
                     (Nothing, Right ()) -> pure (Right (other, "Sent on the fallback account " <> S.accountLabel (DB.entity o) <> " because " <> why <> "."))
                     _ -> pure own

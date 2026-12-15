@@ -65,8 +65,10 @@ roleFieldsValidator =
     overridableRoles
 
 {- | The overrides the fields ask for: none for an activity left blank. An
-account must be one of the installation's; whether its provider offers the
-model and options is checked against the configuration that results
+account must be one of the installation's; a fallback is one of them, @off@
+(explicitly none, whatever is inherited) or blank (inherited). Whether its
+provider offers the model, effort and options, and whether the fallback may be
+used, is checked against the configuration that results
 ('Lockstep.Capacity.configurationProblems').
 -}
 roleOverrides :: [ProviderAccountId] -> RoleFields -> Either T.Text (Maybe [S.RoleOverride])
@@ -86,7 +88,10 @@ roleOverrides accounts fields = do
         else maybe (Left (named "model: give a model name or alias, or leave it blank.")) (Right . Just) (parseModel (T.strip (typedModel typed)))
     chosenEffort <- typedEffort (typedEffortLevel typed)
     account <- typedAccountOf (named "account") (typedAccount typed)
-    fallback <- typedAccountOf (named "fallback account") (typedFallback typed)
+    fallback <-
+      if T.strip (typedFallback typed) == T.pack "off"
+        then Right (Just S.FallbackOff)
+        else fmap S.FallbackTo <$> typedAccountOf (named "fallback account") (typedFallback typed)
     context <- optionalNumber (named "context window") (typedContext typed)
     compact <- optionalNumber (named "compaction threshold") (typedCompact typed)
     output <- optionalNumber (named "output limit") (typedOutput typed)
@@ -100,7 +105,7 @@ roleOverrides accounts fields = do
     if T.length guidance > guidanceLimit
       then Left (named ("guidance can be at most " <> show guidanceLimit <> " characters."))
       else
-        if isJust fallback && fallback == account
+        if isJust account && fmap S.FallbackTo account == fallback
           then Left (named "fallback must be another account than the activity's own.")
           else pure (S.RoleOverride role model chosenEffort account (if options == noOptions then Nothing else Just options) fallback)
   typedAccountOf label typed

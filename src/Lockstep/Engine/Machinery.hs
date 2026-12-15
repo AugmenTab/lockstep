@@ -54,6 +54,7 @@ import Lockstep.Effects.Provider
   , answerToolCall
   , cancelInvocation
   , endingConfirmed
+  , endingCost
   , endingUsage
   , invocationEnding
   , invocationStarted
@@ -216,6 +217,8 @@ data Checkpoint
     AfterBranchMove
   | -- | a conversation reply's model call settled, its answer not yet published (R4)
     ReplySettled
+  | -- | the Bard's invocation admitted and recorded, its model call not yet made (R5)
+    BardAdmitted
   deriving (Eq)
 
 -- | The VMs the service wants, and the launcher request that says so.
@@ -534,7 +537,8 @@ invokeWith deadlines place request shouldCancel = do
             (Just _, Left reason) -> RoleUnsettled (T.pack "A process the role started could not be confirmed ended (" <> reason <> T.pack ").")
             (Just how, Right ()) -> endingOf how stream
         usage = maybe (streamUsage stream) (\how -> endingUsage how started (streamUsage stream)) outcome
-      pure (RoleResult ending usage (streamActivity stream) (streamCostMicros stream))
+        cost = maybe (streamCostMicros stream) (\how -> endingCost how started (streamCostMicros stream)) outcome
+      pure (RoleResult ending usage (streamActivity stream) cost)
  where
   name = requestExchange request
   {- Just how the invoker says it ended, every process gone; Nothing if it

@@ -28,7 +28,7 @@ import Data.Time qualified as Time
 import Flipstone.Prelude
 import Text.Show (show)
 
-import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..), effectiveRoles, fromVmAllocation, microsText, overridableRoles, overrideFor)
+import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..), Spend (..), effectiveRoles, fromVmAllocation, microsText, overridableRoles, overrideFor)
 import Lockstep.Components.Attributes (ariaLabel, classes, submitType)
 import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Data.Engineer qualified as Engineer
@@ -363,11 +363,28 @@ accountPanel now (entity, use) =
               [ summaryRow "Held" ("since " <> utc since <> " \183 the provider kept saying the account reached a limit, so nothing is sent on it")
               , postForm (Common.providerActionLink key ReleaseHoldAction) [E.button [submitType, classes "outline"] [E.text "Release the hold"]]
               ]
-      , maybe E.noElement (summaryRow "Sign-in refused" . (<> " \183 sign in again above, then press Check again") . utc) (S.accountSignInNeeded account)
+      , maybe
+          E.noElement
+          (summaryRow "Sign-in not confirmed" . (<> " \183 nothing is sent on it until a check confirms it is signed in the way it is authorized to pay (sign in above if needed, then press Check again)") . ("since " <>) . utc)
+          (S.accountSignInNeeded account)
       , maybe E.noElement (summaryRow "Resting until" . utc) resting
       , if T.null (S.accountLastLimit account) then E.noElement else summaryRow "Last limit" (S.accountLastLimit account)
       , if metered
           then summaryRow "Spending" (maybe "no daily limit set, so nothing is sent on it" (\l -> "daily limit " <> microsText l) (S.accountSpendLimitMicros account) <> " \183 each invocation at most " <> microsText (fromMaybe S.defaultInvocationCap (S.accountInvocationCapMicros account)))
+          else E.noElement
+      , if metered
+          then
+            let
+              spend = useSpend use
+            in
+              E.div
+                []
+                [ summaryRow "Spent today (UTC)" (microsText (spendKnown spend) <> " reported by the provider" <> (if spendUnknown spend > 0 then ", and more not reported" else ""))
+                , summaryRow "Reserved now" (microsText (spendReserved spend) <> " by its invocations running (each its bound)")
+                , if spendUnknown spend > 0
+                    then E.p [classes "small"] [E.text (number (spendUnknown spend) <> " invocations that started ended without saying what they cost: what was spent is unknown, so nothing more is sent until you authorize spending again below.")]
+                    else E.noElement
+                ]
           else E.noElement
       , E.form
           [A.customAttribute "method" "post", A.action (Common.providerActionLink key SaveAccountAction)]
@@ -433,6 +450,10 @@ roleFields accounts overrides inherited =
     | a <- accounts
     ]
   whole = maybe "" number
+  fallbackValue choice =
+    case choice of
+      S.FallbackTo a -> identityText a
+      S.FallbackOff -> "off"
   fields role =
     let
       own = overrideFor role overrides
@@ -469,7 +490,13 @@ roleFields accounts overrides inherited =
                     (Option "" "Inherited" True : fmap (\v -> Option (verbosityText v) (verbosityText v) True) [minBound .. maxBound])
                     "Codex only."
                     []
-                , selectField (F.roleFallbackField role) (label "fallback account") (maybe "" identityText (own >>= S.overrideFallback)) (Option "" "None" True : accountOptions) "Used only while the activity's own account cannot take work (disconnected, signed out, held or resting), and only if it is a connected subscription account of the same provider offering the same model." []
+                , selectField
+                    (F.roleFallbackField role)
+                    (label "fallback account")
+                    (maybe "" fallbackValue (own >>= S.overrideFallback))
+                    (Option "" "Inherited" True : Option "off" "Off (none, whatever is inherited)" True : accountOptions)
+                    "Used only while the activity's own account cannot take work (disconnected, signed out, held or resting). It must be a subscription account of the same provider offering the same model: another is refused when saved. Blank: inherited (none unless the installation chose one)."
+                    []
                 , areaField (F.roleGuidanceField role) (label "guidance") (maybe "" optionGuidance options) "Added below the activity's fixed instructions, which it cannot change; at most 4,000 characters. Blank: inherited." "" []
                 ]
             ]
@@ -499,7 +526,7 @@ engineerConfiguration inherited project engineer =
   in
     E.form
       [classes "panel", A.customAttribute "method" "post", A.action (Common.engineerConfigurationLink project)]
-      [ E.p [classes "small"] [E.text "Anything left blank is the installation's. A run keeps what it started with; changes apply to the next one."]
+      [ E.p [classes "small"] [E.text "A project has one Engineer: these are its settings, for this project only. Anything left blank is the installation's. A run keeps what it started with; changes apply to the next one, and to the project's conversation, plans and briefings from their next model call."]
       , E.div [] (roleFields (inheritedAccounts inherited) (Engineer.engineerOverrides engineer) installationModel)
       , E.div
           [classes "setting-fields"]

@@ -1,4 +1,4 @@
--- | The tables of R5's Bard: numbered project events, their counter, briefings and check-ins.
+-- | The tables of R5's Bard: numbered project events, their counter, briefings, what they covered and check-ins.
 module Lockstep.Database.Schema.Bard
   ( projectEventTable
   , eventSequenceField
@@ -9,6 +9,9 @@ module Lockstep.Database.Schema.Bard
   , briefingProjectField
   , briefingStateField
   , briefingInvocationField
+  , briefingCoverTable
+  , coverBriefingField
+  , coverProjectField
   , checkpointTable
   , checkpointHumanField
   , checkpointProjectField
@@ -70,13 +73,34 @@ briefingTable =
       <*> O.marshallField Bard.briefingOutput (O.nullableField (O.unboundedTextField "output"))
       <*> O.marshallField Bard.briefingInvocation briefingInvocationField
       <*> O.marshallField Bard.briefingFinishedAt (O.nullableField (O.utcTimestampField "finished_at"))
+      <*> O.marshallField Bard.briefingOmitted (O.nullableField (O.unboundedTextField "omitted"))
 
 briefingHumanField :: O.FieldDefinition O.NotNull HumanId
 briefingHumanField =
   humanIdField
 
-briefingProjectField :: O.FieldDefinition O.NotNull ProjectId
+-- | None: a briefing of all the person's projects.
+briefingProjectField :: O.FieldDefinition O.Nullable (Maybe ProjectId)
 briefingProjectField =
+  O.nullableField projectIdField
+
+-- | One cover per briefing and project.
+briefingCoverTable :: Entity.Table Bard.BriefingCover
+briefingCoverTable =
+  O.addTableConstraints [O.uniqueConstraint (O.fieldName coverBriefingField :| [O.fieldName coverProjectField])]
+    . Entity.mkEntityTable "briefing_cover" (O.coerceField Entity.entityIdField)
+    $ Bard.BriefingCover
+      <$> O.marshallField Bard.coverBriefing coverBriefingField
+      <*> O.marshallField Bard.coverProject coverProjectField
+      <*> O.marshallField Bard.coverFrom (O.bigIntegerField "from_sequence")
+      <*> O.marshallField Bard.coverTo (O.bigIntegerField "to_sequence")
+
+coverBriefingField :: O.FieldDefinition O.NotNull BriefingId
+coverBriefingField =
+  identityField "briefing_id"
+
+coverProjectField :: O.FieldDefinition O.NotNull ProjectId
+coverProjectField =
   projectIdField
 
 briefingStateField :: O.FieldDefinition O.NotNull Bard.BriefingState

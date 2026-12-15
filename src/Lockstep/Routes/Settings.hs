@@ -22,6 +22,7 @@ module Lockstep.Routes.Settings
 import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
 import Data.Char (isDigit)
+import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time qualified as Time
@@ -30,7 +31,7 @@ import Orb qualified
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Capacity (Installation (..), accountOf, addAccount, configurationProblems, disconnectAccount, effectiveRoles, mainAccount, providerAccounts, reconnectAccount, releaseHoldOf, saveAccountOf, saveLimits)
+import Lockstep.Capacity (Installation (..), accountOf, addAccount, beginAuthChange, configurationProblems, disconnectAccount, effectiveRoles, mainAccount, providerAccounts, reconnectAccount, releaseHoldOf, saveAccountOf, saveLimits, settleSignIn)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (settingsPage)
 import Lockstep.Data.Engineering qualified as Eng
@@ -48,7 +49,7 @@ import Lockstep.Kernel.Enum (parseEnumText)
 import Lockstep.Kernel.Identity (ProviderAccountId)
 import Lockstep.Kernel.Provider (AuthKind (..), authKindText, providerText)
 import Lockstep.Kernel.Schedule (HostSize (..))
-import Lockstep.ProviderAccount (checkStatus, readAccount, runtimeOf, sendSignInCode, signOut, startSignIn)
+import Lockstep.ProviderAccount (checkSignIn, readAccount, runtimeOf, sendSignInCode, signOut, startSignIn)
 import Lockstep.Routes.Common (ProviderAction (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, typedEffort, wholeNumber)
@@ -321,7 +322,7 @@ settingsResponse :: (E.HTML -> Respond) -> Owner -> SettingsSection -> Maybe (Bo
 settingsResponse status owner section message = do
   directory <- stateDirectory
   accounts <- providerAccounts
-  signIns <- liftIO (traverse (\a -> (,) (DB.entityKey a) <$> readAccount directory (runtimeOf (DB.entity a))) accounts)
+  signIns <- liftIO (traverse (\a -> (,) (DB.entityKey a) <$> readAccount directory (runtimeOf a)) accounts)
   setting <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
   found <- installation
   skills <- allSkills
@@ -410,13 +411,27 @@ instance Orb.HasHandler ProviderActionPost where
           Just entity -> do
             let
               stored = DB.entity entity
-              runtime = runtimeOf stored
+              runtime = runtimeOf entity
+              kind = S.accountAuth stored
+              -- What a check said is applied with the account's row locked: only a confirmed sign-in of its method lifts its gate.
+              checked = do
+                said <- liftIO (checkSignIn directory runtime kind)
+                for_ said (settleSignIn key)
+                pure (void said)
+              -- Its credentials change only while nothing runs on it, its gate set first ('beginAuthChange').
+              changing change = do
+                begun <- beginAuthChange key
+                case begun of
+                  Left problem -> pure (Left problem)
+                  Right () -> liftIO change
             done <-
               case action of
-                CheckStatusAction -> liftIO (checkStatus directory runtime)
-                SignInAction -> liftIO (startSignIn directory runtime (S.accountAuth stored))
-                SendCodeAction -> liftIO (sendSignInCode directory runtime (providerFormCode form))
-                SignOutAction -> liftIO (signOut directory runtime)
+                CheckStatusAction -> checked
+                SignInAction -> changing (startSignIn directory runtime kind)
+                SendCodeAction -> do
+                  sent <- changing (sendSignInCode directory runtime (providerFormCode form))
+                  either (pure . Left) (const checked) sent
+                SignOutAction -> changing (signOut directory runtime)
                 ReleaseHoldAction -> Right () <$ releaseHoldOf key
                 DisconnectAction -> Right () <$ disconnectAccount key
                 ReconnectAction -> Right () <$ reconnectAccount key
@@ -427,9 +442,5 @@ instance Orb.HasHandler ProviderActionPost where
                       now <- liftIO Time.getCurrentTime
                       Right () <$ saveAccountOf key (change now)
             case done of
-              Right () -> do
-                -- A person checks the sign-in: what was held for it may be tried again (and is held again if it is still refused).
-                when (action `L.elem` [CheckStatusAction, SendCodeAction]) $
-                  saveAccountOf key (\account -> account {S.accountSignInNeeded = Nothing})
-                redirect (Common.settingsSectionLink Providers)
+              Right () -> redirect (Common.settingsSectionLink Providers)
               Left problem -> settingsResponse Orb.return409 owner Providers (Just (True, problem))

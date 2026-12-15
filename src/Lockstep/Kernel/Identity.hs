@@ -38,6 +38,7 @@ module Lockstep.Kernel.Identity
   , EventCounterId (..)
   , BriefingId (..)
   , CheckpointId (..)
+  , BriefingCoverId (..)
   , parseUuid
   , uuidText
   , uuidFromWords
@@ -195,6 +196,11 @@ newtype BriefingId
 -- | How far one person has caught up with one project.
 newtype CheckpointId
   = CheckpointId UUID
+  deriving (Eq, Ord, Show)
+
+-- | What one briefing covered of one project.
+newtype BriefingCoverId
+  = BriefingCoverId UUID
   deriving (Eq, Ord, Show)
 
 {- | The canonical form only: lowercase hex in 8-4-4-4-12 groups. The library

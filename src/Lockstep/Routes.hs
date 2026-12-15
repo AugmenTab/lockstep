@@ -72,11 +72,17 @@ type Routes =
     , Review.GroupAcceptPost
     , Review.RunDeliveriesPost
     , Review.DeliveryGet
+    , Review.DeliveryReceivedPost
     , Bard.BardGet
     , Bard.BriefingsPost
     , Bard.BriefingGet
     , Bard.BriefingActionPost
     , Bard.BriefingTextGet
+    , Bard.AllBardGet
+    , Bard.AllBriefingsPost
+    , Bard.AllBriefingGet
+    , Bard.AllBriefingActionPost
+    , Bard.AllBriefingTextGet
     , Skills.SkillsPost
     , Skills.SkillActionPost
     , Skills.ProjectSkillsPost
@@ -142,11 +148,17 @@ routes =
       /: Orb.post Review.groupAcceptPost
       /: Orb.post Review.runDeliveriesPost
       /: Orb.get Review.deliveryGet
+      /: Orb.post Review.deliveryReceivedPost
       /: Orb.get Bard.bardGet
       /: Orb.post Bard.briefingsPost
       /: Orb.get Bard.briefingGet
       /: Orb.post Bard.briefingActionPost
       /: Orb.get Bard.briefingTextGet
+      /: Orb.get Bard.allBardGet
+      /: Orb.post Bard.allBriefingsPost
+      /: Orb.get Bard.allBriefingGet
+      /: Orb.post Bard.allBriefingActionPost
+      /: Orb.get Bard.allBriefingTextGet
       /: Orb.post Skills.skillsPost
       /: Orb.post Skills.skillActionPost
       /: Orb.post Skills.projectSkillsPost

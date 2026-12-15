@@ -38,6 +38,7 @@ module Lockstep.Kernel.Provider
   , runtimeNameValid
   , Exchange (..)
   , Runtime (..)
+  , signInMatches
   , mainRuntime
   ) where
 
@@ -347,13 +348,34 @@ data Exchange
   }
   deriving (Eq, Show)
 
--- | An account's runtime: its fixed name and its provider (the launcher's container for it).
+{- | An account's runtime: its fixed name, its provider, and the account it
+is bound to (the account's durable identity): the launcher binds the
+runtime's credentials volume to that identity and this installation, and
+refuses a volume bound to anything else.
+-}
 data Runtime
   = Runtime
   { runtimeName :: T.Text
   , runtimeProvider :: Provider
+  , runtimeAccount :: T.Text
   }
   deriving (Eq, Ord, Show)
+
+{- | Whether the sign-in method the CLI's own status reports is the one the
+account is authorized for. A subscription is Claude Code's @claude.ai@ or
+Codex's @chatgpt@ sign-in, exactly; metered Claude Code is any other method
+the CLI says it is logged in with (the Anthropic Console); metered Codex is
+never authorized. Anything else, unknown included, does not match: nothing is
+sent. The invoker applies the same rule before every run
+(@runtime/provider/invoker@, @method_matches@).
+-}
+signInMatches :: Provider -> AuthKind -> T.Text -> Bool
+signInMatches provider kind method =
+  case (provider, kind) of
+    (ClaudeCode, Subscription) -> method == T.pack "claude.ai"
+    (ClaudeCode, Metered) -> not (T.null method) && method `L.notElem` fmap T.pack ["claude.ai", "none"]
+    (Codex, Subscription) -> method == T.pack "chatgpt"
+    (Codex, Metered) -> False
 
 -- | The runtime of the account R2 signed in, and of every invocation recorded before R5.
 mainRuntime :: T.Text

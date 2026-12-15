@@ -131,9 +131,11 @@ recordPlanNotice project plan summary = do
 {- | The run waits on its provider account for something only a person can
 do, or an invocation of it could not be confirmed ended: a warning, once per
 run and moment (its stage). Every person sees it; no preference hides it.
+Atomic in itself, as every notice is ('record'): it may be called outside a
+transaction (the Engine's wait does).
 -}
 recordProviderWarning :: O.MonadOrville m => RunId -> T.Text -> m ()
-recordProviderWarning key reason = do
+recordProviderWarning key reason = O.withTransaction $ do
   found <- O.findEntity DB.runTable key
   for_ found $ \r -> do
     title <- unitTitle (DB.entity r)
@@ -195,10 +197,11 @@ progress run kind title body =
     }
 
 {- | Once per kind, run and moment (an entry without a run, a milestone, each
-time it happens).
+time it happens). The notice and its numbered event are written together or
+not at all, in the caller's transaction or their own.
 -}
 record :: O.MonadOrville m => Notice -> m ()
-record notice = do
+record notice = O.withTransaction $ do
   existing <-
     O.findFirstEntityBy DB.noticeTable . O.where_ $
       O.andExpr

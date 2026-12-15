@@ -24,6 +24,8 @@ module Lockstep.Routes.Review
   , runDeliveriesPost
   , DeliveryGet (..)
   , deliveryGet
+  , DeliveryReceivedPost (..)
+  , deliveryReceivedPost
   ) where
 
 import Beeline.Routing qualified as R
@@ -35,13 +37,16 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.Char qualified as Char
+import Data.Foldable (for_)
 import Data.List qualified as L
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orb qualified
 import Orville.PostgreSQL qualified as O
+import Orville.PostgreSQL.Expr qualified as Expr
 
 import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Page (Active (..))
@@ -55,11 +60,11 @@ import Lockstep.Engine (Decided (..), acceptGroup)
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
 import Lockstep.Kernel.GitBasis (commitIdFromText, commitIdShort, commitIdText)
-import Lockstep.Kernel.Identity (DeliveryId, ProjectId, ReviewCommentId, RunId, parseIdentity)
+import Lockstep.Kernel.Identity (DeliveryId (..), ProjectId, ReviewCommentId, RunId, parseIdentity)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Review (Side, sideText)
 import Lockstep.Projects (ProjectView (..), loadProject)
-import Lockstep.Review (CommentInput (..), Result (..), addComment, loadFile, loadResult, readable, resolveComment, reviewable, toggleMark)
+import Lockstep.Review (CommentInput (..), Result (..), Shown (..), addComment, deliveryAuthority, loadFile, loadResult, readable, resolveComment, reviewable, toggleMark)
 import Lockstep.Routes.Common (CommentAction (..))
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Engineering (reviewResponse)
@@ -68,6 +73,7 @@ import Lockstep.Runs (artifactPath, runArtifactOf, sha256Hex)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
+import Lockstep.WorkQueue (lockProject)
 
 -- | The project's page, on one of its Review tabs.
 reviewPage :: (E.HTML -> Respond) -> Owner -> ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Respond
@@ -131,21 +137,28 @@ runMarkPost :: R.Router r => R.Builder r RunMarkPost RunMarkPost
 runMarkPost =
   Common.runMarkPath RunMarkPost markProjectOf markRunOf markIndexOf
 
+-- | What the page showed, as a form sends it back: the exact result, and the file's change.
+shownForm :: V.Validator Orb.Form Shown
+shownForm =
+  Shown
+    <$> V.optionalText F.resultField
+    <*> V.optional F.fileIdentityField V.text
+
 instance Orb.HasHandler RunMarkPost where
-  type HandlerRequestBody RunMarkPost = ()
+  type HandlerRequestBody RunMarkPost = Shown
   type HandlerResponses RunMarkPost = PageResponses
   type HandlerPermissionAction RunMarkPost = OwnerSession
   type HandlerMonad RunMarkPost = Lockstep
 
   routeHandler =
-    formHandler "Review.Mark" (V.valid ()) $ \req owner -> do
+    formHandler "Review.Mark" shownForm $ \req owner -> do
       let
         route = Orb.reqRoute req
         project = markProjectOf route
         run = markRunOf route
         index = markIndexOf route
       withResult owner project run $ \_ result -> do
-        marked <- toggleMark (DB.entityKey (ownerHuman owner)) project result index
+        marked <- toggleMark (DB.entityKey (ownerHuman owner)) project result index (Orb.reqBody req)
         case marked of
           Right () -> redirect (Common.runFileLink project run index)
           Left reason -> fileResponse Orb.return409 owner project run index (Just (True, reason))
@@ -162,7 +175,7 @@ runCommentsPost :: R.Router r => R.Builder r RunCommentsPost RunCommentsPost
 runCommentsPost =
   Common.runCommentsPath RunCommentsPost commentsProject commentsRun
 
--- | Feedback as typed: the file's place, its side and line (none of them: general), and the text.
+-- | Feedback as typed: the file's place, its side and line (none of them: general), the text, and what the page showed.
 commentForm :: V.Validator Orb.Form CommentInput
 commentForm =
   CommentInput
@@ -170,6 +183,7 @@ commentForm =
     <*> V.optional F.sideField (V.boundedEnum sideText :: V.Validator Orb.FormField Side)
     <*> V.optional F.lineField V.integral
     <*> V.optionalText F.bodyField
+    <*> shownForm
 
 instance Orb.HasHandler RunCommentsPost where
   type HandlerRequestBody RunCommentsPost = CommentInput
@@ -363,8 +377,10 @@ instance Orb.HasHandler RunDeliveriesPost where
                   , deliveryName = name
                   , deliverySha256 = Nothing
                   , deliveryBytes = Nothing
-                  , deliverySentAt = Nothing
+                  , deliveryOfferedAt = Nothing
                   , deliveryFailure = Nothing
+                  , deliveryOffers = Just 0
+                  , deliveryReceivedAt = Nothing
                   }
               redirect (Common.runLink project run)
 
@@ -394,11 +410,16 @@ type DeliveryResponses =
    , Orb.Response500 Orb.InternalServerError
    ]
 
-{- | A prepared delivery, sent once in full: the result is checked again (the
-Work Unit's current result, Done, the very one prepared), its bytes made from
-the commit's objects or read from the kept artifact (its digest checked), and
-only then recorded as sent with their digest and size. A failure is recorded
-as one, never as delivered.
+{- | A prepared delivery, offered to the browser: its bytes made from the
+commit's tree exactly or read from the kept artifact (its digest checked);
+then, with the project's row and the delivery's locked (a correction or
+acceptance takes the same project lock), its result checked again (the Work
+Unit's current result, Done, the very one prepared: 'deliveryAuthority') and
+the bytes checked to be those of any earlier offer; only then is the offer
+recorded and the response given. What Lockstep knows is recorded: that the
+response was offered, not that it arrived; it may be downloaded again while
+the result stays current, and the person says when they received it. A
+refusal or failure is recorded as one, never as delivered.
 -}
 instance Orb.HasHandler DeliveryGet where
   type HandlerResponses DeliveryGet = DeliveryResponses
@@ -429,16 +450,15 @@ instance Orb.HasHandler DeliveryGet where
           case found of
             Just entity | deliveryProject (DB.entity entity) == project -> do
               let
+                key = DB.entityKey entity
                 d = DB.entity entity
                 fail' reason = do
-                  O.updateEntity DB.deliveryTable (DB.entityKey entity) d {deliveryFailure = Just reason}
+                  recordFailure key reason
                   Orb.return409 =<< deliveryNotice owner "Not delivered" reason
               result <- loadResult (DB.entityKey (ownerHuman owner)) project (deliveryRun d)
-              case (deliverySentAt d, deliveryFailure d, result) of
-                (Just _, _, _) -> Orb.return409 =<< deliveryNotice owner "Already delivered" (T.pack "This delivery was already sent in full. Prepare another to download it again.")
-                (_, Just why, _) -> Orb.return409 =<< deliveryNotice owner "Not delivered" why
-                (_, _, Nothing) -> fail' (T.pack "The result is no longer there.")
-                (_, _, Just r) ->
+              case result of
+                Nothing -> fail' (T.pack "The result is no longer there.")
+                Just r ->
                   case deliveryRefusal r (commitIdText (deliveryResult d)) of
                     Just reason -> fail' reason
                     Nothing -> do
@@ -446,20 +466,105 @@ instance Orb.HasHandler DeliveryGet where
                       case bytes of
                         Left reason -> fail' reason
                         Right content -> do
-                          now <- liftIO Time.getCurrentTime
-                          O.updateEntity
-                            DB.deliveryTable
-                            (DB.entityKey entity)
-                            d
-                              { deliverySha256 = Just (sha256Hex content)
-                              , deliveryBytes = Just (fromIntegral (BS.length content))
-                              , deliverySentAt = Just now
-                              }
-                          Orb.return200WithHeaders
-                            [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> plainFolder (deliveryName d) <> T.pack "\""))]
-                            (LBS.fromStrict content)
+                          offered <- offer project key content
+                          case offered of
+                            Left reason -> fail' reason
+                            Right () ->
+                              Orb.return200WithHeaders
+                                [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> plainFolder (deliveryName d) <> T.pack "\""))]
+                                (LBS.fromStrict content)
             _ -> Orb.return404 =<< deliveryNotice owner "Not found" (T.pack "There is no such delivery in your workspace.")
       }
+
+-- | The delivery's row, locked.
+lockedDelivery :: O.MonadOrville m => DeliveryId -> m (Maybe (DB.Entity Delivery))
+lockedDelivery key =
+  O.findFirstEntityBy DB.deliveryTable $
+    O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) key)
+      <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+recordFailure :: O.MonadOrville m => DeliveryId -> T.Text -> m ()
+recordFailure key reason =
+  O.withTransaction $ do
+    found <- lockedDelivery key
+    for_ found $ \e -> O.updateEntity DB.deliveryTable key (DB.entity e) {deliveryFailure = Just reason}
+
+{- | Records the offer of these bytes, or why not: in one transaction with the
+project's row locked (as a correction or acceptance locks it) and then the
+delivery's, its result is checked again ('deliveryAuthority'), and the bytes
+must be those of any earlier offer.
+-}
+offer :: O.MonadOrville m => ProjectId -> DeliveryId -> BS.ByteString -> m (Either T.Text ())
+offer project key content = do
+  now <- liftIO Time.getCurrentTime
+  O.withTransaction $ do
+    lockProject project
+    found <- lockedDelivery key
+    case found of
+      Nothing -> pure (Left (T.pack "The delivery is no longer there."))
+      Just e -> do
+        let
+          d = DB.entity e
+          digest = sha256Hex content
+        refused <- deliveryAuthority d
+        case refused of
+          Just reason -> pure (Left reason)
+          Nothing
+            | maybe False (/= digest) (deliverySha256 d) ->
+                pure (Left (T.pack "The bytes made now are not those offered before (SHA-256 " <> fromMaybe T.empty (deliverySha256 d) <> T.pack "), so they were not offered."))
+            | otherwise ->
+                Right ()
+                  <$ O.updateEntity
+                    DB.deliveryTable
+                    key
+                    d
+                      { deliverySha256 = Just digest
+                      , deliveryBytes = Just (fromIntegral (BS.length content))
+                      , deliveryOfferedAt = Just now
+                      , deliveryOffers = Just (fromMaybe 0 (deliveryOffers d) + 1)
+                      , deliveryFailure = Nothing
+                      }
+
+data DeliveryReceivedPost
+  = DeliveryReceivedPost
+  { receivedProject :: ProjectId
+  , receivedDelivery :: DeliveryId
+  }
+
+deliveryReceivedPost :: R.Router r => R.Builder r DeliveryReceivedPost DeliveryReceivedPost
+deliveryReceivedPost =
+  Common.deliveryPath DeliveryReceivedPost receivedProject receivedDelivery
+
+{- | The person says they received the delivery in full (Lockstep cannot know
+it): recorded only for one that was offered.
+-}
+instance Orb.HasHandler DeliveryReceivedPost where
+  type HandlerRequestBody DeliveryReceivedPost = ()
+  type HandlerResponses DeliveryReceivedPost = PageResponses
+  type HandlerPermissionAction DeliveryReceivedPost = OwnerSession
+  type HandlerMonad DeliveryReceivedPost = Lockstep
+
+  routeHandler =
+    formHandler "Review.DeliveryReceived" (V.valid ()) $ \req owner -> do
+      let
+        route = Orb.reqRoute req
+        project = receivedProject route
+      withProject owner project $ \_ -> do
+        now <- liftIO Time.getCurrentTime
+        recorded <- O.withTransaction $ do
+          found <- lockedDelivery (receivedDelivery route)
+          case found of
+            Just e
+              | deliveryProject (DB.entity e) == project
+              , isJust (deliveryOfferedAt (DB.entity e)) -> do
+                  O.updateEntity DB.deliveryTable (DB.entityKey e) (DB.entity e) {deliveryReceivedAt = Just (fromMaybe now (deliveryReceivedAt (DB.entity e)))}
+                  pure (Right (deliveryRun (DB.entity e)))
+            Just e | deliveryProject (DB.entity e) == project -> pure (Left (Just (deliveryRun (DB.entity e))))
+            _ -> pure (Left Nothing)
+        case recorded of
+          Right run -> redirect (Common.runLink project run)
+          Left (Just run) -> reviewResponse Orb.return409 owner project (Just run) (Just (True, T.pack "This delivery was never offered to your browser, so it cannot have been received: download it first."))
+          Left Nothing -> notFound owner
 
 -- | The delivery's bytes: the exact source of the result, or its verified artifact as kept.
 deliveryBytesOf :: ProjectId -> Result -> Delivery -> Lockstep (Either T.Text BS.ByteString)

@@ -48,6 +48,8 @@ module Lockstep.Capacity
   , releaseProviderHold
   , clearProviderLimit
   , recordSignInNeeded
+  , beginAuthChange
+  , settleSignIn
   , holdingDevelopment
   , developmentReleased
   , developmentHeld
@@ -694,6 +696,8 @@ data AccountUse
   {- ^ its running invocations that reserved nothing (admitted while it had no
   allowance): what they use is not covered by one set since
   -}
+  , useSpend :: Spend
+  -- ^ what it spent, reserved and spent unknown, today (a subscription account: nothing)
   }
 
 {- | The account's ledger since its allowance began: only its own
@@ -714,6 +718,8 @@ accountUse account = do
   invocations <-
     O.findEntitiesBy DB.invocationTable $
       O.where_ (O.andExpr ours (O.orExpr (O.fieldGreaterThanOrEqualTo DB.invocationFinishedField (Just since)) (O.orExpr (O.fieldIsNull DB.invocationFinishedField) openInvocations)))
+  now <- liftIO Time.getCurrentTime
+  spend <- accountSpend account now
   let
     running = [i | i <- invocations, E.invocationState (DB.entity i) `L.elem` [E.InvocationRunning, E.InvocationUnsettled]]
     usages = fmap (E.invocationUsage . DB.entity) invocations
@@ -725,6 +731,7 @@ accountUse account = do
       , useInvocations = L.length invocations
       , useReserved = L.sum [fromIntegral (E.invocationReserved (DB.entity i)) | i <- running, E.invocationState (DB.entity i) == E.InvocationRunning]
       , useUncovered = L.length [i | i <- running, E.invocationState (DB.entity i) == E.InvocationRunning, E.invocationReserved (DB.entity i) <= 0]
+      , useSpend = spend
       }
 
 {- | Admits one invocation on the account, in one transaction with its row
@@ -794,7 +801,7 @@ admitInvocation account runRemaining invocation =
           _ | Just reason <- spendRefusal -> pure (Left reason)
           (Left ProviderUnsettled, _) -> pure (Left (waitingText (GateClosed ProviderUncertain)))
           (Left ProviderHeld, _) -> pure (Left (T.pack "Waiting: the provider kept saying the account reached a limit, so Lockstep holds it. Release it in Settings, AI providers, once it has capacity again."))
-          (Left ProviderSignedOut, _) -> pure (Left (T.pack "Waiting: " <> S.accountLabel a <> T.pack ": its sign-in has expired. Sign in again in Settings, AI providers, then press Check again."))
+          (Left ProviderSignedOut, _) -> pure (Left (T.pack "Waiting: " <> S.accountLabel a <> T.pack ": its sign-in has expired or is not confirmed with the method it is authorized for. Sign in in Settings, AI providers, then press Check again."))
           (Left (ProviderBusy n), _) -> pure (Left (T.pack ("Waiting for the provider: " <> show n <> " invocations of the account may run at once.")))
           (Left (ProviderCoolingDown until'), _) -> pure (Left (T.pack "Waiting: the provider said the account reached a limit; it is asked again after " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M UTC" until') <> T.pack "."))
           -- Usage the allowance does not cover yet (an invocation admitted before it was set) is not counted against it until that invocation ends.
@@ -939,6 +946,38 @@ recordSignInNeeded account =
       now <- liftIO Time.getCurrentTime
       O.updateEntity DB.providerAccountTable (DB.entityKey row) (DB.entity row) {S.accountSignInNeeded = Just now}
 
+{- | A person is about to change the account's credentials (sign in, send the
+sign-in code, sign out), decided with its row locked as admission locks it:
+refused while any invocation on it may still run (its CLI may be using the
+credentials); otherwise its sign-in gate is set in the same transaction, so
+nothing is admitted on it from now until a check confirms the method it is
+authorized for ('settleSignIn').
+-}
+beginAuthChange :: O.MonadOrville m => ProviderAccountId -> m (Either T.Text ())
+beginAuthChange account =
+  O.withTransaction $ do
+    found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
+    case found of
+      Nothing -> pure (Left (T.pack "That account no longer exists."))
+      Just row -> do
+        open <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.andExpr (O.fieldEquals DB.invocationAccountField (Just account)) openInvocations))
+        case open of
+          Just _ ->
+            pure (Left (T.pack "Work is running on the account " <> S.accountLabel (DB.entity row) <> T.pack " (or its end is not confirmed yet). Its sign-in is changed only once that has ended, so no credentials change under a running invocation; pause its work or wait, then try again."))
+          Nothing -> do
+            now <- liftIO Time.getCurrentTime
+            Right ()
+              <$ O.updateEntity DB.providerAccountTable (DB.entityKey row) (DB.entity row) {S.accountSignInNeeded = S.accountSignInNeeded (DB.entity row) <|> Just now}
+
+{- | What a sign-in check said, applied with the account's row locked: the
+gate is lifted only when the CLI was confirmed signed in with the method the
+account is authorized for; otherwise it is set (or stays).
+-}
+settleSignIn :: O.MonadOrville m => ProviderAccountId -> Bool -> m ()
+settleSignIn account confirmed = do
+  now <- liftIO Time.getCurrentTime
+  saveAccountOf account (\a -> a {S.accountSignInNeeded = if confirmed then Nothing else S.accountSignInNeeded a <|> Just now})
+
 -- | Changes the main account's limits, its row locked as admission locks it.
 saveAccount :: O.MonadOrville m => (S.ProviderAccount -> S.ProviderAccount) -> m ()
 saveAccount change =
@@ -970,8 +1009,9 @@ releaseHoldOf account =
 {- | A new account record: its runtime name (fixed: its credentials volume,
 runtime and exchange folder), its label, provider and how it pays. It is not
 signed in: its runtime starts once it is recorded, and a person signs in with
-the CLI's own flow. A metered account sends nothing until a person sets its
-daily spending limit.
+the CLI's own flow. Nothing is sent on it until a check has confirmed that
+sign-in, with the method it is authorized for ('settleSignIn'). A metered
+account sends nothing until a person sets its daily spending limit.
 -}
 addAccount :: O.MonadOrville m => T.Text -> T.Text -> Provider -> AuthKind -> m (Either T.Text ProviderAccountId)
 addAccount name label provider auth =
@@ -986,7 +1026,8 @@ addAccount name label provider auth =
         | not (runtimeNameValid name) -> pure (Left (T.pack "The account's short name must be lowercase letters and digits, starting with a letter, at most 24 (for example claude2 or codexwork)."))
         | isJust existing -> pure (Left (T.pack "Another account already has the short name " <> name <> T.pack "."))
         | T.null cleanLabel || T.length cleanLabel > 80 -> pure (Left (T.pack "Give the account a label of at most 80 characters."))
-        | otherwise -> Right . DB.entityKey <$> O.insertAndReturnEntity DB.providerAccountTable (S.newAccount name cleanLabel provider auth now)
+        -- Not signed in: nothing is admitted on it until a check confirms the sign-in it is authorized for.
+        | otherwise -> Right . DB.entityKey <$> O.insertAndReturnEntity DB.providerAccountTable (S.newAccount name cleanLabel provider auth now) {S.accountSignInNeeded = Just now}
 
 {- | A person disconnects the account: nothing more is admitted on it (work
 configured with it waits, saying why; nothing is moved to another account).
@@ -1041,9 +1082,19 @@ configureEngineer project overrides size =
 Engineer (or for the installation, with no Engineer): its own override, else
 the installation's for the activity, else the installation's default (and the
 main account), each part separately; options merge part by part, the more
-specific first. A model inherited from a level that chose another provider's
-account is not that provider's: the account's provider's own default is used
-instead, and the origin says so. Each configuration says where it came from.
+specific first.
+
+A model or effort chosen at the level that chose the account, or a more
+specific one, is an explicit choice for that account: it is kept as chosen,
+and if the provider does not offer it, 'configurationProblems' refuses it (at
+save and at the claim), never silently replacing it. Only one inherited from a
+more general level than the account's (chosen there for another provider) is
+substituted: the provider's own default model, or the CLI's default effort,
+and the origin says so.
+
+A fallback is the most specific level's choice: an account, or explicitly
+none ('S.FallbackOff'), which overrides one inherited. Each configuration says
+where it came from.
 -}
 effectiveRoles :: E.ProviderSetting -> [DB.Entity S.ProviderAccount] -> Maybe Engineer.Engineer -> ProviderAccountId -> [S.RoleConfig]
 effectiveRoles setting accounts engineer main =
@@ -1053,29 +1104,42 @@ effectiveRoles setting accounts engineer main =
     let
       own = engineer >>= overrideFor role . Engineer.engineerOverrides
       installation = overrideFor role (E.settingRoles setting)
-      account = fromMaybe main ((own >>= S.overrideAccount) <|> (installation >>= S.overrideAccount))
+      -- The level a part was chosen at: 2 the Engineer's, 1 the installation's for the activity, 0 its default.
+      levelOf :: (S.RoleOverride -> Maybe a) -> Maybe (Int, a)
+      levelOf part = ((,) 2 <$> (own >>= part)) <|> ((,) 1 <$> (installation >>= part))
+      accountLevel = maybe 0 fst (levelOf S.overrideAccount)
+      account = maybe main snd (levelOf S.overrideAccount)
       provider = maybe ClaudeCode (S.accountProvider . DB.entity) (L.find ((== account) . DB.entityKey) accounts)
-      chosen = fromMaybe (E.settingModel setting) ((own >>= S.overrideModel) <|> (installation >>= S.overrideModel))
+      (modelLevel, chosen) = fromMaybe (0, E.settingModel setting) (levelOf S.overrideModel)
       (model, substituted) =
         case modelProblem provider chosen of
-          Nothing -> (chosen, False)
-          Just _ -> (fromMaybe chosen (parseModel (defaultModelFor provider)), True)
-      effort = (own >>= S.overrideEffort) <|> (installation >>= S.overrideEffort) <|> E.settingEffort setting
+          Just _ | modelLevel < accountLevel -> (fromMaybe chosen (parseModel (defaultModelFor provider)), True)
+          _ -> (chosen, False)
+      chosenEffort = fmap (\(l, e) -> (l, Just e)) (levelOf S.overrideEffort)
+      (effortLevel, wanted) = fromMaybe (0, E.settingEffort setting) chosenEffort
+      (effort, effortDropped) =
+        case wanted of
+          Just e | isJust (effortProblem provider e) && effortLevel < accountLevel -> (Nothing, True)
+          _ -> (wanted, False)
       options = mergeOptions (fromMaybe noOptions (own >>= S.overrideOptions)) (fromMaybe noOptions (installation >>= S.overrideOptions))
+      fallback =
+        case snd <$> levelOf S.overrideFallback of
+          Just (S.FallbackTo other) -> Just other
+          _ -> Nothing
     in
       S.RoleConfig
         { S.configRole = role
         , S.configModel = model
-        , -- An effort the provider does not take is left to the CLI's default.
-          S.configEffort = effort >>= \e -> if isNothing (effortProblem provider e) then Just e else Nothing
+        , S.configEffort = effort
         , S.configAccount = account
         , S.configOptions = if options == noOptions then Nothing else Just options
         , S.configOrigin =
             Just
               ( roleOrigin setting engineer role
                   <> (if substituted then T.pack "; the inherited model is not offered by " <> providerLabel provider <> T.pack ", so its default " <> defaultModelFor provider <> T.pack " is used" else T.empty)
+                  <> (if effortDropped then T.pack "; the inherited effort is not offered by " <> providerLabel provider <> T.pack ", so the CLI's default is used" else T.empty)
               )
-        , S.configFallback = (own >>= S.overrideFallback) <|> (installation >>= S.overrideFallback)
+        , S.configFallback = fallback
         , -- The Skills are given by 'Lockstep.Skills.withSkills', where they are known.
           S.configInstructions = Nothing
         , S.configSkills = Nothing
@@ -1083,7 +1147,9 @@ effectiveRoles setting accounts engineer main =
 
 {- | Why an activity's configuration cannot be sent as it is, whether or not
 its account is connected now: its account is gone, or its provider does not
-offer its model or options.
+offer its model, effort or options; or its fallback is not one it may use (gone,
+the activity's own account, another provider's, metered, or not offering the
+model).
 -}
 configurationProblems :: [DB.Entity S.ProviderAccount] -> S.RoleConfig -> [T.Text]
 configurationProblems accounts config =
@@ -1094,10 +1160,29 @@ configurationProblems accounts config =
         provider = S.accountProvider (DB.entity a)
       in
         [ activity <> T.pack " (" <> providerLabel provider <> T.pack "): " <> p
-        | Just p <- [modelProblem provider (S.configModel config), S.configOptions config >>= optionsProblem provider (S.configModel config)]
+        | Just p <-
+            [ modelProblem provider (S.configModel config)
+            , S.configEffort config >>= effortProblem provider
+            , S.configOptions config >>= optionsProblem provider (S.configModel config)
+            ]
         ]
+          <> fallbackProblems provider
  where
   activity = activityLabel (S.configRole config)
+  fallbackProblems provider =
+    case S.configFallback config of
+      Nothing -> []
+      Just other ->
+        case L.find ((== other) . DB.entityKey) accounts of
+          Nothing -> [activity <> T.pack ": its fallback account no longer exists."]
+          Just f
+            | other == S.configAccount config -> [activity <> T.pack ": its fallback must be another account than its own."]
+            | S.accountProvider (DB.entity f) /= provider ->
+                [activity <> T.pack ": its fallback " <> S.accountLabel (DB.entity f) <> T.pack " is a " <> providerLabel (S.accountProvider (DB.entity f)) <> T.pack " account; only one of " <> providerLabel provider <> T.pack " can take its work."]
+            | S.accountAuth (DB.entity f) /= Subscription ->
+                [activity <> T.pack ": its fallback " <> S.accountLabel (DB.entity f) <> T.pack " is metered; only a subscription account may be a fallback (nothing is spent without its own authorization)."]
+            | otherwise ->
+                [activity <> T.pack ": its fallback " <> S.accountLabel (DB.entity f) <> T.pack ": " <> p | Just p <- [modelProblem (S.accountProvider (DB.entity f)) (S.configModel config)]]
 
 -- | The activities a model can be chosen for (the conversation's since R4, the Bard's since R5).
 overridableRoles :: [Role]
@@ -1111,6 +1196,7 @@ overrideFor role =
 -- | Where an activity's model comes from, for a person.
 roleOrigin :: E.ProviderSetting -> Maybe Engineer.Engineer -> Role -> T.Text
 roleOrigin setting engineer role
-  | isJust (engineer >>= overrideFor role . Engineer.engineerOverrides) = T.pack "This Engineer's override"
+  -- A project has one Engineer: its override is set on the project's Settings.
+  | isJust (engineer >>= overrideFor role . Engineer.engineerOverrides) = T.pack "This project's setting (its Engineer's)"
   | isJust (overrideFor role (E.settingRoles setting)) = T.pack "Installation default for " <> T.toLower (activityLabel role)
   | otherwise = T.pack "Installation default"

@@ -30,8 +30,10 @@ module Lockstep.Effects.Provider
   , invocationEnding
   , invocationStarted
   , endingUsage
+  , endingCost
   , Stream (..)
   , readStream
+  , streamFrom
   , strictSchema
   , withoutNulls
   , ToolCall (..)
@@ -180,6 +182,8 @@ prepareRun request = do
         , (Key.fromString "schema", schema)
         , (Key.fromString "system", Aeson.String system)
         , (Key.fromString "timeout_seconds", Aeson.toJSON (requestTimeoutSeconds request))
+        , -- How the account was admitted to pay: metered exactly when admission bounded it; the invoker runs nothing unless the CLI's sign-in is that method.
+          (Key.fromString "auth", Aeson.String (T.pack (maybe "subscription" (const "metered") (requestBudgetMicros request))))
         ]
           <> [(Key.fromString "effort", Aeson.String (effortText e)) | Just e <- [requestEffort request]]
           <> [number "context_tokens" n | Just n <- [optionContextTokens options]]
@@ -331,6 +335,17 @@ endingUsage ending started streamed =
     EndedRefused _ | not started -> ReportedFinal noUsage
     _ -> streamed
 
+{- | What an ended invocation is known to have cost: a request the invoker
+refused before starting the CLI cost nothing, and that is known (a metered
+account does not wait on it); one that started and said nothing of its cost
+cost an unknown amount (never zero).
+-}
+endingCost :: Ending -> Bool -> Maybe Int64 -> Maybe Int64
+endingCost ending started streamed =
+  case ending of
+    EndedRefused _ | not started -> Just 0
+    _ -> streamed
+
 -- | What the CLI's stream says so far.
 data Stream
   = Stream
@@ -358,9 +373,13 @@ readEvents exchange = do
   pure [o | Aeson.Object o <- mapMaybe Aeson.decodeStrict (BS8.lines bytes)]
 
 readStream :: Exchange -> IO Stream
-readStream exchange = do
-  objects <- readEvents exchange
-  pure $ case exchangeProvider exchange of
+readStream exchange =
+  streamFrom (exchangeProvider exchange) <$> readEvents exchange
+
+-- | What the provider's events say, as 'readStream' reads them.
+streamFrom :: Provider -> [Aeson.Object] -> Stream
+streamFrom provider objects =
+  case provider of
     ClaudeCode -> claudeStream objects
     Codex -> codexStream objects
 
@@ -393,13 +412,24 @@ addUsage' (Usage a b c d) (Usage a' b' c' d') =
 {- | Codex's @exec --json@ events. Its usage comes only with a finished turn
 (@turn.completed@): until then nothing is known of it, never zero. Its input
 tokens include the cached ones, so those are counted as cache reads, apart.
+The whole usage is known (final) only when every completed turn reported a
+valid usage ('codexUsage') and no turn failed; otherwise what the valid
+reports add up to is at least what was used (partial), or nothing is known.
 The answer is the last agent message of a completed turn that did not fail,
 read as JSON (the strict schema's empty optional fields, null, left out).
 -}
 codexStream :: [Aeson.Object] -> Stream
 codexStream objects =
   Stream
-    { streamUsage = if L.null turns then ReportedNone else ReportedFinal (L.foldl' addUsage' (Usage 0 0 0 0) (mapMaybe codexUsage turns))
+    { streamUsage =
+        case (turns, reported) of
+          ([], _) -> ReportedNone
+          (_, []) ->
+            -- A completed turn without a valid report says nothing of what was used: never zero.
+            ReportedNone
+          _
+            | L.length reported == L.length turns && L.null failures -> ReportedFinal summed
+            | otherwise -> ReportedPartial summed
     , streamAnswer =
         if succeeded
           then lastMessage >>= Aeson.decodeStrict . TE.encodeUtf8 >>= Just . withoutNulls
@@ -419,6 +449,8 @@ codexStream objects =
  where
   typed name = [o | o <- objects, textAt "type" o == Just (T.pack name)]
   turns = typed "turn.completed"
+  reported = mapMaybe codexUsage turns
+  summed = L.foldl' addUsage' (Usage 0 0 0 0) reported
   failures =
     [fromMaybe (T.pack "the turn failed") (objectAt "error" o >>= textAt "message") | o <- typed "turn.failed"]
       <> [fromMaybe (T.pack "an error") (textAt "message" o) | o <- typed "error"]
@@ -429,14 +461,19 @@ codexStream objects =
       t : _ -> Just t
       [] -> Nothing
 
+{- | One completed turn's usage, when it is a valid report: whole token
+counts, none negative, its cached input part of its input. Anything else
+(missing, a fraction, negative, more cached than input) is no report.
+-}
 codexUsage :: Aeson.Object -> Maybe Usage
 codexUsage o = do
   u <- objectAt "usage" o
   input <- intAt "input_tokens" u
   output <- intAt "output_tokens" u
-  let
-    cached = fromMaybe 0 (intAt "cached_input_tokens" u)
-  pure (Usage (max 0 (input - cached)) output 0 cached)
+  cached <- maybe (Just 0) (const (intAt "cached_input_tokens" u)) (KeyMap.lookup (Key.fromString "cached_input_tokens") u)
+  if input < 0 || output < 0 || cached < 0 || cached > input
+    then Nothing
+    else pure (Usage (input - cached) output 0 cached)
 
 codexActivity :: Aeson.Object -> Maybe T.Text
 codexActivity item =
@@ -510,12 +547,19 @@ activityOf o
   inputOf c =
     maybe T.empty (TE.decodeUtf8With lenientDecode . LBS.toStrict . Aeson.encode) (KeyMap.lookup (Key.fromString "input") c)
 
+-- | A Claude Code usage report, when it is valid: whole counts, none negative.
 usageOf :: Aeson.Object -> Maybe Usage
 usageOf o = do
   u <- objectAt "usage" o
   input <- intAt "input_tokens" u
   output <- intAt "output_tokens" u
-  pure (Usage input output (fromMaybe 0 (intAt "cache_creation_input_tokens" u)) (fromMaybe 0 (intAt "cache_read_input_tokens" u)))
+  let
+    optional key = maybe (Just 0) (const (intAt key u)) (KeyMap.lookup (Key.fromString key) u)
+  write <- optional "cache_creation_input_tokens"
+  readCached <- optional "cache_read_input_tokens"
+  if L.any (< 0) [input, output, write, readCached]
+    then Nothing
+    else pure (Usage input output write readCached)
 
 -- | A dollar amount the CLI reported, in millionths (rounded up: a cost is never understated).
 costAt :: String -> Aeson.Object -> Maybe Int64

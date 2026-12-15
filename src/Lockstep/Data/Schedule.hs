@@ -31,6 +31,7 @@ module Lockstep.Data.Schedule
   , leaseStateText
   , leaseStateField
   , RoleOverride (..)
+  , Fallback (..)
   , roleOverridesField
   , RoleConfig (..)
   , roleConfigsField
@@ -54,7 +55,7 @@ import Lockstep.Data.Identity (identitySchema)
 import Lockstep.Data.Text (enumField, enumFieldDefaulting)
 import Lockstep.Database.Entity qualified as Entity
 import Lockstep.Kernel.Engineering (Effort, Model, Role, effortText, modelText, parseModel, roleText)
-import Lockstep.Kernel.Identity (HumanId, ProviderAccountId (..), ResourceLimitId (..), RunId, VerifierSlotId (..))
+import Lockstep.Kernel.Identity (HumanId, ProviderAccountId (..), ResourceLimitId (..), RunId, VerifierSlotId (..), identityText, parseIdentity)
 import Lockstep.Kernel.Provider (AuthKind (..), Options (..), Provider (..), Runtime (..), authKindText, authSupported, providerText, verbosityText)
 import Lockstep.Kernel.Schedule (Allocation (..), Intent (..), intentText)
 import Lockstep.Kernel.Schedule qualified as Schedule
@@ -117,9 +118,11 @@ call it.
 data ProviderAccount
   = ProviderAccount
   { accountName :: T.Text
-  {- ^ its runtime's name, fixed when it is made ('runtimeNameValid'): the
-  credentials volume @lockstep-provider-auth-NAME@, its provider container and
-  its exchange folder
+  {- ^ its runtime's name, fixed when it is made ('runtimeNameValid'): its
+  credentials volume (@lockstep-INSTANCE-auth-NAME@, bound to this account's
+  identity and installation; the main account's is R2's
+  @lockstep-provider-auth-main@ where that exists), its provider container and its exchange
+  folder
   -}
   , accountLabel :: T.Text
   , accountConcurrency :: Int32
@@ -169,7 +172,9 @@ defaultInvocationCap =
 
 type instance Entity.EntityKey ProviderAccount = ProviderAccountId
 
--- | The account R2 signed in: the provider container's @lockstep-provider-auth-main@.
+{- | The account R2 signed in: the provider container's @lockstep-provider-auth-main@
+(the one credentials volume kept unbound, as it was made before R5).
+-}
 mainAccountName :: T.Text
 mainAccountName =
   T.pack "main"
@@ -184,10 +189,10 @@ accountConnected account =
   isNothing (accountDisconnectedAt account)
     && isRight (authSupported (accountProvider account) (accountAuth account))
 
--- | The account's runtime: its fixed name and its provider.
-accountRuntime :: ProviderAccount -> Runtime
-accountRuntime account =
-  Runtime (accountName account) (accountProvider account)
+-- | The account's runtime: its fixed name, its provider, bound to the account's identity.
+accountRuntime :: ProviderAccountId -> ProviderAccount -> Runtime
+accountRuntime key account =
+  Runtime (accountName account) (accountProvider account) (identityText key)
 
 {- | Why nothing can be sent on the account now, by its own state, or Nothing:
 disconnected, of a kind Lockstep cannot send on, its sign-in refused, held
@@ -279,12 +284,36 @@ data RoleOverride
   , overrideAccount :: Maybe ProviderAccountId
   , overrideOptions :: Maybe Options
   -- ^ the activity's advanced options; each one left out is inherited
-  , overrideFallback :: Maybe ProviderAccountId
+  , overrideFallback :: Maybe Fallback
   {- ^ an account to fall back to when this one cannot take the work (signed
   out, held, cooling down): only a compatible subscription account, chosen
-  explicitly; none (the default) waits
+  explicitly; or explicitly none, whatever a more general level says; left
+  out, inherited (and with none anywhere, the activity waits)
   -}
   }
+
+-- | A fallback a level of the configuration chose explicitly.
+data Fallback
+  = -- | this account, while the activity's own cannot take the work
+    FallbackTo ProviderAccountId
+  | -- | none: the activity waits, whatever a more general level chose
+    FallbackOff
+  deriving (Eq)
+
+-- | Stored as the account's identity, or @off@.
+fallbackSchema :: FC.Fleece t => FC.Schema t Fallback
+fallbackSchema =
+  FC.validate
+    ( \choice -> case choice of
+        FallbackTo account -> identityText account
+        FallbackOff -> T.pack "off"
+    )
+    ( \t ->
+        if t == T.pack "off"
+          then Right FallbackOff
+          else maybe (Left ("not an account or off: " <> T.unpack t)) (Right . FallbackTo) (parseIdentity t)
+    )
+    FC.text
 
 roleOverrideSchema :: FC.Fleece t => FC.Schema t RoleOverride
 roleOverrideSchema =
@@ -295,7 +324,7 @@ roleOverrideSchema =
       #+ FC.optional "effort" overrideEffort (FC.boundedEnum effortText)
       #+ FC.optional "account" overrideAccount identitySchema
       #+ FC.optional "options" overrideOptions optionsSchema
-      #+ FC.optional "fallback" overrideFallback identitySchema
+      #+ FC.optional "fallback" overrideFallback fallbackSchema
 
 -- | The options as they are stored, with a run or an override.
 optionsSchema :: FC.Fleece t => FC.Schema t Options

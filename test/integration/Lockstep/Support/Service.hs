@@ -36,6 +36,8 @@ module Lockstep.Support.Service
   , desiredFolders
   , launcherProcess
   , runLauncher
+  , runLauncherWith
+  , stubVolume
   , applyFolders
   , measureHost
   , refuseSharing
@@ -466,13 +468,18 @@ desiredFolders service = do
 
 -- | The process running the real launcher with the arguments, Docker stood in for.
 launcherProcess :: Service -> [String] -> IO CreateProcess
-launcherProcess service arguments = do
+launcherProcess service =
+  launcherProcessWith service []
+
+-- | 'launcherProcess' with more of the launcher's environment (such as another @LOCKSTEP_INSTANCE@).
+launcherProcessWith :: Service -> [(String, String)] -> [String] -> IO CreateProcess
+launcherProcessWith service extra arguments = do
   launcher <- makeAbsolute "lockstep"
   inherited <- getEnvironment
   let
     path = fromMaybe "/usr/local/bin:/usr/bin:/bin" (L.lookup "PATH" inherited)
     stub = stubDirectory service
-    environment =
+    base =
       [ ("PATH", stub <> ":" <> path)
       , ("HOME", serviceHome service)
       , ("LOCKSTEP_DATA", dataDirectory service)
@@ -480,12 +487,19 @@ launcherProcess service arguments = do
       , ("LOCKSTEP_STUB", stub)
       , ("LOCKSTEP_SYNC", syncDirectory service)
       ]
+    -- What is given instead replaces the default, never doubles it.
+    environment = L.filter ((`L.notElem` fmap fst extra) . fst) base <> extra
   pure ((proc "bash" (launcher : arguments)) {env = Just environment})
 
 -- | Runs the launcher to the end: its exit code and what it printed.
 runLauncher :: Service -> [String] -> IO (ExitCode, T.Text)
-runLauncher service arguments = do
-  process <- launcherProcess service arguments
+runLauncher service =
+  runLauncherWith service []
+
+-- | 'runLauncher' with more of the launcher's environment.
+runLauncherWith :: Service -> [(String, String)] -> [String] -> IO (ExitCode, T.Text)
+runLauncherWith service extra arguments = do
+  process <- launcherProcessWith service extra arguments
   (code, out, err) <- readCreateProcessWithExitCode process ""
   pure (code, T.pack (out <> err))
 
@@ -532,6 +546,17 @@ dockerCalls service = do
     Left _ -> []
     Right bytes -> T.lines (TE.decodeUtf8With lenientDecode bytes)
 
+{- | A Docker volume as the stand-in keeps it, made as if it had been made
+before: its name and its labels (none: a volume made unbound, as R2 made the
+main account's sign-in).
+-}
+stubVolume :: Service -> String -> [(String, String)] -> IO ()
+stubVolume service name labels = do
+  let
+    directory = stubDirectory service <> "/volumes/" <> name
+  createDirectoryIfMissing True directory
+  traverse_ (\(label, value) -> BS.writeFile (directory <> "/" <> label) (TE.encodeUtf8 (T.pack (value <> "\n")))) labels
+
 -- | Every @docker run@ the launcher made, in order.
 dockerRuns :: Service -> IO [T.Text]
 dockerRuns service =
@@ -572,7 +597,7 @@ dockerStub =
     , "    refused=$(cat \"$stub/refuse\" 2>/dev/null || true)"
     , "    for argument in \"$@\"; do"
     , "      case $argument in"
-    , "        *source=*)"
+    , "        *type=bind*source=*)"
     , "          source=${argument#*source=}"
     , "          source=${source%%,*}"
     , "          if [ ! -e \"$source\" ]; then missing=$source; code=125; fi"
@@ -588,6 +613,25 @@ dockerStub =
     , "  rm) rm -f \"$stub/running\" ;;"
     , "  container) if [ -f \"$stub/running\" ]; then echo true; else echo false; fi ;;"
     , "  exec) echo stub-grant ;;"
+    , "  volume)"
+    , "    # A volume is a directory of its labels, one file each; Docker prints <no value> for a label it lacks."
+    , "    case \"$2\" in"
+    , "      inspect)"
+    , "        if [ \"$3\" = -f ]; then"
+    , "          label=${4#*\\\"}; label=${label%%\\\"*}"
+    , "          if [ -d \"$stub/volumes/$5\" ]; then cat \"$stub/volumes/$5/$label\" 2>/dev/null || echo '<no value>'; else code=1; fi"
+    , "        elif [ ! -d \"$stub/volumes/$3\" ]; then code=1; fi"
+    , "        ;;"
+    , "      create)"
+    , "        labels= name= next="
+    , "        for argument in \"$@\"; do"
+    , "          if [ \"$next\" = label ]; then labels=\"$labels $argument\"; next=; elif [ \"$argument\" = --label ]; then next=label; else name=$argument; fi"
+    , "        done"
+    , "        mkdir -p \"$stub/volumes/$name\""
+    , "        for l in $labels; do printf '%s\\n' \"${l#*=}\" > \"$stub/volumes/$name/${l%%=*}\"; done"
+    , "        ;;"
+    , "    esac"
+    , "    ;;"
     , "esac"
     , "printf 'end %s\\n' \"$*\" >> \"$stub/calls\""
     , "exit \"$code\""

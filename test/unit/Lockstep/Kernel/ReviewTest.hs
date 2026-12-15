@@ -20,6 +20,7 @@ import Lockstep.Kernel.Review
   , WalkSection (..)
   , blobIdValid
   , contextAround
+  , fileIdentity
   , lineAt
   , markState
   , parseHunks
@@ -133,13 +134,39 @@ marks =
   withResults $ \first' second -> do
     let
       before = change (T.pack "f") (blob '1') (blob '2')
-      mark = Marked first' (T.pack "f") (blob '1') (blob '2')
+      mark = Marked first' (T.pack "f") (blob '1') (blob '2') (Just (fileIdentity before))
     markState first' before [mark] @?= MarkedHere
     markState second before [mark] @?= CarriedFrom first'
     markState second (change (T.pack "f") (blob '1') (blob '3')) [mark] @?= ChangedSince first'
     markState second (change (T.pack "f") (blob '9') (blob '2')) [mark] @?= ChangedSince first'
     markState second (change (T.pack "g") (blob '1') (blob '2')) [mark] @?= Unmarked
     markState second before [] @?= Unmarked
+
+{- | R5 review B4: the same blobs with another mode, or reached by another
+rename (or none), is another change: a mark is not carried to it. A mark that
+did not record its change's identity is never carried, though it still holds
+on its own result.
+-}
+marksBeyondBlobs :: Assertion
+marksBeyondBlobs =
+  withResults $ \first' second -> do
+    let
+      before = change (T.pack "f") (blob '1') (blob '2')
+      mark = Marked first' (T.pack "f") (blob '1') (blob '2') (Just (fileIdentity before))
+      executable = before {changeNewMode = T.pack "100755"}
+      renamed = before {changeStatus = 'R', changeOldPath = Just (T.pack "e")}
+      renamedElsewhere = renamed {changeOldPath = Just (T.pack "d")}
+      copied = renamed {changeStatus = 'C'}
+      legacy = Marked first' (T.pack "f") (blob '1') (blob '2') Nothing
+    markState second executable [mark] @?= ChangedSince first'
+    markState second renamed [mark] @?= ChangedSince first'
+    markState second copied [Marked first' (T.pack "f") (blob '1') (blob '2') (Just (fileIdentity renamed))] @?= ChangedSince first'
+    markState second renamedElsewhere [Marked first' (T.pack "f") (blob '1') (blob '2') (Just (fileIdentity renamed))] @?= ChangedSince first'
+    markState second renamed [Marked first' (T.pack "f") (blob '1') (blob '2') (Just (fileIdentity renamed))] @?= CarriedFrom first'
+    markState first' before [legacy] @?= MarkedHere
+    markState second before [legacy] @?= ChangedSince first'
+    -- No two changes share an identity, even where joining their parts would.
+    assertBool "length-prefixed parts" (fileIdentity before {changePath = T.pack "a:b"} /= fileIdentity before {changeOldPath = Just (T.pack "a"), changePath = T.pack "b"})
 
 walkthrough :: Assertion
 walkthrough = do
@@ -163,5 +190,6 @@ tests =
     , testCase "a comment's anchor is its line with up to two lines either side" anchors
     , testCase "a blob id is 40 lowercase hex digits, not zero" blobs
     , testCase "a review mark is carried only where the file is exactly the same" marks
+    , testCase "R5 review B4: a mark is not carried to the same blobs with another mode or rename origin, nor from a mark without its change's identity" marksBeyondBlobs
     , testCase "the walkthrough's sections follow the Contract" walkthrough
     ]

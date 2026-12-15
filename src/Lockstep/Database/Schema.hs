@@ -5,7 +5,7 @@ module Lockstep.Database.Schema
 import Orville.PostgreSQL.AutoMigration (SchemaItem (..))
 
 import Lockstep.Database.Functions qualified as Functions
-import Lockstep.Database.Schema.Bard (briefingTable, checkpointTable, eventCounterTable, projectEventTable)
+import Lockstep.Database.Schema.Bard (briefingCoverTable, briefingTable, checkpointTable, eventCounterTable, projectEventTable)
 import Lockstep.Database.Schema.Conversation (decisionTable, messageTable, noticeReadTable, noticeTable, planTable, requirementsTable)
 import Lockstep.Database.Schema.Engineering (artifactTable, checkResultTable, contractTable, invocationTable, providerSettingTable, runTable)
 import Lockstep.Database.Schema.Human (humanTable, workspaceTable)
@@ -52,5 +52,6 @@ lockstepSchema =
   , SchemaTable eventCounterTable
   , SchemaTable projectEventTable
   , SchemaTable briefingTable
+  , SchemaTable briefingCoverTable
   , SchemaTable checkpointTable
   ]

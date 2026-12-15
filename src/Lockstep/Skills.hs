@@ -10,6 +10,7 @@ module Lockstep.Skills
   , projectSkillsOff
   , withSkills
   , instructionsOf
+  , installationInstructions
   , SkillInput (..)
   , addSkill
   , saveSkill
@@ -25,7 +26,7 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 
 import Lockstep.Data.Schedule qualified as S
-import Lockstep.Data.Skill (Instructions (..), Skill (..), SkillOff (..), instructionsFor, seededSkills, skillProblems)
+import Lockstep.Data.Skill (Instructions (..), Skill (..), SkillOff (..), instructionsFor, instructionsWithin, seededSkills, skillProblems)
 import Lockstep.Database qualified as DB
 import Lockstep.Kernel.Engineering (Role)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, SkillId)
@@ -58,6 +59,12 @@ instructionsOf project role = do
   skills <- allSkills
   off <- projectSkillsOff project
   pure (instructionsFor role project [(DB.entityKey s, DB.entity s) | s <- skills] off)
+
+-- | The instructions the activity is given with no project in question: the installation's Skills only.
+installationInstructions :: O.MonadOrville m => Role -> m Instructions
+installationInstructions role = do
+  skills <- allSkills
+  pure (instructionsWithin role Nothing [(DB.entityKey s, DB.entity s) | s <- skills] [])
 
 -- | Each activity's configuration with the Skills it is given for the project now.
 withSkills :: O.MonadOrville m => ProjectId -> [S.RoleConfig] -> m [S.RoleConfig]

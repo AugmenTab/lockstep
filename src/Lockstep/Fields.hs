@@ -75,6 +75,7 @@ module Lockstep.Fields
   , renewAllowanceField
   , deliveryKindField
   , fileField
+  , fileIdentityField
   , sideField
   , lineField
   , decidedField
@@ -332,6 +333,10 @@ deliveryKindField = name 'd' "elivery_kind"
 -- | A changed file's place in its result's list (feedback on its line).
 fileField :: B.Name
 fileField = name 'f' "ile"
+
+-- | The whole identity of the file's change the page showed ('Lockstep.Kernel.Review.fileIdentity').
+fileIdentityField :: B.Name
+fileIdentityField = name 'f' "ile_identity"
 
 -- | The side of a change a line is on.
 sideField :: B.Name

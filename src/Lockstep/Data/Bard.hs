@@ -5,12 +5,15 @@
 A project's events (a question, an approval, a result ready for review, a
 plan proposed, a person's decision) are numbered as they are committed: each
 takes the next number of the one counter row in its own transaction, so a
-number is visible only once every smaller one is ('Lockstep.Bard.recordEvent').
-A briefing captures the events after the person's checkpoint up to the
-counter as it was then, exactly, with the project's state at that moment; the
-Bard writes about that capture only. A person's check-in moves their
-checkpoint to a complete briefing's boundary, never backwards, and never past
-what the briefing covered.
+number is visible only once every smaller one is ('Lockstep.Events.recordEvent').
+A briefing captures, from one snapshot of the database, the events after the
+person's checkpoint up to the counter as it was then, with the project's
+state, approved documents, decisions and evidence at that moment; what does
+not fit is left out whole and said ('briefingOmitted'), and its cover ends at
+the last event the Bard was actually given. The Bard writes about that
+capture only. A person's check-in moves their checkpoint of each project
+covered to that project's cover, never backwards, and never past what the
+briefing covered.
 -}
 module Lockstep.Data.Bard
   ( ProjectEvent (..)
@@ -26,6 +29,8 @@ module Lockstep.Data.Bard
   , briefingStateText
   , briefingStateLabel
   , briefingOpen
+  , BriefingCover (..)
+  , BriefingCoverId (..)
   , Checkpoint (..)
   , CheckpointId (..)
   , BardAnswer (..)
@@ -43,7 +48,7 @@ import Flipstone.Prelude
 import Text.Show (Show)
 
 import Lockstep.Database.Entity qualified as Entity
-import Lockstep.Kernel.Identity (BriefingId (..), CheckpointId (..), EventCounterId (..), HumanId, InvocationId, ProjectEventId (..), ProjectId, RunId, WorkUnitId)
+import Lockstep.Kernel.Identity (BriefingCoverId (..), BriefingId (..), CheckpointId (..), EventCounterId (..), HumanId, InvocationId, ProjectEventId (..), ProjectId, RunId, WorkUnitId)
 
 data EventKind
   = QuestionAsked
@@ -142,11 +147,16 @@ briefingOpen state =
 data Briefing
   = Briefing
   { briefingHuman :: HumanId
-  , briefingProject :: ProjectId
+  , briefingProject :: Maybe ProjectId
+  -- ^ the project it is about (none: all of the person's projects, each with its own 'BriefingCover')
   , briefingFrom :: Int64
-  -- ^ the person's checkpoint when it was asked for: it covers what came after
+  {- ^ the person's checkpoint when it was asked for: it covers what came
+  after (all projects: the lowest of the projects' checkpoints)
+  -}
   , briefingTo :: Int64
-  -- ^ the last event it covers, exactly
+  {- ^ the last event it covers, exactly (all projects: the last of any
+  project; each project's own is in its 'BriefingCover')
+  -}
   , briefingTopic :: T.Text
   -- ^ a focused question the person asked (empty: a catch-up)
   , briefingSources :: T.Text
@@ -158,9 +168,29 @@ data Briefing
   -- ^ the briefing as written (plain text, shown as text)
   , briefingInvocation :: Maybe InvocationId
   , briefingFinishedAt :: Maybe Time.UTCTime
+  , briefingOmitted :: Maybe T.Text
+  {- ^ what did not fit in what the Bard was given, said plainly: events
+  left for a later briefing, shortened documents, projects left out (none:
+  nothing, or a briefing captured before R5's review recorded it)
+  -}
   }
 
 type instance Entity.EntityKey Briefing = BriefingId
+
+{- | What a briefing covered of one project: the events after the person's
+checkpoint there up to its last one given to the Bard, complete. A check-in
+moves that project's checkpoint to it and no further; a project a briefing
+has no cover for is not moved at all.
+-}
+data BriefingCover
+  = BriefingCover
+  { coverBriefing :: BriefingId
+  , coverProject :: ProjectId
+  , coverFrom :: Int64
+  , coverTo :: Int64
+  }
+
+type instance Entity.EntityKey BriefingCover = BriefingCoverId
 
 -- | What the Bard answers: a briefing in plain prose, in sections.
 data BardAnswer

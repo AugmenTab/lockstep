@@ -26,7 +26,7 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
 
-import Lockstep.Bard (BardView, eventLimit)
+import Lockstep.Bard (BardView, Covered, eventLimit)
 import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..))
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, submitType, valueText)
 import Lockstep.Components.Bard (bardTab, briefingPage)
@@ -188,6 +188,7 @@ homePage found unordered changes =
           [classes "panel subpage"]
           ( E.h2 [] [E.text (T.pack "Catch me up")]
               : E.p [classes "small"] [E.text (T.pack "Changes recorded since your last check-in, project by project: each project's catch-up covers only its own records. Nothing here starts a model call.")]
+              : E.p [] [E.a [classes "outline", A.href Common.allBardLink] [E.text (T.pack "Catch me up on everything")], E.text (T.pack " One briefing across all your projects; each project's check-in stays its own.")]
               : fmap catchUpRow waiting
           )
   catchUpRow (summary, n) =
@@ -287,7 +288,7 @@ data ProjectTab
   | -- | the Bard, for the person: what was recorded since they caught up, and their briefings
     BardTab BardView
   | -- | one of their briefings
-    BriefingTab BardView (DB.Entity Briefing)
+    BriefingTab BardView [Covered] (DB.Entity Briefing)
   | SettingsTab Inherited
 
 projectPage :: ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
@@ -326,14 +327,14 @@ projectPage view tab message =
       FileTab result file -> filePage (projectKey view) result file message
       GroupTab waiting -> groupPage (projectKey view) waiting message
       BardTab bard -> feedback "feedback" message : bardTab (projectKey view) bard
-      BriefingTab bard briefing -> feedback "feedback" message : briefingPage (projectKey view) bard briefing
+      BriefingTab bard covers briefing -> feedback "feedback" message : briefingPage (projectKey view) bard covers briefing
       SettingsTab inherited -> projectSettings inherited view message
  where
   isOverview = case tab of OverviewTab _ -> True; _ -> False
   isQueue = case tab of QueueTab -> True; _ -> False
   isDocuments = case tab of DocumentsTab {} -> True; _ -> False
   isReview = case tab of ReviewTab {} -> True; FileTab _ _ -> True; GroupTab _ -> True; _ -> False
-  isBard = case tab of BardTab _ -> True; BriefingTab _ _ -> True; _ -> False
+  isBard = case tab of BardTab _ -> True; BriefingTab {} -> True; _ -> False
   isSettings = case tab of SettingsTab _ -> True; _ -> False
 
 tabLink :: Bool -> B.RelativeURL B.Get -> String -> E.ChildHTML E.Nav E.Division

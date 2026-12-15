@@ -63,6 +63,10 @@ module Lockstep.Routes.Common
   , runDeliveriesPath
   , deliveryPath
   , bardPath
+  , allBardPath
+  , allBriefingPath
+  , allBriefingTextPath
+  , allBriefingActionPath
   , briefingPath
   , briefingTextPath
   , BriefingAction (..)
@@ -130,8 +134,14 @@ module Lockstep.Routes.Common
   , groupAcceptLink
   , runDeliveriesLink
   , deliveryLink
+  , deliveryReceivedLink
   , bardLink
   , askBriefingLink
+  , allBardLink
+  , askAllBriefingLink
+  , allBriefingLink
+  , allBriefingTextLink
+  , allBriefingActionLink
   , briefingLink
   , briefingTextLink
   , briefingActionLink
@@ -761,6 +771,27 @@ briefingTextPath :: R.Router r => (ProjectId -> BriefingId -> route) -> (route -
 briefingTextPath constructor projectOf briefingOf =
   briefingPath constructor projectOf briefingOf /- "briefing.txt"
 
+-- | The Bard of all the person's projects: their briefings of all of them, and asking for one.
+allBardPath :: R.Router r => route -> R.Builder r route route
+allBardPath route =
+  R.make route /- "bard"
+
+-- | One briefing of all projects, as written.
+allBriefingPath :: R.Router r => (BriefingId -> rest) -> (route -> BriefingId) -> R.Builder r route rest
+allBriefingPath constructor briefingOf =
+  R.make constructor
+    /- "bard"
+    /+ R.Param (identityParam "briefing") briefingOf
+
+allBriefingTextPath :: R.Router r => (BriefingId -> route) -> (route -> BriefingId) -> R.Builder r route route
+allBriefingTextPath constructor briefingOf =
+  allBriefingPath constructor briefingOf /- "briefing.txt"
+
+allBriefingActionPath :: R.Router r => (BriefingId -> BriefingAction -> route) -> (route -> BriefingId) -> (route -> BriefingAction) -> R.Builder r route route
+allBriefingActionPath constructor briefingOf actionOf =
+  allBriefingPath constructor briefingOf
+    /+ R.Param (enumParam "action" briefingActionText) actionOf
+
 -- | What a person does with a briefing of theirs.
 data BriefingAction
   = CancelBriefing
@@ -1139,12 +1170,45 @@ briefingActionLink project briefing action =
     (ByBriefingAction project briefing action)
     (briefingActionPath ByBriefingAction (\(ByBriefingAction p _ _) -> p) (\(ByBriefingAction _ b _) -> b) (\(ByBriefingAction _ _ a) -> a))
 
+allBardLink :: B.RelativeURL B.Get
+allBardLink =
+  B.get H.NoPathParams (allBardPath H.NoPathParams)
+
+askAllBriefingLink :: B.RelativeURL B.Post
+askAllBriefingLink =
+  B.post H.NoPathParams (allBardPath H.NoPathParams)
+
+newtype ByAllBriefing
+  = ByAllBriefing {byAllBriefing :: BriefingId}
+
+allBriefingLink :: BriefingId -> B.RelativeURL B.Get
+allBriefingLink briefing =
+  B.get (ByAllBriefing briefing) (allBriefingPath ByAllBriefing byAllBriefing)
+
+allBriefingTextLink :: BriefingId -> B.RelativeURL B.Get
+allBriefingTextLink briefing =
+  B.get (ByAllBriefing briefing) (allBriefingTextPath ByAllBriefing byAllBriefing)
+
+data ByAllBriefingAction
+  = ByAllBriefingAction BriefingId BriefingAction
+
+allBriefingActionLink :: BriefingId -> BriefingAction -> B.RelativeURL B.Post
+allBriefingActionLink briefing action =
+  B.post
+    (ByAllBriefingAction briefing action)
+    (allBriefingActionPath ByAllBriefingAction (\(ByAllBriefingAction b _) -> b) (\(ByAllBriefingAction _ a) -> a))
+
 data ByDelivery
   = ByDelivery ProjectId DeliveryId
 
 deliveryLink :: ProjectId -> DeliveryId -> B.RelativeURL B.Get
 deliveryLink project delivery =
   B.get (ByDelivery project delivery) (deliveryPath ByDelivery (\(ByDelivery p _) -> p) (\(ByDelivery _ d) -> d))
+
+-- | The person says they received the delivery in full.
+deliveryReceivedLink :: ProjectId -> DeliveryId -> B.RelativeURL B.Post
+deliveryReceivedLink project delivery =
+  B.post (ByDelivery project delivery) (deliveryPath ByDelivery (\(ByDelivery p _) -> p) (\(ByDelivery _ d) -> d))
 
 data BySkills
   = BySkills

@@ -9,11 +9,15 @@ module Lockstep.LauncherTest
   ) where
 
 import Control.Concurrent (threadDelay)
+import Data.ByteString qualified as BS
 import Data.List qualified as L
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Flipstone.Prelude
+import System.Directory (createDirectoryIfMissing, makeAbsolute)
 import System.Exit (ExitCode (..))
 import System.IO (IOMode (WriteMode), withFile)
+import System.IO.Temp (withTempDirectory)
 import System.Process (CreateProcess (..), StdStream (..), terminateProcess, waitForProcess, withCreateProcess)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
@@ -26,11 +30,14 @@ import Lockstep.Support.Service
   , appRunning
   , appStops
   , dockerCalls
+  , dockerRuns
   , eventually
   , launcherProcess
   , openSession
   , runLauncher
+  , runLauncherWith
   , slowDocker
+  , stubVolume
   , watcherRuns
   , withService
   )
@@ -42,7 +49,67 @@ tests =
     [ testCase "overlapping folders and open commands never interleave Docker operations" overlappingCommands
     , testCase "stop waits for a folder change in progress, and the service ends stopped" stopWaits
     , testCase "a second watcher leaves at once; the watcher ends when the service is stopped" oneWatcher
+    , testCase "R5 review B1: each account's sign-in volume is bound to its installation and account; any other binding is refused; the main account keeps R2's" boundVolumes
     ]
+
+{- | The service asks for runtimes by name, provider and account identity;
+the launcher (one look, @tick@) gives each a credentials volume made for that
+installation and account, and refuses, never mounts, an existing one bound to
+another account or installation, or made unbound. Two installations with the
+same short name, or two accounts of the same provider, never share one. The
+main account's sign-in volume of R2 to R4 (made unbound) stays its own,
+unchanged, and only Claude Code's.
+-}
+boundVolumes :: Assertion
+boundVolumes =
+  withService $ \service -> do
+    let
+      one = "0b0e5c1a-1111-4a1a-9a1a-000000000001"
+      two = "0b0e5c1a-2222-4a1a-9a1a-000000000002"
+      three = "0b0e5c1a-3333-4a1a-9a1a-000000000003"
+      four = "0b0e5c1a-4444-4a1a-9a1a-000000000004"
+      ask request runtimes =
+        BS.writeFile
+          (serviceState service <> "/providers.desired")
+          (TE.encodeUtf8 (T.pack (L.unlines (("request\t" <> request) : ["runtime\t" <> name <> "\t" <> provider <> "\t" <> account | (name, provider, account) <- runtimes]))))
+      statusSays = do
+        text <- TE.decodeUtf8 <$> BS.readFile (serviceState service <> "/providers.status")
+        pure [T.takeWhile (/= '\t') l <> T.pack " " <> T.takeWhile (/= '\t') (T.drop 1 (T.dropWhile (/= '\t') l)) | l <- L.drop 1 (T.lines text)]
+      mounted volume = L.any (T.pack ("--volume " <> volume <> ":/auth") `T.isInfixOf`) <$> dockerRuns service
+      tick extra = succeeded =<< runLauncherWith service extra ["tick"]
+    -- One look as the watcher takes it, which made the logs' directory first.
+    createDirectoryIfMissing True (serviceRoot service <> "/data/logs")
+    stubVolume service "lockstep-provider-auth-main" []
+    ask "1" [("main", "claude-code", one), ("codex1", "codex", two), ("claude2", "claude-code", three)]
+    tick []
+    first <- statusSays
+    seen <- dockerCalls service
+    assertBool ("each runtime started: " <> show first <> " after " <> show seen) (first == fmap T.pack ["ok main", "ok codex1", "ok claude2"])
+    assertBool "the main account keeps R2's sign-in" =<< mounted "lockstep-provider-auth-main"
+    assertBool "a new account's volume is its installation's, by its name" =<< mounted "lockstep-reset-auth-codex1"
+    assertBool "another account of the same provider has its own" =<< mounted "lockstep-reset-auth-claude2"
+    calls <- dockerCalls service
+    assertBool
+      ("the new volume is bound to its installation, account and provider: " <> show calls)
+      (L.any (T.pack ("begin volume create --label lockstep.instance=reset --label lockstep.account=" <> two <> " --label lockstep.provider=codex lockstep-reset-auth-codex1") ==) calls)
+    -- Another installation (its own instance and data, inside the checkout as the launcher requires), the same short name, another account: its own volume.
+    withTempDirectory "." "lockstep-other-installation" $ \relative -> do
+      other <- makeAbsolute relative
+      createDirectoryIfMissing True (other <> "/state")
+      createDirectoryIfMissing True (other <> "/logs")
+      BS.writeFile (other <> "/state/providers.desired") (TE.encodeUtf8 (T.pack ("request\t2\nruntime\tcodex1\tcodex\t" <> four <> "\n")))
+      tick [("LOCKSTEP_INSTANCE", "other"), ("LOCKSTEP_DATA", other)]
+      said <- TE.decodeUtf8 <$> BS.readFile (other <> "/state/providers.status")
+      assertBool ("the other installation's runtime started: " <> T.unpack said) (T.pack "ok\tcodex1" `T.isInfixOf` said)
+    assertBool "another installation's account of the same name has a volume of its own" =<< mounted "lockstep-other-auth-codex1"
+    -- This installation's codex1 asked for under another account: its volume is not that account's.
+    before <- L.length <$> dockerRuns service
+    stubVolume service "lockstep-reset-auth-loose" []
+    ask "3" [("codex1", "codex", three), ("loose", "claude-code", one), ("main", "codex", one)]
+    tick []
+    statusSays >>= (@?= [T.pack "error codex1", T.pack "error loose", T.pack "error main"])
+    runs <- L.drop before <$> dockerRuns service
+    assertBool ("nothing was started over a volume bound otherwise: " <> show runs) (not (L.any (T.pack ":/auth" `T.isInfixOf`) runs))
 
 {- | The Docker operations, without @docker info@ (checked before the
 installation is owned), as (begin or end, arguments).

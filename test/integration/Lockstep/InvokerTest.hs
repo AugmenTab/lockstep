@@ -42,6 +42,7 @@ tests =
       , testCase "a receipt a stopped container left unsettled or unreadable is replaced: lost, settled, never started" unsettledReceipts
       , testCase "R5: a role with no tools (the Bard) is run with no tool server, not refused" toolless
       , testCase "R5: a Codex account's status, run as the status invocation's own process, reads that account's sign-in" codexStatus
+      , testCase "R5 review B1: a run starts only when the CLI is signed in with the method its account is authorized for" methodChecked
       ]
 
 {- | A Codex status runs the invoker again as the invocation's process, with
@@ -100,13 +101,20 @@ startInvoker = do
   when present $ assertFailure "this container has a real CLI at the invoker's path; the test will not replace it"
   BS.writeFile cli $
     "#!/bin/sh\n\
-    \case \"$PWD\" in\n\
-    \  */escaping) setsid sleep 302 > /dev/null 2>&1 < /dev/null & echo $! > "
+    \if [ \"$PWD\" = / ] && [ \"$1\" = auth ]; then\n\
+    \  cat "
+      <> TE.encodeUtf8 (T.pack signInRecord)
+      <> "-$LOCKSTEP_INVOCATION 2>/dev/null || echo '{\"loggedIn\": false, \"authMethod\": \"none\"}'\n\
+         \  exit 0\n\
+         \fi\n\
+         \case \"$PWD\" in\n\
+         \  */escaping) setsid sleep 302 > /dev/null 2>&1 < /dev/null & echo $! > "
       <> TE.encodeUtf8 (T.pack escapedRecord)
       <> "; exit 0 ;;\n\
          \  */toolless) printf '%s\\n' \"$@\" > "
       <> TE.encodeUtf8 (T.pack toollessRecord)
       <> "; exit 0 ;;\n\
+         \  */signed-*) exit 0 ;;\n\
          \esac\n\
          \sleep 300 &\n\
          \sleep 301\n"
@@ -158,6 +166,26 @@ submitRequest name before body = do
 toollessRecord :: FilePath
 toollessRecord =
   "/tmp/lockstep-invoker-toolless.args"
+
+{- | What the stand-in CLI's own status says before a run (asked from the
+invoker's directory, @/@, for the invocation it names): this file with the
+invocation's name after it, or not logged in when there is none.
+-}
+signInRecord :: FilePath
+signInRecord =
+  "/tmp/lockstep-invoker-signin"
+
+signedInWith :: String -> BS.ByteString -> IO ()
+signedInWith name =
+  BS.writeFile (signInRecord <> "-" <> name)
+
+-- | A run of the stand-in Claude Code, its account authorized as given (metered: with its bound).
+runRequest :: String -> BS.ByteString
+runRequest auth =
+  "{\"v\":1,\"kind\":\"run\",\"provider\":\"claude-code\",\"timeout_seconds\":60,\"model\":\"opus\",\"tools\":[],\"schema\":{\"type\":\"object\"},\"system\":\"Answer.\""
+    <> (if auth == "none" then "" else ",\"auth\":\"" <> TE.encodeUtf8 (T.pack auth) <> "\"")
+    <> (if auth == "metered" then ",\"max_budget_usd\":\"0.400000\"" else "")
+    <> "}"
 
 exitOf :: FilePath -> IO T.Text
 exitOf directory = do
@@ -257,11 +285,8 @@ every tool-less request, so no briefing could be written on either provider.
 toolless :: Assertion
 toolless = do
   removePathForcibly toollessRecord
-  directory <-
-    submitRequest
-      "toolless"
-      ["prompt.txt"]
-      "{\"v\":1,\"kind\":\"run\",\"provider\":\"claude-code\",\"timeout_seconds\":60,\"model\":\"opus\",\"tools\":[],\"schema\":{\"type\":\"object\"},\"system\":\"Answer.\"}"
+  signedInWith "toolless" "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}"
+  directory <- submitRequest "toolless" ["prompt.txt"] (runRequest "subscription")
   outcome <- exitOf directory
   assertBool ("it ran and exited: " <> T.unpack outcome) ("\"exited\"" `T.isInfixOf` outcome)
   arguments <- T.lines . TE.decodeUtf8 <$> BS.readFile toollessRecord
@@ -270,6 +295,34 @@ toolless = do
   assertBool "no built-in tool either" (["--tools", ""] `L.isInfixOf` arguments)
   mcp <- doesFileExist (directory <> "/mcp.json")
   assertBool "no tool server file is written" (not mcp)
+
+{- | Before a run, the CLI's own status must say it is signed in with the
+method the account is authorized for (R5 review B1): a subscription account
+whose CLI is signed in to the Console, a CLI not signed in, or a status that
+cannot be read is refused before anything starts, saying it is not logged in
+(so the service holds the account for a person); a request whose payment does
+not agree with its bound is refused; a metered account signed in to the
+Console runs, bounded.
+-}
+methodChecked :: Assertion
+methodChecked = do
+  let
+    refusedBefore name auth status says = do
+      signedInWith name status
+      directory <- submitRequest name ["prompt.txt"] (runRequest auth)
+      outcome <- exitOf directory
+      assertBool (name <> " is refused: " <> T.unpack outcome) ("\"refused\"" `T.isInfixOf` outcome && says `T.isInfixOf` outcome)
+      started <- doesFileExist (directory <> "/started.json")
+      assertBool (name <> " never started") (not started)
+  refusedBefore "signed-console" "subscription" "{\"loggedIn\": true, \"authMethod\": \"console\"}" "signed in with console, not the account's subscription sign-in, so it is treated as not logged in"
+  refusedBefore "signed-out" "subscription" "{\"loggedIn\": false, \"authMethod\": \"none\"}" "the CLI is not logged in"
+  refusedBefore "signed-unreadable" "subscription" "it is not JSON" "could not be checked, so it is treated as not logged in"
+  refusedBefore "signed-subscription-as-metered" "metered" "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}" "not the account's metered sign-in"
+  refusedBefore "signed-unnamed" "none" "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}" "\"detail\": \"auth\""
+  signedInWith "signed-metered" "{\"loggedIn\": true, \"authMethod\": \"console\"}"
+  metered <- submitRequest "signed-metered" ["prompt.txt"] (runRequest "metered")
+  outcome <- exitOf metered
+  assertBool ("a metered account signed in to the Console runs: " <> T.unpack outcome) ("\"exited\"" `T.isInfixOf` outcome)
 
 unsettledReceipts :: Assertion
 unsettledReceipts =

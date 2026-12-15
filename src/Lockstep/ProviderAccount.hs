@@ -19,6 +19,8 @@ module Lockstep.ProviderAccount
   , readAccount
   , withoutEscapes
   , checkStatus
+  , checkSignIn
+  , signInConfirmed
   , startSignIn
   , sendSignInCode
   , signOut
@@ -40,12 +42,13 @@ import Flipstone.Prelude
 import System.IO (FilePath)
 
 import Lockstep.Data.Schedule (ProviderAccount, accountRuntime)
+import Lockstep.Database qualified as DB
 import Lockstep.Effects.Provider (Ending (..), Exchange (..), Login (..), cancelInvocation, invocationEnding, prepareLogin, prepareLogout, prepareStatus, rawOutput, removeInvocation, sendLoginCode)
-import Lockstep.Kernel.Provider (AuthKind (..), Runtime (..), mainRuntime)
+import Lockstep.Kernel.Provider (AuthKind (..), Provider, Runtime (..), mainRuntime, signInMatches)
 
-runtimeOf :: ProviderAccount -> Runtime
-runtimeOf =
-  accountRuntime
+runtimeOf :: DB.Entity ProviderAccount -> Runtime
+runtimeOf account =
+  accountRuntime (DB.entityKey account) (DB.entity account)
 
 exchangeOf :: Runtime -> T.Text -> Exchange
 exchangeOf runtime =
@@ -147,6 +150,33 @@ signedInOf check =
 checkStatus :: FilePath -> Runtime -> IO (Either T.Text ())
 checkStatus stateDirectory runtime =
   replaceWith (statusFile stateDirectory runtime) "status-" runtime prepareStatus
+
+{- | Asks the account's CLI whether it is signed in and waits for its answer
+(30 seconds at most): Right True only when the CLI says it is signed in with
+the method the account is authorized for ('signInConfirmed'); an answer that
+does not come, cannot be read, or says otherwise is Right False.
+-}
+checkSignIn :: FilePath -> Runtime -> AuthKind -> IO (Either T.Text Bool)
+checkSignIn stateDirectory runtime kind = do
+  asked <- checkStatus stateDirectory runtime
+  case asked of
+    Left problem -> pure (Left problem)
+    Right () -> do
+      current <- recorded (statusFile stateDirectory runtime)
+      ended <- maybe (pure False) (awaitEnding (60 :: Int) . exchangeOf runtime) current
+      if ended
+        then Right . signInConfirmed (runtimeProvider runtime) kind <$> readAccount stateDirectory runtime
+        else pure (Right False)
+
+{- | Whether the latest status says the CLI is signed in with the method the
+account is authorized for ('signInMatches'): a subscription account signed in
+to the Console, or one whose status could not be read, is not.
+-}
+signInConfirmed :: Provider -> AuthKind -> Account -> Bool
+signInConfirmed provider kind account =
+  case accountSignedIn account of
+    Just s -> signedIn s && signInMatches provider kind (signedInMethod s)
+    Nothing -> False
 
 {- | Starts the CLI's own sign-in for the account's kind: Claude Code prints
 the address to open and reads the code the page shows; Codex prints an

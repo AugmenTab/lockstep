@@ -28,9 +28,12 @@ ensureCounter = do
   found <- O.findFirstEntityBy DB.eventCounterTable mempty
   when (isNothing found) (O.insertEntity DB.eventCounterTable (EventCounter 0))
 
--- | The event, with the next number, in the caller's transaction.
+{- | The event, with the next number: in the caller's transaction when there
+is one (then the counter's lock is held until it commits), in its own
+otherwise; never the counter's update without the event, or the reverse.
+-}
 recordEvent :: O.MonadOrville m => ProjectId -> EventKind -> Maybe WorkUnitId -> Maybe RunId -> T.Text -> m ()
-recordEvent project kind unit run text = do
+recordEvent project kind unit run text = O.withTransaction $ do
   counter <- O.findFirstEntityBy DB.eventCounterTable (O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing))
   for_ counter $ \row -> do
     let

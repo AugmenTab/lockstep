@@ -4,11 +4,14 @@
 since they last caught up, why it matters, what to try or review and what
 still needs them, from a capture of Lockstep's own records.
 
-A person asks ('askBriefing'): what happened after their checkpoint up to the
-event counter as it is then ("Lockstep.Events": a boundary that never skips an
-event committed late), with the project's state at that moment, is captured
-and kept with the briefing, exactly as the Bard is given it. Nothing is sent
-from the request. One worker ('runBard') writes one briefing at a time for the
+A person asks ('askBriefing'), of one project or of all theirs: from one
+snapshot of the database, what happened after their checkpoint of each project
+up to the event counter as it is then ("Lockstep.Events": a boundary that
+never skips an event committed late), with each project's approved documents,
+decisions, state and checks at that moment, each with its Lockstep link, is
+captured and kept with the briefing, exactly as the Bard is given it. What
+does not fit is left out whole and said; each project's cover ends at the last
+of its events actually given. Nothing is sent from the request. One worker ('runBard') writes one briefing at a time for the
 whole installation: its admission takes the Bard's own lock and admits only
 when no Bard invocation is open (running, or not yet confirmed ended), so
 there is never more than one, through cancellation and recovery too. The
@@ -18,18 +21,25 @@ allowance and spending), as the activity Bard is routed; it reads no files
 and is given no tools: it writes only from what was captured. What it writes
 is kept as plain text; it changes nothing.
 
-A person's check-in ('acknowledgeBriefing') moves their checkpoint of the project to the
-boundary of a complete catch-up briefing they asked for: never backwards,
-never past what the briefing covered, and only theirs. Anything after that
-boundary stays outstanding.
+A person's check-in ('acknowledgeBriefing') moves their checkpoint of each
+project a complete catch-up briefing of theirs covered to that project's
+cover: never backwards, never past what the briefing covered, and only
+theirs. Anything after it, and any project it did not cover, stays
+outstanding.
 -}
 module Lockstep.Bard
-  ( askBriefing
+  ( BardScope (..)
+  , askBriefing
   , cancelBriefing
   , acknowledgeBriefing
   , BardView (..)
   , loadBard
+  , AllBardView (..)
+  , loadAllBard
+  , Covered (..)
+  , briefingCovers
   , eventLimit
+  , sourceLimit
   , briefingOf
   , runBard
   , recoverBard
@@ -37,6 +47,7 @@ module Lockstep.Bard
   , bardSystem
   ) where
 
+import Brigid.Types qualified as B
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
 import Control.Exception (finally)
@@ -45,26 +56,30 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
-import Data.Maybe (fromMaybe, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, maybeToList)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time qualified as Time
+import Data.Traversable (for)
 import Fleece.Aeson qualified as FA
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
+import Orville.PostgreSQL.OrvilleState (setBeginTransactionExpr)
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import Text.Show (show)
 import UnliftIO.Async qualified as Async
 
-import Lockstep.Capacity (admitGated, clearProviderLimit, effectiveRoles, engineerOf, gateNow, installationLimit, lockAccount, mainAccount, providerAccounts, recordProviderLimit, recordSignInNeeded)
+import Lockstep.Capacity (admitGated, clearProviderLimit, configurationProblems, effectiveRoles, engineerOf, gateNow, installationLimit, lockAccount, mainAccount, providerAccounts, recordProviderLimit, recordSignInNeeded)
 import Lockstep.Conversation (newSubmissionKey)
 import Lockstep.Data.Bard
   ( BardAnswer
   , Briefing (..)
+  , BriefingCover (..)
   , BriefingState (..)
   , Checkpoint (..)
+  , EventKind (..)
   , ProjectEvent (..)
   , bardAnswerSchema
   , bardText
@@ -74,6 +89,7 @@ import Lockstep.Data.Bard
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.JsonSchema (jsonSchema)
 import Lockstep.Data.Notice (Notice (..))
+import Lockstep.Data.Planning (Decision (..), Plan (..), PlanDocument (..), PlanUnitDoc (..), Requirements (..))
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.Skill (Instructions (..))
@@ -81,16 +97,21 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (..))
 import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
-import Lockstep.Engine (Engine (..), effectiveSetting, settleOpen, trySync, withUsage)
+import Lockstep.Engine (Engine (..), chooseAccount, effectiveSetting, settleOpen, trySync, withUsage)
 import Lockstep.Engine.Machinery (Machinery (..), RoleEnding (..), RoleResult (..))
+import Lockstep.Engine.Machinery qualified as Machinery
 import Lockstep.Events (currentBoundary, eventsBetween)
-import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Stage (..), reportedComplete, reportedUsage, usageTotal)
+import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Stage (..), reportedComplete, reportedUsage, stageLabel, usageTotal)
 import Lockstep.Kernel.GitBasis (commitIdFromText, commitIdText)
-import Lockstep.Kernel.Identity (BriefingId (..), HumanId, ProjectId)
+import Lockstep.Kernel.Identity (BriefingId (..), HumanId (..), ProjectId, WorkspaceId)
 import Lockstep.Kernel.Provider (Provider (..), noOptions)
 import Lockstep.Kernel.Queue (columnLabel)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
-import Lockstep.Skills (instructionsOf)
+import Lockstep.Planning (agreedDecisions, approvedPlan, approvedRequirements)
+import Lockstep.Projects (lockFolders, workspaceProjects)
+import Lockstep.Routes.Common (DocSection (..))
+import Lockstep.Routes.Common qualified as Common
+import Lockstep.Skills (installationInstructions, instructionsOf)
 
 -- | The most tokens one briefing may use.
 bardAllowance :: Int
@@ -112,64 +133,256 @@ checkpointOf human project =
   O.findFirstEntityBy DB.checkpointTable $
     O.where_ (O.andExpr (O.fieldEquals DB.checkpointHumanField human) (O.fieldEquals DB.checkpointProjectField project))
 
-{- | The person asks for a briefing of the project: a catch-up (no topic), or
-a focused one. What it covers is captured now, in one transaction.
+-- | What a briefing is about: one project, or every project of the person's workspace.
+data BardScope
+  = OneProject ProjectId
+  | AllProjects WorkspaceId
+
+scopeProject :: BardScope -> Maybe ProjectId
+scopeProject scope =
+  case scope of
+    OneProject project -> Just project
+    AllProjects _ -> Nothing
+
+-- | The briefings of this scope.
+inScope :: BardScope -> Expr.BooleanExpr
+inScope scope =
+  case scope of
+    OneProject project -> O.fieldEquals DB.briefingProjectField (Just project)
+    AllProjects _ -> O.fieldIsNull DB.briefingProjectField
+
+-- | The most characters the Bard is given for one briefing: what it is given is never cut after it was chosen.
+sourceLimit :: Int
+sourceLimit =
+  60000
+
+-- | What a briefing of all projects leaves for its own headings and for saying what it left out.
+sharedReserve :: Int
+sharedReserve =
+  3000
+
+-- | The least room one project is given in a briefing of all projects: more projects than fit are left out, and named.
+projectMinimum :: Int
+projectMinimum =
+  6000
+
+{- | One consistent view of the database for everything a briefing captures
+(PostgreSQL's REPEATABLE READ: every read sees the same moment, so no state
+committed after the event boundary is mixed in). Called outside any other
+transaction, as a request is.
 -}
-askBriefing :: O.MonadOrville m => HumanId -> ProjectId -> T.Text -> m (Either T.Text BriefingId)
-askBriefing human project topic
+snapshot :: O.MonadOrville m => m a -> m a
+snapshot action =
+  O.localOrvilleState
+    (setBeginTransactionExpr (Expr.beginTransaction (Just (Expr.isolationLevel Expr.repeatableRead))))
+    (O.withTransaction action)
+
+{- | The person asks for a briefing: a catch-up (no topic), or a focused one;
+of one project, or of all their projects. What it covers is captured now, from
+one snapshot ('snapshot'). Each project's events are given whole, in order,
+for as many as fit; the briefing covers that project up to the last one given,
+and anything left out (later events, the end of a long document, projects past
+the room there is) is said in what the Bard is given and on the briefing.
+-}
+askBriefing :: O.MonadOrville m => HumanId -> BardScope -> T.Text -> m (Either T.Text BriefingId)
+askBriefing human scope topic
   | T.length topic > 1000 = pure (Left "A topic can be at most 1,000 characters.")
   | otherwise =
-      O.withTransaction $ do
+      snapshot $ do
         open <-
           O.findFirstEntityBy DB.briefingTable $
             O.where_
               ( O.andExpr
-                  (O.andExpr (O.fieldEquals DB.briefingHumanField human) (O.fieldEquals DB.briefingProjectField project))
+                  (O.andExpr (O.fieldEquals DB.briefingHumanField human) (inScope scope))
                   (O.fieldIn DB.briefingStateField (BriefingQueued :| [BriefingWriting]))
               )
-        found <- O.findEntity DB.projectTable project
-        case (open, found) of
-          (Just _, _) -> pure (Left "A briefing you asked for is still being prepared; wait for it, or cancel it.")
-          (_, Nothing) -> pure (Left "The project no longer exists.")
-          (Nothing, Just p) -> do
-            from <- maybe 0 (checkpointSequence . DB.entity) <$> checkpointOf human project
+        projects <-
+          case scope of
+            OneProject project -> maybeToList <$> O.findEntity DB.projectTable project
+            AllProjects workspace -> workspaceProjects workspace
+        case (open, projects, scope) of
+          (Just _, _, _) -> pure (Left "A briefing you asked for is still being prepared; wait for it, or cancel it.")
+          (_, [], OneProject _) -> pure (Left "The project no longer exists.")
+          (_, [], AllProjects _) -> pure (Left "You have no projects to catch up on.")
+          (Nothing, _, _) -> do
             boundary <- currentBoundary
-            events <- eventsBetween project from boundary
-            state <- projectState project
+            pending <- traverse (\p -> (,) p <$> outstanding human boundary (DB.entityKey p)) projects
             let
-              covered = L.take eventLimit events
-              cut = L.length events > eventLimit
-              to = if cut then maybe from eventSequence (lastOf covered) else boundary
+              -- Projects with something new first; the rest keep their order.
+              ordered = L.sortOn (\(_, (_, events)) -> L.null events) pending
+              room = max 1 ((sourceLimit - sharedReserve) `div` projectMinimum)
+              (taken, left) =
+                case scope of
+                  OneProject _ -> (ordered, [])
+                  AllProjects _ -> L.splitAt room ordered
+              budget = (sourceLimit - sharedReserve) `div` max 1 (L.length taken)
+            captures <- traverse (\(p, (from, events)) -> captured boundary budget p from events) taken
+            let
+              leftOut =
+                [ "Not included at all, for lack of room: "
+                    <> T.intercalate ", " [projectName p <> " (" <> number (L.length events) <> " new events)" | (p, (_, events)) <- left]
+                    <> ". Nothing of theirs counts as caught up: ask for their own briefing."
+                | not (L.null left)
+                ]
+              omitted = leftOut <> L.concatMap captureOmitted captures
               sources =
                 T.unlines $
-                  [ "# Project: " <> Project.projectNameToText (Project.projectName (DB.entity p))
-                  , Project.projectDescription (DB.entity p)
-                  , ""
-                  , "## What happened since the person last caught up (events " <> number (from + 1) <> " to " <> number to <> ")"
+                  [ "# " <> (case scope of OneProject _ -> "One project"; AllProjects _ -> "All of the person's projects (" <> number (L.length projects) <> ")")
+                  , "Captured from Lockstep's records at one moment: up to event " <> number boundary <> ". Links are Lockstep pages the person can open."
                   ]
-                    <> (if L.null covered then ["Nothing was recorded since then."] else fmap eventLine covered)
-                    <> ["(More happened after these: this briefing covers only the events listed.)" | cut]
-                    <> ["", "## The project now"]
-                    <> state
-            Right . DB.entityKey
-              <$> O.insertAndReturnEntity
-                DB.briefingTable
-                Briefing
-                  { briefingHuman = human
-                  , briefingProject = project
-                  , briefingFrom = from
-                  , briefingTo = to
-                  , briefingTopic = T.strip topic
-                  , briefingSources = T.take 60000 sources
-                  , briefingState = BriefingQueued
-                  , briefingDetail = "Waiting for the Bard."
-                  , briefingOutput = Nothing
-                  , briefingInvocation = Nothing
-                  , briefingFinishedAt = Nothing
-                  }
+                    <> (if L.null omitted then [] else "" : "## Not included in this capture" : fmap ("- " <>) omitted)
+                    <> L.concatMap (("" :) . captureText) captures
+              froms = fmap captureFrom captures
+              tos = fmap captureTo captures
+            if T.length sources > sourceLimit
+              then pure (Left "What there is to tell does not fit in one briefing; ask for a briefing of one project.")
+              else do
+                key <-
+                  DB.entityKey
+                    <$> O.insertAndReturnEntity
+                      DB.briefingTable
+                      Briefing
+                        { briefingHuman = human
+                        , briefingProject = scopeProject scope
+                        , briefingFrom = L.foldl' min boundary froms
+                        , briefingTo = L.foldl' max 0 tos
+                        , briefingTopic = T.strip topic
+                        , briefingSources = sources
+                        , briefingState = BriefingQueued
+                        , briefingDetail = "Waiting for the Bard."
+                        , briefingOutput = Nothing
+                        , briefingInvocation = Nothing
+                        , briefingFinishedAt = Nothing
+                        , briefingOmitted = if L.null omitted then Nothing else Just (T.unlines omitted)
+                        }
+                for_ captures $ \c -> O.insertEntity DB.briefingCoverTable (BriefingCover key (captureProject c) (captureFrom c) (captureTo c))
+                pure (Right key)
  where
-  lastOf = listToMaybe . L.reverse
-  eventLine e = "- [" <> number (eventSequence e) <> "] " <> eventKindLabel (eventKind e) <> ": " <> eventText e
+  projectName p = Project.projectNameToText (Project.projectName (DB.entity p))
+
+-- | The person's checkpoint of the project, and the events after it up to the boundary (at most one more than 'eventLimit').
+outstanding :: O.MonadOrville m => HumanId -> Int64 -> ProjectId -> m (Int64, [ProjectEvent])
+outstanding human boundary project = do
+  from <- maybe 0 (checkpointSequence . DB.entity) <$> checkpointOf human project
+  events <- eventsBetween project from boundary
+  pure (from, L.take (eventLimit + 1) events)
+
+-- | What one project's part of a briefing is.
+data Capture
+  = Capture
+  { captureProject :: ProjectId
+  , captureFrom :: Int64
+  , captureTo :: Int64
+  -- ^ the last event given whole (the boundary when every one was)
+  , captureText :: [T.Text]
+  , captureOmitted :: [T.Text]
+  }
+
+{- | One project's part, in at most the budget's characters: its approved
+requirements and plan, agreed decisions, state and evidence (each in its own
+share, shortened at a line and said so), then as many of its new events as
+fit, whole and in order.
+-}
+captured :: O.MonadOrville m => Int64 -> Int -> DB.Entity Project.Project -> Int64 -> [ProjectEvent] -> m Capture
+captured boundary budget p from events = do
+  let
+    project = DB.entityKey p
+    name = Project.projectNameToText (Project.projectName (DB.entity p))
+    share n = budget `div` n
+  requirements <- approvedRequirements project
+  plan <- approvedPlan project
+  decisions <- agreedDecisions project
+  state <- projectState project
+  evidence <- projectEvidence project events
+  let
+    sections =
+      [ section (share 20) "About it" (Just (Common.projectLink project)) (T.lines (Project.projectDescription (DB.entity p)))
+      , section (share 8) ("Approved requirements" <> maybe "" (\r -> " (revision " <> maybe "?" number (requirementsNumber (DB.entity r)) <> ")") requirements) (Just (Common.documentsLink project RequirementsSection)) (maybe ["None approved."] (T.lines . requirementsBody . DB.entity) requirements)
+      , section (share 8) ("Approved implementation plan" <> maybe "" (\x -> " (revision " <> maybe "?" number (planNumber (DB.entity x)) <> ")") plan) (Just (Common.documentsLink project PlanSection)) (maybe ["None approved."] (planLines . planDocument . DB.entity) plan)
+      , section (share 10) "Agreed decisions" (Just (Common.documentsLink project DecisionsSection)) (if L.null decisions then ["None recorded."] else fmap (decisionLine . DB.entity) decisions)
+      , section (share 8) "The project now" (Just (Common.projectQueueLink project)) state
+      , section (share 10) "Evidence of results (the checks Lockstep ran)" Nothing evidence
+      ]
+    fixed = L.concatMap fst sections
+    fixedOmitted = [name <> ": " <> o | (_, Just o) <- sections]
+    heading = "# Project: " <> name <> " (" <> Common.linkText (Common.projectLink project) <> ")"
+    -- What is left for the events, after the headings and the line that may say some were left out.
+    room = budget - lengthOf (heading : fixed) - 600
+    given = fitEvents room (L.take eventLimit events)
+    cut = L.length given < L.length events
+    to = if cut then maybe from eventSequence (listToMaybe (L.reverse given)) else boundary
+    eventsOmitted =
+      [ name <> ": " <> number (L.length events - L.length given) <> (if L.length events > eventLimit then " or more" else "") <> " later events, from event " <> maybe "?" (number . eventSequence) (listToMaybe (L.drop (L.length given) events)) <> " on, were not given; this briefing covers " <> name <> " only up to event " <> number to <> ", and they stay outstanding after a check-in."
+      | cut
+      ]
+    text =
+      heading
+        : ""
+        : ("## What happened since the person last caught up (events " <> number (from + 1) <> " to " <> number to <> ")")
+        : (if L.null given then [if cut then "(None fitted: see what was not included.)" else "Nothing was recorded since then."] else fmap eventLine given)
+          <> ["(More happened after these: this briefing covers only the events listed.)" | cut]
+          <> fixed
+  pure
+    Capture
+      { captureProject = project
+      , captureFrom = from
+      , captureTo = to
+      , captureText = text
+      , captureOmitted = eventsOmitted <> fixedOmitted
+      }
+ where
+  decisionLine d = "- " <> decisionTitle d <> ": " <> T.take 400 (T.strip (decisionBody d))
+  planLines document =
+    maybe [] (\s -> [s, ""]) (documentSummary document)
+      <> [ "- [" <> unitDocId u <> "] " <> unitDocPhase u <> " / " <> unitDocSubphase u <> ": " <> unitDocTitle u <> ". " <> T.take 400 (unitDocDescription u) <> " Accepted when: " <> T.take 300 (unitDocAcceptance u)
+         | u <- documentUnits document
+         ]
+
+lengthOf :: [T.Text] -> Int
+lengthOf =
+  L.sum . fmap ((+ 1) . T.length)
+
+{- | A section in at most the share's characters: its heading (with where it
+is in Lockstep), then whole lines (a very long one in pieces) while they fit;
+if some did not, it says so, and that is returned to be said again.
+-}
+section :: Int -> T.Text -> Maybe (B.RelativeURL B.Get) -> [T.Text] -> ([T.Text], Maybe T.Text)
+section share title link body =
+  let
+    heading = "## " <> title <> maybe "" (\l -> " (" <> Common.linkText l <> ")") link
+    pieces = L.concatMap (\l -> if T.length l > 1000 then T.chunksOf 1000 l else [l]) body
+    (kept, dropped) = fitLines (share - T.length heading - 300) pieces
+    note = title <> " was shortened: " <> number dropped <> " of its " <> number (L.length pieces) <> " lines are not included" <> maybe "" (\l -> "; all of it is at " <> Common.linkText l) link <> "."
+  in
+    ("" : heading : kept <> ["(" <> note <> ")" | dropped > 0], if dropped > 0 then Just note else Nothing)
+
+-- | Whole lines, in order, while they fit (each with its line break); how many did not.
+fitLines :: Int -> [T.Text] -> ([T.Text], Int)
+fitLines budget =
+  go budget []
+ where
+  go _ kept [] = (L.reverse kept, 0)
+  go left kept (l : rest)
+    | T.length l + 1 <= left = go (left - T.length l - 1) (l : kept) rest
+    | otherwise = (L.reverse kept, 1 + L.length rest)
+
+-- | The first events, in order, whose lines fit the room whole.
+fitEvents :: Int -> [ProjectEvent] -> [ProjectEvent]
+fitEvents room events =
+  L.take (L.length (fst (fitLines room (fmap eventLine events)))) events
+
+-- | An event as the Bard is given it: its number, kind, text and the Lockstep page it is about.
+eventLine :: ProjectEvent -> T.Text
+eventLine e =
+  "- [" <> number (eventSequence e) <> "] " <> eventKindLabel (eventKind e) <> ": " <> eventText e <> " (source: " <> Common.linkText (eventSource e) <> ")"
+
+-- | The Lockstep page an event is about: its run's, else its Work Unit's, else its project's.
+eventSource :: ProjectEvent -> B.RelativeURL B.Get
+eventSource e =
+  case (eventRun e, eventUnit e) of
+    (Just run, _) -> Common.runLink (eventProject e) run
+    (Nothing, Just unit) -> Common.workUnitLink unit
+    (Nothing, Nothing) -> Common.projectLink (eventProject e)
 
 number :: Integral a => a -> T.Text
 number n =
@@ -180,27 +393,48 @@ projectState :: O.MonadOrville m => ProjectId -> m [T.Text]
 projectState project = do
   units <- O.findEntitiesBy DB.workUnitTable (O.where_ (O.fieldEquals DB.workUnitProjectField project))
   notices <- O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticeProjectField project))
-  accepted <-
-    O.findEntitiesBy DB.runTable $
-      O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldEquals DB.runStageField Accepted))
-        <> O.orderBy (O.orderByField DB.runStageSinceField O.descendingOrder)
-        <> O.limit 5
   let
     title u = WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity u))
     inColumn c = [title u | u <- units, WorkUnit.workUnitColumn (DB.entity u) == c]
-    unitTitle r = maybe "a Work Unit" title (L.find ((== E.runUnitId (DB.entity r)) . DB.entityKey) units)
   pure $
     [ "- " <> columnLabel c <> " (" <> number (L.length (inColumn c)) <> "): " <> T.intercalate "; " (L.take 12 (inColumn c))
     | c <- [minBound .. maxBound]
     , not (L.null (inColumn c))
     ]
-      <> ["", "## Waiting for a person (unresolved Inbox entries; whether each still needs a response is on its page)"]
+      <> ["", "Waiting for a person (unresolved Inbox entries; whether each still needs a response is on its page):"]
       <> [ "- " <> noticeTitle n
          | n <- fmap DB.entity notices
          , isNothing (noticeResolvedAt n)
          ]
-      <> ["", "## Latest technically accepted results"]
-      <> ["- " <> unitTitle r <> ": result " <> maybe "" commitIdText (E.runAccepted (DB.entity r)) | r <- accepted]
+
+{- | What Lockstep itself ran for the results the events name and the latest
+accepted ones (at most eight runs): each run's page, its Work Unit, its stage,
+its result, and every check of its latest attempt with its outcome.
+-}
+projectEvidence :: O.MonadOrville m => ProjectId -> [ProjectEvent] -> m [T.Text]
+projectEvidence project events = do
+  units <- O.findEntitiesBy DB.workUnitTable (O.where_ (O.fieldEquals DB.workUnitProjectField project))
+  accepted <-
+    O.findEntitiesBy DB.runTable $
+      O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldEquals DB.runStageField Accepted))
+        <> O.orderBy (O.orderByField DB.runStageSinceField O.descendingOrder)
+        <> O.limit 5
+  named <- catMaybes <$> traverse (O.findEntity DB.runTable) (L.nub [r | e <- L.reverse events, eventKind e == ResultReady, Just r <- [eventRun e]])
+  let
+    runs = L.take 8 (L.nubBy (\a b -> DB.entityKey a == DB.entityKey b) (named <> accepted))
+    title r = maybe "a Work Unit" (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) (L.find ((== E.runUnitId (DB.entity r)) . DB.entityKey) units)
+  fmap L.concat . for runs $ \r -> do
+    checks <- O.findEntitiesBy DB.checkResultTable (O.where_ (O.fieldEquals DB.checkRunField (DB.entityKey r)))
+    let
+      run = DB.entity r
+      latest = L.foldl' max 0 (fmap (E.checkAttempt . DB.entity) checks)
+      result = maybe (maybe "none yet" commitIdText (E.runCandidate run)) commitIdText (E.runAccepted run)
+    pure $
+      ("- " <> title r <> " (" <> Common.linkText (Common.runLink project (DB.entityKey r)) <> "): " <> stageLabel (E.runStage run) <> "; result " <> result)
+        : [ "  - check " <> E.checkName c <> ": " <> E.checkOutcomeText (E.checkOutcome c)
+          | c <- fmap DB.entity checks
+          , E.checkAttempt c == latest
+          ]
 
 -- | The person cancels a briefing they asked for that is not finished.
 cancelBriefing :: O.MonadOrville m => HumanId -> BriefingId -> m (Either T.Text ())
@@ -225,28 +459,49 @@ lockedBriefing key =
       <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
 
 {- | The person acknowledges a complete catch-up briefing of theirs: their
-checkpoint moves to its boundary, unless it is already there or beyond.
+checkpoint of each project it covered moves to that project's cover, unless
+it is already there or beyond; a project it did not cover is not moved. A
+person's check-ins are taken one at a time (their row's lock): two first
+check-ins never both find no checkpoint.
 -}
-acknowledgeBriefing :: O.MonadOrville m => HumanId -> ProjectId -> BriefingId -> m (Either T.Text ())
-acknowledgeBriefing human project key =
+acknowledgeBriefing :: O.MonadOrville m => HumanId -> BardScope -> BriefingId -> m (Either T.Text ())
+acknowledgeBriefing human scope key =
   O.withTransaction $ do
+    void . O.findFirstEntityBy DB.humanTable $
+      O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) human)
+        <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
     found <- O.findEntity DB.briefingTable key
     case fmap DB.entity found of
       Just b
-        | briefingHuman b /= human || briefingProject b /= project -> pure (Left "That briefing is not yours for this project.")
+        | briefingHuman b /= human || briefingProject b /= scopeProject scope -> pure (Left "That briefing is not yours here.")
         | briefingState b /= BriefingComplete -> pure (Left "Only a complete briefing can be acknowledged.")
         | not (T.null (briefingTopic b)) -> pure (Left "A focused briefing covers one topic, not everything that changed, so it cannot be acknowledged as caught up.")
         | otherwise -> do
-            existing <-
-              O.findFirstEntityBy DB.checkpointTable $
-                O.where_ (O.andExpr (O.fieldEquals DB.checkpointHumanField human) (O.fieldEquals DB.checkpointProjectField project))
-                  <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
-            case existing of
-              Nothing -> Right () <$ O.insertEntity DB.checkpointTable (Checkpoint human project (briefingTo b) (Just key))
-              Just c
-                | checkpointSequence (DB.entity c) >= briefingTo b -> pure (Right ())
-                | otherwise -> Right () <$ O.updateEntity DB.checkpointTable (DB.entityKey c) (DB.entity c) {checkpointSequence = briefingTo b, checkpointBriefing = Just key}
+            covers <- coversOf key b
+            for_ covers $ \(project, to) -> do
+              existing <-
+                O.findFirstEntityBy DB.checkpointTable $
+                  O.where_ (O.andExpr (O.fieldEquals DB.checkpointHumanField human) (O.fieldEquals DB.checkpointProjectField project))
+                    <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+              case existing of
+                Nothing -> O.insertEntity DB.checkpointTable (Checkpoint human project to (Just key))
+                Just c
+                  | checkpointSequence (DB.entity c) >= to -> pure ()
+                  | otherwise -> O.updateEntity DB.checkpointTable (DB.entityKey c) (DB.entity c) {checkpointSequence = to, checkpointBriefing = Just key}
+            pure (Right ())
       Nothing -> pure (Left "That briefing no longer exists.")
+
+{- | Each project the briefing covered and its last event covered: its covers
+(a briefing captured before covers were kept covers its one project to its
+boundary).
+-}
+coversOf :: O.MonadOrville m => BriefingId -> Briefing -> m [(ProjectId, Int64)]
+coversOf key b = do
+  covers <- O.findEntitiesBy DB.briefingCoverTable (O.where_ (O.fieldEquals DB.coverBriefingField key))
+  pure $
+    case covers of
+      [] -> [(project, briefingTo b) | Just project <- [briefingProject b]]
+      _ -> [(coverProject c, coverTo c) | c <- fmap DB.entity covers]
 
 -- | What a project's Bard panel shows one person.
 data BardView
@@ -263,20 +518,67 @@ loadBard human project = do
   from <- maybe 0 (checkpointSequence . DB.entity) <$> checkpointOf human project
   boundary <- currentBoundary
   since <- eventsBetween project from boundary
-  briefings <-
-    O.findEntitiesBy DB.briefingTable $
-      O.where_ (O.andExpr (O.fieldEquals DB.briefingHumanField human) (O.fieldEquals DB.briefingProjectField project))
-        <> O.orderBy (O.orderByField DB.insertedAtField O.descendingOrder)
-        <> O.limit 20
+  briefings <- briefingsIn human (OneProject project)
   pure (BardView from (L.take eventLimit since) briefings)
 
--- | The person's briefing of the project, if it is theirs.
-briefingOf :: O.MonadOrville m => HumanId -> ProjectId -> BriefingId -> m (Maybe (DB.Entity Briefing))
-briefingOf human project key = do
+briefingsIn :: O.MonadOrville m => HumanId -> BardScope -> m [DB.Entity Briefing]
+briefingsIn human scope =
+  O.findEntitiesBy DB.briefingTable $
+    O.where_ (O.andExpr (O.fieldEquals DB.briefingHumanField human) (inScope scope))
+      <> O.orderBy (O.orderByField DB.insertedAtField O.descendingOrder)
+      <> O.limit 20
+
+-- | What the Bard of all projects shows one person.
+data AllBardView
+  = AllBardView
+  { allSince :: [(DB.Entity Project.Project, Int)]
+  -- ^ each project, with how many events were recorded after their checkpoint there (at most 'eventLimit')
+  , allBriefings :: [DB.Entity Briefing]
+  -- ^ theirs of all projects, newest first
+  }
+
+loadAllBard :: O.MonadOrville m => HumanId -> WorkspaceId -> m AllBardView
+loadAllBard human workspace = do
+  projects <- workspaceProjects workspace
+  boundary <- currentBoundary
+  since <- traverse (\p -> (,) p . min eventLimit . L.length . snd <$> outstanding human boundary (DB.entityKey p)) projects
+  AllBardView since <$> briefingsIn human (AllProjects workspace)
+
+-- | The person's briefing in this scope, if it is theirs.
+briefingOf :: O.MonadOrville m => HumanId -> BardScope -> BriefingId -> m (Maybe (DB.Entity Briefing))
+briefingOf human scope key = do
   found <- O.findEntity DB.briefingTable key
   pure $ case found of
-    Just b | briefingHuman (DB.entity b) == human && briefingProject (DB.entity b) == project -> Just b
+    Just b | briefingHuman (DB.entity b) == human && briefingProject (DB.entity b) == scopeProject scope -> Just b
     _ -> Nothing
+
+-- | What a briefing covered of one project, and where the person's checkpoint there is now.
+data Covered
+  = Covered
+  { coveredProject :: ProjectId
+  , coveredName :: T.Text
+  , coveredFrom :: Int64
+  , coveredTo :: Int64
+  , coveredCheckpoint :: Int64
+  }
+
+briefingCovers :: O.MonadOrville m => HumanId -> DB.Entity Briefing -> m [Covered]
+briefingCovers human entity = do
+  let
+    b = DB.entity entity
+  covers <- coversOf (DB.entityKey entity) b
+  for covers $ \(project, to) -> do
+    found <- O.findEntity DB.projectTable project
+    at <- maybe 0 (checkpointSequence . DB.entity) <$> checkpointOf human project
+    stored <- O.findFirstEntityBy DB.briefingCoverTable (O.where_ (O.andExpr (O.fieldEquals DB.coverBriefingField (DB.entityKey entity)) (O.fieldEquals DB.coverProjectField project)))
+    pure
+      Covered
+        { coveredProject = project
+        , coveredName = maybe "A project that no longer exists" (Project.projectNameToText . Project.projectName . DB.entity) found
+        , coveredFrom = maybe (briefingFrom b) (coverFrom . DB.entity) stored
+        , coveredTo = to
+        , coveredCheckpoint = at
+        }
 
 -- The worker ----------------------------------------------------------------------------
 
@@ -301,7 +603,11 @@ recoverBard engine = do
 
 {- | Writes queued briefings, one at a time for the installation, checking
 every two seconds; it also settles a Bard invocation left open that it is not
-writing.
+writing. Whether it is writing is decided as the settlement starts, with the
+worker's slot held (a worker started, or ending, meanwhile waits for it): an
+invocation a worker of this loop owns is never settled from under it, however
+the loop's earlier look saw it. One whose end cannot be confirmed stays open,
+and so no other Bard is admitted.
 -}
 runBard :: Engine -> IO ()
 runBard engine = do
@@ -314,11 +620,13 @@ runBard engine = do
         (_, Left e) -> engineLog engine ("bard: " <> T.pack (show e))
         (Nothing, Right (Just b)) -> start (DB.entityKey b)
         _ -> pure ()
-      when (isNothing busy) $ do
-        settled <- trySync settleLeft
-        case settled of
-          Left e -> engineLog engine ("bard: " <> T.pack (show e))
-          Right () -> pure ()
+      modifyMVar_ writing $ \current -> do
+        when (isNothing current) $ do
+          settled <- trySync settleLeft
+          case settled of
+            Left e -> engineLog engine ("bard: " <> T.pack (show e))
+            Right () -> pure ()
+        pure current
       threadDelay 2000000
       loop
     start key =
@@ -380,19 +688,29 @@ writeOnce engine key = do
 
 admitAndWrite :: Engine -> BriefingId -> Briefing -> IO ()
 admitAndWrite engine key briefing = do
-  let
-    project = briefingProject briefing
-  found <- db engine (O.findEntity DB.projectTable project)
-  engineer <- db engine (engineerOf project)
+  {- A project's briefing: its workspace, its Engineer's configuration and
+  its Skills. One of all projects: the person's workspace, the installation's
+  configuration and Skills (no one project's Engineer speaks for all). -}
+  context <-
+    db engine $ case briefingProject briefing of
+      Just project -> do
+        found <- O.findEntity DB.projectTable project
+        engineer <- engineerOf project
+        instructions <- instructionsOf project Bard
+        pure (fmap (\p -> (Project.projectWorkspaceId (DB.entity p), fmap DB.entity engineer, instructions)) found)
+      Nothing -> do
+        found <- O.findFirstEntityBy DB.workspaceTable (O.where_ (O.fieldEquals DB.workspaceOwnerField (briefingHuman briefing)))
+        instructions <- installationInstructions Bard
+        pure (fmap (\w -> (DB.entityKey w, Nothing, instructions)) found)
   main <- db engine mainAccount
-  case (found, main, noFiles) of
-    (Just p, Just account, Just view) -> do
-      setting <- db engine (effectiveSetting (Project.projectWorkspaceId (DB.entity p)))
+  case (context, main, noFiles) of
+    (Just (workspace, engineer, instructions), Just account, Just view) -> do
+      setting <- db engine (effectiveSetting workspace)
       accounts <- db engine providerAccounts
-      skills <- instructionsText <$> db engine (instructionsOf project Bard)
       exchange <- newSubmissionKey
       let
-        roles = effectiveRoles setting accounts (fmap DB.entity engineer) (DB.entityKey account)
+        skills = instructionsText instructions
+        roles = effectiveRoles setting accounts engineer (DB.entityKey account)
         config = L.find ((== Bard) . S.configRole) roles
         model = maybe (E.settingModel setting) S.configModel config
         effort = maybe (E.settingEffort setting) S.configEffort config
@@ -431,13 +749,20 @@ admitAndWrite engine key briefing = do
             , E.invocationCostMicros = Nothing
             , E.invocationInstructions = if T.null added then Nothing else Just added
             }
-      ready <- case L.find ((== accountKey) . DB.entityKey) accounts of
-        Just a -> runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entity a))
-        Nothing -> pure (Right ())
-      admitted <- case ready of
+      -- Checked again and routed as a reply is ('Lockstep.Conversation.prepareChecked'): the same fallback policy.
+      chosen <- case maybe [] (configurationProblems accounts) config of
+        problems@(_ : _) -> pure (Left (T.unwords problems <> " Change it in Settings, Model configuration."))
+        [] -> chooseAccount engine accountKey (config >>= S.configFallback) model
+      admitted <- case chosen of
         Left reason -> pure (Left reason)
-        Right () ->
+        Right (sendOn, note) ->
+          {- Locks taken in the order a reply's admission takes them: folder
+          authorization first ('lockFolders': a folder change is published
+          either before this decision, so the gate sees it draining, or after
+          the invocation is recorded, so publication sees it running), then the
+          Bard's own lock, the briefing, the account and the installation's gate. -}
           db engine . O.withTransaction $ do
+            lockFolders
             lockBard
             current <- lockedBriefing key
             open <-
@@ -445,7 +770,7 @@ admitAndWrite engine key briefing = do
                 O.andExpr (O.fieldEquals E.roleField Bard) (O.fieldIn E.invocationStateField (E.InvocationRunning :| [E.InvocationUnsettled]))
             case (fmap (briefingState . DB.entity) current, open) of
               (Just BriefingQueued, Nothing) -> do
-                got <- admitGated (engineState engine) accountKey bardAllowance record
+                got <- admitGated (engineState engine) sendOn bardAllowance record {E.invocationAccount = Just sendOn, E.invocationDetail = note}
                 case got of
                   Left reason -> pure (Left reason)
                   Right invocation -> do
@@ -457,7 +782,9 @@ admitAndWrite engine key briefing = do
       case admitted of
         Left reason -> waitingBecause engine key reason
         Right Nothing -> pure ()
-        Right (Just invocation) -> write engine key briefing view (model, effort, skills) invocation
+        Right (Just invocation) -> do
+          reached (engineMachinery engine) Machinery.BardAdmitted
+          write engine key briefing view (model, effort, skills) invocation
     _ -> finishBriefing engine key (\b -> b {briefingState = BriefingFailed, briefingDetail = "The project or its provider account no longer exists."})
 
 -- | The model call, its settlement (usage recorded whatever follows), then the briefing published.
@@ -479,7 +806,10 @@ write engine key briefing view (model, effort, skills) invocation = do
         , requestPrompt = bardPrompt briefing
         , requestTimeoutSeconds = timeout
         }
-    over usage = maybe 0 usageTotal usage > bardAllowance
+    -- What it reserved of its account's allowance (nothing without one): it is not let use more, as no other activity is.
+    reserved = fromIntegral (E.invocationReserved (DB.entity invocation)) :: Int
+    overReserved usage = reserved > 0 && maybe 0 usageTotal usage > reserved
+    over usage = maybe 0 usageTotal usage > bardAllowance || overReserved usage
     shouldCancel usage = do
       now <- db engine (O.findEntity DB.briefingTable key)
       pure (maybe True ((== BriefingCancelled) . briefingState . DB.entity) now || over usage)
@@ -496,6 +826,15 @@ write engine key briefing view (model, effort, skills) invocation = do
     (outcome, detail) =
       case roleEnding result of
         RoleUnsettled d -> (E.OutcomeUnsettled, d)
+        _
+          | overReserved usage ->
+              ( E.OutcomeOverLimit
+              , "It reported more usage ("
+                  <> number (maybe 0 usageTotal usage)
+                  <> " tokens) than the "
+                  <> number reserved
+                  <> " it reserved of the account's allowance, so it was cancelled and its answer is not used; what it used past that is recorded as reported."
+              )
         _ | over usage -> (E.OutcomeOverLimit, "It used more than the briefing's " <> number bardAllowance <> " tokens, so it was cancelled.")
         RoleAnswered _ | not complete -> (E.OutcomeUsageUnknown, "The provider did not report the briefing's whole usage, so it was not used.")
         RoleAnswered _ -> (E.OutcomeAnswered, "")
@@ -512,7 +851,8 @@ write engine key briefing view (model, effort, skills) invocation = do
       (withUsage usage (DB.entity invocation))
         { E.invocationState = if outcome == E.OutcomeUnsettled then E.InvocationUnsettled else E.InvocationSettled
         , E.invocationOutcome = outcome
-        , E.invocationDetail = T.unlines (detail : "" : "Activity:" : roleActivity result)
+        , -- What admission noted (a fallback, and why) is kept first.
+          E.invocationDetail = T.unlines (L.filter (not . T.null) [E.invocationDetail (DB.entity invocation)] <> (detail : "" : "Activity:" : roleActivity result))
         , E.invocationAnswer = TE.decodeUtf8With lenientDecode . LBS.toStrict . Aeson.encode <$> raw
         , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
         , E.invocationReported = Just (E.usageReportOf (roleUsage result))
@@ -550,8 +890,9 @@ noFiles =
 bardSystem :: T.Text
 bardSystem =
   T.unlines
-    [ "You are the Bard of Lockstep: you teach a person who is returning to a software project what changed while they were away, why it matters, what they can try or review, and what still needs their decision."
-    , "You are given a capture of Lockstep's records: the events recorded since the person last caught up, numbered, and the project's state when the capture was made. Write only from it. Never invent events, results, decisions or confidence; if something is unclear or missing in the capture, say so plainly."
+    [ "You are the Bard of Lockstep: you teach a person who is returning to a software project (or to all of theirs) what changed while they were away, why it matters, what they can try or review, and what still needs their decision."
+    , "You are given a capture of Lockstep's records: the events recorded since the person last caught up, numbered, and for each project its approved requirements and plan, its agreed decisions, its state and the checks Lockstep ran for its results, when the capture was made. Write only from it. Never invent events, results, decisions or confidence; if something is unclear or missing in the capture, say so plainly."
+    , "If the capture says something was not included, tell the person what was left out and that it is still outstanding. Cite sources with the Lockstep links given, exactly as given; invent no links."
     , "Name Work Units and result revisions exactly as given. Explain in plain language for someone who may not read code. The capture describes the moment it was made, not now: do not claim it is the live state."
     , "You change nothing: you cannot answer questions for the person, accept work, start work or acknowledge anything. Answer only with the structured output."
     ]

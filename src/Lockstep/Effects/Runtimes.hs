@@ -1,7 +1,9 @@
 {- | The provider accounts' runtimes, as the service asks the launcher for
 them: it publishes @providers.desired@ in its state directory (a first line
-@request TAB id@, then @runtime TAB NAME TAB PROVIDER@ per account) and the
-launcher's watcher starts each one named that is not running, stops every
+@request TAB id@, then @runtime TAB NAME TAB PROVIDER TAB ACCOUNT@ per
+account, ACCOUNT its durable identity) and the launcher's watcher starts each
+one named that is not running, over a credentials volume bound to that account
+and installation (a volume bound to anything else is refused), stops every
 other one, and answers in @providers.status@ (@ok TAB NAME@ or
 @error TAB NAME TAB REASON@) for exactly that request.
 
@@ -43,7 +45,7 @@ readLines path = do
 
 runtimeLine :: Runtime -> [T.Text]
 runtimeLine runtime =
-  [T.pack "runtime", runtimeName runtime, providerText (runtimeProvider runtime)]
+  [T.pack "runtime", runtimeName runtime, providerText (runtimeProvider runtime), runtimeAccount runtime]
 
 -- | Asks for exactly these runtimes, as a new request, unless they are what is asked for already.
 requestRuntimes :: FilePath -> [Runtime] -> IO ()

@@ -16,10 +16,12 @@ module Lockstep.Review
   , resultCommit
   , FileView (..)
   , loadFile
+  , Shown (..)
   , CommentInput (..)
   , addComment
   , resolveComment
   , toggleMark
+  , deliveryAuthority
   , reviewable
   , readable
   ) where
@@ -37,16 +39,16 @@ import Text.Show (show)
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToFilePath)
 import Lockstep.Data.Repository qualified as Repository
-import Lockstep.Data.Review (ReviewComment (..), ReviewMark (..), commentLimit)
+import Lockstep.Data.Review (Delivery (..), ReviewComment (..), ReviewMark (..), commentLimit)
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Changes (Blob (..), changedFiles, fileDiff, readBlob)
 import Lockstep.Engine (lastAccepted)
 import Lockstep.Kernel.Engineering (Stage (..))
-import Lockstep.Kernel.GitBasis (CommitId)
+import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ReviewCommentId, RunId)
 import Lockstep.Kernel.Queue (Column (..))
-import Lockstep.Kernel.Review (FileChange (..), Hunk, Marked (..), Side (..), contextAround, lineAt, parseHunks)
+import Lockstep.Kernel.Review (FileChange (..), Hunk, Marked (..), Side (..), contextAround, fileIdentity, lineAt, parseHunks)
 import Lockstep.Projects (seenGitDirectory)
 import Lockstep.Runs (repositoryOfProject, sha256Hex)
 
@@ -137,7 +139,7 @@ loadResult human project key = do
                         && WorkUnit.workUnitColumn (DB.entity u) `L.elem` [InReview, Done]
                   , resultChanges = changes
                   , resultComments = comments
-                  , resultMarks = [Marked (markResult m) (markPath m) (markOldBlob m) (markNewBlob m) | m <- fmap DB.entity marks]
+                  , resultMarks = [Marked (markResult m) (markPath m) (markOldBlob m) (markNewBlob m) (markIdentity m) | m <- fmap DB.entity marks]
                   }
     _ -> pure Nothing
 
@@ -169,18 +171,39 @@ loadFile project result index =
             pure $ fmap (\(text, cut) -> FileView change index (parseHunks text) cut old new) diff
         _ -> pure (Left "That file is not one of this result's changes.")
 
--- | Feedback as typed: general, or on one line of one side of one changed file.
+{- | What a form says it was shown: the exact result, and for a file the
+whole identity of its change ('fileIdentity').
+-}
+data Shown
+  = Shown
+  { shownResult :: T.Text
+  , shownFile :: Maybe T.Text
+  }
+
+-- | Why a form is no longer about what is here: another result, or another change at that place.
+staleness :: Result -> Maybe FileChange -> Shown -> Maybe T.Text
+staleness result change shown
+  | shownResult shown /= commitIdText (resultOf result) =
+      Just "The result changed since the page was shown, so this was not recorded: look at the result again."
+  | Just c <- change
+  , shownFile shown /= Just (fileIdentity c) =
+      Just "That file of the result is not the one the page showed, so this was not recorded: look at it again."
+  | otherwise = Nothing
+
+-- | Feedback as typed: general, or on one line of one side of one changed file; and what the page showed.
 data CommentInput
   = CommentInput
   { inputFile :: Maybe Int
   , inputSide :: Maybe Side
   , inputLine :: Maybe Int
   , inputBody :: T.Text
+  , inputShown :: Shown
   }
 
 {- | The person's feedback on the result: anchored to the line as it is in the
 exact result (or basis) they were shown, with its context's digest, or
-general. Refused when the line is not there.
+general. Refused when the line is not there, or when the result or the file is
+not the one the page showed (its anchor is never moved onto another).
 -}
 addComment :: O.MonadOrville m => HumanId -> ProjectId -> Result -> CommentInput -> m (Either T.Text ())
 addComment human project result input
@@ -188,11 +211,12 @@ addComment human project result input
   | T.length body > commentLimit = pure (Left ("Feedback can be at most " <> T.pack (show commentLimit) <> " characters."))
   | otherwise =
       case (inputFile input, inputSide input, inputLine input) of
-        (Nothing, _, _) -> save Nothing Nothing Nothing Nothing Nothing
+        (Nothing, _, _) -> maybe (save Nothing Nothing Nothing Nothing Nothing) (pure . Left) (staleness result Nothing (inputShown input))
         (Just index, Just side, Just line) -> do
           shown <- loadFile project result index
           case shown of
             Left reason -> pure (Left reason)
+            Right view | Just stale <- staleness result (Just (fileChange view)) (inputShown input) -> pure (Left stale)
             Right view ->
               case (if side == OldSide then fileOld view else fileNew view) of
                 Right (TextBlob text) ->
@@ -252,13 +276,17 @@ resolveComment human project key resolved = do
             }
     _ -> pure (Left "That feedback is not this project's.")
 
--- | The person marks the file of this result reviewed, or takes their mark back.
-toggleMark :: O.MonadOrville m => HumanId -> ProjectId -> Result -> Int -> m (Either T.Text ())
-toggleMark human project result index =
+{- | The person marks the file of this result reviewed, or takes their mark
+back: only the file of the exact result the page showed (a run's later
+candidate, or another change at that place, is refused).
+-}
+toggleMark :: O.MonadOrville m => HumanId -> ProjectId -> Result -> Int -> Shown -> m (Either T.Text ())
+toggleMark human project result index shown =
   case resultChanges result of
     Left reason -> pure (Left reason)
     Right (changes, _) ->
       case L.drop index changes of
+        change : _ | Just stale <- staleness result (Just change) shown, index >= 0 -> pure (Left stale)
         change : _ | index >= 0 -> do
           let
             run = DB.entityKey (resultRun result)
@@ -267,7 +295,10 @@ toggleMark human project result index =
               O.where_
                 ( O.andExpr
                     (O.fieldEquals DB.markHumanField human)
-                    (O.andExpr (O.fieldEquals DB.markRunField run) (O.fieldEquals DB.markPathField (changePath change)))
+                    ( O.andExpr
+                        (O.fieldEquals DB.markRunField run)
+                        (O.andExpr (O.fieldEquals DB.markResultField (resultOf result)) (O.fieldEquals DB.markPathField (changePath change)))
+                    )
                 )
           case existing of
             Just m -> Right () <$ O.deleteEntity DB.reviewMarkTable (DB.entityKey m)
@@ -284,8 +315,28 @@ toggleMark human project result index =
                     , markPath = changePath change
                     , markOldBlob = changeOldBlob change
                     , markNewBlob = changeNewBlob change
+                    , markIdentity = Just (fileIdentity change)
                     }
         _ -> pure (Left "That file is not one of this result's changes.")
+
+{- | Why the delivery may not be offered now, or nothing: its result must
+still be the Work Unit's current result (its last technically accepted run,
+that very commit) and the Work Unit accepted by a person (Done). Read under
+the caller's lock of the project's row, which a correction and an acceptance
+also take, so neither can change it before the offer is recorded.
+-}
+deliveryAuthority :: O.MonadOrville m => Delivery -> m (Maybe T.Text)
+deliveryAuthority d = do
+  unit <- O.findEntity DB.workUnitTable (deliveryUnit d)
+  latest <- lastAccepted (deliveryUnit d)
+  pure $ case (unit, latest) of
+    (Just u, Just r)
+      | DB.entityKey r /= deliveryRun d || E.runAccepted (DB.entity r) /= Just (deliveryResult d) ->
+          Just "This result is no longer the Work Unit's current result, so it was not offered."
+      | WorkUnit.workUnitColumn (DB.entity u) /= Done ->
+          Just "The Work Unit is no longer accepted (Done), so its result was not offered."
+      | otherwise -> Nothing
+    _ -> Just "The result is no longer there."
 
 {- | The project's results waiting for a person, in Work Queue order: each In
 review Work Unit with its current (last technically accepted) run.

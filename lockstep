@@ -451,9 +451,54 @@ hosts_of() { # PROVIDER
   if [ "$1" = codex ]; then printf '%s' "$codex_hosts"; else printf '%s' "$claude_hosts"; fi
 }
 
-# A runtime's name and provider as the service gives them: nothing else reaches a Docker name.
-runtime_valid() { # RUNTIME PROVIDER
-  [[ $1 =~ ^[a-z][a-z0-9]{0,23}$ ]] && { [ "$2" = claude-code ] || [ "$2" = codex ]; }
+# A runtime's name, provider and account as the service gives them: nothing else reaches a Docker name.
+runtime_valid() { # RUNTIME PROVIDER ACCOUNT
+  [[ $1 =~ ^[a-z][a-z0-9]{0,23}$ ]] && { [ "$2" = claude-code ] || [ "$2" = codex ]; } \
+    && [[ $3 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+# A volume's label, or nothing (Docker prints "<no value>" for a label the volume does not have).
+volume_label() { # VOLUME LABEL
+  local value
+  value=$(docker volume inspect -f "{{index .Labels \"$2\"}}" "$1" 2>/dev/null || true)
+  [ "$value" = "<no value>" ] || printf '%s' "$value"
+}
+
+# An account's credentials volume: this installation's, for that account
+# alone. R2 to R4 signed the main account in on lockstep-provider-auth-main,
+# made before volumes were bound: where it exists it stays the main account's
+# (Claude Code's), unchanged. Every other volume is made for one installation
+# and one account, and says so in its labels.
+auth_volume() { # RUNTIME
+  if [ "$1" = main ] && docker volume inspect lockstep-provider-auth-main >/dev/null 2>&1 \
+    && [ -z "$(volume_label lockstep-provider-auth-main lockstep.account)" ]; then
+    printf '%s' lockstep-provider-auth-main
+  else
+    printf '%s' "lockstep-$instance-auth-$1"
+  fi
+}
+
+# The account's credentials volume, made (empty, for the runtime's user
+# alone) if there is none. One that exists must be bound to exactly this
+# installation, account and provider: a volume of another installation or
+# account, or one made unbound, is refused, never mounted (its sign-in is not
+# this account's). Only the main account's sign-in of R2 to R4 is unbound.
+ensure_auth_volume() { # VOLUME RUNTIME PROVIDER ACCOUNT
+  local auth=$1 runtime=$2 kind=$3 account=$4
+  if docker volume inspect "$auth" >/dev/null 2>&1; then
+    if [ "$auth" = lockstep-provider-auth-main ]; then
+      [ "$runtime" = main ] && [ "$kind" = claude-code ]
+      return
+    fi
+    [ "$(volume_label "$auth" lockstep.instance)" = "$instance" ] \
+      && [ "$(volume_label "$auth" lockstep.account)" = "$account" ] \
+      && [ "$(volume_label "$auth" lockstep.provider)" = "$kind" ]
+    return
+  fi
+  docker volume create --label "lockstep.instance=$instance" --label "lockstep.account=$account" \
+    --label "lockstep.provider=$kind" "$auth" >/dev/null 2>&1 || return 1
+  docker run --rm --network none --volume "$auth:/auth" "$provider_image" \
+    sh -c "chown ${provider_user} /auth && chmod 0700 /auth" >> "$log_dir/provider-run.log" 2>&1
 }
 
 # The provider kind's egress boundary, started if it is not running: it runs
@@ -485,23 +530,24 @@ ensure_egress() { # PROVIDER
 # invocations). It has no network: it reaches nothing of Lockstep's but its own
 # folder of the exchange, and nothing outside but its provider's hosts, through
 # its egress boundary's socket. It runs without capabilities, read-only, as its
-# sign-in volume's owner; a new account's volume is made empty, for it alone.
-ensure_runtime() { # RUNTIME PROVIDER
-  local runtime=$1 kind=$2 container auth
-  runtime_valid "$runtime" "$kind" || return 1
+# sign-in volume's owner; its volume is bound to this installation and account
+# (ensure_auth_volume), and a running runtime of another account or provider is
+# not this account's: it is refused, not reused.
+ensure_runtime() { # RUNTIME PROVIDER ACCOUNT
+  local runtime=$1 kind=$2 account=$3 container auth
+  runtime_valid "$runtime" "$kind" "$account" || return 1
   container=$(runtime_container "$runtime")
-  auth=lockstep-provider-auth-$runtime
-  if container_running "$container" && [ "$(label_of "$container" lockstep.layout)" = r5 ]; then
-    # An account never changes provider; a runtime of another provider is not this account's.
-    [ "$(label_of "$container" lockstep.provider)" = "$kind" ] && return 0
+  auth=$(auth_volume "$runtime")
+  # A runtime of an earlier layout (before volumes were bound) is replaced, as R4's main provider
+  # was: whatever it was running is recorded as lost by its successor.
+  if container_running "$container" && [ "$(label_of "$container" lockstep.layout)" = r5b ]; then
+    [ "$(label_of "$container" lockstep.provider)" = "$kind" ] \
+      && [ "$(label_of "$container" lockstep.account)" = "$account" ] \
+      && [ "$(label_of "$container" lockstep.auth)" = "$auth" ] && return 0
     return 1
   fi
   ensure_egress "$kind" || return 1
-  if ! docker volume inspect "$auth" >/dev/null 2>&1; then
-    docker volume create "$auth" >/dev/null 2>&1 || return 1
-    docker run --rm --network none --volume "$auth:/auth" "$provider_image" \
-      sh -c "chown ${provider_user} /auth && chmod 0700 /auth" >> "$log_dir/provider-run.log" 2>&1 || return 1
-  fi
+  ensure_auth_volume "$auth" "$runtime" "$kind" "$account" || return 1
   docker run --rm --network none --volume "$exchange:/exchange" "$provider_image" \
     sh -c "mkdir -p /exchange/accounts/$runtime/invocations && chgrp -R $exchange_gid /exchange/accounts/$runtime && chmod 2770 /exchange/accounts /exchange/accounts/$runtime /exchange/accounts/$runtime/invocations" \
     >> "$log_dir/provider-run.log" 2>&1 || return 1
@@ -509,9 +555,11 @@ ensure_runtime() { # RUNTIME PROVIDER
   docker run -d \
     --name "$container" \
     --label "lockstep.instance=$instance" \
-    --label lockstep.layout=r5 \
+    --label lockstep.layout=r5b \
     --label "lockstep.provider=$kind" \
     --label "lockstep.runtime=$runtime" \
+    --label "lockstep.account=$account" \
+    --label "lockstep.auth=$auth" \
     --network none \
     --env LOCKSTEP_EGRESS_SOCKET=/egress/egress.sock \
     --env "LOCKSTEP_PROVIDER=$kind" \
@@ -527,24 +575,25 @@ ensure_runtime() { # RUNTIME PROVIDER
     "$provider_image" >> "$log_dir/provider-run.log" 2>&1
 }
 
-# The runtimes of this installation, by their runtime names.
+# The runtimes of this installation (of any R5 layout), by their runtime names.
 runtimes() {
-  docker ps -a --filter "label=lockstep.instance=$instance" --filter label=lockstep.layout=r5 --format '{{.Label "lockstep.runtime"}}' 2>/dev/null || true
+  docker ps -a --filter "label=lockstep.instance=$instance" --filter label=lockstep.runtime --format '{{.Label "lockstep.runtime"}}' 2>/dev/null || true
 }
 
-# The main account's runtime (and the accounts the service last asked for),
-# started if they are not running; they are independent of the service's
-# folders, so a folder change never interrupts an invocation. A main provider
+# The runtimes of the accounts the service last asked for, started if they are
+# not running; they are independent of the service's folders, so a folder
+# change never interrupts an invocation. A runtime is bound to its account's
+# identity, which only the service knows: a new installation's runtimes start
+# once the service has asked for them (the watcher answers). A main provider
 # of R4's layout (the whole exchange mounted) is replaced first: whatever it
 # was running is recorded as lost by its successor.
 run_provider() {
   # Cached when nothing changed: an image from before a change is rebuilt.
   "$root/scripts/provider-image" > "$log_dir/provider-image.log" 2>&1 || fail "The provider image could not be built; see $log_dir/provider-image.log"
-  if docker container inspect "$provider" >/dev/null 2>&1 && [ "$(label_of "$provider" lockstep.layout)" != r5 ]; then
+  if docker container inspect "$provider" >/dev/null 2>&1 && [ -z "$(label_of "$provider" lockstep.runtime)" ]; then
     docker rm -f "$provider" >/dev/null 2>&1 || true
   fi
   prepare_exchange || fail "The provider exchange could not be prepared; see $log_dir/docker-run.log"
-  ensure_runtime main claude-code || fail "The provider did not start; see $log_dir/provider-run.log and $log_dir/egress-run.log"
   if [ -f "$state_dir/providers.desired" ]; then
     apply_providers
   fi
@@ -561,10 +610,10 @@ providers_changed() {
 # records what was running in it as lost.
 providers_down() {
   [ -f "$state_dir/providers.desired" ] || return 1
-  local running kind runtime name
-  running=" $(docker ps --filter "label=lockstep.instance=$instance" --filter label=lockstep.layout=r5 --format '{{.Label "lockstep.runtime"}}' 2>/dev/null | tr '\n' ' ') "
-  while IFS="$tab" read -r kind runtime name; do
-    [ "$kind" = runtime ] && runtime_valid "$runtime" "$name" || continue
+  local running kind runtime name account
+  running=" $(docker ps --filter "label=lockstep.instance=$instance" --filter label=lockstep.layout=r5b --format '{{.Label "lockstep.runtime"}}' 2>/dev/null | tr '\n' ' ') "
+  while IFS="$tab" read -r kind runtime name account; do
+    [ "$kind" = runtime ] && runtime_valid "$runtime" "$name" "$account" || continue
     case "$running" in
       *" $runtime "*) ;;
       *) return 0 ;;
@@ -574,30 +623,32 @@ providers_down() {
 }
 
 # Decides one request for provider runtimes (request TAB id, then runtime TAB
-# NAME TAB PROVIDER per account): each is started if it is not running, and
+# NAME TAB PROVIDER TAB ACCOUNT per account): each is started if it is not
+# running, over a credentials volume bound to that installation and account
+# (one bound otherwise is refused: an error), and
 # every runtime of the installation not named is stopped (the service names
 # every account that is connected or has an invocation not known to have
 # ended, so no runtime is stopped while its process may still run). The answer
 # (ok TAB NAME, or error TAB NAME TAB REASON) is published for exactly the
 # request decided.
 apply_providers() {
-  local snapshot status request kind runtime name wanted=" "
+  local snapshot status request kind runtime name account wanted=" "
   snapshot=$(mktemp "$state_dir/providers.snapshot.XXXXXX")
   status=$(mktemp "$state_dir/providers.status.XXXXXX")
   cp "$state_dir/providers.desired" "$snapshot"
   request=$(request_of "$snapshot")
   printf 'request\t%s\n' "$request" > "$status"
-  while IFS="$tab" read -r kind runtime name; do
+  while IFS="$tab" read -r kind runtime name account; do
     [ "$kind" = runtime ] || continue
-    if ! runtime_valid "$runtime" "$name"; then
-      printf 'error\t%s\t%s\n' "$runtime" "not a runtime name or provider" >> "$status"
+    if ! runtime_valid "$runtime" "$name" "$account"; then
+      printf 'error\t%s\t%s\n' "$runtime" "not a runtime name, provider or account" >> "$status"
       continue
     fi
     wanted="$wanted$runtime "
-    if ensure_runtime "$runtime" "$name"; then
+    if ensure_runtime "$runtime" "$name" "$account"; then
       printf 'ok\t%s\n' "$runtime" >> "$status"
     else
-      printf 'error\t%s\t%s\n' "$runtime" "its runtime did not start (./lockstep diagnose)" >> "$status"
+      printf 'error\t%s\t%s\n' "$runtime" "its runtime did not start, or its credentials volume or running runtime is bound to another installation or account (./lockstep diagnose)" >> "$status"
     fi
   done < "$snapshot"
   for runtime in $(runtimes); do

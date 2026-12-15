@@ -30,6 +30,7 @@ data Fixture
   , secondId :: ProviderAccountId
   , codexId :: ProviderAccountId
   , goneId :: ProviderAccountId
+  , meteredId :: ProviderAccountId
   , workspace :: WorkspaceId
   , project :: ProjectId
   , opus :: Model
@@ -46,7 +47,8 @@ fixture = do
   gone <- parseIdentity (T.pack "6f1c1a52-4a51-4c1e-9b51-2a8a3c1d0e14")
   space <- parseIdentity (T.pack "6f1c1a52-4a51-4c1e-9b51-2a8a3c1d0e15")
   owned <- parseIdentity (T.pack "6f1c1a52-4a51-4c1e-9b51-2a8a3c1d0e16")
-  Fixture main second codex gone space owned
+  metered <- parseIdentity (T.pack "6f1c1a52-4a51-4c1e-9b51-2a8a3c1d0e17")
+  Fixture main second codex gone metered space owned
     <$> parseModel (T.pack "opus")
     <*> parseModel (T.pack "sonnet")
     <*> parseModel (T.pack "gpt-6.3-astra")
@@ -58,14 +60,15 @@ withFixture check =
 
 accounts :: Fixture -> [DB.Entity S.ProviderAccount]
 accounts f =
-  [ account (mainId f) S.mainAccountName ClaudeCode
-  , account (secondId f) (T.pack "second") ClaudeCode
-  , account (codexId f) (T.pack "codex") Codex
+  [ account (mainId f) S.mainAccountName ClaudeCode Subscription
+  , account (secondId f) (T.pack "second") ClaudeCode Subscription
+  , account (codexId f) (T.pack "codex") Codex Subscription
+  , account (meteredId f) (T.pack "console") ClaudeCode Metered
   ]
  where
   epoch = Time.UTCTime (Time.fromGregorian 2026 12 1) 0
-  account key name provider =
-    DB.Entity key epoch epoch (S.newAccount name name provider Subscription epoch)
+  account key name provider auth =
+    DB.Entity key epoch epoch (S.newAccount name name provider auth epoch)
 
 installation :: Fixture -> [S.RoleOverride] -> E.ProviderSetting
 installation f roles =
@@ -138,7 +141,7 @@ tests =
               [ (override Implementer)
                   { S.overrideAccount = Just (secondId f)
                   , S.overrideOptions = Just noOptions {optionCompactTokens = Just 150000, optionGuidance = T.pack "Keep changes small."}
-                  , S.overrideFallback = Just (mainId f)
+                  , S.overrideFallback = Just (S.FallbackTo (mainId f))
                   }
               ]
             own =
@@ -155,7 +158,7 @@ tests =
           fmap S.configOptions implementation
             @?= Just (Just (Options (Just 400000) (Just 150000) Nothing Nothing (T.pack "Keep changes small.")))
           fmap S.configFallback implementation @?= Just (Just (mainId f))
-          fmap S.configOrigin implementation @?= Just (Just (T.pack "This Engineer's override"))
+          fmap S.configOrigin implementation @?= Just (Just (T.pack "This project's setting (its Engineer's)"))
           fmap S.configAccount review @?= Just (mainId f)
           fmap S.configOrigin review @?= Just (Just (T.pack "Installation default"))
     , testCase "a configuration whose account is gone, or whose provider lacks its model or option, is a problem before it is sent" $
@@ -188,6 +191,45 @@ tests =
           assertBool "gpt-5.5's window is at most 272000" (isJust (optionsProblem Codex (older f) noOptions {optionContextTokens = Just 300000}))
           assertBool "gpt-6.3-astra's window may be 300000" (isNothing (optionsProblem Codex (astra f) noOptions {optionContextTokens = Just 300000}))
           assertBool "guidance is bounded" (isJust (optionsProblem ClaudeCode (opus f) noOptions {optionGuidance = T.replicate 4001 (T.pack "a")}))
+    , testCase "R5 review B3: a model chosen with its account (or more specifically) is kept and refused if the provider lacks it; only an inherited one is substituted, and disclosed" $
+        withFixture $ \f -> do
+          let
+            problems roles own role = maybe [] (configurationProblems (accounts f)) (configFor f roles own role)
+            -- The installation routes planning to Codex and, at the same level, explicitly chooses opus for it.
+            sameLevel = [(override Planner) {S.overrideAccount = Just (codexId f), S.overrideModel = Just (opus f)}]
+          fmap S.configModel (configFor f sameLevel Nothing Planner) @?= Just (opus f)
+          assertBool "an explicit incompatible model is refused, never replaced" (L.any (T.isInfixOf (T.pack "does not offer the model opus")) (problems sameLevel Nothing Planner))
+          -- The Engineer chooses opus for planning that the installation routed to Codex: more specific, so explicit too.
+          let
+            routed = [(override Planner) {S.overrideAccount = Just (codexId f)}]
+            ownModel = Just [(override Planner) {S.overrideModel = Just (opus f)}]
+          fmap S.configModel (configFor f routed ownModel Planner) @?= Just (opus f)
+          assertBool "a more specific explicit model is refused at save and claim" (not (L.null (problems routed ownModel Planner)))
+          -- The Engineer routes planning to Codex itself, inheriting the installation's opus: substituted, disclosed, valid.
+          let
+            ownAccount = Just [(override Planner) {S.overrideAccount = Just (codexId f)}]
+            substituted = configFor f [] ownAccount Planner
+          fmap S.configModel substituted @?= Just (astra f)
+          assertBool "the origin keeps the level and discloses the substitution" (contains "This project's setting" (substituted >>= S.configOrigin) && contains "the inherited model is not offered by" (substituted >>= S.configOrigin))
+          problems [] ownAccount Planner @?= []
+    , testCase "R5 review B3: an explicit Off overrides an inherited fallback; blank inherits it" $
+        withFixture $ \f -> do
+          let
+            roles = [(override Implementer) {S.overrideFallback = Just (S.FallbackTo (secondId f))}]
+          fmap S.configFallback (configFor f roles Nothing Implementer) @?= Just (Just (secondId f))
+          fmap S.configFallback (configFor f roles (Just [override Implementer]) Implementer) @?= Just (Just (secondId f))
+          fmap S.configFallback (configFor f roles (Just [(override Implementer) {S.overrideFallback = Just S.FallbackOff}]) Implementer) @?= Just Nothing
+          fmap S.configFallback (configFor f [(override Implementer) {S.overrideFallback = Just S.FallbackOff}] Nothing Implementer) @?= Just Nothing
+    , testCase "R5 review B3: a fallback that is metered, another provider's, the account itself or gone is a problem at save and claim" $
+        withFixture $ \f -> do
+          let
+            withFallback other = [(override Implementer) {S.overrideFallback = Just (S.FallbackTo other)}]
+            problems other = maybe [] (configurationProblems (accounts f)) (configFor f (withFallback other) Nothing Implementer)
+          problems (secondId f) @?= []
+          assertBool "metered" (L.any (T.isInfixOf (T.pack "is metered")) (problems (meteredId f)))
+          assertBool "another provider" (L.any (T.isInfixOf (T.pack "is a Codex account")) (problems (codexId f)))
+          assertBool "itself" (L.any (T.isInfixOf (T.pack "another account than its own")) (problems (mainId f)))
+          assertBool "gone" (L.any (T.isInfixOf (T.pack "fallback account no longer exists")) (problems (goneId f)))
     , testCase "metered use only where the CLI bounds one invocation's spending and reports its cost" $ do
         authSupported ClaudeCode Subscription @?= Right ()
         authSupported Codex Subscription @?= Right ()
