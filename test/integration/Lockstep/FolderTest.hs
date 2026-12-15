@@ -460,7 +460,7 @@ staleSetupAfterChange =
       move = setupForm [("name", "Moving"), ("kind", "new"), ("repository", "create"), ("location", new)]
     changed <- post service (Just cookie) (projectPath project <> "/configuration") move
     replyStatus changed @?= 303
-    O.runOrville (servicePool service) (settleSetup seen (Just (Answer oldRequest (MountReady Nothing Nothing))))
+    O.runOrville (servicePool service) (settleSetup (serviceState service) seen (Just (Answer oldRequest (MountReady Nothing Nothing))))
     current <- DB.entity <$> repositoryOf service project
     (Repository.repositoryPath current == Repository.repositoryPath (DB.entity seen)) @?= False
     case Repository.repositorySetup current of
@@ -489,7 +489,7 @@ oldRefusalAfterRetry =
     retried <- post service (Just cookie) (projectPath project <> "/repository/retry") []
     replyStatus retried @?= 303
     current <- repositoryOf service project
-    O.runOrville (servicePool service) (settleSetup current (Just (Answer refused (MountRefused (T.pack "the old refusal")))))
+    O.runOrville (servicePool service) (settleSetup (serviceState service) current (Just (Answer refused (MountRefused (T.pack "the old refusal")))))
     setupState service project >>= \s -> case s of
       Repository.AwaitingAccess -> pure ()
       _ -> assertFailure "the previous request's refusal failed the retry"

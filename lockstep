@@ -960,6 +960,106 @@ cmd_tick() {
     apply_providers
   fi
   measure_vms
+  apply_clones
+}
+
+# ---------------------------------------------------------------- cloning
+
+# The service asks for a remote repository to be cloned by writing
+# clones/TOKEN.request in its state directory (repo, staging, address and
+# branch, one per line, a tab after the key). The clone is made here, on this
+# computer, with the owner's own Git sign-in (their credential helper, such as
+# gh or the keychain), so a private repository can be cloned while the service
+# never sees a credential. Each request is cloned once, in the background (a
+# clone may take minutes; folder requests keep being answered meanwhile), and
+# answered in clones/TOKEN.status: "ok", or "failed", a tab and why.
+apply_clones() {
+  local dir=$state_dir/clones request id
+  [ -d "$dir" ] || return 0
+  for request in "$dir"/*.request; do
+    [ -f "$request" ] || continue
+    id=$(basename "$request" .request)
+    if [ -e "$dir/$id.status" ] || [ -e "$dir/$id.running" ]; then
+      continue
+    fi
+    : > "$dir/$id.running"
+    nohup "$launcher" clone-one "$id" >> "$log_dir/clones.log" 2>&1 < /dev/null 8>&- 9>&- &
+  done
+}
+
+# Clones one request (see apply_clones): only into a folder the service has
+# read-write now, only into its staging directory (.lockstep-start-TOKEN), only
+# over HTTPS, as a bare repository with no hooks, templates or submodules,
+# every object checked, within ten minutes. An unfinished clone leaves nothing.
+cmd_clone_one() { # ID
+  local id=${1:-} dir=$state_dir/clones key value repo="" staging="" address="" branch=""
+  local grant identity access src path source="" target why
+  case $id in
+    "" | .* | *[!A-Za-z0-9._-]*) complain "not a clone request: $id"; exit 64 ;;
+  esac
+  trap 'rm -f "$dir/$id.running"' EXIT
+  # The installation's lock while the folder is checked (no folder change meanwhile), not for the clone itself.
+  own_installation
+  [ -f "$dir/$id.request" ] || exit 0
+  while IFS="$tab" read -r key value; do
+    case $key in
+      repo) repo=$value ;;
+      staging) staging=$value ;;
+      address) address=$value ;;
+      branch) branch=$value ;;
+    esac
+  done < "$dir/$id.request"
+  say "$(date -u +%FT%TZ) cloning $address into $repo"
+  clone_answer() { # VERDICT [REASON]
+    # The service gave up waiting: nobody reads an answer.
+    [ -f "$dir/$id.request" ] || return 0
+    if [ $# -gt 1 ]; then
+      printf '%s\t%s\n' "$1" "$2" > "$dir/$id.status.partial"
+    else
+      printf '%s\n' "$1" > "$dir/$id.status.partial"
+    fi
+    mv -f "$dir/$id.status.partial" "$dir/$id.status"
+    say "$(date -u +%FT%TZ) clone $id: $*"
+  }
+  if [ -f "$state_dir/mounts.running" ]; then
+    while IFS="$tab" read -r grant identity access src path; do
+      if [ -n "$repo" ] && [ "$path" = "$repo" ] && [ "$access" = rw ]; then
+        source=$src
+      fi
+    done < "$state_dir/mounts.running"
+  fi
+  if [ -z "$source" ]; then
+    clone_answer failed "the folder $repo is not shared with Lockstep read-write"
+    return 0
+  fi
+  case $staging in
+    .lockstep-start-* ) ;;
+    *) clone_answer failed "not a staging directory: $staging"; return 0 ;;
+  esac
+  case $staging in
+    */* | *..*) clone_answer failed "not a staging directory: $staging"; return 0 ;;
+  esac
+  case $address in
+    https://*) ;;
+    *) clone_answer failed "only https:// addresses are cloned"; return 0 ;;
+  esac
+  target=$source/$staging
+  rm -rf "$target"
+  exec 9>&-
+  local args=(-c transfer.fsckObjects=true -c submodule.recurse=false -c http.followRedirects=false
+    clone --bare --quiet --template= --no-recurse-submodules)
+  if [ -n "$branch" ]; then
+    args+=(--branch "$branch")
+  fi
+  args+=(-- "$address" "$target")
+  # No prompt can be answered here: a missing sign-in fails at once, and perl's alarm ends a clone after ten minutes.
+  if why=$(GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https perl -e 'alarm 600; exec @ARGV or die "cannot run git: $!\n"' git "${args[@]}" 2>&1 < /dev/null); then
+    clone_answer ok
+  else
+    rm -rf "$target"
+    why=$(printf '%s' "$why" | tr '\n\t' '  ' | cut -c1-300)
+    clone_answer failed "${why:-git was stopped after ten minutes}"
+  fi
 }
 
 # ---------------------------------------------------------------- commands
@@ -1024,6 +1124,7 @@ cmd_folders() {
   own_installation
   running || fail "Lockstep is not running. Start it with: ./lockstep start"
   sync_folders
+  apply_clones
 }
 
 # Waits for any command in progress, then stops the service and the database;
@@ -1128,6 +1229,7 @@ case "${1:-}" in
   folders) cmd_folders ;;
   watch) cmd_watch ;;
   tick) cmd_tick ;;
+  clone-one) shift; cmd_clone_one "$@" ;;
   vms) own_installation; apply_vms; cat "$state_dir/vms.status" ;;
   build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
   vm-image) shift; cmd_vm_image "$@" ;;

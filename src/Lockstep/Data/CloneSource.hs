@@ -1,9 +1,10 @@
 {- | Where a remote repository is cloned from (R4): the HTTPS address of a
 repository on a public Git host, and nothing else.
 
-Lockstep keeps no credentials for Git hosts, so only public repositories are
-cloned, anonymously: an address carrying a user name or password is refused
-(it would put the secret in the project's configuration). Other transports
+Lockstep keeps no credentials for Git hosts: the launcher clones on the
+owner's computer with the owner's own Git sign-in, so a private repository
+the owner can clone is cloned too. An address carrying a user name or
+password is refused (it would put the secret in the project's configuration). Other transports
 (SSH, @git://@, @file@, @ext::@ and the rest) are refused, as is anything
 that names this computer or a private network (@localhost@, an IP address, a
 single-label or @.local@, @.internal@, @.lan@ name), since the clone runs
@@ -53,7 +54,7 @@ cloneSourceFromText raw
       _ | URI.uriScheme uri /= "https:" -> Left "Only https:// addresses can be cloned. SSH, git://, file and other transports are not supported."
       Nothing -> Left "The address must name the Git host, such as https://github.com/owner/project.git."
       Just authority
-        | not (L.null (URI.uriUserInfo authority)) -> Left "The address cannot include a user name or password. Only public repositories can be cloned: Lockstep keeps no credentials for Git hosts."
+        | not (L.null (URI.uriUserInfo authority)) -> Left "The address cannot include a user name or password. Lockstep clones with this computer's own Git sign-in (for example gh auth login) and keeps no credentials."
         | not (L.null (URI.uriPort authority)) -> Left "The address cannot name a port: only the host's standard HTTPS port is used."
         | not (L.null (URI.uriQuery uri)) || not (L.null (URI.uriFragment uri)) -> Left "The address cannot have a ? or # part."
         | not (publicHost (T.pack (URI.uriRegName authority))) -> Left "The address must name a public Git host by its domain name, not this computer, an IP address or a private network name."

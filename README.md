@@ -75,6 +75,15 @@ the host: after each restart, a ready project whose folder now holds another
 Git directory (even a clone with the same commits) is refused until you save
 its configuration again, while an intact one stays ready.
 
+A remote repository (public or private) is cloned by that same background
+process, on this computer, with your own Git sign-in (your credential helper,
+for example `gh auth login` or the keychain): Lockstep itself never sees or
+keeps a credential. The service asks in `clones/TOKEN.request` in its state
+directory and the launcher answers in `clones/TOKEN.status`; it clones only
+into a folder it shares with the service read-write, over HTTPS, as a bare
+repository with no hooks or submodules, within ten minutes
+(`logs/clones.log`).
+
 The service and the launcher agree on folders through two files in
 `.local/reset/state` (`LOCKSTEP_DATA` moves `.local/reset`): the service
 publishes `mounts.desired` (a numbered request id, then each folder with its

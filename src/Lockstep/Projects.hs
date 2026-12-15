@@ -676,7 +676,7 @@ reconcile stateDirectory = do
   decisions <- liftIO (readDecisions stateDirectory)
   repositories <- O.findEntitiesBy DB.repositoryTable mempty
   for_ repositories $ \r ->
-    settleSetup r $
+    settleSetup stateDirectory r $
       case decisions of
         Decided generation byPath -> Answer generation <$> Map.lookup (Repository.repositoryPath (DB.entity r)) byPath
         Undecided -> Nothing
@@ -696,8 +696,8 @@ same setup attempt (folder, authorization, request awaited, state), and an
 answer to a request older than the one the attempt waits for is ignored. A
 change of folder or a retry waits for the lock, so this result cannot undo it.
 -}
-settleSetup :: O.MonadOrville m => DB.Entity Repository.Repository -> Maybe Answer -> m ()
-settleSetup seen answer = do
+settleSetup :: O.MonadOrville m => FilePath -> DB.Entity Repository.Repository -> Maybe Answer -> m ()
+settleSetup stateDirectory seen answer = do
   followUp <-
     O.withTransaction $ do
       -- In the order authorizations take them: folders, then the row.
@@ -754,7 +754,7 @@ settleSetup seen answer = do
       published <- liftIO (publishStaged path token)
       when (isRight published) (void (liftIO (fillPublished fill path)))
     CloneInto r path token source branch -> do
-      cloned <- liftIO (cloneRepository path token (cloneSourceToText source) (branchNameToText <$> branch))
+      cloned <- liftIO (cloneRepository stateDirectory path token (cloneSourceToText source) (branchNameToText <$> branch))
       O.withTransaction $ do
         lockFolders
         current <- lockRepository (DB.entityKey r)
@@ -767,7 +767,7 @@ settleSetup seen answer = do
             )
             $ case cloned of
               Left reason ->
-                recordFailure now (T.pack "Lockstep could not clone the repository (" <> reason <> T.pack "). Check that the address is a public repository reachable over HTTPS, then choose Try again.")
+                recordFailure now (T.pack "Lockstep could not clone the repository (" <> reason <> T.pack "). Check the address, and that Git on this computer can clone it: for a private repository, sign in to its host there (for example with gh auth login). Then choose Try again.")
               Right () -> do
                 made <- liftIO (directoryIdentity (startingDirectory path token))
                 case made of
