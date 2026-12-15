@@ -141,7 +141,7 @@ sourceArchive repository commit folder = do
   tarPath path = either (const (Left (T.pack "a path is too long for a tar archive: " <> T.pack path))) Right (Tar.toTarPath False path)
   -- The archive's folder and every folder a file is in, each once, parents first.
   foldersOf entries =
-    L.nub (root : L.concatMap (\e -> fmap (\p -> inside (T.intercalate (T.pack "/") p)) (L.drop 1 (L.inits (parents (entryPath e))))) entries)
+    L.nub (root : L.concatMap (fmap (inside . T.intercalate (T.pack "/")) . L.drop 1 . L.inits . parents . entryPath) entries)
   parents path =
     let
       parts = T.splitOn (T.pack "/") path

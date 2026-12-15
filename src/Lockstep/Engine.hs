@@ -336,7 +336,7 @@ publishRuntimes engine = do
   open <- db engine (O.findEntitiesBy DB.invocationTable (O.where_ openInvocations))
   let
     -- An invocation recorded before R3 names no account: it was the main account's.
-    using a = L.any (\i -> E.invocationAccount i == Just (DB.entityKey a) || (isNothing (E.invocationAccount i) && S.accountName (DB.entity a) == mainRuntime)) (fmap DB.entity open)
+    using a = L.any ((\i -> E.invocationAccount i == Just (DB.entityKey a) || (isNothing (E.invocationAccount i) && S.accountName (DB.entity a) == mainRuntime)) . DB.entity) open
     running = [S.accountRuntime (DB.entityKey a) (DB.entity a) | a <- accounts, using a]
     connected = [S.accountRuntime (DB.entityKey a) (DB.entity a) | a <- accounts, S.accountConnected (DB.entity a)]
   wantRuntimes (engineMachinery engine) (L.nub (connected <> running))

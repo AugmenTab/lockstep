@@ -91,7 +91,7 @@ boundVolumes =
     calls <- dockerCalls service
     assertBool
       ("the new volume is bound to its installation, account and provider: " <> show calls)
-      (L.any (T.pack ("begin volume create --label lockstep.instance=reset --label lockstep.account=" <> two <> " --label lockstep.provider=codex lockstep-reset-auth-codex1") ==) calls)
+      (T.pack ("begin volume create --label lockstep.instance=reset --label lockstep.account=" <> two <> " --label lockstep.provider=codex lockstep-reset-auth-codex1") `L.elem` calls)
     -- Another installation (its own instance and data, inside the checkout as the launcher requires), the same short name, another account: its own volume.
     withTempDirectory "." "lockstep-other-installation" $ \relative -> do
       other <- makeAbsolute relative

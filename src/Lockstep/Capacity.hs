@@ -71,6 +71,7 @@ module Lockstep.Capacity
 
 import Control.Applicative ((<|>))
 import Crypto.Random (getRandomBytes)
+import Data.Bifunctor (second)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
@@ -1115,7 +1116,7 @@ effectiveRoles setting accounts engineer main =
         case modelProblem provider chosen of
           Just _ | modelLevel < accountLevel -> (fromMaybe chosen (parseModel (defaultModelFor provider)), True)
           _ -> (chosen, False)
-      chosenEffort = fmap (\(l, e) -> (l, Just e)) (levelOf S.overrideEffort)
+      chosenEffort = fmap (second Just) (levelOf S.overrideEffort)
       (effortLevel, wanted) = fromMaybe (0, E.settingEffort setting) chosenEffort
       (effort, effortDropped) =
         case wanted of

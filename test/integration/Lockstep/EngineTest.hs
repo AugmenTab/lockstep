@@ -5011,7 +5011,7 @@ bardShared =
     calls <- bardCalls
     assertBool "its invocation is still running, untouched" (fmap E.invocationState calls == [E.InvocationSettled, E.InvocationRunning])
     ended <- readIORef (fixtureEnded fixture)
-    assertBool "nothing asked for it to be ended" (L.all (`L.notElem` ended) (fmap E.invocationExchange (L.drop 1 calls)))
+    assertBool "nothing asked for it to be ended" (L.all ((`L.notElem` ended) . E.invocationExchange) (L.drop 1 calls))
     releaseHold fixture
     reachesState (Just BriefingComplete) second
     -- 10,000 tokens left of the account's allowance: a briefing reporting 100,000 is stopped at what it reserved.
@@ -5148,7 +5148,7 @@ reviewBoundAndDelivered =
     assertBool "a mark of another change at that place is refused" . refusedSaying "not the one the page showed" =<< orville setup (toggleMark human project result index otherChange)
     assertBool "feedback on a line of an earlier result's page is refused" . refusedSaying "result changed" =<< orville setup (addComment human project result (CommentInput (Just index) (Just NewSide) (Just 1) "On the line." earlier))
     assertBool "general feedback from an earlier result's page is refused" . refusedSaying "result changed" =<< orville setup (addComment human project result (CommentInput Nothing Nothing Nothing "In general." earlier))
-    assertEqual "nothing was recorded" (0, 0) =<< ((,) <$> (L.length <$> marksNow) <*> (L.length <$> commentsNow))
+    assertEqual "nothing was recorded" (0, 0) =<< ((,) . L.length <$> marksNow <*> (L.length <$> commentsNow))
     assertEqual "a mark from the page as it is" (Right ()) =<< orville setup (toggleMark human project result index shown)
     assertEqual "feedback from the page as it is" (Right ()) =<< orville setup (addComment human project result (CommentInput (Just index) (Just NewSide) (Just 1) "On the line." shown))
     recorded <- marksNow
