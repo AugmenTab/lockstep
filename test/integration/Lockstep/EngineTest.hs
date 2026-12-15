@@ -1858,7 +1858,10 @@ process of its group ends, and the run waits for a person.
 -}
 liveInterruption :: Assertion
 liveInterruption =
-  withEngine $ \setup -> withInvoker "#!/bin/sh\nsleep 300 &\nsleep 301\n" $ do
+  {- The stand-in answers the invoker's sign-in check (R5 review B1: a run is
+  sent only once the CLI says it is signed in with the account's method) as a
+  subscription sign-in, as the real CLI signed in on claude.ai does. -}
+  withEngine $ \setup -> withInvoker "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'; exit 0; fi\nsleep 300 &\nsleep 301\n" $ do
     (project, _) <- readyProject setup "Live"
     unit <- addUnit setup project "Feature"
     throughExchange (setupFixture setup)
