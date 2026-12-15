@@ -997,7 +997,9 @@ cmd_clone_one() { # ID
   case $id in
     "" | .* | *[!A-Za-z0-9._-]*) complain "not a clone request: $id"; exit 64 ;;
   esac
-  trap 'rm -f "$dir/$id.running"' EXIT
+  # Expanded now: the function's variables are gone when the command exits.
+  # shellcheck disable=SC2064
+  trap "rm -f $(printf '%q' "$dir/$id.running")" EXIT
   # The installation's lock while the folder is checked (no folder change meanwhile), not for the clone itself.
   own_installation
   [ -f "$dir/$id.request" ] || exit 0
