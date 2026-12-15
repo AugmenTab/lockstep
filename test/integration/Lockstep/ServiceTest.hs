@@ -86,6 +86,7 @@ tests =
     , testCase "the previous Lockstep's database is refused and left untouched" legacyDatabase
     , testCase "a migration that would drop or retype stored data is refused" destructiveMigration
     , testCase "an R3 database is upgraded keeping its runs, their usage and the Work Queue" r3Upgrade
+    , testCase "an R4 database is upgraded keeping its conversation, plan, Inbox, runs and usage, with R5's additions at their defaults" r4Upgrade
     ]
 
 guardedRequests :: Assertion
@@ -449,13 +450,7 @@ its work.
 -}
 r3Upgrade :: Assertion
 r3Upgrade = do
-  script <- TE.decodeUtf8 <$> BS.readFile "test/fixtures/r3-database.sql"
-  let
-    -- psql's own commands (\restrict) and the dump's session settings (some for newer servers) are not data.
-    sql = L.unlines (L.filter (not . ("\\" `L.isPrefixOf`)) (L.lines (T.unpack script)))
-    statements = L.filter (not . sessionSetting) (sqlStatements sql)
-    sessionSetting statement =
-      L.any (`L.isPrefixOf` L.dropWhile (`L.elem` (" \t\r\n" :: String)) statement) ["SET ", "SELECT pg_catalog.set_config"]
+  statements <- dumpStatements "test/fixtures/r3-database.sql"
   before <- newIORef []
   withServicePrepared (\pool -> loadStatements pool statements >> (writeIORef before =<< kept pool)) $ \service -> do
     was <- readIORef before
@@ -490,6 +485,75 @@ r3Upgrade = do
       , "SELECT concat_ws(' ', id, unit_id, prerequisite_id, kind) AS row FROM work_unit_dependency ORDER BY id"
       , "SELECT concat_ws(' ', id, name, queue_revision) AS row FROM project ORDER BY id"
       ]
+
+{- | A database R4 left (test/fixtures/r4-database.sql: R4's own test of
+Approve & start, run on the accepted R4 tree with its database kept, dumped
+with @pg_dump --inserts@) is migrated when this release's service starts on
+it. Its conversation, requirements and plan, Inbox, runs, every model call's
+usage, the account and the Work Queue are as they were. What R5 adds starts
+empty or at its default: the one account is a Claude Code subscription
+account, earlier model calls carry no cost or spending bound, routine
+progress goes to the person's briefing, and nothing was recorded for the
+Bard. The pages R5 changed open on it.
+-}
+r4Upgrade :: Assertion
+r4Upgrade = do
+  statements <- dumpStatements "test/fixtures/r4-database.sql"
+  before <- newIORef []
+  withServicePrepared (\pool -> loadStatements pool statements >> (writeIORef before =<< kept pool)) $ \service -> do
+    was <- readIORef before
+    now <- kept (servicePool service)
+    assertBool "the fixture holds R4's work" (L.length (L.concat was) >= 1 + 4 + 1 + 2 + 2 + 2 + 1 + 1)
+    L.zip labels now @?= L.zip labels was
+    rowsOf (servicePool service) "SELECT concat_ws(' ', title, queue_column) AS row FROM work_unit ORDER BY title"
+      >>= (@?= [T.pack "Add numbers ready", T.pack "Parse input in-review"])
+    rowsOf (servicePool service) "SELECT concat_ws(' ', provider, auth, disconnected_at IS NULL, spend_limit_micros IS NULL) AS row FROM provider_account"
+      >>= (@?= [T.pack "claude-code subscription t t"])
+    rowsOf (servicePool service) "SELECT concat_ws(' ', count(*), count(budget_micros), count(cost_micros)) AS row FROM invocation"
+      >>= (@?= [T.pack "4 0 0"])
+    rowsOf (servicePool service) "SELECT progress_notices::text AS row FROM human"
+      >>= (@?= [T.pack "briefing"])
+    rowsOf (servicePool service) "SELECT concat_ws(' ', (SELECT count(*) FROM project_event), (SELECT count(*) FROM briefing), (SELECT count(*) FROM checkpoint)) AS row"
+      >>= (@?= [T.pack "0 0 0"])
+    projects <- rowsOf (servicePool service) "SELECT id::text AS row FROM project"
+    cookie <- openSession service
+    for_ projects $ \project -> do
+      page <- get service (Just cookie) ("/projects/" <> T.unpack project)
+      replyStatus page @?= 200
+      assertBool "the project's page shows its work" (T.pack "Parse input" `T.isInfixOf` replyBody page && T.pack "Add numbers" `T.isInfixOf` replyBody page)
+      catchUp <- get service (Just cookie) ("/projects/" <> T.unpack project <> "/bard")
+      replyStatus catchUp @?= 200
+    for_ ["/", "/engineers", "/inbox/all/all", "/settings/providers", "/settings/models", "/settings/notifications"] $ \path -> do
+      page <- get service (Just cookie) path
+      (path, replyStatus page) @?= (path, 200)
+ where
+  labels = fmap T.pack ["runs", "calls", "accounts", "units", "dependencies", "projects", "messages", "notices", "plans", "requirements"]
+  kept pool =
+    traverse
+      (rowsOf pool)
+      [ "SELECT concat_ws(' ', id, stage, tokens, basis, accepted, binding, finished_at) AS row FROM engineering_run ORDER BY id"
+      , "SELECT concat_ws(' ', id, engineering_run_id, role, state, outcome, input_tokens, output_tokens, reserved_tokens, account_id, usage_report) AS row FROM invocation ORDER BY id"
+      , "SELECT concat_ws(' ', id, name, allowance, allowance_since, strikes) AS row FROM provider_account ORDER BY id"
+      , "SELECT concat_ws(' ', id, title, queue_column, position, revision, source_kind) AS row FROM work_unit ORDER BY id"
+      , "SELECT concat_ws(' ', id, unit_id, prerequisite_id, kind) AS row FROM work_unit_dependency ORDER BY id"
+      , "SELECT concat_ws(' ', id, name, queue_revision) AS row FROM project ORDER BY id"
+      , "SELECT concat_ws(' ', id, body) AS row FROM message ORDER BY id"
+      , "SELECT concat_ws(' ', id, kind, title, resolution) AS row FROM notice ORDER BY id"
+      , "SELECT concat_ws(' ', id, number, state, document) AS row FROM plan_revision ORDER BY id"
+      , "SELECT concat_ws(' ', id, number, state, body) AS row FROM requirements_revision ORDER BY id"
+      ]
+
+{- | A dump's SQL statements, without psql's own commands (\restrict) or the
+dump's session settings (some for newer servers), which are not data.
+-}
+dumpStatements :: String -> IO [String]
+dumpStatements path = do
+  script <- TE.decodeUtf8 <$> BS.readFile path
+  let
+    sql = L.unlines (L.filter (not . ("\\" `L.isPrefixOf`)) (L.lines (T.unpack script)))
+    sessionSetting statement =
+      L.any (`L.isPrefixOf` L.dropWhile (`L.elem` (" \t\r\n" :: String)) statement) ["SET ", "SELECT pg_catalog.set_config"]
+  pure (L.filter (not . sessionSetting) (sqlStatements sql))
 
 -- | One text column, named @row@, of a query's rows.
 rowsOf :: O.ConnectionPool -> String -> IO [T.Text]

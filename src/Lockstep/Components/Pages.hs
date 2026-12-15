@@ -1,6 +1,6 @@
 {- | The page bodies of prototype 07 that this release makes real: Home, a
 project (Overview with the Engineer's run, Work queue, Review & delivery,
-Settings), installation Settings, Inbox, Engineers, and the pages that open or
+Catch me up, Settings), installation Settings, Inbox, Engineers, and the pages that open or
 end a session.
 
 Nothing here invents activity: what an Engineer does is read from its runs,
@@ -26,10 +26,12 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
 
+import Lockstep.Bard (BardView, Covered, eventLimit)
 import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..))
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, submitType, valueText)
+import Lockstep.Components.Bard (bardTab, briefingPage)
 import Lockstep.Components.Board (ReturnTo (..), board)
-import Lockstep.Components.Capacity (Inherited, accountSettings, decisionText, engineerConfiguration, engineerRow, pauseAllControl, resourceSettings)
+import Lockstep.Components.Capacity (Inherited (..), accountSettings, decisionText, engineerConfiguration, engineerRow, pauseAllControl, resourceSettings)
 import Lockstep.Components.Common
   ( Option (..)
   , ProjectState (..)
@@ -43,12 +45,14 @@ import Lockstep.Components.Common
   , statusBadge
   , summaryRow
   , textField
-  , unavailablePanel
   )
 import Lockstep.Components.Engineering (modelSettings, providerSettings, questionPanels, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Components.Inventory (inventoryReview)
 import Lockstep.Components.Planning (planningTab)
+import Lockstep.Components.Review (ReviewContext, filePage, groupPage)
+import Lockstep.Components.Skills (installationSkills, projectSkills)
+import Lockstep.Data.Bard (Briefing)
 import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.CloneSource (cloneSourceToText)
 import Lockstep.Data.Engineer qualified as Engineer
@@ -61,21 +65,22 @@ import Lockstep.Data.ProjectConfiguration
   , ProjectKind (..)
   , deliveryLabel
   , environmentChoiceLabel
-  , providerChoiceLabel
   , workSourceKindLabel
   )
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.Schedule qualified as S
+import Lockstep.Data.Skill (Skill)
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Data.Workspace qualified as Workspace
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule (Allocation (..), Intent (..), Limits (..))
 import Lockstep.Planning (Documents)
 import Lockstep.Projects (ProjectSummary (..), ProjectView (..))
 import Lockstep.ProviderAccount (Account)
+import Lockstep.Review (FileView, Result)
 import Lockstep.Routes.Common (DocSection (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Runs (RunEvidence, RunSummary)
@@ -108,8 +113,12 @@ nextTitle queue = do
   unit <- L.find ((== key) . DB.entityKey) (queueUnits queue)
   pure (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))
 
-homePage :: Maybe Installation -> [(ProjectSummary, Queue)] -> Content
-homePage found unordered =
+{- | Home: the projects in priority order, what needs the person, and (R5,
+Catch me up across projects) how many changes each project recorded since
+the person's last check-in there, at most 'eventLimit' counted.
+-}
+homePage :: Maybe Installation -> [(ProjectSummary, Queue)] -> [(ProjectId, Int)] -> Content
+homePage found unordered changes =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Your projects")], E.p [] [E.text (T.pack "See what is being built and what needs your attention.")]]
@@ -124,8 +133,9 @@ homePage found unordered =
       [ stat "Engineers working" (known (number . viewWorking)) (Just (T.pack " / " <> known (number . limitEngineers . viewLimits))) projectCount
       , stat "Needs your attention" (number (L.length attention + L.length failedSetups + L.length signedOut)) Nothing (T.pack "Questions, and projects whose setup needs you")
       , stat "Memory reserved" (known (number . allocationMemoryMib . viewReserved)) (Just (T.pack " / " <> known (number . allocationMemoryMib . limitBudget . viewLimits) <> T.pack " MiB")) (T.pack "By working Engineers and the verifiers")
-      , stat "Model invocations" (maybe unknown (number . L.sum . fmap (useRunning . snd) . installationAccounts) found) (fmap (\i -> T.pack " / " <> number (L.sum [S.accountConcurrency (DB.entity a) | (a, _) <- installationAccounts i, S.accountConnected (DB.entity a)])) found) (T.pack "Running on your subscription")
+      , stat "Model invocations" (maybe unknown (number . L.sum . fmap (useRunning . snd) . installationAccounts) found) (fmap (\i -> T.pack " / " <> number (L.sum [S.accountConcurrency (DB.entity a) | (a, _) <- installationAccounts i, S.accountConnected (DB.entity a)])) found) (T.pack "Running on your connected accounts")
       ]
+  , catchUp
   , if L.null attention && L.null signedOut
       then E.noElement
       else
@@ -170,6 +180,27 @@ homePage found unordered =
       , E.a [classes "outline", A.href (Common.settingsSectionLink Providers)] [E.text (T.pack "Open AI providers")]
       ]
   failedSetups = L.filter ((== SetupNeedsAttention) . setupState . summarySetup . fst) projects
+  catchUp =
+    case [(summary, n) | (summary, _) <- projects, Just n <- [L.lookup (DB.entityKey (summaryProject summary)) changes], n > 0] of
+      [] -> E.noElement
+      waiting ->
+        E.div
+          [classes "panel subpage"]
+          ( E.h2 [] [E.text (T.pack "Catch me up")]
+              : E.p [classes "small"] [E.text (T.pack "Changes recorded since your last check-in, project by project: each project's catch-up covers only its own records. Nothing here starts a model call.")]
+              : E.p [] [E.a [classes "outline", A.href Common.allBardLink] [E.text (T.pack "Catch me up on everything")], E.text (T.pack " One briefing across all your projects; each project's check-in stays its own.")]
+              : fmap catchUpRow waiting
+          )
+  catchUpRow (summary, n) =
+    E.div
+      [classes "listrow"]
+      [ E.div
+          []
+          [ E.strong [] [E.text (Project.projectNameToText (Project.projectName (DB.entity (summaryProject summary))))]
+          , E.div [classes "small"] [E.text ((if n >= eventLimit then T.pack "At least " else T.empty) <> number n <> T.pack (if n == 1 then " change" else " changes") <> T.pack " since your last check-in")]
+          ]
+      , E.a [classes "outline", A.href (Common.bardLink (DB.entityKey (summaryProject summary)))] [E.text (T.pack "Catch me up")]
+      ]
 
 number :: Integral a => a -> T.Text
 number =
@@ -249,7 +280,15 @@ data ProjectTab
   | QueueTab
   | -- | the documents, the section shown, and a one-time key for asking the Engineer for a plan
     DocumentsTab Documents DocSection T.Text
-  | ReviewTab [RunSummary] (Maybe RunEvidence)
+  | ReviewTab [RunSummary] (Maybe RunEvidence) ReviewContext
+  | -- | one changed file of a result
+    FileTab Result FileView
+  | -- | the results waiting for a person, together
+    GroupTab [(DB.Entity WorkUnit.WorkUnit, DB.Entity Eng.Run)]
+  | -- | the Bard, for the person: what was recorded since they caught up, and their briefings
+    BardTab BardView
+  | -- | one of their briefings
+    BriefingTab BardView [Covered] (DB.Entity Briefing)
   | SettingsTab Inherited
 
 projectPage :: ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
@@ -274,6 +313,7 @@ projectPage view tab message =
       , tabLink isQueue (Common.projectQueueLink (projectKey view)) "Work queue"
       , tabLink isDocuments (Common.documentsLink (projectKey view) RequirementsSection) "Requirements & plan"
       , tabLink isReview (Common.projectReviewLink (projectKey view)) "Review & delivery"
+      , tabLink isBard (Common.bardLink (projectKey view)) "Catch me up"
       , tabLink isSettings (Common.projectSettingsLink (projectKey view)) "Settings"
       ]
   ]
@@ -283,16 +323,19 @@ projectPage view tab message =
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
           <> board ReturnQueue (projectKey view) (viewQueue view) message
       DocumentsTab docs section submission -> planningTab view docs section submission message
-      ReviewTab runs chosen -> feedback "feedback" message : reviewTab view runs chosen
+      ReviewTab runs chosen context -> feedback "feedback" message : reviewTab view runs chosen context
+      FileTab result file -> filePage (projectKey view) result file message
+      GroupTab waiting -> groupPage (projectKey view) waiting message
+      BardTab bard -> feedback "feedback" message : bardTab (projectKey view) bard
+      BriefingTab bard covers briefing -> feedback "feedback" message : briefingPage (projectKey view) bard covers briefing
       SettingsTab inherited -> projectSettings inherited view message
  where
-  (isOverview, isQueue, isDocuments, isReview, isSettings) =
-    case tab of
-      OverviewTab _ -> (True, False, False, False, False)
-      QueueTab -> (False, True, False, False, False)
-      DocumentsTab {} -> (False, False, True, False, False)
-      ReviewTab _ _ -> (False, False, False, True, False)
-      SettingsTab _ -> (False, False, False, False, True)
+  isOverview = case tab of OverviewTab _ -> True; _ -> False
+  isQueue = case tab of QueueTab -> True; _ -> False
+  isDocuments = case tab of DocumentsTab {} -> True; _ -> False
+  isReview = case tab of ReviewTab {} -> True; FileTab _ _ -> True; GroupTab _ -> True; _ -> False
+  isBard = case tab of BardTab _ -> True; BriefingTab {} -> True; _ -> False
+  isSettings = case tab of SettingsTab _ -> True; _ -> False
 
 tabLink :: Bool -> B.RelativeURL B.Get -> String -> E.ChildHTML E.Nav E.Division
 tabLink current link label =
@@ -427,7 +470,6 @@ projectSettings inherited view message =
               , summaryRow (T.pack "Repository") (hostPathToText (Repository.repositoryPath (DB.entity (viewRepository view))))
               , summaryRow (T.pack "Base branch") (maybe (T.pack "Default") branchNameToText (configBaseBranch config))
               , summaryRow (T.pack "Work sources") (T.intercalate (T.pack ", ") (fmap workSourceKindLabel (configSources config)))
-              , summaryRow (T.pack "Provider") (providerChoiceLabel (configProvider config))
               , summaryRow (T.pack "Environment") (environmentChoiceLabel (configEnvironment config))
               , summaryRow (T.pack "Delivery") (deliveryLabel (configDelivery config))
               ]
@@ -442,6 +484,7 @@ projectSettings inherited view message =
                    ]
                , engineerConfiguration inherited (projectKey view) (DB.entity (viewEngineer view))
                ]
+            <> projectSkills (projectKey view) (inheritedSkills inherited) (inheritedSkillsOff inherited)
         )
     ]
 
@@ -477,8 +520,8 @@ repositoryAccess view =
             ]
         ]
 
-settingsPage :: Owner -> Account -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> Maybe (Bool, T.Text) -> Content
-settingsPage owner account setting found section message =
+settingsPage :: Owner -> [(ProviderAccountId, Account)] -> [DB.Entity Skill] -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> Maybe (Bool, T.Text) -> Content
+settingsPage owner signIns skills setting found section message =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Settings")], E.p [] [E.text (T.pack "Manage your Lockstep installation and engineering defaults.")]]
@@ -493,7 +536,7 @@ settingsPage owner account setting found section message =
           )
       , E.div
           [classes "settings-main"]
-          (feedback "setting-result" message : settingsBody owner account setting found section)
+          (feedback "setting-result" message : settingsBody owner signIns skills setting found section)
       ]
   ]
 
@@ -522,10 +565,10 @@ sectionIcon s =
 
 sectionAvailable :: SettingsSection -> Bool
 sectionAvailable s =
-  s `L.elem` [General, Providers, Models, Resources, People]
+  s `L.elem` [General, Providers, Models, Resources, Engineering, Notifications, People]
 
-settingsBody :: Owner -> Account -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> [E.ChildHTML E.Division E.Division]
-settingsBody owner account setting found section =
+settingsBody :: Owner -> [(ProviderAccountId, Account)] -> [DB.Entity Skill] -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> [E.ChildHTML E.Division E.Division]
+settingsBody owner signIns skills setting found section =
   let
     workspace = DB.entity (ownerWorkspace owner)
     human = DB.entity (ownerHuman owner)
@@ -564,7 +607,51 @@ settingsBody owner account setting found section =
             [classes "panel"]
             [ E.h2 [] [E.text (T.pack "Installation")]
             , summaryRow (T.pack "Deployment") (T.pack "Local \183 Personal")
-            , summaryRow (T.pack "Version") (T.pack "Product reset R3")
+            , summaryRow (T.pack "Version") (T.pack "Product reset R5")
+            , summaryRow (T.pack "Language") (T.pack "English (the only language this release offers)")
+            ]
+        ]
+      Notifications ->
+        [ E.section
+            [classes "panel"]
+            [ E.h2 [] [E.text (T.pack "Notifications")]
+            , E.p [classes "settings-intro"] [E.text (T.pack "Where Lockstep tells you what happened. Questions, approvals, results to review, proposed plans and provider warnings always go to the Inbox at once: no preference hides a decision you must make, a provider or usage warning, or engineering evidence. Everything recorded is also in your next Catch me up briefing.")]
+            , E.form
+                [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.saveSettingsSectionLink Notifications)]
+                [ E.div
+                    [classes "setting-fields"]
+                    [ selectField
+                        F.progressNoticesField
+                        (T.pack "Routine progress (work started, Ready work finished)")
+                        (Human.progressNoticesText (Human.humanProgressNotices human))
+                        (fmap (\p -> Option (Human.progressNoticesText p) (Human.progressNoticesLabel p) True) [minBound .. maxBound])
+                        (T.pack "In my next briefing keeps the Inbox for what needs you; the briefing explains what changed.")
+                        []
+                    , textField F.quietFromField (T.pack "Quiet hours begin") (Human.humanQuietFrom human) (T.pack "HH:MM, 24-hour, this computer's time; empty for none.") (T.pack "22:00") []
+                    , textField F.quietUntilField (T.pack "Quiet hours end") (Human.humanQuietUntil human) T.empty (T.pack "07:00") []
+                    , textField F.briefingTimeField (T.pack "Preferred briefing time") (Human.humanBriefingTime human) T.empty (T.pack "08:30") []
+                    ]
+                , E.p [classes "muted"] [E.text (T.pack "Quiet hours and the briefing time are recorded only. This release sends nothing outside this browser and prepares no briefing on a schedule: a briefing is written when you ask for one in a project's Catch me up.")]
+                , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text (T.pack "Save notifications")]]
+                ]
+            ]
+        , E.section
+            [classes "panel"]
+            [ E.h2 [] [E.text (T.pack "Channels")]
+            , summaryRow (T.pack "Inbox") (T.pack "On: every entry, as it happens")
+            , summaryRow (T.pack "Email, chat and mobile") (T.pack "Not available in this release")
+            ]
+        ]
+      Integrations ->
+        [ E.section
+            [classes "panel"]
+            [ E.h2 [] [E.text (T.pack "Integrations")]
+            , E.p [classes "settings-intro"] [E.text (T.pack "What Lockstep connects to outside this computer. Nothing here is connected, and nothing is simulated.")]
+            , summaryRow (T.pack "AI providers") (T.pack "Connected per account in AI providers: only each provider's own hosts are reached")
+            , summaryRow (T.pack "Local delivery") (T.pack "Available in each project's Builds & delivery: downloads of a verified artifact or the accepted source")
+            , summaryRow (T.pack "Issue trackers (Jira, Linear, GitHub Issues)") (T.pack "Not available in this release")
+            , summaryRow (T.pack "Pull requests, releases and deployment") (T.pack "Not available in this release: Lockstep never pushes, merges or publishes")
+            , summaryRow (T.pack "Email, chat and other messaging") (T.pack "Not available in this release")
             ]
         ]
       People ->
@@ -592,12 +679,10 @@ settingsBody owner account setting found section =
                 [E.button [submitType, classes "outline"] [E.text (T.pack "Sign out everywhere")]]
             ]
         ]
-      Providers -> providerSettings account <> accountSettings found
-      Models -> modelSettings setting
+      Providers -> accountSettings found (\entity -> maybe [] (providerSettings entity) (L.lookup (DB.entityKey entity) signIns))
+      Models -> modelSettings (maybe [] (fmap fst . installationAccounts) found) setting
       Resources -> resourceSettings found
-      _ ->
-        [ unavailablePanel (settingsSectionLabel section) (T.pack "This part of Lockstep is not available in this release. Nothing here can be changed yet.")
-        ]
+      Engineering -> installationSkills skills
 
 engineersPage :: Eng.ProviderSetting -> Maybe Installation -> Content
 engineersPage setting found =

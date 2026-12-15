@@ -22,12 +22,13 @@ module Lockstep.Engine.Machinery
   , placeAccounts
   , roleAccount
   , confirmProviderEnded
+  , recoveredUsage
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
 import Control.Exception (onException)
-import Control.Monad (unless)
+import Control.Monad (mfilter, unless)
 import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
@@ -46,6 +47,7 @@ import Lockstep.Effects.CommitView (CommitView (..), viewTool)
 import Lockstep.Effects.Process (RunResult)
 import Lockstep.Effects.Provider
   ( Ending (..)
+  , Exchange (..)
   , HostOutcome (..)
   , RoleRequest (..)
   , Stream (..)
@@ -53,11 +55,15 @@ import Lockstep.Effects.Provider
   , answerToolCall
   , cancelInvocation
   , endingConfirmed
+  , endingCost
+  , endingUsage
   , invocationEnding
+  , invocationStarted
   , pendingToolCalls
   , prepareRun
   , readStream
   )
+import Lockstep.Effects.Runtimes (requestRuntimes, runtimeState)
 import Lockstep.Effects.Vm
   ( Account (..)
   , VmAllocation
@@ -89,6 +95,7 @@ import Lockstep.Effects.Vm
   )
 import Lockstep.Kernel.Engineering (Reported (..), Usage, noUsage, reportedUsage)
 import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Kernel.Provider (Runtime)
 
 -- | Where a role works: the project's development VM, or a clean verifier slot (1 or 2) its run leases.
 data Place
@@ -118,6 +125,8 @@ data RoleResult
   { roleEnding :: RoleEnding
   , roleUsage :: Reported
   , roleActivity :: [T.Text]
+  , roleCostMicros :: Maybe Int64
+  -- ^ what the CLI said it cost (a metered Claude Code account's), in millionths of a dollar
   }
 
 -- | What is known about an invocation that is being ended after the fact.
@@ -129,6 +138,7 @@ data Ended
   -}
   , endedUsage :: Reported
   -- ^ what its stream reported
+  , endedCostMicros :: Maybe Int64
   }
 
 {- | Where the processes of an invocation being ended after the fact may be:
@@ -181,7 +191,14 @@ data Machinery
   {- ^ the Engineer's conversation (R4): as 'invoke', its read, list and
   search answered from the commit's Git objects; nothing runs in a VM
   -}
-  , confirmEnded :: Settle -> T.Text -> IO Ended
+  , wantRuntimes :: [Runtime] -> IO ()
+  {- ^ asks for exactly these accounts' runtimes (every account connected or
+  with an invocation not known to have ended): the launcher starts each and
+  stops every other one
+  -}
+  , runtimeReady :: Runtime -> IO (Either T.Text ())
+  -- ^ whether the account's runtime is running, or why nothing is sent on it yet
+  , confirmEnded :: Settle -> Exchange -> IO Ended
   {- ^ ends an invocation found running or unsettled (after a restart): the
   provider is told to cancel it and must say it ended, and every process of
   the role accounts is ended where it worked ('Settle'), or that VM is
@@ -201,6 +218,8 @@ data Checkpoint
     AfterBranchMove
   | -- | a conversation reply's model call settled, its answer not yet published (R4)
     ReplySettled
+  | -- | the Bard's invocation admitted and recorded, its model call not yet made (R5)
+    BardAdmitted
   deriving (Eq)
 
 -- | The VMs the service wants, and the launcher request that says so.
@@ -370,17 +389,37 @@ liveMachinery allocation stateDirectory = do
       , fetchFrom = fetchFile . verifierVm
       , invoke = invokeLive liveDeadlines
       , converse = converseLive liveDeadlines
-      , confirmEnded = \target name -> do
-          provider <- confirmProviderEnded liveDeadlines name
+      , wantRuntimes = requestRuntimes stateDirectory
+      , runtimeReady = runtimeState stateDirectory
+      , confirmEnded = \target exchange -> do
+          provider <- confirmProviderEnded liveDeadlines exchange
           guest <-
             case target of
               SettleDevelopment project -> developmentSettled project
               SettleVerifier slot token -> leaseSettled slot token
               SettleProvider -> pure (Right ())
-          stream <- readStream name
-          pure (Ended (provider && isRight guest) (streamUsage stream))
+          (usage, cost) <- recoveredUsage exchange provider
+          pure (Ended (provider && isRight guest) usage cost)
       , reached = const (pure ())
       }
+
+{- | What an invocation settled after a stop used and cost: classified as the
+live path classifies it ('invokeWith'). Only an ending the provider
+confirmed, with its own record of whether the CLI started, makes a refusal
+known to have used and cost nothing; a missing start record alone proves
+nothing (an unconfirmed ending keeps the stream's report, which may be none).
+-}
+recoveredUsage :: Exchange -> Bool -> IO (Reported, Maybe Int64)
+recoveredUsage exchange providerConfirmed = do
+  stream <- readStream exchange
+  how <- if providerConfirmed then invocationEnding exchange else pure Nothing
+  cliStarted <- invocationStarted exchange
+  let
+    confirmed = mfilter endingConfirmed how
+  pure
+    ( maybe (streamUsage stream) (\h -> endingUsage h cliStarted (streamUsage stream)) confirmed
+    , maybe (streamCostMicros stream) (\h -> endingCost h cliStarted (streamCostMicros stream)) confirmed
+    )
 
 vmOf :: Place -> VmName
 vmOf place =
@@ -416,7 +455,7 @@ is no proof, so it is waited past, and the invocation stays unconfirmed until
 the provider confirms it or its container is started anew (the invoker then
 records what was running as lost: nothing of it survives a new container).
 -}
-confirmProviderEnded :: Deadlines -> T.Text -> IO Bool
+confirmProviderEnded :: Deadlines -> Exchange -> IO Bool
 confirmProviderEnded deadlines name = do
   already <- invocationEnding name
   if maybe False endingConfirmed already
@@ -425,7 +464,7 @@ confirmProviderEnded deadlines name = do
       cancelInvocation name
       waitEnding deadlines name (deadlineConfirm deadlines)
 
-waitEnding :: Deadlines -> T.Text -> Int -> IO Bool
+waitEnding :: Deadlines -> Exchange -> Int -> IO Bool
 waitEnding deadlines name seconds = do
   start <- getMonotonicTimeNSec
   let
@@ -456,11 +495,11 @@ invokeLive deadlines place request =
   invokeWith
     deadlines
     ToolPlace
-      { placeRun = \name call -> do
+      { placeRun = \exchange call -> do
           let
             seconds = if callOperation call == T.pack "exec" then 600 else 60
-          toolCall vm (workspaceOf place) account name (callOperation call) seconds (callRequest call)
-      , placeCancel = \name sequenceNumber -> void (cancelToolCall vm account name sequenceNumber)
+          toolCall vm (workspaceOf place) account (exchangeName exchange) (callOperation call) seconds (callRequest call)
+      , placeCancel = \exchange sequenceNumber -> void (cancelToolCall vm account (exchangeName exchange) sequenceNumber)
       , placeSettle = settleAccounts vm (placeAccounts place)
       }
     request
@@ -485,8 +524,8 @@ converseLive deadlines view =
 -- | Where an invocation's tool calls run, and how its processes are ended.
 data ToolPlace
   = ToolPlace
-  { placeRun :: T.Text -> ToolCall -> IO (Either T.Text BS.ByteString)
-  , placeCancel :: T.Text -> Int -> IO ()
+  { placeRun :: Exchange -> ToolCall -> IO (Either T.Text BS.ByteString)
+  , placeCancel :: Exchange -> Int -> IO ()
   , placeSettle :: IO (Either T.Text ())
   }
 
@@ -495,7 +534,7 @@ invokeWith deadlines place request shouldCancel = do
   prepared <- prepareRun request
   case prepared of
     -- Never handed to the provider: nothing was used.
-    Left reason -> pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [])
+    Left reason -> pure (RoleResult (RoleFailed reason) (ReportedFinal noUsage) [] Nothing)
     Right () -> do
       inFlight <- newIORef Map.empty
       cancelled <- newIORef False
@@ -509,13 +548,16 @@ invokeWith deadlines place request shouldCancel = do
       outcome <- loop deadline inFlight cancelled `onException` (cancelInvocation name >> stopAll)
       settled <- stopAll
       stream <- readStream name
+      started <- invocationStarted name
       let
         ending =
           case (outcome, settled) of
             (Nothing, _) -> RoleUnsettled (T.pack "The provider did not confirm that the invocation and every process it started ended, even after it was cancelled.")
             (Just _, Left reason) -> RoleUnsettled (T.pack "A process the role started could not be confirmed ended (" <> reason <> T.pack ").")
             (Just how, Right ()) -> endingOf how stream
-      pure (RoleResult ending (streamUsage stream) (streamActivity stream))
+        usage = maybe (streamUsage stream) (\how -> endingUsage how started (streamUsage stream)) outcome
+        cost = maybe (streamCostMicros stream) (\how -> endingCost how started (streamCostMicros stream)) outcome
+      pure (RoleResult ending usage (streamActivity stream) cost)
  where
   name = requestExchange request
   {- Just how the invoker says it ended, every process gone; Nothing if it

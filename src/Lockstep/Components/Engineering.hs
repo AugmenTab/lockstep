@@ -16,6 +16,7 @@ module Lockstep.Components.Engineering
   , reviewTab
   , providerSettings
   , modelSettings
+  , roleModelRows
   ) where
 
 import Brigid.HTML.Attributes qualified as A
@@ -30,9 +31,10 @@ import Flipstone.Prelude
 import Text.Show (show)
 
 import Lockstep.Capacity (EngineerState (..))
-import Lockstep.Components.Attributes (classes, elementId, hx, submitType)
+import Lockstep.Components.Attributes (classes, elementId, hx, idSelector, submitType)
 import Lockstep.Components.Capacity (decisionText, engineerActions, roleFields, skippedText)
-import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField, unavailablePanel)
+import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField)
+import Lockstep.Components.Review (ReviewContext, reviewSections)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Notice (episodeText)
@@ -46,6 +48,8 @@ import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Engineering
   ( AcceptanceCase (..)
   , ContractTest (..)
+  , Effort
+  , Model
   , Requirement (..)
   , Stage (..)
   , Supersession (..)
@@ -61,6 +65,7 @@ import Lockstep.Kernel.Engineering
 import Lockstep.Kernel.Engineering qualified as Obligation
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (ProjectId, identityText)
+import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), authKindLabel, authSupported, providerLabel)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (ProjectView (..))
@@ -209,12 +214,18 @@ workingBody view summary =
     , E.div [classes "actions"] [E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence so far"]]
     ]
 
--- | The model of each activity, as the run started with it.
+{- | The model of each activity, as the run started with it: its fixed role
+configurations, or for a run older than them, the one model it recorded.
+-}
 modelRows :: Eng.Run -> [(T.Text, T.Text)]
 modelRows run =
-  case Eng.runRoles run of
+  roleModelRows (Eng.runRoles run) (Eng.runModel run) (Eng.runEffort run)
+
+roleModelRows :: Maybe [S.RoleConfig] -> Model -> Maybe Effort -> [(T.Text, T.Text)]
+roleModelRows fixed recorded recordedEffort =
+  case fixed of
     Just roles -> fmap (\c -> (roleLabel (S.configRole c) <> " model", described (S.configModel c) (S.configEffort c))) roles
-    Nothing -> [("Model", described (Eng.runModel run) (Eng.runEffort run))]
+    Nothing -> [("Model", described recorded recordedEffort)]
  where
   described model effort = modelText model <> maybe "" ((" \183 effort " <>) . effortText) effort
 
@@ -317,8 +328,8 @@ idleBody view latest =
 {- | The project's runs, and one run's evidence: the newest unless another
 was chosen.
 -}
-reviewTab :: ProjectView -> [RunSummary] -> Maybe RunEvidence -> [Child grandparent]
-reviewTab view runs chosen =
+reviewTab :: ProjectView -> [RunSummary] -> Maybe RunEvidence -> ReviewContext -> [Child grandparent]
+reviewTab view runs chosen context =
   [ E.div
       [classes "section first-section"]
       [E.h2 [] [E.text "Runs"], E.span [] [E.text (number (L.length runs) <> " runs")]]
@@ -326,7 +337,7 @@ reviewTab view runs chosen =
       then E.div [classes "panel setup-no-work"] [E.p [] [E.text "Nothing has been engineered yet. Start the Engineer from the Overview."]]
       else E.div [classes "panel subpage"] (fmap runRow runs)
   ]
-    <> maybe [] (evidence view) chosen
+    <> maybe [] (evidence view context) chosen
  where
   runRow summary =
     let
@@ -343,8 +354,8 @@ reviewTab view runs chosen =
         , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence"]
         ]
 
-evidence :: ProjectView -> RunEvidence -> [Child grandparent]
-evidence view found =
+evidence :: ProjectView -> ReviewContext -> RunEvidence -> [Child grandparent]
+evidence view context found =
   let
     summary = evidenceSummary found
     r = summaryRun summary
@@ -366,7 +377,8 @@ evidence view found =
         , summaryRow "Candidate" (maybe "None yet" (T.take 12 . commitIdText) (Eng.runCandidate run))
         , summaryRow "Result revision" (maybe "Not accepted" (\c -> commitIdText c <> " on lockstep/development") (Eng.runAccepted run))
         , summaryRow "Tokens" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
-        , summaryRow "Model" (modelText (Eng.runModel run) <> maybe "" ((" \183 effort " <>) . effortText) (Eng.runEffort run))
+        , -- Each activity's model as the run started with it: a run routed to Codex says Codex's model.
+          E.div [] (fmap (uncurry summaryRow) (modelRows run))
         , case (evidenceArtifact found, Eng.runArtifact run) of
             -- Kept only once every check passed on the candidate, bound to that verification by its digest.
             (Just artifact, _) ->
@@ -382,23 +394,32 @@ evidence view found =
             (Just InReview, Accepted, Just result) -> decisionForms unit key result
             _ -> E.noElement
         ]
-    , E.div [classes "section"] [E.h2 [] [E.text "Contract"], E.span [] [E.text (number (L.length (evidenceContracts found)) <> " revisions")]]
-    , E.div [classes "panel subpage"] (fmap contractRevision (evidenceContracts found))
-    , E.div [classes "section"] [E.h2 [] [E.text "Checks in the clean verifier"]]
-    , E.div [classes "panel subpage"] (if L.null (evidenceChecks found) then [E.p [classes "small"] [E.text "No checks have run."]] else fmap checkRow (evidenceChecks found))
-    , E.div [classes "section"] [E.h2 [] [E.text "Generated files"]]
-    , E.div
-        [classes "panel"]
-        [ if T.null (T.strip (Eng.runOutputs run))
-            then E.p [classes "small"] [E.text "The checks left no files that Git ignores."]
-            else E.pre [] [E.text (Eng.runOutputs run)]
-        , E.p [classes "small"] [E.text "Generated files are never committed; they are listed so you can see what the checks produced."]
-        ]
-    , E.div [classes "section"] [E.h2 [] [E.text "Change"]]
-    , E.div [classes "panel"] [maybe (E.p [classes "small"] [E.text "No candidate yet."]) (\d -> E.pre [classes "diff"] [E.text d]) (evidenceDiff found)]
-    , E.div [classes "section"] [E.h2 [] [E.text "Provider invocations"]]
-    , E.div [classes "panel subpage"] (fmap invocationRow (evidenceInvocations found))
     ]
+      <> reviewSections (projectKey view) context
+      <> [ E.div [classes "section"] [E.h2 [] [E.text "Evidence"]]
+         , E.div [classes "section"] [E.h2 [] [E.text "Contract"], E.span [] [E.text (number (L.length (evidenceContracts found)) <> " revisions")]]
+         , E.div [classes "panel subpage"] (fmap contractRevision (evidenceContracts found))
+         , E.div [classes "section"] [E.h2 [] [E.text "Checks in the clean verifier"]]
+         , E.div [classes "panel subpage"] (if L.null (evidenceChecks found) then [E.p [classes "small"] [E.text "No checks have run."]] else fmap checkRow (evidenceChecks found))
+         , E.div [classes "section"] [E.h2 [] [E.text "Generated files"]]
+         , E.div
+             [classes "panel"]
+             [ if T.null (T.strip (Eng.runOutputs run))
+                 then E.p [classes "small"] [E.text "The checks left no files that Git ignores."]
+                 else E.pre [] [E.text (Eng.runOutputs run)]
+             , E.p [classes "small"] [E.text "Generated files are never committed; they are listed so you can see what the checks produced."]
+             ]
+         , E.div [classes "section"] [E.h2 [] [E.text "Change"]]
+         , E.div
+             [classes "panel"]
+             [ maybe
+                 (E.p [classes "small"] [E.text "No candidate yet."])
+                 (\d -> E.details [] [E.summary [] [E.text "The whole diff, basis to candidate"], E.pre [classes "diff"] [E.text d]])
+                 (evidenceDiff found)
+             ]
+         , E.div [classes "section"] [E.h2 [] [E.text "Provider invocations"]]
+         , E.div [classes "panel subpage"] (fmap invocationRow (evidenceInvocations found))
+         ]
 
 {- | Accept or correct this run's result: each form names the run and the
 result revision it was shown, so a decision about an older page is refused.
@@ -484,59 +505,109 @@ invocationRow invocation =
             )
         ]
     , if T.null (Eng.invocationDetail invocation) then E.noElement else E.p [classes "small"] [E.text (Eng.invocationDetail invocation)]
+    , maybe
+        E.noElement
+        (\given -> E.div [] [E.span [classes "label"] [E.text "Given below its fixed instructions (Skills and guidance)"], E.pre [] [E.text given]])
+        (Eng.invocationInstructions invocation)
     , maybe E.noElement (\a -> E.pre [] [E.text a]) (Eng.invocationAnswer invocation)
     ]
 
 -- Settings -----------------------------------------------------------------------
 
--- | The provider: Claude Code, signed in with the owner's Claude subscription.
-providerSettings :: Account -> [Child grandparent]
-providerSettings account =
+{- | One provider account's sign-in: whether its CLI is signed in, and signing
+in or out with the CLI's own flow, in the account's own runtime.
+-}
+providerSettings :: DB.Entity S.ProviderAccount -> Account -> [Child grandparent]
+providerSettings entity account =
   [ E.div
-      ([classes "panel", A.id (elementId 'p' "rovider-account")] <> polling "#provider-account" (anyRunning && not waitingForCode))
-      ( [ E.h2 [] [E.text "Claude Code"]
-        , E.p [classes "settings-intro"] [E.text "The Engineer's roles run Claude Code, signed in with your Claude subscription. Lockstep never uses an API key and has no other way to reach a model. The sign-in stays in the provider's container; project code never sees it."]
-        , E.div
-            ([A.id (elementId 'p' "rovider-status")] <> polling "#provider-status" (running (accountStatus account) && waitingForCode))
-            [ summaryRow "Signed in" (signedInText (accountSignedIn account) (accountStatus account))
-            , postForm (Common.providerActionLink CheckStatusAction) [E.button [submitType, classes "outline"] [E.text "Check again"]]
+      ([classes "panel", A.id (panelId "account")] <> polling (panelId "account") (anyRunning && not standingStill))
+      ( [ E.div
+            [classes "run-top"]
+            [ E.h2 [] [E.text (S.accountLabel stored)]
+            , pill (if S.accountConnected stored then "working" else "paused") (if S.accountConnected stored then "Connected" else "Not connected")
             ]
-        , E.h2 [] [E.text "Sign in"]
-        , E.p [classes "small"] [E.text "Starts Claude Code's own sign-in. Open Claude's sign-in page, sign in with your Claude account, and paste the code you are given here."]
-        , postForm (Common.providerActionLink SignInAction) [E.button [submitType, classes "outline"] [E.text "Start signing in"]]
+        , summaryRow "Provider" (providerLabel provider <> " \183 " <> authKindLabel (S.accountAuth stored) <> " \183 short name " <> S.accountName stored)
+        , E.p [classes "settings-intro"] [E.text intro]
+        , E.div
+            ([A.id (panelId "status")] <> polling (panelId "status") (running (accountStatus account) && standingStill))
+            [ summaryRow "Signed in" (signedInText (accountSignedIn account) (accountStatus account))
+            , postForm (action CheckStatusAction) [E.button [submitType, classes "outline"] [E.text "Check again"]]
+            ]
         ]
+          <> ( case authSupported provider (S.accountAuth stored) of
+                 Left reason -> [E.p [classes "small"] [E.text reason]]
+                 Right () ->
+                   [ E.h2 [] [E.text "Sign in"]
+                   , E.p [classes "small"] [E.text signInHint]
+                   , E.div
+                       [classes "actions"]
+                       [ postForm (action SignInAction) [E.button [submitType, classes "outline"] [E.text "Start signing in"]]
+                       , postForm (action SignOutAction) [E.button [submitType, classes "outline"] [E.text "Sign out"]]
+                       ]
+                   ]
+             )
           <> maybe [] signInBody (accountSignIn account)
       )
   ]
  where
+  stored = DB.entity entity
+  provider = S.accountProvider stored
+  action = Common.providerActionLink (DB.entityKey entity)
+  -- The main account keeps the names its panel always had.
+  panelId part =
+    if S.accountName stored == S.mainAccountName
+      then elementId 'p' ("rovider-" <> T.unpack part)
+      else elementId 'p' ("rovider-" <> T.unpack part <> "-" <> T.unpack (S.accountName stored))
+  intro =
+    case (provider, S.accountAuth stored) of
+      (ClaudeCode, Subscription) -> "Claude Code, signed in with a Claude subscription. Its credentials stay in this account's own provider runtime; project code and other accounts never see them."
+      (ClaudeCode, Metered) -> "Claude Code, signed in to the Claude Console: every invocation is paid for, and is sent only within the daily spending limit set below. Its credentials stay in this account's own provider runtime."
+      (Codex, _) -> "Codex, signed in with a ChatGPT plan. Its credentials stay in this account's own provider runtime; project code and other accounts never see them."
+  signInHint =
+    case provider of
+      ClaudeCode -> "Starts Claude Code's own sign-in. Open the sign-in page, sign in, and paste the code you are given here."
+      Codex -> "Starts Codex's own device sign-in. Open the page it names, sign in with your ChatGPT account and enter the code it printed there; this page notices when it is done."
   running = maybe False ((== Nothing) . checkEnding)
   anyRunning = running (accountStatus account) || running (accountSignIn account)
-  {- While the sign-in waits for its code the panel stands still, so the link
-  and the code field are not replaced under the person; only a running check's
-  line is refreshed.
+  {- Once the CLI has printed its sign-in address the panel stands still, so
+  what the person reads, selects or types (the link, Claude Code's code field,
+  Codex's one-time code) is not replaced under them; only a running check's
+  line is refreshed, and for Codex, which takes nothing here, one line saying
+  whether its sign-in is still waiting.
   -}
-  waitingForCode = maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check))) (accountSignIn account)
-  polling selector refreshing =
+  standingStill = maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check))) (accountSignIn account)
+  progressId = panelId "signin-progress"
+  polling target refreshing =
     if refreshing
       then
         [ hx "get" (Common.linkText (Common.settingsSectionLink Providers))
         , hx "trigger" "every 2s"
-        , hx "select" selector
+        , hx "select" (idSelector target)
         , hx "swap" "outerHTML"
         ]
       else []
   signInBody check =
     case (checkEnding check, signInAddress (checkOutput check)) of
-      (Just ending, _) -> [E.p [classes "small"] [E.text ("This sign-in has ended: " <> endingText ending <> ". \"Signed in\" above shows the result.")]]
+      (Just ending, _) -> [E.p [classes "small", A.id progressId] [E.text ("This sign-in has ended: " <> endingText ending <> ". Press Check again above to see whether the account is signed in.")]]
       (Nothing, Nothing) -> [E.pre [classes "signin-output"] [E.text (if T.null (checkOutput check) then "Starting\8230" else checkOutput check)]]
       (Nothing, Just address) ->
-        [ E.p [] [E.a [classes "primary", A.href (B.mkRawURL address), A.target HTML.Blank, A.rel HTML.Rel_NoOpener] [E.text "Open Claude's sign-in page"]]
-        , postForm
-            (Common.providerActionLink SendCodeAction)
-            [ E.div [] [textField F.codeField "Code" "" "The code the sign-in page showed." "" [A.required]]
-            , E.button [submitType, classes "primary"] [E.text "Send code"]
-            ]
-        ]
+        E.p [] [E.a [classes "primary", A.href (B.mkRawURL address), A.target HTML.Blank, A.rel HTML.Rel_NoOpener] [E.text ("Open " <> providerLabel provider <> "'s sign-in page")]]
+          : case provider of
+            ClaudeCode ->
+              [ postForm
+                  (action SendCodeAction)
+                  [ -- The code is for this sign-in alone.
+                    hiddenField F.signInField (checkName check)
+                  , E.div [] [textField F.codeField "Code" "" "The code the sign-in page showed." "" [A.required]]
+                  , E.button [submitType, classes "primary"] [E.text "Send code"]
+                  ]
+              ]
+            Codex ->
+              [ E.pre [classes "signin-output"] [E.text (checkOutput check)]
+              , E.p
+                  ([classes "small", A.id progressId] <> polling progressId True)
+                  [E.text "Waiting for you to finish on OpenAI's page. This line updates by itself; the code above stays as it is."]
+              ]
 
 {- | The sign-in page's address in what the CLI printed: its first word that
 begins with @https://@. Nothing until the CLI has printed it. The link's
@@ -551,7 +622,8 @@ signedInText :: Maybe SignedIn -> Maybe Check -> T.Text
 signedInText signed status =
   case (signed, status) of
     (Just s, _)
-      | signedIn s -> "Yes \183 " <> nonEmpty (signedInMethod s) <> " \183 " <> nonEmpty (signedInSubscription s) <> " subscription"
+      -- Codex names no plan: then none is said.
+      | signedIn s -> "Yes \183 " <> nonEmpty (signedInMethod s) <> (if T.null (signedInSubscription s) then "" else " \183 " <> signedInSubscription s <> " subscription")
       | otherwise -> "No \183 sign in below"
     (Nothing, Nothing) -> "Not checked yet"
     (Nothing, Just check) ->
@@ -572,9 +644,9 @@ endingText ending =
     EndedRefused why -> "the provider refused it: " <> why
     EndedUnknown -> "its ending could not be read"
 
--- | The model, its effort and the limits every new run is given.
-modelSettings :: Eng.ProviderSetting -> [Child grandparent]
-modelSettings setting =
+-- | The model, its effort and the limits every new run is given, and each activity's configuration.
+modelSettings :: [DB.Entity S.ProviderAccount] -> Eng.ProviderSetting -> [Child grandparent]
+modelSettings accounts setting =
   [ E.section
       [classes "panel"]
       [ E.h2 [] [E.text "Model and limits"]
@@ -596,10 +668,10 @@ modelSettings setting =
               , textField F.unreadableField "Unreadable answers per run" (number (Eng.settingUnreadable setting)) "Answers that do not match the role's form before a person is asked." "" [A.required]
               , textField F.tokensField "Tokens per run" (number (Eng.settingTokens setting)) "Input, output and cache tokens together; reaching it asks a person." "" [A.required]
               ]
-          , E.h2 [] [E.text "For one activity"]
-          , E.div [classes "setting-fields"] (roleFields (Eng.settingRoles setting) (const "the model above"))
+          , E.h2 [] [E.text "For each activity"]
+          , E.p [classes "small"] [E.text "Every Engineer inherits these unless its own configuration (on its project's Settings) says otherwise; anything left blank is inherited from the line above. A proposed plan is Planning work."]
+          , E.div [] (roleFields accounts (Eng.settingRoles setting) (const "the model above"))
           , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text "Save"]]
           ]
       ]
-  , unavailablePanel "Bard" "The Bard is not part of this release, so it has no model to choose. Talking to your Engineer uses the Conversation model above."
   ]

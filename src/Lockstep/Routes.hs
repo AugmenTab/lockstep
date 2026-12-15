@@ -18,14 +18,17 @@ import Network.Wai qualified as Wai
 import Orb qualified
 import Shrubbery qualified
 
+import Lockstep.Routes.Bard qualified as Bard
 import Lockstep.Routes.Conversation qualified as Conversation
 import Lockstep.Routes.Engineering qualified as Engineering
 import Lockstep.Routes.Home qualified as Home
 import Lockstep.Routes.Inbox qualified as Inbox
 import Lockstep.Routes.Planning qualified as Planning
 import Lockstep.Routes.Projects qualified as Projects
+import Lockstep.Routes.Review qualified as Review
 import Lockstep.Routes.Session qualified as Session
 import Lockstep.Routes.Settings qualified as Settings
+import Lockstep.Routes.Skills qualified as Skills
 import Lockstep.Routes.Work qualified as Work
 import Lockstep.Types (Lockstep)
 
@@ -61,6 +64,29 @@ type Routes =
     , Settings.SettingsSectionGet
     , Settings.SettingsSectionPost
     , Settings.ProviderActionPost
+    , Review.RunFileGet
+    , Review.RunMarkPost
+    , Review.RunCommentsPost
+    , Review.CommentActionPost
+    , Review.GroupReviewGet
+    , Review.GroupAcceptPost
+    , Review.RunDeliveriesPost
+    , Review.DeliveryGet
+    , Review.DeliveryReceivedPost
+    , Bard.BardGet
+    , Bard.BriefingsPost
+    , Bard.BriefingGet
+    , Bard.BriefingActionPost
+    , Bard.BriefingTextGet
+    , Bard.AllBardGet
+    , Bard.AllBriefingsPost
+    , Bard.AllBriefingGet
+    , Bard.AllBriefingActionPost
+    , Bard.AllBriefingTextGet
+    , Skills.SkillsPost
+    , Skills.SkillActionPost
+    , Skills.ProjectSkillsPost
+    , Skills.ProjectSkillUsePost
     , Engineering.EngineeringPost
     , Engineering.EveryonePost
     , Engineering.PriorityPost
@@ -114,6 +140,29 @@ routes =
       /: Orb.get Settings.settingsSectionGet
       /: Orb.post Settings.settingsSectionPost
       /: Orb.post Settings.providerActionPost
+      /: Orb.get Review.runFileGet
+      /: Orb.post Review.runMarkPost
+      /: Orb.post Review.runCommentsPost
+      /: Orb.post Review.commentActionPost
+      /: Orb.get Review.groupReviewGet
+      /: Orb.post Review.groupAcceptPost
+      /: Orb.post Review.runDeliveriesPost
+      /: Orb.get Review.deliveryGet
+      /: Orb.post Review.deliveryReceivedPost
+      /: Orb.get Bard.bardGet
+      /: Orb.post Bard.briefingsPost
+      /: Orb.get Bard.briefingGet
+      /: Orb.post Bard.briefingActionPost
+      /: Orb.get Bard.briefingTextGet
+      /: Orb.get Bard.allBardGet
+      /: Orb.post Bard.allBriefingsPost
+      /: Orb.get Bard.allBriefingGet
+      /: Orb.post Bard.allBriefingActionPost
+      /: Orb.get Bard.allBriefingTextGet
+      /: Orb.post Skills.skillsPost
+      /: Orb.post Skills.skillActionPost
+      /: Orb.post Skills.projectSkillsPost
+      /: Orb.post Skills.projectSkillUsePost
       /: Orb.post Engineering.engineeringPost
       /: Orb.post Engineering.everyonePost
       /: Orb.post Engineering.priorityPost

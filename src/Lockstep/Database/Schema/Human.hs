@@ -20,6 +20,10 @@ humanTable =
   Entity.mkEntityTable "human" (O.coerceField Entity.entityIdField) $
     Human.Human
       <$> O.marshallField Human.humanDisplayName Human.displayNameField
+      <*> O.marshallField Human.humanProgressNotices Human.progressNoticesField
+      <*> O.marshallField Human.humanQuietFrom (Human.clockTimeField "quiet_from")
+      <*> O.marshallField Human.humanQuietUntil (Human.clockTimeField "quiet_until")
+      <*> O.marshallField Human.humanBriefingTime (Human.clockTimeField "briefing_time")
 
 humanIdField :: O.FieldDefinition O.NotNull Human.HumanId
 humanIdField =

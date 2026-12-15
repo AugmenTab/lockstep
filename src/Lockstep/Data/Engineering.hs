@@ -16,6 +16,7 @@ module Lockstep.Data.Engineering
   , ContractId (..)
   , Invocation (..)
   , InvocationId (..)
+  , invocationExchangeOf
   , InvocationState (..)
   , invocationStateText
   , invocationStateField
@@ -83,6 +84,7 @@ import Lockstep.Kernel.Identity
   , WorkUnitId (..)
   , WorkspaceId
   )
+import Lockstep.Kernel.Provider (Exchange (..), Options, Provider, mainRuntime)
 import Lockstep.Kernel.Queue (DependencyKind, dependencyKindText)
 import Lockstep.Kernel.Schedule (Allocation)
 
@@ -339,9 +341,35 @@ data Invocation
   -}
   , invocationMessage :: Maybe MessageId
   -- ^ the conversation reply it answers (none: a run's invocation)
+  , invocationRuntime :: Maybe T.Text
+  {- ^ the runtime of the account it was sent on (its account's runtime
+  name); none: before R5, the main account's
+  -}
+  , invocationProvider :: Provider
+  , invocationOptions :: Maybe Options
+  -- ^ the advanced options it was sent with (none: the CLI's defaults)
+  , invocationBudgetMicros :: Maybe Int64
+  {- ^ a metered invocation's bound on what it may spend (the CLI's own),
+  reserved of its account's day while it runs
+  -}
+  , invocationCostMicros :: Maybe Int64
+  -- ^ what the CLI said a metered invocation cost
+  , invocationInstructions :: Maybe T.Text
+  {- ^ what followed the role's own instructions, exactly as sent: its
+  Skills (with their names and revisions) and the person's guidance
+  -}
   }
 
 type instance Entity.EntityKey Invocation = InvocationId
+
+-- | Where the invocation is in the exchange: always through the account it was sent on.
+invocationExchangeOf :: Invocation -> Exchange
+invocationExchangeOf invocation =
+  Exchange
+    { exchangeRuntime = fromMaybe mainRuntime (invocationRuntime invocation)
+    , exchangeProvider = invocationProvider invocation
+    , exchangeName = invocationExchange invocation
+    }
 
 -- | How much of an invocation's usage the provider reported.
 data UsageReport

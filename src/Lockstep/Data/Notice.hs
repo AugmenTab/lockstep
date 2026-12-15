@@ -14,6 +14,7 @@ module Lockstep.Data.Notice
   ( NoticeKind (..)
   , noticeKindText
   , noticeKindLabel
+  , noticeInformational
   , Notice (..)
   , NoticeId (..)
   , NoticeRead (..)
@@ -22,6 +23,7 @@ module Lockstep.Data.Notice
   , episodeFromText
   ) where
 
+import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Data.Time.Format.ISO8601 qualified as ISO
@@ -39,6 +41,15 @@ data NoticeKind
     NoticeReview
   | -- | the Engineer proposed an implementation plan
     NoticePlan
+  | {- | a run waits on its provider account for something only a person can
+    do (sign in, connect, release, set or authorize spending), or an
+    invocation's end could not be confirmed: a warning no preference hides
+    -}
+    NoticeProvider
+  | {- | routine progress: an Engineer started a Work Unit, or a project's Ready
+    work all has results; in the Inbox only for a person who asked for it
+    -}
+    NoticeProgress
   deriving (Bounded, Enum, Eq)
 
 noticeKindText :: NoticeKind -> T.Text
@@ -49,6 +60,8 @@ noticeKindText kind =
       NoticeApproval -> "approval"
       NoticeReview -> "review"
       NoticePlan -> "plan"
+      NoticeProvider -> "provider"
+      NoticeProgress -> "progress"
 
 noticeKindLabel :: NoticeKind -> T.Text
 noticeKindLabel kind =
@@ -58,6 +71,13 @@ noticeKindLabel kind =
       NoticeApproval -> "Approval"
       NoticeReview -> "Ready for review"
       NoticePlan -> "Plan proposed"
+      NoticeProvider -> "Provider warning"
+      NoticeProgress -> "Progress"
+
+-- | An entry that tells, and is never answered: it never needs a response.
+noticeInformational :: NoticeKind -> Bool
+noticeInformational kind =
+  kind `L.elem` [NoticeProvider, NoticeProgress]
 
 data Notice
   = Notice

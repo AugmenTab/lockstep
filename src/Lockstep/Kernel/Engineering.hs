@@ -17,6 +17,7 @@ module Lockstep.Kernel.Engineering
   , Role (..)
   , roleText
   , roleLabel
+  , activityLabel
   , roleTools
   , Policy (..)
   , defaultPolicy
@@ -143,6 +144,8 @@ data Role
   | Reviewer
   | -- | the Engineer in a project's conversation (R4): it answers, it never changes anything
     Conversation
+  | -- | the Bard (R5): it writes a briefing from captured records; it reads, it never changes anything
+    Bard
   deriving (Bounded, Enum, Eq, Show)
 
 roleText :: Role -> T.Text
@@ -153,6 +156,7 @@ roleText role =
       Implementer -> "implementer"
       Reviewer -> "reviewer"
       Conversation -> "conversation"
+      Bard -> "bard"
 
 roleLabel :: Role -> T.Text
 roleLabel role =
@@ -162,6 +166,21 @@ roleLabel role =
       Implementer -> "Implementer"
       Reviewer -> "Reviewer"
       Conversation -> "Conversation"
+      Bard -> "Bard"
+
+{- | The activity a role's configuration is for, as Settings names it: the
+Planner's is Planning (an Engineer's plan proposal in the conversation is
+routed by it too, with the conversation's read-only tools).
+-}
+activityLabel :: Role -> T.Text
+activityLabel role =
+  T.pack $
+    case role of
+      Planner -> "Planning"
+      Implementer -> "Implementation"
+      Reviewer -> "Independent review"
+      Conversation -> "Conversation"
+      Bard -> "Bard"
 
 {- | The tools a role's invocation is given (R2-B4). Only the Implementer
 writes or runs commands; the Planner and the Reviewer only read, list and

@@ -20,7 +20,6 @@ module Lockstep.Components.Common
   , summaryRow
   , panel
   , feedback
-  , unavailablePanel
   ) where
 
 import Brigid.HTML.Attributes qualified as A
@@ -292,13 +291,3 @@ feedback kind message =
         T.pack ("<div class=\"" <> kind <> (if isError then " error" else "") <> "\" role=\"" <> (if isError then "alert" else "status") <> "\">")
           <> escape text
           <> T.pack "</div>"
-
--- | A section that names a capability honestly as not available yet.
-unavailablePanel :: T.Text -> T.Text -> E.ChildHTML parent grandparent
-unavailablePanel title body =
-  E.rawHTML $
-    T.pack "<section class=\"panel\"><div class=\"run-top\"><h2>"
-      <> escape title
-      <> T.pack "</h2><span class=\"pill\">Not available yet</span></div><p class=\"settings-intro\">"
-      <> escape body
-      <> T.pack "</p></section>"

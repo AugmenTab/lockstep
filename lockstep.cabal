@@ -38,8 +38,10 @@ source-repository head
 library
   exposed-modules:
       Lockstep.Admission
+      Lockstep.Bard
       Lockstep.Capacity
       Lockstep.Components.Attributes
+      Lockstep.Components.Bard
       Lockstep.Components.Board
       Lockstep.Components.Capacity
       Lockstep.Components.Common
@@ -51,9 +53,12 @@ library
       Lockstep.Components.Page
       Lockstep.Components.Pages
       Lockstep.Components.Planning
+      Lockstep.Components.Review
       Lockstep.Components.Setup
+      Lockstep.Components.Skills
       Lockstep.Config
       Lockstep.Conversation
+      Lockstep.Data.Bard
       Lockstep.Data.BranchName
       Lockstep.Data.CloneSource
       Lockstep.Data.Commit
@@ -71,9 +76,11 @@ library
       Lockstep.Data.Project
       Lockstep.Data.ProjectConfiguration
       Lockstep.Data.Repository
+      Lockstep.Data.Review
       Lockstep.Data.Roles
       Lockstep.Data.Schedule
       Lockstep.Data.Session
+      Lockstep.Data.Skill
       Lockstep.Data.Text
       Lockstep.Data.Workspace
       Lockstep.Data.WorkUnit
@@ -82,26 +89,32 @@ library
       Lockstep.Database.Functions
       Lockstep.Database.Migrate
       Lockstep.Database.Schema
+      Lockstep.Database.Schema.Bard
       Lockstep.Database.Schema.Conversation
       Lockstep.Database.Schema.Engineering
       Lockstep.Database.Schema.Human
       Lockstep.Database.Schema.Project
+      Lockstep.Database.Schema.Review
       Lockstep.Database.Schema.Schedule
       Lockstep.Database.Schema.Session
+      Lockstep.Database.Schema.Skill
       Lockstep.Database.Schema.WorkUnit
       Lockstep.Database.Triggers
+      Lockstep.Effects.Changes
       Lockstep.Effects.CommitView
       Lockstep.Effects.Git
       Lockstep.Effects.GitSupervisor
       Lockstep.Effects.Inventory
       Lockstep.Effects.Process
       Lockstep.Effects.Provider
+      Lockstep.Effects.Runtimes
       Lockstep.Effects.Sync
       Lockstep.Effects.Vm
       Lockstep.Engine
       Lockstep.Engine.Binding
       Lockstep.Engine.Machinery
       Lockstep.Engine.Prompts
+      Lockstep.Events
       Lockstep.Fields
       Lockstep.Foundation.Filesystem
       Lockstep.Handler
@@ -112,8 +125,10 @@ library
       Lockstep.Kernel.Identity
       Lockstep.Kernel.Inventory
       Lockstep.Kernel.Plan
+      Lockstep.Kernel.Provider
       Lockstep.Kernel.Queue
       Lockstep.Kernel.Repository
+      Lockstep.Kernel.Review
       Lockstep.Kernel.Runner
       Lockstep.Kernel.Schedule
       Lockstep.Mounts
@@ -121,7 +136,9 @@ library
       Lockstep.Planning
       Lockstep.Projects
       Lockstep.ProviderAccount
+      Lockstep.Review
       Lockstep.Routes
+      Lockstep.Routes.Bard
       Lockstep.Routes.Common
       Lockstep.Routes.Conversation
       Lockstep.Routes.Engineering
@@ -131,14 +148,17 @@ library
       Lockstep.Routes.Planning
       Lockstep.Routes.Projects
       Lockstep.Routes.Respond
+      Lockstep.Routes.Review
       Lockstep.Routes.Session
       Lockstep.Routes.Settings
+      Lockstep.Routes.Skills
       Lockstep.Routes.Work
       Lockstep.Runs
       Lockstep.Server
       Lockstep.Session
       Lockstep.Settings
       Lockstep.Setup
+      Lockstep.Skills
       Lockstep.Static
       Lockstep.Types
       Lockstep.Validation
@@ -183,6 +203,7 @@ library
     , scientific
     , shrubbery
     , string-interpolate
+    , tar
     , text
     , time
     , unix
@@ -191,6 +212,7 @@ library
     , vector
     , wai
     , warp
+    , zlib
   default-language: GHC2021
 
 executable lockstep
@@ -286,6 +308,7 @@ test-suite lockstep-unit
   other-modules:
       Lockstep.ConfigTest
       Lockstep.Data.CloneSourceTest
+      Lockstep.Data.SkillTest
       Lockstep.Engine.EndingTest
       Lockstep.Kernel.CandidateTest
       Lockstep.Kernel.EngineeringTest
@@ -295,9 +318,11 @@ test-suite lockstep-unit
       Lockstep.Kernel.QueueTest
       Lockstep.Kernel.RemoteTest
       Lockstep.Kernel.RepositoryTest
+      Lockstep.Kernel.ReviewTest
       Lockstep.Kernel.RunnerTest
       Lockstep.Kernel.ScheduleTest
       Lockstep.ProviderPanelTest
+      Lockstep.RoutingTest
       Lockstep.SetupTest
   hs-source-dirs:
       test/unit

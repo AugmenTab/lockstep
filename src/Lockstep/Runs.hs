@@ -19,6 +19,7 @@ module Lockstep.Runs
   , sha256Hex
   , plainName
   , repositoryPathOf
+  , repositoryOfProject
   ) where
 
 import Control.Applicative ((<|>))
@@ -116,7 +117,7 @@ activityOf :: DB.Entity E.Invocation -> IO Activity
 activityOf i = do
   let
     invocation = DB.entity i
-  stream <- readStream (E.invocationExchange invocation)
+  stream <- readStream (E.invocationExchangeOf invocation)
   pure
     Activity
       { activityRole = E.invocationRole invocation
@@ -232,9 +233,13 @@ plainName name =
 
 -- | The project's repository folder, as the service sees it.
 repositoryPathOf :: O.MonadOrville m => ProjectId -> m (Maybe FilePath)
-repositoryPathOf project = do
+repositoryPathOf project =
+  fmap (hostPathToFilePath . Repository.repositoryPath . DB.entity) <$> repositoryOfProject project
+
+-- | The project's repository record (its Engineer's).
+repositoryOfProject :: O.MonadOrville m => ProjectId -> m (Maybe (DB.Entity Repository.Repository))
+repositoryOfProject project = do
   engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project))
-  repository <- case engineer of
+  case engineer of
     Nothing -> pure Nothing
     Just e -> O.findFirstEntityBy DB.repositoryTable (O.where_ (O.fieldEquals DB.repositoryEngineerField (DB.entityKey e)))
-  pure (fmap (hostPathToFilePath . Repository.repositoryPath . DB.entity) repository)

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Builds the provider image (runtime/provider): the pinned Claude Code CLI
-# (2.1.312, its package checked against the registry's SHA-512), the invoker
-# and the tool bridge, tagged lockstep-provider:r2. Downloads the CLI package
-# from the npm registry (no package manager runs); contacts no model provider.
-# Prints the image id.
+# (2.1.312, its package checked against the registry's SHA-512), the pinned
+# Codex CLI (0.177.4, OpenAI's release binary checked against its SHA-256),
+# the invoker and the tool bridge, tagged lockstep-provider:r5. Downloads the
+# two CLIs (no package manager runs); contacts no model provider. Prints the
+# image id.
 #
 #   scripts/provider-image
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tag=lockstep-provider:r2
+tag=lockstep-provider:r5
 docker build --quiet --tag "$tag" runtime/provider >/dev/null
 docker image inspect --format '{{.Id}}' "$tag"

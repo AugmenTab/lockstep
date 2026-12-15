@@ -59,6 +59,7 @@ module Lockstep.Projects
   , setRepositoryWrite
   , allowVersionControl
   , lockFolders
+  , workspaceProjects
   , seenGitDirectory
   ) where
 

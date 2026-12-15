@@ -38,6 +38,7 @@ import System.Log.FastLogger qualified as FL
 import Text.Show (show)
 import UnliftIO qualified
 
+import Lockstep.Bard (recoverBard, runBard)
 import Lockstep.Capacity (ensureInstallation, fromVmAllocation)
 import Lockstep.Components.Page (bareDocument, renderPage)
 import Lockstep.Config qualified as Config
@@ -102,6 +103,8 @@ serveWith makeMachinery config = do
       recoverRuns engine
       -- A conversation reply it left waiting or being answered is never sent again by itself.
       recoverConversations engine
+      -- A briefing it left being written is not completed, and is never written again by itself.
+      recoverBard engine
       -- Inbox entries for what waits now but began before the Inbox recorded it.
       O.runOrville pool backfillNotices
       O.runOrville pool (recheckFolders stateDirectory)
@@ -114,8 +117,9 @@ serveWith makeMachinery config = do
       UnliftIO.withAsync (reconciler logger pool stateDirectory) $ \_ ->
         UnliftIO.withAsync (runEngine engine) $ \_ ->
           UnliftIO.withAsync (runConversations engine) $ \_ ->
-            Warp.runSettings settings (securityHeaders (guard server (app config orvilleState logger pool)))
-              `UnliftIO.finally` finishLogger
+            UnliftIO.withAsync (runBard engine) $ \_ ->
+              Warp.runSettings settings (securityHeaders (guard server (app config orvilleState logger pool)))
+                `UnliftIO.finally` finishLogger
       pure (Right ())
 
 {- | Prepares repositories whose folders have become available, every two

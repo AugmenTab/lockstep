@@ -22,25 +22,27 @@ module Lockstep.Components.Capacity
 import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Data.List qualified as L
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Text.Show (show)
 
-import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..), effectiveRoles, fromVmAllocation, overridableRoles, overrideFor, roleOrigin)
+import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..), Spend (..), effectiveRoles, fromVmAllocation, microsText, overridableRoles, overrideFor)
 import Lockstep.Components.Attributes (ariaLabel, classes, submitType)
-import Lockstep.Components.Common (Choice (..), Option (..), checkList, pill, postForm, selectField, summaryRow, textField)
+import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Schedule qualified as S
+import Lockstep.Data.Skill (Skill, SkillOff)
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Vm qualified as Vm
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Engineering (Role, effortText, modelText, roleLabel)
-import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Kernel.Engineering (Role (..), Stage (Implementing, Planning, Reviewing), activityLabel, effortText, modelText, stageLabel)
+import Lockstep.Kernel.Identity (ProjectId, identityText)
+import Lockstep.Kernel.Provider (AuthKind (..), Options (..), Provider (..), authKindLabel, authKindText, providerLabel, providerText, verbosityText)
 import Lockstep.Kernel.Queue (Edge (..))
 import Lockstep.Kernel.Schedule
   ( Allocation (..)
@@ -125,6 +127,7 @@ engineerRow setting installation place state =
           , pill (if stateWriting state then "working" else "paused") (if stateWriting state then "Working" else intentLabel intent)
           ]
       , summaryRow "Now" (decisionText (stateDecision state))
+      , E.div [] (currentWork installation state)
       , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (skippedText state))
       , summaryRow "Development VM" (allocationLabel (stateAllocation state) <> maybe " (installation's size)" (const " (its own size)") (Engineer.engineerAllocation engineer))
       , E.div [] (fmap (uncurry summaryRow) (roleRows setting installation engineer))
@@ -138,20 +141,80 @@ engineerRow setting installation place state =
           )
       ]
 
+{- | Each run the Engineer has now: its Work Unit, its step and for how long,
+its attempts and tokens so far (and whether some usage is unknown), the
+account and model its step's activity was fixed with when the run started
+(not today's settings), and what it waits for.
+-}
+currentWork :: Installation -> EngineerState -> [Child E.Section]
+currentWork installation state =
+  [summaryRow (titleOf (DB.entity r)) (detail (DB.entity r)) | r <- stateRuns state]
+ where
+  accounts = fmap fst (installationAccounts installation)
+  titleOf run =
+    maybe "A Work Unit" (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) (L.find ((== Eng.runUnitId run) . DB.entityKey) (queueUnits (stateQueue state)))
+  detail run =
+    stageLabel (Eng.runStage run)
+      <> " for "
+      <> durationText (Time.diffUTCTime (installationNow installation) (Eng.runStageSince run))
+      <> " \183 attempt "
+      <> number (Eng.runAttempts run)
+      <> " of "
+      <> number (Eng.runLimitAttempts run)
+      <> " \183 "
+      <> number (Eng.runTokens run)
+      <> " of "
+      <> number (Eng.runLimitTokens run)
+      <> " tokens"
+      <> (if Eng.runUsageUnknown run then " (some usage unknown)" else "")
+      <> maybe "" (" \183 " <>) (activityOf run)
+      <> (if T.null (Eng.runWaiting run) then "" else " \183 " <> Eng.runWaiting run)
+  activityOf run = do
+    role <- stageRole (Eng.runStage run)
+    config <- L.find ((== role) . S.configRole) (fromMaybe [] (Eng.runRoles run))
+    let
+      account =
+        maybe
+          "a removed account"
+          (\a -> S.accountLabel (DB.entity a) <> " (" <> providerLabel (S.accountProvider (DB.entity a)) <> ")")
+          (L.find ((== S.configAccount config) . DB.entityKey) accounts)
+    pure (activityLabel role <> " on " <> account <> ", " <> modelText (S.configModel config))
+
+-- | The activity whose model call a step makes, if it makes one.
+stageRole :: Stage -> Maybe Role
+stageRole stage =
+  case stage of
+    Planning -> Just Planner
+    Implementing -> Just Implementer
+    Reviewing -> Just Reviewer
+    _ -> Nothing
+
+-- | A duration as a person reads it: seconds, minutes, or hours and minutes.
+durationText :: Time.NominalDiffTime -> T.Text
+durationText d
+  | seconds < 60 = number seconds <> " s"
+  | seconds < 3600 = number (seconds `div` 60) <> " min"
+  | otherwise = number (seconds `div` 3600) <> " h " <> number ((seconds `mod` 3600) `div` 60) <> " min"
+ where
+  seconds = max 0 (floor (Time.nominalDiffTimeToSeconds d)) :: Integer
+
 -- | Each activity with the model it will use and where that comes from.
 roleRows :: Eng.ProviderSetting -> Installation -> Engineer.Engineer -> [(T.Text, T.Text)]
 roleRows setting installation engineer =
   case L.find ((== S.mainAccountName) . S.accountName . DB.entity . fst) (installationAccounts installation) of
     Nothing -> []
     Just (main, _) ->
-      [ ( roleLabel (S.configRole config)
-        , modelText (S.configModel config)
-            <> maybe "" ((" \183 effort " <>) . effortText) (S.configEffort config)
+      [ ( activityLabel (S.configRole config)
+        , maybe "a removed account" (S.accountLabel . DB.entity) (L.find ((== S.configAccount config) . DB.entityKey) accounts)
             <> " \183 "
-            <> roleOrigin setting (Just engineer) (S.configRole config)
+            <> modelText (S.configModel config)
+            <> maybe "" ((" \183 effort " <>) . effortText) (S.configEffort config)
+            <> maybe "" (" \183 " <>) (S.configOrigin config)
         )
-      | config <- effectiveRoles setting engineer (DB.entityKey main)
+      | config <- effectiveRoles setting accounts (Just engineer) (DB.entityKey main)
       ]
+ where
+  accounts = fmap fst (installationAccounts installation)
 
 -- Resource limits ----------------------------------------------------------------------
 
@@ -227,26 +290,56 @@ hostSize measured =
 
 -- Provider accounts ----------------------------------------------------------------------
 
--- | The connected account's limits and what it used.
-accountSettings :: Maybe Installation -> [Child E.Division]
-accountSettings found =
+{- | Every provider account: its sign-in (given, as the CLI's own flow shows
+it), its limits and what it used, then a form to add another.
+-}
+accountSettings :: Maybe Installation -> (DB.Entity S.ProviderAccount -> [Child E.Division]) -> [Child E.Division]
+accountSettings found signInOf =
   case found of
     Nothing -> [notSetUp]
     Just installation ->
-      fmap
-        (accountPanel (installationNow installation))
-        (L.filter (S.accountConnected . DB.entity . fst) (installationAccounts installation))
+      E.section
+        [classes "panel"]
+        [ E.h2 [] [E.text "Provider accounts"]
+        , E.p [classes "settings-intro"] [E.text "Each account is one provider CLI (Claude Code or Codex) signed in with its own credentials, in a runtime of its own; Engineers on different accounts work at the same time. An activity uses the account chosen for it in Model configuration. Lockstep never moves work to another account by itself, except to a fallback you chose for an activity, and never to paid use you did not set up."]
+        ]
+        : L.concatMap
+          (\(entity, use) -> signInOf entity <> [accountPanel (installationNow installation) (entity, use)])
+          (installationAccounts installation)
+          <> [addAccountPanel]
+
+-- | A new account: its short name, label, provider and how it pays.
+addAccountPanel :: Child E.Division
+addAccountPanel =
+  E.section
+    [classes "panel"]
+    [ E.h2 [] [E.text "Add an account"]
+    , E.p [classes "settings-intro"] [E.text "Its runtime starts once it is added; then sign it in above. A Codex account signs in with a ChatGPT plan; Codex API keys are not supported. A metered Claude account (Claude Console) sends nothing until you set its daily spending limit."]
+    , E.form
+        [A.customAttribute "method" "post", A.action (Common.saveSettingsSectionLink Providers)]
+        [ E.div
+            [classes "setting-fields"]
+            [ textField F.accountNameField "Short name" "" "Lowercase letters and digits, starting with a letter (for example claude2 or codex1). It names the account's runtime and cannot change." "" [A.required]
+            , textField F.accountLabelField "Label" "" "How the account is shown, for example Personal Claude Max." "" [A.required]
+            , selectField F.accountProviderField "Provider" (providerText ClaudeCode) [Option (providerText p) (providerLabel p) True | p <- [minBound .. maxBound]] "" []
+            , selectField F.authKindField "Pays with" (authKindText Subscription) [Option (authKindText k) (authKindLabel k) True | k <- [minBound .. maxBound]] "" []
+            ]
+        , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text "Add account"]]
+        ]
+    ]
 
 accountPanel :: Time.UTCTime -> (DB.Entity S.ProviderAccount, AccountUse) -> Child E.Division
 accountPanel now (entity, use) =
   let
     account = DB.entity entity
+    key = DB.entityKey entity
     resting = L.find (> now) (S.accountCooldownUntil account)
+    metered = S.accountAuth account == Metered
   in
     E.section
       [classes "panel"]
       [ E.h2 [] [E.text (S.accountLabel account <> ": limits and use")]
-      , E.p [classes "settings-intro"] [E.text "Every Engineer shares this account. Lockstep never switches to another account or to paid API use."]
+      , E.p [classes "settings-intro"] [E.text "Every Engineer configured with this account shares it."]
       , summaryRow "Invocations running" (number (useRunning use) <> " of " <> number (S.accountConcurrency account))
       , summaryRow
           "Tokens used"
@@ -268,31 +361,78 @@ accountPanel now (entity, use) =
             E.div
               []
               [ summaryRow "Held" ("since " <> utc since <> " \183 the provider kept saying the account reached a limit, so nothing is sent on it")
-              , postForm (Common.providerActionLink ReleaseHoldAction) [E.button [submitType, classes "outline"] [E.text "Release the hold"]]
+              , postForm (Common.providerActionLink key ReleaseHoldAction) [E.button [submitType, classes "outline"] [E.text "Release the hold"]]
               ]
-      , maybe E.noElement (summaryRow "Sign-in refused" . (<> " \183 sign in again above, then press Check again") . utc) (S.accountSignInNeeded account)
+      , maybe
+          E.noElement
+          (summaryRow "Sign-in not confirmed" . (<> " \183 nothing is sent on it until a check confirms it is signed in the way it is authorized to pay (sign in above if needed, then press Check again)") . ("since " <>) . utc)
+          (S.accountSignInNeeded account)
       , maybe E.noElement (summaryRow "Resting until" . utc) resting
       , if T.null (S.accountLastLimit account) then E.noElement else summaryRow "Last limit" (S.accountLastLimit account)
+      , if metered
+          then summaryRow "Spending" (maybe "no daily limit set, so nothing is sent on it" (\l -> "daily limit " <> microsText l) (S.accountSpendLimitMicros account) <> " \183 each invocation at most " <> microsText (fromMaybe S.defaultInvocationCap (S.accountInvocationCapMicros account)))
+          else E.noElement
+      , if metered
+          then
+            let
+              spend = useSpend use
+            in
+              E.div
+                []
+                [ summaryRow "Spent today (UTC)" (microsText (spendKnown spend) <> " reported by the provider" <> (if spendUnknown spend > 0 then ", and more not reported" else ""))
+                , summaryRow "Reserved now" (microsText (spendReserved spend) <> " by its invocations running (each its bound)")
+                , if spendUnknown spend > 0
+                    then E.p [classes "small"] [E.text (number (spendUnknown spend) <> " invocations that started ended without saying what they cost: what was spent is unknown, so nothing more is sent until you authorize spending again below.")]
+                    else E.noElement
+                , if spendOverrun spend > 0
+                    then E.p [classes "small"] [E.text (number (spendOverrun spend) <> " invocations said they cost more than they were authorized to spend (the provider's own bound was passed): their cost is counted as reported, and nothing more is sent until you authorize spending again below.")]
+                    else E.noElement
+                ]
+          else E.noElement
       , E.form
-          [A.customAttribute "method" "post", A.action (Common.saveSettingsSectionLink Providers)]
+          [A.customAttribute "method" "post", A.action (Common.providerActionLink key SaveAccountAction)]
           [ E.div
               [classes "setting-fields"]
-              [ textField F.concurrencyField "Invocations at once" (number (S.accountConcurrency account)) "1 to 5, for all Engineers together." "" [A.required]
-              , textField F.allowanceField "Token allowance" (maybe "" number (S.accountAllowance account)) "For all runs together; blank: only each run's own allowance applies." "" []
-              , checkList
-                  F.renewAllowanceField
-                  [ Choice
-                      { choiceValue = "on"
-                      , choiceTitle = "Start counting again from now"
-                      , choiceHint = "Use that has ended, known or unknown, no longer counts against the allowance; invocations still running count in the new one."
-                      , choiceSelected = False
-                      , choiceAvailable = True
-                      }
-                  ]
-              ]
+              ( [ textField F.accountLabelField "Label" (S.accountLabel account) "" "" [A.required]
+                , textField F.concurrencyField "Invocations at once" (number (S.accountConcurrency account)) "1 to 5, for all Engineers together." "" [A.required]
+                , textField F.allowanceField "Token allowance" (maybe "" number (S.accountAllowance account)) "For all runs together; blank: only each run's own allowance applies." "" []
+                ]
+                  <> ( if metered
+                         then
+                           [ textField F.spendLimitField "Daily spending limit (USD)" (maybe "" dollars (S.accountSpendLimitMicros account)) "What its invocations may spend in a day (UTC) together; blank: nothing is sent." "" []
+                           , textField F.invocationCapField "Per invocation at most (USD)" (dollars (fromMaybe S.defaultInvocationCap (S.accountInvocationCapMicros account))) "Each invocation is stopped by Claude Code when it would spend more." "" [A.required]
+                           ]
+                         else []
+                     )
+                  <> [ checkList
+                         F.renewAllowanceField
+                         [ Choice
+                             { choiceValue = "on"
+                             , choiceTitle = "Start counting again from now"
+                             , choiceHint = "Use that has ended, known or unknown, no longer counts against the allowance; invocations still running count in the new one." <> (if metered then " For a metered account this also authorizes spending again after an invocation whose cost was not reported." else "")
+                             , choiceSelected = False
+                             , choiceAvailable = True
+                             }
+                         ]
+                     ]
+              )
           , E.div [classes "setting-footer"] [E.button [submitType, classes "primary"] [E.text "Save"]]
           ]
+      , E.div
+          [classes "actions"]
+          [ if isJust (S.accountDisconnectedAt account)
+              then postForm (Common.providerActionLink key ReconnectAction) [E.button [submitType, classes "outline"] [E.text "Connect again"]]
+              else postForm (Common.providerActionLink key DisconnectAction) [E.button [submitType, classes "outline"] [E.text "Disconnect"]]
+          ]
       ]
+
+-- | Millionths of a dollar as typed in a form: "2.50".
+dollars :: Int64 -> T.Text
+dollars micros =
+  let
+    (whole, part) = (micros `div` 10000) `divMod` 100
+  in
+    number whole <> "." <> T.justifyRight 2 '0' (number part)
 
 utc :: Time.UTCTime -> T.Text
 utc =
@@ -300,30 +440,80 @@ utc =
 
 -- Models -----------------------------------------------------------------------------------
 
--- | Each activity's own model and effort; blank is inherited, as the hint says.
-roleFields :: Maybe [S.RoleOverride] -> (Role -> T.Text) -> [Child grandparent]
-roleFields overrides inherited =
-  L.concatMap fields overridableRoles
+{- | Each activity's own account, model, effort and advanced options; blank is
+inherited, as each hint says. Options a provider does not offer are refused
+when saved, each saying why.
+-}
+roleFields :: [DB.Entity S.ProviderAccount] -> Maybe [S.RoleOverride] -> (Role -> T.Text) -> [Child grandparent]
+roleFields accounts overrides inherited =
+  fmap fields overridableRoles
  where
+  accountOptions =
+    [ Option (identityText (DB.entityKey a)) (S.accountLabel (DB.entity a) <> " (" <> providerLabel (S.accountProvider (DB.entity a)) <> (if S.accountConnected (DB.entity a) then ")" else ", not connected)")) True
+    | a <- accounts
+    ]
+  whole = maybe "" number
+  fallbackValue choice =
+    case choice of
+      S.FallbackTo a -> identityText a
+      S.FallbackOff -> "off"
   fields role =
     let
       own = overrideFor role overrides
+      options = own >>= S.overrideOptions
+      label part = activityLabel role <> " " <> part
     in
-      [ textField (F.roleModelField role) (roleLabel role <> " model") (maybe "" modelText (own >>= S.overrideModel)) ("Blank: " <> inherited role) "" []
-      , selectField
-          (F.roleEffortField role)
-          (roleLabel role <> " effort")
-          (maybe "" effortText (own >>= S.overrideEffort))
-          (Option "" "Inherited" True : fmap (\e -> Option (effortText e) (effortText e) True) [minBound .. maxBound])
-          ""
-          []
-      ]
+      E.div
+        [classes "activity-config"]
+        [ E.h3 [] [E.text (activityLabel role)]
+        , E.div
+            [classes "setting-fields"]
+            [ selectField (F.roleAccountField role) (label "account") (maybe "" identityText (own >>= S.overrideAccount)) (Option "" "Inherited" True : accountOptions) "Blank: inherited (the installation's, else the main account)." []
+            , textField (F.roleModelField role) (label "model") (maybe "" modelText (own >>= S.overrideModel)) ("Blank: " <> inherited role <> ". Claude Code takes an alias or model name; Codex one of its models, such as gpt-6.3-astra.") "" []
+            , selectField
+                (F.roleEffortField role)
+                (label "effort")
+                (maybe "" effortText (own >>= S.overrideEffort))
+                (Option "" "Inherited" True : fmap (\e -> Option (effortText e) (effortText e) True) [minBound .. maxBound])
+                "Codex takes low to max."
+                []
+            ]
+        , E.details
+            []
+            [ E.summary [] [E.text "Advanced options"]
+            , E.div
+                [classes "setting-fields"]
+                [ textField (F.roleContextField role) (label "context window (tokens)") (whole (options >>= optionContextTokens)) "Blank: inherited, else the model's own. Claude Code 50,000 to 1,000,000; Codex 50,000 up to the model's largest." "" []
+                , textField (F.roleCompactField role) (label "compact at (tokens)") (whole (options >>= optionCompactTokens)) "When the CLI summarizes earlier context. Claude Code 100,000 to 1,000,000; Codex 20,000 up to the context window." "" []
+                , textField (F.roleOutputField role) (label "output limit (tokens)") (whole (options >>= optionOutputTokens)) "Per response. Claude Code only: 4,000 to 128,000." "" []
+                , selectField
+                    (F.roleVerbosityField role)
+                    (label "verbosity")
+                    (maybe "" verbosityText (options >>= optionVerbosity))
+                    (Option "" "Inherited" True : fmap (\v -> Option (verbosityText v) (verbosityText v) True) [minBound .. maxBound])
+                    "Codex only."
+                    []
+                , selectField
+                    (F.roleFallbackField role)
+                    (label "fallback account")
+                    (maybe "" fallbackValue (own >>= S.overrideFallback))
+                    (Option "" "Inherited" True : Option "off" "Off (none, whatever is inherited)" True : accountOptions)
+                    "Used only while the activity's own account cannot take work (disconnected, signed out, held or resting). It must be a subscription account of the same provider offering the same model: another is refused when saved. Blank: inherited (none unless the installation chose one)."
+                    []
+                , areaField (F.roleGuidanceField role) (label "guidance") (maybe "" optionGuidance options) "Added below the activity's fixed instructions, which it cannot change; at most 4,000 characters. Blank: inherited." "" []
+                ]
+            ]
+        ]
 
 -- | What an Engineer inherits from the installation.
 data Inherited
   = Inherited
   { inheritedSetting :: Eng.ProviderSetting
   , inheritedVm :: Allocation
+  , inheritedAccounts :: [DB.Entity S.ProviderAccount]
+  , inheritedSkills :: [DB.Entity Skill]
+  -- ^ every Skill, the installation's and each project's
+  , inheritedSkillsOff :: [DB.Entity SkillOff]
   }
 
 -- | One Engineer's own models and VM size, on its project's Settings.
@@ -339,8 +529,8 @@ engineerConfiguration inherited project engineer =
   in
     E.form
       [classes "panel", A.customAttribute "method" "post", A.action (Common.engineerConfigurationLink project)]
-      [ E.p [classes "small"] [E.text "Anything left blank is the installation's. A run keeps what it started with; changes apply to the next one."]
-      , E.div [classes "setting-fields"] (roleFields (Engineer.engineerOverrides engineer) installationModel)
+      [ E.p [classes "small"] [E.text "A project has one Engineer: these are its settings, for this project only. Anything left blank is the installation's. A run keeps what it started with; changes apply to the next one, and to the project's conversation, plans and briefings from their next model call."]
+      , E.div [] (roleFields (inheritedAccounts inherited) (Engineer.engineerOverrides engineer) installationModel)
       , E.div
           [classes "setting-fields"]
           [ textField F.cpusField "Development VM CPUs" (size allocationCpus) ("Blank: " <> number (allocationCpus vm)) "" []
