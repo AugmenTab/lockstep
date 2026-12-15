@@ -40,12 +40,15 @@ import Text.Show (show)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (finally, tryAny)
 
-import Lockstep.Bard (BardScope (..), BardView (..), acknowledgeBriefing, askBriefing, loadBard, sourceLimit)
+import Lockstep.Bard (BardScope (..), BardView (..), Covered (..), acknowledgeBriefing, askBriefing, briefingCovers, briefingOf, legacyRefusal, loadBard, sourceLimit)
 import Lockstep.Capacity
   ( AccountUse (..)
   , Authority (..)
   , ScheduleView (..)
+  , Spend (..)
+  , accountNeedsPerson
   , accountOf
+  , accountSpend
   , accountUse
   , addAccount
   , beginAuthChange
@@ -224,7 +227,10 @@ tests =
     , testCase "R5 review B2: the Bard's admission waits for a folder publication, its admitted call is never settled by the idle loop, and it keeps to what it reserved" bardShared
     , testCase "R5 review B2: Codex usage is final only when every turn reported it validly; otherwise the answer is unused and the account waits, while another account's work goes on" codexUsageHonest
     , testCase "R5 review B3: a reply, a plan and a briefing follow the same fallback policy as a run; explicit Off, an invalid fallback or an explicit incompatible model makes it wait, saying why" fallbackEverywhere
-    , testCase "R5 review B5: a briefing gives whole events that fit and covers only those, says what it left out, never covers a late commit; first check-ins at once, failed and cancelled briefings, and all projects with per-project checkpoints and sources" bardBoundaries
+    , testCase "R5 review B5: a briefing gives whole events that fit and covers only those, says what it left out, never covers a late commit; first check-ins at once, failed and cancelled briefings, and all projects with per-project checkpoints and sources; a briefing saved before covers were kept is readable but never checked in" bardBoundaries
+    , testCase "R5 review 2 B1: through Settings, a check from before a sign-out never lifts its gate, nothing is admitted while it runs, a new sign-in ends it first, and a code goes only to the sign-in the page named" authChangeIdentity
+    , testCase "R5 review 2 B2: a refusal before the CLI started is known to have used and cost nothing when settled after a stop; one that started stays unknown" recoveredRefusal
+    , testCase "R5 review 2 B2: a metered invocation that reports costing more than its bound is not used, and holds its account until spending is authorized again, for a run and a briefing alike; another account's work goes on" costOverrunHeld
     , testCase "R5 review B4: marks and feedback bind the exact result and file shown; a delivery is offered (again) only while its result is current and accepted, and its receipt is the person's word" reviewBoundAndDelivered
     ]
 
@@ -1954,27 +1960,281 @@ receiptsAreProof =
     orville setup (requestStop key)
     _ <- reaches setup key Stopped
     pure ()
- where
-  -- The run's invocation that is not one of these, once its request is in the exchange (up to 60 s).
-  requested setup key invocationsOf known = do
+
+{- | R5 review 2 (B2): a metered invocation's reported cost is held to the
+bound it was sent with, by every activity alike. A Planner that says it cost
+\$0.65 against a $0.10 bound: its answer is not used, its cost is recorded as
+reported, and the run waits for a person, saying why. Nothing more is sent on
+the account (a briefing waits) until the person authorizes spending again,
+while another account's work goes on. Authorized again, a briefing that also
+passes its bound fails the same way, and the account is held again.
+-}
+costOverrunHeld :: Assertion
+costOverrunHeld =
+  withEngine $ \setup -> do
+    console <- orville setup (addAccount "console" "Console" ClaudeCode Metered) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn console Nothing True)
+    orville setup (saveAccountOf console (\a -> a {S.accountSpendLimitMicros = Just 5000000, S.accountInvocationCapMicros = Just 100000}))
+    (project, _) <- readyProject setup "Overrun"
+    (other, _) <- readyProject setup "Elsewhere"
+    orville setup (configureEngineer project (Just (fmap (\role -> S.RoleOverride role Nothing Nothing (Just console) Nothing Nothing) [Planner, Implementer, Reviewer, Bard])) Nothing)
+    unit <- addUnit setup project "Paid"
+    otherUnit <- addUnit setup other "Free"
+    o <- owner setup
     let
-      look = do
-        names <- L.filter (`L.notElem` known) . fmap E.invocationExchange <$> invocationsOf
-        case names of
-          name : _ -> do
-            present <- doesFileExist (exchangeRoot <> "/" <> T.unpack name <> "/request.json")
-            pure (if present then Just name else Nothing)
-          [] -> pure Nothing
-      go remaining = do
-        found <- look
-        case found of
-          Just name -> pure name
-          Nothing
-            | remaining <= (0 :: Int) -> do
-                run <- runOf setup key
-                assertFailure ("no request of an invocation after " <> show (L.length known) <> " others; the run is " <> T.unpack (stageText (E.runStage run)) <> ": " <> T.unpack (E.runMessage run))
-            | otherwise -> threadDelay 100000 >> go (remaining - 1)
-    go 600
+      fixture = setupFixture setup
+      human = DB.entityKey (ownerHuman o)
+      costing micros step directory cancel = (\r -> r {M.roleCostMicros = Just micros}) <$> step directory cancel
+      consoleCalls = fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationAccountField (Just console)) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
+      overruns = do
+        now <- Time.getCurrentTime
+        orville setup (accountOf console) >>= maybe (assertFailure "no account") (fmap spendOverrun . orville setup . (`accountSpend` now))
+    script fixture [(Planner, costing 650000 (simpleContract "paid" "test -f paid.txt" "tests/paid.sh" ["paid.txt"]))]
+    r <- started setup project unit
+    waiting <- reaches setup r Attention
+    assertBool ("the run says why: " <> T.unpack (E.runMessage waiting)) ("costing $0.65, more than the $0.10 it was authorized to spend" `T.isInfixOf` E.runMessage waiting)
+    planned <- consoleCalls
+    assertEqual "its cost is recorded as reported, over its bound" [(E.OutcomeOverLimit, Just 100000, Just 650000)] (fmap (\i -> (E.invocationOutcome i, E.invocationBudgetMicros i, E.invocationCostMicros i)) planned)
+    assertEqual "its answer was not used: nothing was implemented" 0 . L.length =<< promptsTo fixture Implementer
+    assertEqual "the account counts the overrun" 1 =<< overruns
+    assertBool "and needs a person" =<< orville setup (accountNeedsPerson console)
+    -- Nothing more is sent on it: a briefing on it waits.
+    script fixture [(Bard, costing 300000 (answering (briefed "Costly.")))]
+    briefing <- orville setup (askBriefing human (OneProject project) T.empty) >>= either (assertFailure . T.unpack) pure
+    -- Another account's work goes on meanwhile.
+    script
+      fixture
+      [ (Planner, simpleContract "free" "test -f free.txt" "tests/free.sh" ["free.txt"])
+      , (Implementer, candidate [("free.txt", "free")])
+      , (Reviewer, accept)
+      ]
+    elsewhere <- started setup other otherUnit
+    void (reaches setup elsewhere Accepted)
+    assertEqual "nothing more was sent on the held account" 1 . L.length =<< consoleCalls
+    assertEqual "the briefing waits" (Just BriefingQueued) . fmap briefingState =<< briefingNow setup briefing
+    -- The person authorizes spending again: the briefing is sent, and passes its bound too.
+    now <- Time.getCurrentTime
+    orville setup (saveAccountOf console (\a -> a {S.accountAllowanceSince = now}))
+    untilWithin 60 "the briefing to end" ((== Just BriefingFailed) . fmap briefingState <$> briefingNow setup briefing)
+    failed <- briefingNow setup briefing >>= maybe (assertFailure "the briefing is gone") pure
+    assertBool ("the briefing says why: " <> T.unpack (briefingDetail failed)) ("more than the $0.10 it was authorized to spend" `T.isInfixOf` briefingDetail failed)
+    assertEqual "its answer is not used" Nothing (briefingOutput failed)
+    briefed' <- L.drop 1 <$> consoleCalls
+    assertEqual "the Bard's cost is recorded as reported" [(Bard, E.OutcomeOverLimit, Just 300000)] (fmap (\i -> (E.invocationRole i, E.invocationOutcome i, E.invocationCostMicros i)) briefed')
+    assertEqual "the account is held again" 1 =<< overruns
+
+{- | R5 review 2 (B1): a sign-in change has an identity, through the real
+Settings actions, the real invoker and a stand-in CLI held where the test
+says. A check held with the old credentials' answer while a sign-out begins
+never lifts the gate that sign-out set; nothing is admitted on the account
+while it runs, and Check again is refused until it has ended. A new sign-in
+first ends the sign-out still running, confirmed, and begins only then. A code
+goes only to the sign-in the page named, while it is the account's current
+one; that sign-in's own check, after it ended, lifts the gate, and the work
+waiting on the account goes on.
+-}
+authChangeIdentity :: Assertion
+authChangeIdentity =
+  withEngine $ \setup -> withInvoker standIn $ do
+    for_ [holdStatus, holdLogin, holdLogout, statusSaid, codeGiven] removePathForcibly
+    account <- DB.entityKey <$> theAccount setup
+    (project, _) <- readyProject setup "Credentials"
+    unit <- addUnit setup project "Held"
+    let
+      fixture = setupFixture setup
+      act name = post (setupService setup) (Just (setupCookie setup)) ("/settings/accounts/" <> T.unpack (identityText account) <> "/" <> name)
+      gate = (>>= S.accountSignInNeeded . DB.entity) <$> orville setup (accountOf account)
+      lastChange = (>>= S.accountAuthChange . DB.entity) <$> orville setup (accountOf account)
+      says = BS.writeFile statusSaid
+      hold file = BS.writeFile file ""
+      statusAsked = do
+        names <- L.filter ("status-" `L.isPrefixOf`) <$> listDirectory exchangeRoot
+        or <$> traverse (\n -> (&&) <$> doesFileExist (exchangeRoot <> "/" <> n <> "/started.json") <*> (not <$> doesFileExist (exchangeRoot <> "/" <> n <> "/exit.json"))) names
+    says signedIn'
+    first <- act "status" []
+    assertEqual "a check with nothing changing is answered" 303 (replyStatus first)
+    assertBool "and confirms the sign-in" . isNothing =<< gate
+    {- Two checks at once: the first, told it is signed out, is held while a
+    second, told it is signed in, is answered and lifts the gate. Let go, the
+    first reads its own answer, not the second's, and holds the account. -}
+    says signedOut'
+    BS.writeFile holdStatus signedOut'
+    withAsync (act "status" []) $ \outCheck -> do
+      until' "the first check's status to run" statusAsked
+      says signedIn'
+      inCheck <- act "status" []
+      assertEqual "the second check is answered while the first is held" 303 (replyStatus inCheck)
+      assertBool "and its answer lifts the gate" . isNothing =<< gate
+      removePathForcibly holdStatus
+      void (wait outCheck)
+    assertBool "the first check's own answer, signed out, holds the account" . isJust =<< gate
+    again <- act "status" []
+    assertEqual "checked again" 303 (replyStatus again)
+    assertBool "the sign-in is confirmed again" . isNothing =<< gate
+    -- A check held with the old credentials' answer, while a sign-out begins.
+    BS.writeFile holdStatus signedIn'
+    withAsync (act "status" []) $ \oldCheck -> do
+      until' "the old check's status to run" statusAsked
+      hold holdLogout
+      withAsync (act "sign-out" []) $ \signingOut -> do
+        until' "the sign-out to be begun" (isJust <$> lastChange)
+        logout <- lastChange >>= maybe (assertFailure "no sign-out recorded") pure
+        says signedOut'
+        assertBool "the sign-out holds the account" . isJust =<< gate
+        removePathForcibly holdStatus
+        old <- wait oldCheck
+        assertEqual "the old check is answered" 303 (replyStatus old)
+        assertBool "but its answer, from before the sign-out, does not lift the gate" . isJust =<< gate
+        -- Nothing is admitted on the account while the sign-out runs.
+        script
+          fixture
+          [ (Planner, simpleContract "held" "test -f held.txt" "tests/held.sh" ["held.txt"])
+          , (Implementer, candidate [("held.txt", "held")])
+          , (Reviewer, accept)
+          ]
+        r <- started setup project unit
+        until' "the run to wait for the sign-in" (("sign-in has expired or is not confirmed" `T.isInfixOf`) . E.runWaiting <$> runOf setup r)
+        threadDelay 2000000
+        assertEqual "nothing was sent" 0 . L.length =<< promptsTo fixture Planner
+        refused <- act "status" []
+        assertEqual "Check again is refused while the sign-out runs" 409 (replyStatus refused)
+        assertBool ("saying why: " <> T.unpack (replyBody refused)) ("still running" `T.isInfixOf` replyBody refused)
+        -- A new sign-in ends the sign-out first, confirmed, then begins.
+        hold holdLogin
+        signingIn <- act "sign-in" []
+        assertEqual "the sign-in is begun" 303 (replyStatus signingIn)
+        signIn <- lastChange >>= maybe (assertFailure "no sign-in recorded") pure
+        assertBool "it is a new one" (signIn /= logout && "signin-" `T.isPrefixOf` signIn)
+        -- An invocation's folder is removed only once its receipt says it ended; the sign-out was still held, so it was cancelled.
+        assertBool "the held sign-out was ended, confirmed, before the sign-in began" . not =<< doesDirectoryExist (exchangeRoot <> "/" <> T.unpack logout)
+        assertBool "it was still held: only its cancellation ended it" =<< doesFileExist holdLogout
+        void (wait signingOut)
+        assertBool "the account is still held" . isJust =<< gate
+        -- A code goes only to the sign-in the page named, while it is the current one.
+        for_ [logout, "signin-0000000000000000"] $ \other -> do
+          wrong <- act "code" [("code", "123456"), ("sign_in", T.unpack other)]
+          assertEqual ("a code for " <> T.unpack other <> " is refused") 409 (replyStatus wrong)
+        assertBool "and nothing reached the CLI" . not =<< doesFileExist codeGiven
+        -- The right one: the sign-in ends, its own check confirms it, and the gate lifts.
+        says signedIn'
+        removePathForcibly holdLogin
+        right <- act "code" [("code", "123456"), ("sign_in", T.unpack signIn)]
+        assertEqual "the code for the current sign-in is taken" 303 (replyStatus right)
+        assertEqual "the CLI was given it" "123456" =<< BS.readFile codeGiven
+        assertBool "a check after that sign-in ended lifts the gate" . isNothing =<< gate
+        until' "the work waiting on the account to go on" (not . L.null <$> promptsTo fixture Planner)
+        orville setup (requestStop r)
+        void (reaches setup r Stopped)
+ where
+  holdStatus = "/tmp/lockstep-hold-status"
+  holdLogin = "/tmp/lockstep-hold-login"
+  holdLogout = "/tmp/lockstep-hold-logout"
+  statusSaid = "/tmp/lockstep-status"
+  codeGiven = "/tmp/lockstep-login-code"
+  signedIn' = "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}"
+  signedOut' = "{\"loggedIn\": false, \"authMethod\": \"none\"}"
+  {- Its status answers what was said when it was asked, held while that is
+  the answer being held; its sign-in reads a code; each waits while held. -}
+  standIn =
+    "#!/bin/sh\n\
+    \if [ \"$1\" = auth ]; then\n\
+    \  case \"$2\" in\n\
+    \    status)\n\
+    \      said=$(cat /tmp/lockstep-status)\n\
+    \      while [ \"$(cat /tmp/lockstep-hold-status 2>/dev/null)\" = \"$said\" ]; do sleep 0.1; done\n\
+    \      echo \"$said\"; exit 0 ;;\n\
+    \    login)\n\
+    \      echo 'Open https://claude.ai/oauth/authorize?code=true and paste the code'\n\
+    \      read code\n\
+    \      printf '%s' \"$code\" > /tmp/lockstep-login-code\n\
+    \      while [ -f /tmp/lockstep-hold-login ]; do sleep 0.1; done\n\
+    \      exit 0 ;;\n\
+    \    logout)\n\
+    \      while [ -f /tmp/lockstep-hold-logout ]; do sleep 0.1; done\n\
+    \      exit 0 ;;\n\
+    \  esac\n\
+    \fi\n\
+    \sleep 300 &\n\
+    \sleep 301\n"
+
+-- | The run's invocation that is not one of these, once its request is in the exchange (up to 60 s).
+requested :: Setup -> RunId -> IO [E.Invocation] -> [T.Text] -> IO T.Text
+requested =
+  requestedIn exchangeRoot
+
+-- | 'requested', in the exchange folder of another account's runtime.
+requestedIn :: FilePath -> Setup -> RunId -> IO [E.Invocation] -> [T.Text] -> IO T.Text
+requestedIn root setup key invocationsOf known = do
+  let
+    look = do
+      names <- L.filter (`L.notElem` known) . fmap E.invocationExchange <$> invocationsOf
+      case names of
+        name : _ -> do
+          present <- doesFileExist (root <> "/" <> T.unpack name <> "/request.json")
+          pure (if present then Just name else Nothing)
+        [] -> pure Nothing
+    go remaining = do
+      found <- look
+      case found of
+        Just name -> pure name
+        Nothing
+          | remaining <= (0 :: Int) -> do
+              run <- runOf setup key
+              assertFailure ("no request of an invocation after " <> show (L.length known) <> " others; the run is " <> T.unpack (stageText (E.runStage run)) <> ": " <> T.unpack (E.runMessage run))
+          | otherwise -> threadDelay 100000 >> go (remaining - 1)
+  go 600
+
+{- | R5 review 2 (B2): a request the invoker refused before starting the CLI
+used and cost nothing, and that is known whether the service settles it as it
+runs or after a stop. Here the service stops while the request waits; the
+test plays the provider and confirms the refusal (no start record) once the
+restarted service asks: the invocation is settled with a final zero and a
+known zero cost, and nothing waits on its usage or cost. One the CLI had
+started, refused with nothing reported, is settled with its usage and cost
+unknown, and the metered account waits for a person.
+-}
+recoveredRefusal :: Assertion
+recoveredRefusal =
+  withExchangeOf consoleRoot . withEngine $ \setup -> do
+    console <- orville setup (addAccount "console" "Console" ClaudeCode Metered) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn console Nothing True)
+    orville setup (saveAccountOf console (\a -> a {S.accountSpendLimitMicros = Just 1000000, S.accountInvocationCapMicros = Just 400000}))
+    (project, _) <- readyProject setup "Refused"
+    orville setup (configureEngineer project (Just (fmap (\role -> S.RoleOverride role Nothing Nothing (Just console) Nothing Nothing) [Planner, Implementer, Reviewer])) Nothing)
+    unit <- addUnit setup project "Feature"
+    throughExchange (setupFixture setup)
+    key <- started setup project unit
+    let
+      invocationsOf = fmap DB.entity <$> orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun key) <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder)))
+      invocationNamed name = invocationsOf >>= maybe (assertFailure "the invocation is gone") pure . L.find ((== name) . E.invocationExchange)
+      directory name = consoleRoot <> "/" <> T.unpack name
+      -- Once the restarted service asks for it to be cancelled, the provider says it refused it.
+      refuseWhenAsked name = do
+        until' "the service to ask for the request's end" (doesFileExist (directory name <> "/cancel"))
+        BS.writeFile (directory name <> "/exit.json") "{\"outcome\": \"refused\", \"detail\": \"sign-in: the CLI is not logged in\", \"settled\": true}"
+      restartRefusing name =
+        withAsync (refuseWhenAsked name) $ \refusing -> do
+          serviceRestart (setupService setup)
+          void (applyFolders (setupService setup))
+          wait refusing
+      spend = do
+        now <- Time.getCurrentTime
+        orville setup (accountOf console) >>= maybe (assertFailure "no account") (\a -> orville setup (accountSpend a now))
+    first <- requestedIn consoleRoot setup key invocationsOf []
+    restartRefusing first
+    settled <- until' "the refused request to be settled" ((== E.InvocationSettled) . E.invocationState <$> invocationNamed first) >> invocationNamed first
+    assertEqual "a refusal before the CLI started used nothing, and that is known" (Just E.UsageFinal, Just 0) (E.invocationReported settled, E.invocationCostMicros settled)
+    assertBool "the run's usage is known" . not . E.runUsageUnknown =<< runOf setup key
+    assertEqual "nothing of the account's spending is unknown" 0 . spendUnknown =<< spend
+    -- Asked again: this time the CLI had started (its start record) before the refusal.
+    resumeAuthorized setup key ""
+    second <- requestedIn consoleRoot setup key invocationsOf [first]
+    BS.writeFile (directory second <> "/started.json") "{\"pid\": 1}"
+    restartRefusing second
+    unknown <- until' "the started request to be settled" ((== E.InvocationSettled) . E.invocationState <$> invocationNamed second) >> invocationNamed second
+    assertEqual "one that started and reported nothing: its usage and cost are unknown, never zero" (Just E.UsageNone, Nothing) (E.invocationReported unknown, E.invocationCostMicros unknown)
+    assertEqual "and the metered account waits for a person" 1 . spendUnknown =<< spend
+    assertBool "the account needs a person" =<< orville setup (accountNeedsPerson console)
 
 {- | A project whose test command runs a program its VM does not have (here
 flutter): the run asks a person before any model call, saying what is
@@ -2038,10 +2298,20 @@ exchangeRoot =
 
 -- | An empty exchange and no invoker: the test plays the provider by hand.
 withExchange :: IO a -> IO a
-withExchange action = do
-  removePathForcibly exchangeRoot
-  createDirectoryIfMissing True exchangeRoot
-  action `finally` removePathForcibly exchangeRoot
+withExchange =
+  withExchangeOf exchangeRoot
+
+-- | 'withExchange' for one account's folder of the exchange.
+withExchangeOf :: FilePath -> IO a -> IO a
+withExchangeOf root action = do
+  removePathForcibly root
+  createDirectoryIfMissing True root
+  action `finally` removePathForcibly root
+
+-- | The folder of the exchange of the account the tests name console.
+consoleRoot :: FilePath
+consoleRoot =
+  runtimeRoot "console"
 
 {- | The real invoker serving the exchange for the action, with a stand-in at
 the CLI's path (this test's own container has no real CLI; the test refuses
@@ -4685,7 +4955,7 @@ accountsApart =
     second <- orville setup (addAccount "second" "Second Claude" ClaudeCode Subscription) >>= either (assertFailure . T.unpack) pure
     codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
     -- New accounts send nothing until a check has confirmed their sign-in (B1): both were.
-    for_ [second, codex] $ \a -> orville setup (settleSignIn a True)
+    for_ [second, codex] $ \a -> orville setup (settleSignIn a Nothing True)
     mainId <- orville setup mainAccount >>= maybe (assertFailure "no main account") (pure . DB.entityKey)
     let
       everyRole account fallback = fmap (\role -> S.RoleOverride role Nothing Nothing (Just account) Nothing fallback) [Planner, Implementer, Reviewer]
@@ -4775,7 +5045,7 @@ meteredAuthority =
     assertBool "metered Codex is refused" (either ("Metered Codex is not supported" `T.isInfixOf`) (const False) refused)
     console <- orville setup (addAccount "console" "Console" ClaudeCode Metered) >>= either (assertFailure . T.unpack) pure
     -- Its Console sign-in was confirmed by a check (B1).
-    orville setup (settleSignIn console True)
+    orville setup (settleSignIn console Nothing True)
     (project, _) <- readyProject setup "Metered"
     unit <- addUnit setup project "Paid"
     orville setup (configureEngineer project (Just (fmap (\role -> S.RoleOverride role Nothing Nothing (Just console) Nothing Nothing) [Planner, Implementer, Reviewer])) Nothing)
@@ -4836,11 +5106,11 @@ signInAuthority =
     until' "the run on the new account to wait for its sign-in" (("sign-in has expired or is not confirmed" `T.isInfixOf`) . E.runWaiting <$> runOf setup r)
     threadDelay 3000000
     assertEqual "nothing is sent on an account whose sign-in was never confirmed" 0 =<< sent
-    orville setup (settleSignIn second False)
+    orville setup (settleSignIn second Nothing False)
     threadDelay 3000000
     assertEqual "a check that does not confirm it keeps it held" 0 =<< sent
     assertBool "its gate stays" . isJust =<< gate
-    orville setup (settleSignIn second True)
+    orville setup (settleSignIn second Nothing True)
     until' "the Planner to be asked once the sign-in is confirmed" ((== 1) <$> sent)
     until' "another method found by the invoker to hold the account again" (isJust <$> gate)
     until' "the run to wait for a person again" (("sign-in has expired or is not confirmed" `T.isInfixOf`) . E.runWaiting <$> runOf setup r)
@@ -4849,15 +5119,20 @@ signInAuthority =
     -- An invocation running on the account: its credentials are not changed under it.
     planning <- newIORef False
     script (setupFixture setup) [(Planner, waitingForCancel planning)]
-    orville setup (settleSignIn second True)
+    orville setup (settleSignIn second Nothing True)
     until' "the Planner to be asked again" (readIORef planning)
-    changing <- orville setup (beginAuthChange second)
+    launched <- newIORef (0 :: Int)
+    let
+      begin = orville setup (beginAuthChange second (const (pure True)) (const (Right () <$ atomicModifyIORef' launched (\n -> (n + 1, ())))) "signin-direct")
+    changing <- begin
     assertBool ("a sign-in change is refused while it runs: " <> show changing) (either ("Work is running on the account Second Claude" `T.isInfixOf`) (const False) changing)
     assertBool "and the account is not held by the refused change" . isNothing =<< gate
+    assertEqual "nothing was handed to the provider" 0 =<< readIORef launched
     orville setup (requestStop r)
     void (reaches setup r Stopped)
-    assertEqual "once nothing runs, the change may begin" (Right ()) =<< orville setup (beginAuthChange second)
+    assertEqual "once nothing runs, the change may begin" (Right ()) =<< begin
     assertBool "and the account is held until a check confirms its sign-in" . isJust =<< gate
+    assertEqual "it was handed over once" 1 =<< readIORef launched
 
 -- | A Bard answer of the briefing's shape.
 briefed :: T.Text -> Aeson.Value
@@ -4978,6 +5253,18 @@ bardBoundaries =
     assertEqual "the other, to its own" (fmap coverTo (maybeToList (coverOf other))) . fmap checkpointSequence =<< checkpointsOf other
     assertBool "the late event is still outstanding" . L.elem lateSequence . fmap eventSequence . bardSince =<< orville setup (loadBard human other)
     assertBool "a project's briefing is not checked in as all projects'" . isLeft =<< orville setup (acknowledgeBriefing human (AllProjects (DB.entityKey (ownerWorkspace o))) long)
+    {- R5 review 2: a complete catch-up saved before covers were kept (its
+    source cut after its boundary was chosen) has no cover rows. Its
+    boundary, past what fitted, proves nothing: it stays readable, says so,
+    and is never checked in; no checkpoint moves. -}
+    before <- fmap checkpointSequence <$> checkpointsOf project
+    legacy <- DB.entityKey <$> orville setup (O.insertAndReturnEntity DB.briefingTable b {briefingTo = boundary, briefingOmitted = Nothing})
+    assertEqual "a legacy briefing is not checked in" (Left legacyRefusal) =<< orville setup (acknowledgeBriefing human (OneProject project) legacy)
+    assertEqual "no checkpoint moved" before . fmap checkpointSequence =<< checkpointsOf project
+    entity <- orville setup (briefingOf human (OneProject project) legacy) >>= maybe (assertFailure "the legacy briefing is not readable") pure
+    shown <- orville setup (briefingCovers human entity)
+    assertEqual "it is shown with its recorded boundary, unconfirmed" [(project, boundary, False)] (fmap (\c -> (coveredProject c, coveredTo c, coveredProven c)) shown)
+    assertEqual "and still holds its text" (Just (briefingOutput b)) . fmap briefingOutput =<< briefingNow setup legacy
 
 {- | The Bard shares every other activity's admission and settlement: while a
 folder change is being published (its lock held), a briefing is not admitted;
@@ -5049,7 +5336,7 @@ fallbackEverywhere =
     second <- orville setup (addAccount "second" "Second Claude" ClaudeCode Subscription) >>= either (assertFailure . T.unpack) pure
     codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
     console <- orville setup (addAccount "console" "Console" ClaudeCode Metered) >>= either (assertFailure . T.unpack) pure
-    for_ [second, codex, console] $ \a -> orville setup (settleSignIn a True)
+    for_ [second, codex, console] $ \a -> orville setup (settleSignIn a Nothing True)
     mainId <- orville setup mainAccount >>= maybe (assertFailure "no main account") (pure . DB.entityKey)
     let
       fixture = setupFixture setup
@@ -5219,7 +5506,7 @@ codexUsageHonest =
     unit <- addUnit setup elsewhere "Goes on"
     o <- owner setup
     codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
-    orville setup (settleSignIn codex True)
+    orville setup (settleSignIn codex Nothing True)
     orville setup (saveAccountOf codex (\a -> a {S.accountAllowance = Just 1000000}))
     orville setup (configureEngineer project (Just [S.RoleOverride Bard Nothing Nothing (Just codex) Nothing Nothing]) Nothing)
     let

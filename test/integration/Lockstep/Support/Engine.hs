@@ -62,7 +62,7 @@ import Lockstep.Bard (bardSystem)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Effects.Provider (Exchange (..), RoleRequest (..), Stream (..), endingConfirmed, endingCost, endingUsage, invocationEnding, invocationStarted, prepareRun, readStream)
 import Lockstep.Effects.Vm (foundPrograms)
-import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, converseLive, endingOf)
+import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, converseLive, endingOf, recoveredUsage)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Reported (..), Role (..), Usage (..), noUsage)
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -283,7 +283,11 @@ fixtureMachinery fixture =
         atomicModifyIORef' (fixtureSettles fixture) (\a -> (a <> [target], ()))
         live <- readIORef (fixtureExchange fixture)
         if live
-          then (\confirmed -> Ended confirmed ReportedNone Nothing) <$> confirmProviderEnded exchangeDeadlines name
+          then do
+            -- Through the exchange, what it used is read as the service reads it ('recoveredUsage').
+            confirmed <- confirmProviderEnded exchangeDeadlines name
+            (used, cost) <- recoveredUsage name confirmed
+            pure (Ended confirmed used cost)
           else (\confirmed -> Ended confirmed ReportedNone Nothing) <$> readIORef (fixtureConfirms fixture)
     , wantRuntimes = \_ -> pure ()
     , runtimeReady = \_ -> pure (Right ())

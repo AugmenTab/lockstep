@@ -18,6 +18,7 @@ import Lockstep.Effects.Provider (Ending (..), Stream (..), endingConfirmed, end
 import Lockstep.Engine.Machinery (RoleEnding (..), endingOf)
 import Lockstep.Kernel.Engineering (Reported (..), Usage (..), reportedComplete, reportedUsage)
 import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), signInMatches)
+import Lockstep.ProviderAccount (Check (..), SignedIn (..), signedInOf)
 
 tests :: TestTree
 tests =
@@ -28,8 +29,23 @@ tests =
     , testCase "R5 review B2: Codex usage is final only when every completed turn reported it validly; malformed reports are never counted" codexUsage
     , testCase "R5 review B2: a malformed Claude Code usage report is no report" claudeUsage
     , testCase "R5 review B2: a refusal before the CLI started cost nothing; one after it started without a cost is unknown" costs
-    , testCase "R5 review B1: a sign-in counts only with the method the account is authorized for" methods
+    , testCase "R5 review B1, review 2: a sign-in counts only with exactly the method the account is authorized for" methods
+    , testCase "R5 review 2: a status says something only when it exited successfully" statuses
     ]
+
+statuses :: IO ()
+statuses = do
+  let
+    positive = "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}"
+    said ending = fmap (\s -> (signedIn s, signedInMethod s)) (signedInOf (Check "status-x" positive (Just ending)))
+  assertEqual "a successful status is read" (Just (True, "claude.ai")) (said (EndedExited 0))
+  for_ [EndedExited 1, EndedExited 2, EndedCancelled, EndedTimedOut, EndedLost, EndedUnknown, EndedRefused "status"] $ \ending ->
+    assertBool "any other ending says nothing, however positive what it printed" (isNothing (said ending))
+  assertBool "nor does one still running" (isNothing (signedInOf (Check "status-x" positive Nothing)))
+  assertEqual
+    "the key's source is read with the method"
+    (Just ("api_key", "/login managed key"))
+    (fmap (\s -> (signedInMethod s, signedInKeySource s)) (signedInOf (Check "status-x" "{\"loggedIn\": true, \"authMethod\": \"api_key\", \"apiKeySource\": \"/login managed key\"}" (Just (EndedExited 0)))))
 
 -- | The kind of report and the usage it carries.
 reportOf :: Reported -> (T.Text, Maybe Usage)
@@ -98,15 +114,20 @@ costs = do
 
 methods :: IO ()
 methods = do
-  assertBool "Claude subscription: a claude.ai sign-in" (signInMatches ClaudeCode Subscription "claude.ai")
-  assertBool "Claude subscription: an API key is another method" (not (signInMatches ClaudeCode Subscription "api_key"))
-  assertBool "Claude metered: a Console key" (signInMatches ClaudeCode Metered "api_key")
-  for_ ["claude.ai", "", "none"] $ \m ->
-    assertBool "Claude metered: never a subscription or no sign-in" (not (signInMatches ClaudeCode Metered m))
-  assertBool "Codex subscription: ChatGPT" (signInMatches Codex Subscription "chatgpt")
-  assertBool "Codex subscription: an API key is another method" (not (signInMatches Codex Subscription "api_key"))
+  assertBool "Claude subscription: a claude.ai sign-in" (signInMatches ClaudeCode Subscription "claude.ai" "")
+  assertBool "Claude subscription: an API key is another method" (not (signInMatches ClaudeCode Subscription "api_key" console))
+  assertBool "Claude metered: the Console's own key" (signInMatches ClaudeCode Metered "api_key" console)
+  -- R5 review 2: only the Console sign-in is metered authority; a key from elsewhere, or any other or unknown method, is not.
+  for_ ["ANTHROPIC_API_KEY", "apiKeyHelper", "", "none"] $ \source ->
+    assertBool "Claude metered: an API key from anywhere but the Console's sign-in" (not (signInMatches ClaudeCode Metered "api_key" source))
+  for_ ["claude.ai", "", "none", "oauth_token", "api_key_helper", "third_party", "something-new"] $ \m ->
+    assertBool "Claude metered: never a subscription, no sign-in, or another or unknown method" (not (signInMatches ClaudeCode Metered m console))
+  assertBool "Codex subscription: ChatGPT" (signInMatches Codex Subscription "chatgpt" "")
+  assertBool "Codex subscription: an API key is another method" (not (signInMatches Codex Subscription "api_key" ""))
   for_ ["chatgpt", "api_key"] $ \m ->
-    assertBool "Codex metered is outside the boundary" (not (signInMatches Codex Metered m))
+    assertBool "Codex metered is outside the boundary" (not (signInMatches Codex Metered m console))
+ where
+  console = "/login managed key"
 
 -- | A stream that carries a successful, answer-shaped result.
 answered :: Stream

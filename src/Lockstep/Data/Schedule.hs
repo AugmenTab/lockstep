@@ -163,6 +163,12 @@ data ProviderAccount
   {- ^ what one invocation of a metered account may spend at most (the CLI's
   own bound), reserved of the day's limit while it runs; none: 'defaultInvocationCap'
   -}
+  , accountAuthChange :: Maybe T.Text
+  {- ^ the last sign-in or sign-out begun on it (its invocation's name in the
+  exchange): its sign-in gate is lifted only by a check made after that one
+  ended, and while it was still the last; no other may begin before it has
+  ended
+  -}
   }
 
 -- | Half a US dollar, in millionths: what one metered invocation may spend unless a person sets otherwise.
@@ -227,6 +233,7 @@ newAccount name label provider auth now =
     , accountDisconnectedAt = Nothing
     , accountSpendLimitMicros = Nothing
     , accountInvocationCapMicros = Nothing
+    , accountAuthChange = Nothing
     }
 
 providerField :: O.FieldDefinition O.NotNull Provider

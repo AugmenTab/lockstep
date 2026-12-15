@@ -56,6 +56,7 @@ providerAccountTable =
       <*> O.marshallField Schedule.accountDisconnectedAt (O.nullableField (O.utcTimestampField "disconnected_at"))
       <*> O.marshallField Schedule.accountSpendLimitMicros (O.nullableField (O.bigIntegerField "spend_limit_micros"))
       <*> O.marshallField Schedule.accountInvocationCapMicros (O.nullableField (O.bigIntegerField "invocation_cap_micros"))
+      <*> O.marshallField Schedule.accountAuthChange (O.nullableField (O.boundedTextField "auth_change" 64))
 
 -- | Its credentials' name: one account per sign-in.
 accountNameField :: O.FieldDefinition O.NotNull T.Text

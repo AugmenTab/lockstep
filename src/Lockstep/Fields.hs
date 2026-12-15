@@ -61,6 +61,7 @@ module Lockstep.Fields
   , unreadableField
   , tokensField
   , codeField
+  , signInField
   , allowWriteField
   , reviewedField
 
@@ -292,6 +293,10 @@ tokensField = name 't' "okens"
 
 codeField :: B.Name
 codeField = name 'c' "ode"
+
+-- | The sign-in a code is for: the one the page showed it from.
+signInField :: B.Name
+signInField = name 's' "ign_in"
 
 allowWriteField :: B.Name
 allowWriteField = name 'a' "llow_write"

@@ -22,12 +22,13 @@ module Lockstep.Engine.Machinery
   , placeAccounts
   , roleAccount
   , confirmProviderEnded
+  , recoveredUsage
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
 import Control.Exception (onException)
-import Control.Monad (unless)
+import Control.Monad (mfilter, unless)
 import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
@@ -397,10 +398,28 @@ liveMachinery allocation stateDirectory = do
               SettleDevelopment project -> developmentSettled project
               SettleVerifier slot token -> leaseSettled slot token
               SettleProvider -> pure (Right ())
-          stream <- readStream exchange
-          pure (Ended (provider && isRight guest) (streamUsage stream) (streamCostMicros stream))
+          (usage, cost) <- recoveredUsage exchange provider
+          pure (Ended (provider && isRight guest) usage cost)
       , reached = const (pure ())
       }
+
+{- | What an invocation settled after a stop used and cost: classified as the
+live path classifies it ('invokeWith'). Only an ending the provider
+confirmed, with its own record of whether the CLI started, makes a refusal
+known to have used and cost nothing; a missing start record alone proves
+nothing (an unconfirmed ending keeps the stream's report, which may be none).
+-}
+recoveredUsage :: Exchange -> Bool -> IO (Reported, Maybe Int64)
+recoveredUsage exchange providerConfirmed = do
+  stream <- readStream exchange
+  how <- if providerConfirmed then invocationEnding exchange else pure Nothing
+  cliStarted <- invocationStarted exchange
+  let
+    confirmed = mfilter endingConfirmed how
+  pure
+    ( maybe (streamUsage stream) (\h -> endingUsage h cliStarted (streamUsage stream)) confirmed
+    , maybe (streamCostMicros stream) (\h -> endingCost h cliStarted (streamCostMicros stream)) confirmed
+    )
 
 vmOf :: Place -> VmName
 vmOf place =

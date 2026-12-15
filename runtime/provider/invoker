@@ -301,11 +301,12 @@ def auth_argv(kind, request):
 
 
 def codex_login(timeout):
-    """Codex's "login status": (logged in, method), said without address or key."""
+    """Codex's "login status": (logged in, method), said without address or key. Only a status that
+    ended successfully says anything: whatever one that failed printed is not believed."""
     env = environment("status", {}, "codex")
     done = subprocess.run([CODEX, "login", "status"], capture_output=True, env=env, timeout=timeout)
     said = (done.stdout + done.stderr).decode(errors="replace")
-    logged = "Logged in" in said and "Not logged in" not in said
+    logged = done.returncode == 0 and "Logged in" in said and "Not logged in" not in said
     if "ChatGPT" in said:
         method = "chatgpt"
     elif "API key" in said:
@@ -327,16 +328,24 @@ def codex_status():
     return 0
 
 
-def method_matches(provider, auth, method):
-    """Whether the CLI's sign-in method is the one the account is authorized for: a subscription
-    is Claude Code's "claude.ai" or Codex's "chatgpt" sign-in, exactly; metered Claude Code is any
-    other method it says it is logged in with (the Anthropic Console); metered Codex never. The
-    service applies the same rule (Lockstep.Kernel.Provider.signInMatches)."""
+# What Claude Code 2.1.312's "auth status" says of a sign-in to the Anthropic Console ("auth login
+# --console"): an API key it manages itself. A key from the environment is also "api_key", but its
+# source is that variable: it is not the Console sign-in, and is refused.
+CONSOLE_METHOD = "api_key"
+CONSOLE_KEY_SOURCE = "/login managed key"
+
+
+def method_matches(provider, auth, method, key_source=""):
+    """Whether the CLI's sign-in method is exactly the one the account is authorized for: a
+    subscription is Claude Code's "claude.ai" or Codex's "chatgpt" sign-in; metered Claude Code is
+    its Console sign-in alone (CONSOLE_METHOD with CONSOLE_KEY_SOURCE); metered Codex never; any
+    other or unknown method is refused. The service applies the same rule
+    (Lockstep.Kernel.Provider.signInMatches)."""
     if provider == "codex":
         return auth == "subscription" and method == "chatgpt"
     if auth == "subscription":
         return method == "claude.ai"
-    return auth == "metered" and method not in ("", "claude.ai", "none")
+    return auth == "metered" and method == CONSOLE_METHOD and key_source == CONSOLE_KEY_SOURCE
 
 
 def sign_in_problem(auth, name):
@@ -345,21 +354,26 @@ def sign_in_problem(auth, name):
     reads only its own sign-in; Codex's "login status"); an answer that cannot be had or read is a
     problem too: nothing is sent unless the method is confirmed. Every problem says "not logged in",
     so the service holds the account for a person (Lockstep.Kernel.Schedule.signInRequired)."""
+    key_source = ""
     try:
         if PROVIDER == "codex":
             logged, method = codex_login(30)
         else:
             done = subprocess.run([CLI, "auth", "status", "--json"], capture_output=True,
                                   env=environment(name, {}), timeout=30)
+            # A status that failed says nothing, whatever it printed.
+            if done.returncode != 0:
+                return "the CLI's sign-in check failed, so it is treated as not logged in"
             text = done.stdout.decode(errors="replace")
             said = json.loads(text[text.index("{"):text.rindex("}") + 1])
             logged = said.get("loggedIn") is True
             method = said.get("authMethod") if isinstance(said.get("authMethod"), str) else ""
+            key_source = said.get("apiKeySource") if isinstance(said.get("apiKeySource"), str) else ""
     except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
         return "the CLI's sign-in could not be checked, so it is treated as not logged in"
     if not logged:
         return "the CLI is not logged in"
-    if not method_matches(PROVIDER, auth, method):
+    if not method_matches(PROVIDER, auth, method, key_source):
         return ("the CLI is signed in with " + (method or "an unknown method")[:40] + ", not the account's "
                 + auth + " sign-in, so it is treated as not logged in")
     return None

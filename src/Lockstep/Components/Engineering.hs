@@ -596,7 +596,9 @@ providerSettings entity account =
             ClaudeCode ->
               [ postForm
                   (action SendCodeAction)
-                  [ E.div [] [textField F.codeField "Code" "" "The code the sign-in page showed." "" [A.required]]
+                  [ -- The code is for this sign-in alone.
+                    hiddenField F.signInField (checkName check)
+                  , E.div [] [textField F.codeField "Code" "" "The code the sign-in page showed." "" [A.required]]
                   , E.button [submitType, classes "primary"] [E.text "Send code"]
                   ]
               ]

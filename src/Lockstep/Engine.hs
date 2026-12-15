@@ -132,6 +132,7 @@ import Lockstep.Capacity
   , clearProviderLimit
   , configurationProblems
   , continuationSize
+  , costOverrun
   , developmentHeld
   , developmentReleased
   , effectiveAllocation
@@ -1884,6 +1885,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
     complete = reportedComplete (roleUsage result)
     overLimit = spent usage > fromIntegral (E.runLimitTokens run)
     overAccount = overReserved usage
+    overSpent = costOverrun (DB.entity invocation) (roleCostMicros result)
     decoded =
       case roleEnding result of
         RoleAnswered value -> Just (FA.decode decoder (Aeson.encode value))
@@ -1891,6 +1893,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
     (outcome, detail) =
       case (roleEnding result, decoded) of
         (RoleUnsettled d, _) -> (E.OutcomeUnsettled, d)
+        (_, _) | Just d <- overSpent -> (E.OutcomeOverLimit, d)
         (_, _) | overLimit -> (E.OutcomeOverLimit, "The run's token allowance was reached.")
         (_, _)
           | overAccount ->
@@ -1959,6 +1962,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
       | signedOut -> pure Nothing -- as after a limit: the role is asked again once the account is signed in
       | limited -> pure Nothing
     (E.OutcomeOverLimit, _)
+      | isJust overSpent -> Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> "'s invocation: " <> detail <> " Then Resume.")
       | overAccount -> Nothing <$ toAttention engine key (E.runStage run) ("The " <> label <> "'s invocation: " <> detail <> " Raise or renew the account's allowance in Settings, AI providers, then Resume.")
       | otherwise -> Nothing <$ toAttention engine key (E.runStage run) (allowanceUsed run)
     (E.OutcomeUsageUnknown, _) -> Nothing <$ toAttention engine key (E.runStage run) (detail <> " " <> renewUsage)

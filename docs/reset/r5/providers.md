@@ -37,6 +37,14 @@ The existing main account keeps its names (`lockstep-<instance>-provider`, volum
 `/exchange/accounts/main/invocations` when it starts, so the existing sign-in and its ledger stay
 with the same account id.
 
+That legacy volume belongs to one installation only. R4 gave every installation the same name for
+it, so the launcher decides once, in the installation's state (`main-sign-in`), whose main account
+it is. It is the usual installation's (`reset`) when that installation's state already holds a
+pre-R5 sign-in record and the volume is not yet bound to another installation. Any other
+installation's main account gets its own volume (`lockstep-<instance>-auth-main`), so it never
+mounts another's sign-in. A volume that cannot be inspected leaves the question undecided, and the
+runtime is not started.
+
 Every invocation records its account, runtime, provider, effective options, budget and cost.
 Seen live: Claude Code reports a `total_cost_usd` on a subscription too, a notional figure (the
 first R5 Conversation reply said about $0.08). Lockstep records it with the invocation as the CLI
@@ -53,6 +61,28 @@ Settlement, cancellation and recovery use the recorded account's runtime, never 
 
 No credential leaves its runtime: the service sees sign-in state only, and nothing is copied into a
 prompt, Work Unit, page, log, Git or a VM.
+
+A status counts as signed in only when the CLI's own check **exited successfully** and names exactly
+the account's method. For a subscription that is `claude.ai`, or ChatGPT for Codex. For a metered
+Claude account it is the Console's own pair: `authMethod "api_key"` with `apiKeySource "/login managed
+key"`. These are the pinned 2.1.312's strings, read offline from the binary. A key from
+`ANTHROPIC_API_KEY`, a key helper, an OAuth token, a third-party method or an unknown method is
+not that account's method, and is refused both before a run (by the invoker) and by Settings.
+
+### Sign-in changes have an identity
+
+Each sign-in or sign-out is an invocation with its own name, recorded on the account
+(`auth_change`) in the same locked transaction that sets the account's sign-in gate. While it
+runs, nothing is admitted on the account. It may begin only when nothing runs on the account and
+the previous sign-in or sign-out has ended, confirmed by its settled receipt (or it never existed).
+Settings' Sign in or Sign out first cancels one still running and waits for its confirmed end;
+if that does not come, the new one is refused. Check again is refused while a sign-in or sign-out
+runs. Each check reads its own invocation's answer, never the last one recorded, so two checks
+never take each other's answer. The gate is lifted only by a successful, method-matching check that
+began after the last sign-in or sign-out ended, with that one still the last. So a check started
+before a sign-out cannot lift that sign-out's gate. The code form carries the name of the sign-in
+it was shown for. A code is given only to that sign-in, while it runs and is still the account's
+current one. Disconnecting, reconnecting and recovery never clear the gate or the recorded change.
 
 ## What each CLI may do
 

@@ -49,7 +49,7 @@ import Lockstep.Kernel.Enum (parseEnumText)
 import Lockstep.Kernel.Identity (ProviderAccountId)
 import Lockstep.Kernel.Provider (AuthKind (..), authKindText, providerText)
 import Lockstep.Kernel.Schedule (HostSize (..))
-import Lockstep.ProviderAccount (checkSignIn, readAccount, runtimeOf, sendSignInCode, signOut, startSignIn)
+import Lockstep.ProviderAccount (AuthOperation (..), authEnded, authName, awaitAuth, checkSignIn, endAuth, launchAuth, readAccount, runtimeOf, sendSignInCode)
 import Lockstep.Routes.Common (ProviderAction (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, typedEffort, wholeNumber)
@@ -373,6 +373,8 @@ providerActionPost =
 data ProviderForm
   = ProviderForm
   { providerFormCode :: T.Text
+  , providerFormSignIn :: T.Text
+  -- ^ the sign-in the code is for, as the page showed it
   , providerFormLabel :: T.Text
   , providerFormConcurrency :: T.Text
   , providerFormAllowance :: T.Text
@@ -392,6 +394,7 @@ instance Orb.HasHandler ProviderActionPost where
       "Settings.Provider"
       ( ProviderForm
           <$> V.optionalText F.codeField
+          <*> V.optionalText F.signInField
           <*> V.optionalText F.accountLabelField
           <*> V.optionalText F.concurrencyField
           <*> V.optionalText F.allowanceField
@@ -413,25 +416,47 @@ instance Orb.HasHandler ProviderActionPost where
               stored = DB.entity entity
               runtime = runtimeOf entity
               kind = S.accountAuth stored
-              -- What a check said is applied with the account's row locked: only a confirmed sign-in of its method lifts its gate.
+              lastChange = (>>= S.accountAuthChange . DB.entity) <$> accountOf key
+              {- A check is made only once the account's last sign-in or
+              sign-out has ended, and what it said is applied with the
+              account's row locked: only a confirmed sign-in of its method,
+              with that one still the last, lifts its gate ('settleSignIn'). -}
               checked = do
-                said <- liftIO (checkSignIn directory runtime kind)
-                for_ said (settleSignIn key)
-                pure (void said)
-              -- Its credentials change only while nothing runs on it, its gate set first ('beginAuthChange').
-              changing change = do
-                begun <- beginAuthChange key
-                case begun of
-                  Left problem -> pure (Left problem)
-                  Right () -> liftIO change
+                after <- lastChange
+                ended <- liftIO (maybe (pure True) (authEnded runtime) after)
+                if not ended
+                  then pure (Left (T.pack "A sign-in or sign-out of this account is still running; finish it, or wait for it to end, then press Check again."))
+                  else do
+                    said <- liftIO (checkSignIn directory runtime kind)
+                    for_ said (settleSignIn key after)
+                    pure (void said)
+              {- Its credentials change only while nothing runs on it, and once
+              the last sign-in or sign-out has ended (one still running is
+              cancelled first, and its end confirmed); the new one is named,
+              recorded and its gate set as it is handed over ('beginAuthChange'). -}
+              changing operation = do
+                prior <- lastChange
+                for_ prior (liftIO . endAuth runtime)
+                name <- liftIO (authName operation)
+                begun <- beginAuthChange key (authEnded runtime) (launchAuth directory runtime kind operation) name
+                pure (name <$ begun)
             done <-
               case action of
                 CheckStatusAction -> checked
-                SignInAction -> changing (startSignIn directory runtime kind)
+                SignInAction -> void <$> changing SigningIn
+                -- The code goes only to the sign-in the page showed it from, while that is still the account's last and running.
                 SendCodeAction -> do
-                  sent <- changing (sendSignInCode directory runtime (providerFormCode form))
+                  current <- lastChange
+                  sent <- liftIO (sendSignInCode runtime current (providerFormSignIn form) (providerFormCode form))
                   either (pure . Left) (const checked) sent
-                SignOutAction -> changing (signOut directory runtime)
+                -- Then whether it is signed in is checked, once the sign-out has ended.
+                SignOutAction -> do
+                  begun <- changing SigningOut
+                  case begun of
+                    Left problem -> pure (Left problem)
+                    Right name -> do
+                      ended <- liftIO (awaitAuth runtime name)
+                      if ended then checked else pure (Right ())
                 ReleaseHoldAction -> Right () <$ releaseHoldOf key
                 DisconnectAction -> Right () <$ disconnectAccount key
                 ReconnectAction -> Right () <$ reconnectAccount key

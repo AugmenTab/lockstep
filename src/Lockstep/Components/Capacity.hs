@@ -384,6 +384,9 @@ accountPanel now (entity, use) =
                 , if spendUnknown spend > 0
                     then E.p [classes "small"] [E.text (number (spendUnknown spend) <> " invocations that started ended without saying what they cost: what was spent is unknown, so nothing more is sent until you authorize spending again below.")]
                     else E.noElement
+                , if spendOverrun spend > 0
+                    then E.p [classes "small"] [E.text (number (spendOverrun spend) <> " invocations said they cost more than they were authorized to spend (the provider's own bound was passed): their cost is counted as reported, and nothing more is sent until you authorize spending again below.")]
+                    else E.noElement
                 ]
           else E.noElement
       , E.form

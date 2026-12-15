@@ -38,6 +38,7 @@ module Lockstep.Bard
   , loadAllBard
   , Covered (..)
   , briefingCovers
+  , legacyRefusal
   , eventLimit
   , sourceLimit
   , briefingOf
@@ -56,7 +57,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
-import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -71,7 +72,7 @@ import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import Text.Show (show)
 import UnliftIO.Async qualified as Async
 
-import Lockstep.Capacity (admitGated, clearProviderLimit, configurationProblems, effectiveRoles, engineerOf, gateNow, installationLimit, lockAccount, mainAccount, providerAccounts, recordProviderLimit, recordSignInNeeded)
+import Lockstep.Capacity (admitGated, clearProviderLimit, configurationProblems, costOverrun, effectiveRoles, engineerOf, gateNow, installationLimit, lockAccount, mainAccount, providerAccounts, recordProviderLimit, recordSignInNeeded)
 import Lockstep.Conversation (newSubmissionKey)
 import Lockstep.Data.Bard
   ( BardAnswer
@@ -477,31 +478,42 @@ acknowledgeBriefing human scope key =
         | briefingState b /= BriefingComplete -> pure (Left "Only a complete briefing can be acknowledged.")
         | not (T.null (briefingTopic b)) -> pure (Left "A focused briefing covers one topic, not everything that changed, so it cannot be acknowledged as caught up.")
         | otherwise -> do
-            covers <- coversOf key b
-            for_ covers $ \(project, to) -> do
-              existing <-
-                O.findFirstEntityBy DB.checkpointTable $
-                  O.where_ (O.andExpr (O.fieldEquals DB.checkpointHumanField human) (O.fieldEquals DB.checkpointProjectField project))
-                    <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
-              case existing of
-                Nothing -> O.insertEntity DB.checkpointTable (Checkpoint human project to (Just key))
-                Just c
-                  | checkpointSequence (DB.entity c) >= to -> pure ()
-                  | otherwise -> O.updateEntity DB.checkpointTable (DB.entityKey c) (DB.entity c) {checkpointSequence = to, checkpointBriefing = Just key}
-            pure (Right ())
+            proven <- coversOf key
+            case proven of
+              Nothing -> pure (Left legacyRefusal)
+              Just covers -> Right () <$ checkIn covers
       Nothing -> pure (Left "That briefing no longer exists.")
+ where
+  checkIn covers =
+    for_ covers $ \(project, to) -> do
+      existing <-
+        O.findFirstEntityBy DB.checkpointTable $
+          O.where_ (O.andExpr (O.fieldEquals DB.checkpointHumanField human) (O.fieldEquals DB.checkpointProjectField project))
+            <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+      case existing of
+        Nothing -> O.insertEntity DB.checkpointTable (Checkpoint human project to (Just key))
+        Just c
+          | checkpointSequence (DB.entity c) >= to -> pure ()
+          | otherwise -> O.updateEntity DB.checkpointTable (DB.entityKey c) (DB.entity c) {checkpointSequence = to, checkpointBriefing = Just key}
 
-{- | Each project the briefing covered and its last event covered: its covers
-(a briefing captured before covers were kept covers its one project to its
-boundary).
+-- | Why a briefing captured before covers were kept cannot be checked in.
+legacyRefusal :: T.Text
+legacyRefusal =
+  "This briefing was captured before Lockstep recorded which events each briefing was given in full, so it cannot show that nothing was left out. It stays readable, but it cannot be checked in: ask for a fresh briefing."
+
+{- | Each project the briefing covered and its last event given whole, from
+its covers; or Nothing for a briefing captured before covers were kept. Such
+a briefing's source could have been cut after its boundary was chosen, so
+its boundary does not prove what it was given, and it is never used for a
+check-in.
 -}
-coversOf :: O.MonadOrville m => BriefingId -> Briefing -> m [(ProjectId, Int64)]
-coversOf key b = do
+coversOf :: O.MonadOrville m => BriefingId -> m (Maybe [(ProjectId, Int64)])
+coversOf key = do
   covers <- O.findEntitiesBy DB.briefingCoverTable (O.where_ (O.fieldEquals DB.coverBriefingField key))
   pure $
     case covers of
-      [] -> [(project, briefingTo b) | Just project <- [briefingProject b]]
-      _ -> [(coverProject c, coverTo c) | c <- fmap DB.entity covers]
+      [] -> Nothing
+      _ -> Just [(coverProject c, coverTo c) | c <- fmap DB.entity covers]
 
 -- | What a project's Bard panel shows one person.
 data BardView
@@ -560,13 +572,17 @@ data Covered
   , coveredFrom :: Int64
   , coveredTo :: Int64
   , coveredCheckpoint :: Int64
+  , coveredProven :: Bool
+  -- ^ False for a briefing captured before covers were kept: its boundary is shown, but it proves nothing and is never checked in
   }
 
 briefingCovers :: O.MonadOrville m => HumanId -> DB.Entity Briefing -> m [Covered]
 briefingCovers human entity = do
   let
     b = DB.entity entity
-  covers <- coversOf (DB.entityKey entity) b
+  proven <- coversOf (DB.entityKey entity)
+  let
+    covers = fromMaybe [(project, briefingTo b) | Just project <- [briefingProject b]] proven
   for covers $ \(project, to) -> do
     found <- O.findEntity DB.projectTable project
     at <- maybe 0 (checkpointSequence . DB.entity) <$> checkpointOf human project
@@ -578,6 +594,7 @@ briefingCovers human entity = do
         , coveredFrom = maybe (briefingFrom b) (coverFrom . DB.entity) stored
         , coveredTo = to
         , coveredCheckpoint = at
+        , coveredProven = isJust proven
         }
 
 -- The worker ----------------------------------------------------------------------------
@@ -826,6 +843,7 @@ write engine key briefing view (model, effort, skills) invocation = do
     (outcome, detail) =
       case roleEnding result of
         RoleUnsettled d -> (E.OutcomeUnsettled, d)
+        _ | Just d <- costOverrun (DB.entity invocation) (roleCostMicros result) -> (E.OutcomeOverLimit, d)
         _
           | overReserved usage ->
               ( E.OutcomeOverLimit

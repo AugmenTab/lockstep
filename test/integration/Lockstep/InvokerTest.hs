@@ -42,7 +42,7 @@ tests =
       , testCase "a receipt a stopped container left unsettled or unreadable is replaced: lost, settled, never started" unsettledReceipts
       , testCase "R5: a role with no tools (the Bard) is run with no tool server, not refused" toolless
       , testCase "R5: a Codex account's status, run as the status invocation's own process, reads that account's sign-in" codexStatus
-      , testCase "R5 review B1: a run starts only when the CLI is signed in with the method its account is authorized for" methodChecked
+      , testCase "R5 review B1, review 2: a run starts only when the CLI's successful status says it is signed in with exactly the method its account is authorized for" methodChecked
       ]
 
 {- | A Codex status runs the invoker again as the invocation's process, with
@@ -105,7 +105,9 @@ startInvoker = do
     \  cat "
       <> TE.encodeUtf8 (T.pack signInRecord)
       <> "-$LOCKSTEP_INVOCATION 2>/dev/null || echo '{\"loggedIn\": false, \"authMethod\": \"none\"}'\n\
-         \  exit 0\n\
+         \  exit \"$(cat "
+      <> TE.encodeUtf8 (T.pack signInRecord)
+      <> "-$LOCKSTEP_INVOCATION.code 2>/dev/null || echo 0)\"\n\
          \fi\n\
          \case \"$PWD\" in\n\
          \  */escaping) setsid sleep 302 > /dev/null 2>&1 < /dev/null & echo $! > "
@@ -178,6 +180,12 @@ signInRecord =
 signedInWith :: String -> BS.ByteString -> IO ()
 signedInWith name =
   BS.writeFile (signInRecord <> "-" <> name)
+
+-- | The stand-in's status, for that invocation, prints this and exits with this code.
+signedInExiting :: String -> BS.ByteString -> Int -> IO ()
+signedInExiting name status code = do
+  signedInWith name status
+  BS.writeFile (signInRecord <> "-" <> name <> ".code") (TE.encodeUtf8 (T.pack (show code)))
 
 -- | A run of the stand-in Claude Code, its account authorized as given (metered: with its bound).
 runRequest :: String -> BS.ByteString
@@ -302,7 +310,9 @@ whose CLI is signed in to the Console, a CLI not signed in, or a status that
 cannot be read is refused before anything starts, saying it is not logged in
 (so the service holds the account for a person); a request whose payment does
 not agree with its bound is refused; a metered account signed in to the
-Console runs, bounded.
+Console runs, bounded. R5 review 2: a metered account whose CLI reports an
+unknown method, or an API key from the environment, is refused, as is a
+status that failed, whatever it printed.
 -}
 methodChecked :: Assertion
 methodChecked = do
@@ -319,7 +329,16 @@ methodChecked = do
   refusedBefore "signed-unreadable" "subscription" "it is not JSON" "could not be checked, so it is treated as not logged in"
   refusedBefore "signed-subscription-as-metered" "metered" "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}" "not the account's metered sign-in"
   refusedBefore "signed-unnamed" "none" "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}" "\"detail\": \"auth\""
-  signedInWith "signed-metered" "{\"loggedIn\": true, \"authMethod\": \"console\"}"
+  -- R5 review 2: metered is the Console's own sign-in alone; an unknown method, or a key from the environment, is not.
+  refusedBefore "signed-unknown" "metered" "{\"loggedIn\": true, \"authMethod\": \"something-new\"}" "signed in with something-new, not the account's metered sign-in"
+  refusedBefore "signed-env-key" "metered" "{\"loggedIn\": true, \"authMethod\": \"api_key\", \"apiKeySource\": \"ANTHROPIC_API_KEY\"}" "not the account's metered sign-in"
+  -- A status that failed says nothing, however positive what it printed.
+  signedInExiting "signed-failing" "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}" 1
+  failing <- submitRequest "signed-failing" ["prompt.txt"] (runRequest "subscription")
+  failed <- exitOf failing
+  assertBool ("a failed status is refused: " <> T.unpack failed) ("\"refused\"" `T.isInfixOf` failed && "sign-in check failed, so it is treated as not logged in" `T.isInfixOf` failed)
+  assertBool "and never started" . not =<< doesFileExist (failing <> "/started.json")
+  signedInWith "signed-metered" "{\"loggedIn\": true, \"authMethod\": \"api_key\", \"apiKeySource\": \"/login managed key\"}"
   metered <- submitRequest "signed-metered" ["prompt.txt"] (runRequest "metered")
   outcome <- exitOf metered
   assertBool ("a metered account signed in to the Console runs: " <> T.unpack outcome) ("\"exited\"" `T.isInfixOf` outcome)

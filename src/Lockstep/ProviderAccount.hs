@@ -8,8 +8,10 @@ credentials volume, serving its own folder of the exchange
 invocation there; the service only reads what the CLI printed, and never sees
 a credential. The latest check's and sign-in's names are kept in the state
 directory per account (the main account's under the names R2 gave them), so
-the page finds them again. A previous sign-in still running is cancelled
-before a new one starts; an ended one is removed.
+the page finds them again. A sign-in or sign-out is begun only by
+'Lockstep.Capacity.beginAuthChange', which names it and records it on the
+account, once the one before it has ended (a person's new sign-in first ends
+one still running, 'endAuth'); an ended one's files are removed.
 -}
 module Lockstep.ProviderAccount
   ( runtimeOf
@@ -17,13 +19,18 @@ module Lockstep.ProviderAccount
   , Check (..)
   , SignedIn (..)
   , readAccount
+  , signedInOf
   , withoutEscapes
-  , checkStatus
   , checkSignIn
+  , statusConfirms
   , signInConfirmed
-  , startSignIn
+  , AuthOperation (..)
+  , authName
+  , launchAuth
+  , authEnded
+  , endAuth
+  , awaitAuth
   , sendSignInCode
-  , signOut
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -39,11 +46,12 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Flipstone.Prelude
+import System.Directory (doesFileExist)
 import System.IO (FilePath)
 
 import Lockstep.Data.Schedule (ProviderAccount, accountRuntime)
 import Lockstep.Database qualified as DB
-import Lockstep.Effects.Provider (Ending (..), Exchange (..), Login (..), cancelInvocation, invocationEnding, prepareLogin, prepareLogout, prepareStatus, rawOutput, removeInvocation, sendLoginCode)
+import Lockstep.Effects.Provider (Ending (..), Exchange (..), Login (..), cancelInvocation, endingConfirmed, exchangeDirectory, invocationEnding, prepareLogin, prepareLogout, prepareStatus, rawOutput, removeInvocation, sendLoginCode)
 import Lockstep.Kernel.Provider (AuthKind (..), Provider, Runtime (..), mainRuntime, signInMatches)
 
 runtimeOf :: DB.Entity ProviderAccount -> Runtime
@@ -70,6 +78,8 @@ data SignedIn
   = SignedIn
   { signedIn :: Bool
   , signedInMethod :: T.Text
+  , signedInKeySource :: T.Text
+  -- ^ where its key comes from, when its method is a key (the Console's own: @/login managed key@)
   , signedInSubscription :: T.Text
   }
 
@@ -125,16 +135,20 @@ withoutEscapes output =
       Just ('[', sequence') -> T.drop 1 (T.dropWhile (\c -> c >= ' ' && c <= '?') sequence')
       _ -> T.drop 1 rest
 
--- | The status's JSON answer (Claude Code's own, or the invoker's for Codex).
+{- | The status's JSON answer (Claude Code's own, or the invoker's for Codex),
+from a status that exited successfully: whatever a failed one printed says
+nothing.
+-}
 signedInOf :: Check -> Maybe SignedIn
 signedInOf check =
   -- The JSON object printed: from its first brace to its last (any warning on standard error follows it).
   case (checkEnding check, Aeson.decodeStrict (TE.encodeUtf8 (jsonPart (checkOutput check)))) of
-    (Just (EndedExited _), Just (Aeson.Object o)) ->
+    (Just (EndedExited 0), Just (Aeson.Object o)) ->
       Just
         SignedIn
           { signedIn = KeyMap.lookup (Key.fromString "loggedIn") o == Just (Aeson.Bool True)
           , signedInMethod = textAt "authMethod" o
+          , signedInKeySource = textAt "apiKeySource" o
           , signedInSubscription = textAt "subscriptionType" o
           }
     _ -> Nothing
@@ -146,93 +160,140 @@ signedInOf check =
   jsonPart output =
     T.dropWhileEnd (/= '}') (T.dropWhile (/= '{') output)
 
--- | Asks the account's CLI whether it is signed in; the previous check's record is removed.
-checkStatus :: FilePath -> Runtime -> IO (Either T.Text ())
-checkStatus stateDirectory runtime =
-  replaceWith (statusFile stateDirectory runtime) "status-" runtime prepareStatus
-
-{- | Asks the account's CLI whether it is signed in and waits for its answer
-(30 seconds at most): Right True only when the CLI says it is signed in with
-the method the account is authorized for ('signInConfirmed'); an answer that
-does not come, cannot be read, or says otherwise is Right False.
+{- | Asks the account's CLI whether it is signed in, and waits for that
+check's own answer (30 seconds at most): Right True only when it ended
+successfully saying the CLI is signed in with the method the account is
+authorized for ('statusConfirms'); an answer that does not come, cannot be
+read, or says otherwise is Right False. Each check reads its own invocation,
+never whichever check is recorded last: two checks at once never take each
+other's answer. (The page shows the last one begun.)
 -}
 checkSignIn :: FilePath -> Runtime -> AuthKind -> IO (Either T.Text Bool)
 checkSignIn stateDirectory runtime kind = do
-  asked <- checkStatus stateDirectory runtime
-  case asked of
+  let
+    file = statusFile stateDirectory runtime
+  removeEnded file runtime
+  name <- freshName "status-"
+  let
+    exchange = exchangeOf runtime name
+  prepared <- prepareStatus exchange
+  case prepared of
     Left problem -> pure (Left problem)
     Right () -> do
-      current <- recorded (statusFile stateDirectory runtime)
-      ended <- maybe (pure False) (awaitEnding (60 :: Int) . exchangeOf runtime) current
+      record file name
+      ended <- awaitEnding (60 :: Int) exchange
       if ended
-        then Right . signInConfirmed (runtimeProvider runtime) kind <$> readAccount stateDirectory runtime
+        then do
+          check <- Check name . withoutEscapes <$> rawOutput exchange <*> invocationEnding exchange
+          pure (Right (statusConfirms (runtimeProvider runtime) kind (signedInOf check)))
         else pure (Right False)
 
-{- | Whether the latest status says the CLI is signed in with the method the
-account is authorized for ('signInMatches'): a subscription account signed in
-to the Console, or one whose status could not be read, is not.
+{- | Whether a status says the CLI is signed in with the method the account
+is authorized for ('signInMatches'): a subscription account signed in to the
+Console, or one whose status could not be read, is not.
 -}
-signInConfirmed :: Provider -> AuthKind -> Account -> Bool
-signInConfirmed provider kind account =
-  case accountSignedIn account of
-    Just s -> signedIn s && signInMatches provider kind (signedInMethod s)
+statusConfirms :: Provider -> AuthKind -> Maybe SignedIn -> Bool
+statusConfirms provider kind status =
+  case status of
+    Just s -> signedIn s && signInMatches provider kind (signedInMethod s) (signedInKeySource s)
     Nothing -> False
 
-{- | Starts the CLI's own sign-in for the account's kind: Claude Code prints
-the address to open and reads the code the page shows; Codex prints an
-address and a code to enter there. A metered Claude Code account signs in to
-the Claude Console; a metered Codex account cannot be signed in to
-('Lockstep.Kernel.Provider.authSupported').
+-- | 'statusConfirms', of the last check begun.
+signInConfirmed :: Provider -> AuthKind -> Account -> Bool
+signInConfirmed provider kind =
+  statusConfirms provider kind . accountSignedIn
+
+{- | A name for a new sign-in or sign-out, as 'Lockstep.Capacity.beginAuthChange'
+records it before it is handed to the provider.
 -}
-startSignIn :: FilePath -> Runtime -> AuthKind -> IO (Either T.Text ())
-startSignIn stateDirectory runtime kind =
-  replaceWith (signInFile stateDirectory runtime) "signin-" runtime (prepareLogin login)
- where
-  login =
-    case kind of
-      Subscription -> LoginSubscription
-      Metered -> LoginMetered
+authName :: AuthOperation -> IO T.Text
+authName operation =
+  freshName $ case operation of
+    SigningIn -> "signin-"
+    SigningOut -> "signout-"
 
--- | Signs the account's CLI out: only its own credentials; then whether it is signed in is checked.
-signOut :: FilePath -> Runtime -> IO (Either T.Text ())
-signOut stateDirectory runtime = do
-  done <- replaceWith (signInFile stateDirectory runtime) "signout-" runtime prepareLogout
-  case done of
-    Left problem -> pure (Left problem)
-    Right () -> do
-      current <- recorded (signInFile stateDirectory runtime)
-      ended <- maybe (pure False) (awaitEnding (60 :: Int) . exchangeOf runtime) current
-      if ended then checkStatus stateDirectory runtime else pure (Right ())
+-- | What changes an account's credentials.
+data AuthOperation
+  = SigningIn
+  | SigningOut
 
-replaceWith :: FilePath -> String -> Runtime -> (Exchange -> IO (Either T.Text ())) -> IO (Either T.Text ())
-replaceWith file prefix runtime prepare = do
-  replaceInvocation file runtime
-  name <- freshName prefix
-  prepared <- prepare (exchangeOf runtime name)
+{- | Hands the sign-in or sign-out of that name to the account's runtime: the
+CLI's own sign-in for the account's kind (Claude Code prints the address to
+open and reads the code the page shows; Codex prints an address and a code to
+enter there; a metered Claude Code account signs in to the Claude Console, a
+metered Codex account cannot be signed in to,
+'Lockstep.Kernel.Provider.authSupported'), or its sign-out (only its own
+credentials). Begun only by 'Lockstep.Capacity.beginAuthChange', once the one
+before it has ended: that one's record is removed, nothing is cancelled.
+-}
+launchAuth :: FilePath -> Runtime -> AuthKind -> AuthOperation -> T.Text -> IO (Either T.Text ())
+launchAuth stateDirectory runtime kind operation name = do
+  let
+    file = signInFile stateDirectory runtime
+  removeEnded file runtime
+  prepared <-
+    case operation of
+      SigningIn -> prepareLogin (case kind of Subscription -> LoginSubscription; Metered -> LoginMetered) (exchangeOf runtime name)
+      SigningOut -> prepareLogout (exchangeOf runtime name)
   case prepared of
     Left problem -> pure (Left problem)
     Right () -> Right () <$ record file name
 
--- | The code the sign-in page showed, for the account's running sign-in.
-sendSignInCode :: FilePath -> Runtime -> T.Text -> IO (Either T.Text ())
-sendSignInCode stateDirectory runtime code
+{- | Whether the sign-in or sign-out of that name has ended, confirmed: its
+receipt says it settled, or it is gone (an invocation is removed only once it
+has ended, and one never handed over never ran).
+-}
+authEnded :: Runtime -> T.Text -> IO Bool
+authEnded runtime name = do
+  let
+    exchange = exchangeOf runtime name
+  ending <- invocationEnding exchange
+  case ending of
+    Just how -> pure (endingConfirmed how)
+    Nothing -> not <$> doesFileExist (exchangeDirectory exchange <> "/request.json")
+
+{- | Ends the sign-in or sign-out of that name if it has not ended: cancelled,
+then waited for (30 seconds at most). Whether it has ended, confirmed: until
+it has, no other begins.
+-}
+endAuth :: Runtime -> T.Text -> IO Bool
+endAuth runtime name = do
+  done <- authEnded runtime name
+  if done
+    then pure True
+    else do
+      cancelInvocation (exchangeOf runtime name)
+      awaitAuth runtime name
+
+-- | Waits for the sign-in or sign-out of that name to end (30 seconds at most); whether it has, confirmed.
+awaitAuth :: Runtime -> T.Text -> IO Bool
+awaitAuth runtime name =
+  go (60 :: Int)
+ where
+  go tries
+    | tries <= 0 = pure False
+    | otherwise = do
+        done <- authEnded runtime name
+        if done then pure True else threadDelay 500000 >> go (tries - 1)
+
+{- | The code the sign-in page showed, for the sign-in it was shown for (the
+one the page named): given only to that sign-in, while it still runs and is
+the account's last; then waited for, as it ends moments after its code.
+-}
+sendSignInCode :: Runtime -> Maybe T.Text -> T.Text -> T.Text -> IO (Either T.Text ())
+sendSignInCode runtime current name code
   | T.null (T.strip code) = pure (Left (T.pack "Paste the code the sign-in page showed."))
   | T.any (\c -> c == '\n' || c == '\r') (T.strip code) || T.length code > 4096 = pure (Left (T.pack "That is not a sign-in code."))
+  | current /= Just name || not (T.pack "signin-" `T.isPrefixOf` name) = pure (Left (T.pack "That sign-in is not the account's current one. Start signing in again."))
   | otherwise = do
-      current <- recorded (signInFile stateDirectory runtime)
-      case current of
-        Nothing -> pure (Left (T.pack "Start signing in first."))
-        Just name -> do
-          let
-            exchange = exchangeOf runtime name
-          ending <- invocationEnding exchange
-          case ending of
-            Nothing -> do
-              sendLoginCode exchange code
-              -- The page answers with the result: the sign-in ends moments after its code, and then whether the CLI is signed in is checked.
-              ended <- awaitEnding (60 :: Int) exchange
-              if ended then checkStatus stateDirectory runtime else pure (Right ())
-            Just _ -> pure (Left (T.pack "That sign-in has ended. Start signing in again."))
+      let
+        exchange = exchangeOf runtime name
+      ending <- invocationEnding exchange
+      case ending of
+        Nothing -> do
+          sendLoginCode exchange code
+          Right () <$ awaitAuth runtime name
+        Just _ -> pure (Left (T.pack "That sign-in has ended. Start signing in again."))
 
 awaitEnding :: Int -> Exchange -> IO Bool
 awaitEnding tries exchange
@@ -243,20 +304,17 @@ awaitEnding tries exchange
         Just _ -> pure True
         Nothing -> threadDelay 500000 >> awaitEnding (tries - 1) exchange
 
-{- | The invocation recorded in the file is given up: cancelled while it runs
-(the provider removes nothing; its directory stays until it has ended and the
-next replacement), removed once it has ended.
+{- | The invocation recorded in the file is removed if it has ended; one that
+has not is left as it is (nothing is cancelled under another's feet).
 -}
-replaceInvocation :: FilePath -> Runtime -> IO ()
-replaceInvocation file runtime = do
+removeEnded :: FilePath -> Runtime -> IO ()
+removeEnded file runtime = do
   current <- recorded file
   for_ current $ \name -> do
     let
       exchange = exchangeOf runtime name
     ending <- invocationEnding exchange
-    case ending of
-      Nothing -> cancelInvocation exchange
-      Just _ -> removeInvocation exchange
+    for_ ending (const (removeInvocation exchange))
 
 recorded :: FilePath -> IO (Maybe T.Text)
 recorded file = do

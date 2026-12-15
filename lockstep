@@ -464,18 +464,47 @@ volume_label() { # VOLUME LABEL
   [ "$value" = "<no value>" ] || printf '%s' "$value"
 }
 
-# An account's credentials volume: this installation's, for that account
-# alone. R2 to R4 signed the main account in on lockstep-provider-auth-main,
-# made before volumes were bound: where it exists it stays the main account's
-# (Claude Code's), unchanged. Every other volume is made for one installation
-# and one account, and says so in its labels.
-auth_volume() { # RUNTIME
-  if [ "$1" = main ] && docker volume inspect lockstep-provider-auth-main >/dev/null 2>&1 \
-    && [ -z "$(volume_label lockstep-provider-auth-main lockstep.account)" ]; then
-    printf '%s' lockstep-provider-auth-main
-  else
-    printf '%s' "lockstep-$instance-auth-$1"
+# Whether this installation's main account keeps the sign-in of R2 to R4.
+# Then, every installation mounted lockstep-provider-auth-main (made unbound,
+# before volumes were bound). It stays the main account's of the one
+# installation whose sign-in it was, the usual one (no LOCKSTEP_INSTANCE),
+# and only if that installation had signed in before R5: R2's records of a
+# sign-in are in its state. That is decided once, at the first start of its
+# main runtime, and kept ($state_dir/main-sign-in); an installation beside it,
+# or a usual one new since R5, never mounts it. Undecided (status 2) while the
+# volume cannot be looked at: nothing is started on a guess.
+main_sign_in() {
+  local decided=$state_dir/main-sign-in
+  if [ ! -f "$decided" ]; then
+    if [ "$instance" != reset ] || { [ ! -f "$state_dir/provider-signin" ] && [ ! -f "$state_dir/provider-status" ]; }; then
+      printf 'own\n' > "$decided"
+    elif docker volume inspect lockstep-provider-auth-main >/dev/null 2>&1; then
+      if [ -z "$(volume_label lockstep-provider-auth-main lockstep.account)" ]; then
+        printf 'legacy\n' > "$decided"
+      else
+        printf 'own\n' > "$decided"
+      fi
+    else
+      return 2
+    fi
   fi
+  [ "$(cat "$decided")" = legacy ]
+}
+
+# An account's credentials volume: this installation's, for that account
+# alone (made for one installation and one account, and saying so in its
+# labels), or, for the main account of the installation that signed in
+# before R5, R2's lockstep-provider-auth-main, unchanged (main_sign_in).
+auth_volume() { # RUNTIME
+  local decided=1
+  if [ "$1" = main ]; then
+    main_sign_in && decided=0 || decided=$?
+  fi
+  case $decided in
+    0) printf '%s' lockstep-provider-auth-main ;;
+    1) printf '%s' "lockstep-$instance-auth-$1" ;;
+    *) return 1 ;;
+  esac
 }
 
 # The account's credentials volume, made (empty, for the runtime's user
@@ -487,7 +516,7 @@ ensure_auth_volume() { # VOLUME RUNTIME PROVIDER ACCOUNT
   local auth=$1 runtime=$2 kind=$3 account=$4
   if docker volume inspect "$auth" >/dev/null 2>&1; then
     if [ "$auth" = lockstep-provider-auth-main ]; then
-      [ "$runtime" = main ] && [ "$kind" = claude-code ]
+      [ "$runtime" = main ] && [ "$kind" = claude-code ] && main_sign_in
       return
     fi
     [ "$(volume_label "$auth" lockstep.instance)" = "$instance" ] \
@@ -537,7 +566,7 @@ ensure_runtime() { # RUNTIME PROVIDER ACCOUNT
   local runtime=$1 kind=$2 account=$3 container auth
   runtime_valid "$runtime" "$kind" "$account" || return 1
   container=$(runtime_container "$runtime")
-  auth=$(auth_volume "$runtime")
+  auth=$(auth_volume "$runtime") || return 1
   # A runtime of an earlier layout (before volumes were bound) is replaced, as R4's main provider
   # was: whatever it was running is recorded as lost by its successor.
   if container_running "$container" && [ "$(label_of "$container" lockstep.layout)" = r5b ]; then

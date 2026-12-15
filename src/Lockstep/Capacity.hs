@@ -43,6 +43,7 @@ module Lockstep.Capacity
   , accountUse
   , Spend (..)
   , accountSpend
+  , costOverrun
   , microsText
   , recordProviderLimit
   , releaseProviderHold
@@ -230,7 +231,8 @@ accountOf =
 
 {- | Whether what the account waits for only a person can do: it is gone or
 disconnected, its sign-in was refused, it is held after repeated limits, or,
-metered, it has no daily spending limit or an invocation's cost is unknown. A
+metered, it has no daily spending limit or an invocation's cost is unknown or
+over its bound. A
 rest after a limit, or all its invocations at once running, passes by itself.
 -}
 accountNeedsPerson :: O.MonadOrville m => ProviderAccountId -> m Bool
@@ -243,7 +245,7 @@ accountNeedsPerson key = do
       let
         a = DB.entity row
         metered = S.accountAuth a == Metered
-      unknownCost <- if metered then (> 0) . spendUnknown <$> accountSpend row now else pure False
+      unknownCost <- if metered then (\s -> spendUnknown s > 0 || spendOverrun s > 0) <$> accountSpend row now else pure False
       pure $
         not (S.accountConnected a)
           || isJust (S.accountSignInNeeded a)
@@ -782,6 +784,9 @@ admitInvocation account runRemaining invocation =
               _ | not metered -> Nothing
               Nothing -> Just (T.pack "Waiting: the metered account " <> S.accountLabel a <> T.pack " has no daily spending limit, so nothing is sent on it. Set one in Settings, AI providers.")
               Just _
+                | spendOverrun spend > 0 ->
+                    Just (T.pack "Waiting: an invocation of the metered account " <> S.accountLabel a <> T.pack " reported costing more than it was authorized to spend, so nothing more is sent on it. Authorize spending again in Settings, AI providers.")
+              Just _
                 | spendUnknown spend > 0 ->
                     Just (T.pack "Waiting: what an invocation of the metered account " <> S.accountLabel a <> T.pack " cost is unknown, so what remains of its spending limit cannot be established. Authorize spending again in Settings, AI providers.")
               Just limit
@@ -824,7 +829,32 @@ data Spend
   {- ^ its metered invocations that ended without saying what they cost,
   since its spending was last authorized
   -}
+  , spendOverrun :: Int
+  {- ^ its metered invocations that said they cost more than their bound,
+  since its spending was last authorized ('costOverrun')
+  -}
   }
+
+{- | Why an invocation's reported cost broke its authority: it said it cost
+more than the bound it was sent with (the CLI's own spending bound, which the
+provider may overshoot). Nothing for an unbounded or unreported one. Every
+metered activity applies it alike: the answer is not used, the cost is
+recorded as reported, and nothing more is sent on the account until a person
+authorizes spending again ('spendOverrun').
+-}
+costOverrun :: E.Invocation -> Maybe Int64 -> Maybe T.Text
+costOverrun invocation reported =
+  case (E.invocationBudgetMicros invocation, reported) of
+    (Just bound, Just cost)
+      | cost > bound ->
+          Just
+            ( T.pack "It reported costing "
+                <> microsText cost
+                <> T.pack ", more than the "
+                <> microsText bound
+                <> T.pack " it was authorized to spend, so its answer was not used; nothing more is sent on the account until spending is authorized again in Settings, AI providers."
+            )
+    _ -> Nothing
 
 accountSpend :: O.MonadOrville m => DB.Entity S.ProviderAccount -> Time.UTCTime -> m Spend
 accountSpend account now = do
@@ -845,6 +875,7 @@ accountSpend account now = do
       { spendKnown = L.sum [c | i <- rows, endedAfter day i, Just c <- [E.invocationCostMicros i]]
       , spendReserved = L.sum [b | i <- rows, open i, Just b <- [E.invocationBudgetMicros i]]
       , spendUnknown = L.length [i | i <- rows, endedAfter since i, isJust (E.invocationBudgetMicros i), isNothing (E.invocationCostMicros i)]
+      , spendOverrun = L.length [i | i <- rows, endedAfter since i, isJust (costOverrun i (E.invocationCostMicros i))]
       }
 
 -- | Millionths of a dollar, as a person reads them.
@@ -947,37 +978,62 @@ recordSignInNeeded account =
       now <- liftIO Time.getCurrentTime
       O.updateEntity DB.providerAccountTable (DB.entityKey row) (DB.entity row) {S.accountSignInNeeded = Just now}
 
-{- | A person is about to change the account's credentials (sign in, send the
-sign-in code, sign out), decided with its row locked as admission locks it:
-refused while any invocation on it may still run (its CLI may be using the
-credentials); otherwise its sign-in gate is set in the same transaction, so
-nothing is admitted on it from now until a check confirms the method it is
-authorized for ('settleSignIn').
+{- | A person changes the account's credentials (a sign-in or a sign-out,
+named: its invocation in the exchange), decided and begun with its row locked
+as admission locks it. Refused while any invocation on it may still run (its
+CLI may be using the credentials), and while the last sign-in or sign-out
+begun on it is not confirmed ended (the first argument says whether one has):
+two never run at once. Otherwise it is handed to the provider ('launch') in
+the same transaction, recorded as the account's last ('S.accountAuthChange'),
+and its sign-in gate set: nothing is admitted on it from now until a check
+made after this one ended confirms the method it is authorized for
+('settleSignIn').
 -}
-beginAuthChange :: O.MonadOrville m => ProviderAccountId -> m (Either T.Text ())
-beginAuthChange account =
+beginAuthChange :: O.MonadOrville m => ProviderAccountId -> (T.Text -> IO Bool) -> (T.Text -> IO (Either T.Text ())) -> T.Text -> m (Either T.Text ())
+beginAuthChange account ended launch name =
   O.withTransaction $ do
     found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
     case found of
       Nothing -> pure (Left (T.pack "That account no longer exists."))
       Just row -> do
         open <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.andExpr (O.fieldEquals DB.invocationAccountField (Just account)) openInvocations))
+        priorEnded <- liftIO (maybe (pure True) ended (S.accountAuthChange (DB.entity row)))
         case open of
           Just _ ->
             pure (Left (T.pack "Work is running on the account " <> S.accountLabel (DB.entity row) <> T.pack " (or its end is not confirmed yet). Its sign-in is changed only once that has ended, so no credentials change under a running invocation; pause its work or wait, then try again."))
-          Nothing -> do
-            now <- liftIO Time.getCurrentTime
-            Right ()
-              <$ O.updateEntity DB.providerAccountTable (DB.entityKey row) (DB.entity row) {S.accountSignInNeeded = S.accountSignInNeeded (DB.entity row) <|> Just now}
+          Nothing
+            | not priorEnded ->
+                pure (Left (T.pack "A sign-in or sign-out of the account " <> S.accountLabel (DB.entity row) <> T.pack " is still running, or its end is not confirmed yet; another begins only once it has ended. Wait a moment and try again."))
+            | otherwise -> do
+                now <- liftIO Time.getCurrentTime
+                launched <- liftIO (launch name)
+                case launched of
+                  Left problem -> pure (Left problem)
+                  Right () ->
+                    Right ()
+                      <$ O.updateEntity
+                        DB.providerAccountTable
+                        (DB.entityKey row)
+                        (DB.entity row) {S.accountSignInNeeded = S.accountSignInNeeded (DB.entity row) <|> Just now, S.accountAuthChange = Just name}
 
-{- | What a sign-in check said, applied with the account's row locked: the
-gate is lifted only when the CLI was confirmed signed in with the method the
-account is authorized for; otherwise it is set (or stays).
+{- | What a sign-in check said, applied with the account's row locked. The
+check was made after the sign-in or sign-out named first had ended (Nothing:
+before any was begun): the gate is lifted only when the CLI was confirmed
+signed in with the method the account is authorized for and that is still
+the account's last, so a check that began before a later sign-in or sign-out
+never lifts the gate that one set. A check that did not confirm the sign-in
+sets the gate (or it stays).
 -}
-settleSignIn :: O.MonadOrville m => ProviderAccountId -> Bool -> m ()
-settleSignIn account confirmed = do
+settleSignIn :: O.MonadOrville m => ProviderAccountId -> Maybe T.Text -> Bool -> m ()
+settleSignIn account after confirmed = do
   now <- liftIO Time.getCurrentTime
-  saveAccountOf account (\a -> a {S.accountSignInNeeded = if confirmed then Nothing else S.accountSignInNeeded a <|> Just now})
+  saveAccountOf account $ \a ->
+    a
+      { S.accountSignInNeeded =
+          if confirmed && S.accountAuthChange a == after
+            then Nothing
+            else S.accountSignInNeeded a <|> (if confirmed then Nothing else Just now)
+      }
 
 -- | Changes the main account's limits, its row locked as admission locks it.
 saveAccount :: O.MonadOrville m => (S.ProviderAccount -> S.ProviderAccount) -> m ()

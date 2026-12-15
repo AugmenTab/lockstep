@@ -77,6 +77,7 @@ import Lockstep.Capacity
   ( admitGated
   , clearProviderLimit
   , configurationProblems
+  , costOverrun
   , effectiveRoles
   , engineerOf
   , gateNow
@@ -673,6 +674,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
     (outcome, detail) =
       case roleEnding result of
         RoleUnsettled d -> (E.OutcomeUnsettled, d)
+        _ | Just d <- costOverrun (DB.entity invocation) (roleCostMicros result) -> (E.OutcomeOverLimit, d)
         _ | over usage -> (E.OutcomeOverLimit, "It used more than the " <> T.pack (show allowance) <> " tokens left of the reply's allowance, so it was cancelled.")
         RoleAnswered _ | not complete -> (E.OutcomeUsageUnknown, "The provider did not report the reply's whole usage, so its answer was not used.")
         RoleAnswered _ -> (E.OutcomeAnswered, "")

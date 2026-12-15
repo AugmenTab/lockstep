@@ -20,7 +20,7 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
 
-import Lockstep.Bard (AllBardView (..), BardView (..), Covered (..))
+import Lockstep.Bard (AllBardView (..), BardView (..), Covered (..), legacyRefusal)
 import Lockstep.Components.Attributes (classes, submitType)
 import Lockstep.Components.Common (areaField, pill, postForm, summaryRow)
 import Lockstep.Data.Bard (Briefing (..), BriefingState (..), ProjectEvent (..), briefingOpen, briefingStateLabel, eventKindLabel)
@@ -161,6 +161,7 @@ briefingBody links covers entity extra =
     b = DB.entity entity
     key = DB.entityKey entity
     caughtUp = not (L.null covers) && L.all (\c -> coveredCheckpoint c >= coveredTo c) covers
+    legacy = not (L.all coveredProven covers)
   in
     [ E.div
         [classes "panel"]
@@ -181,6 +182,9 @@ briefingBody links covers entity extra =
                     ]
                 ]
               Nothing -> []
+            <> [ E.div [classes "callout"] [E.strong [] [E.text "Coverage not confirmed."], E.text (" " <> legacyRefusal)]
+               | legacy
+               ]
             <> [E.p [] [E.text (briefingDetail b)] | not (T.null (briefingDetail b))]
             <> case briefingOutput b of
               Just text ->
@@ -188,7 +192,7 @@ briefingBody links covers entity extra =
                 , E.p [] [E.a [A.href (linkText links key)] [E.text "Download as a text file"]]
                 ]
               Nothing -> []
-            <> actions b key caughtUp
+            <> actions b key caughtUp legacy
             <> [E.p [] [E.a [A.href (linkBack links)] [E.text "Back to the Bard"]]]
         )
     , E.div
@@ -203,16 +207,17 @@ briefingBody links covers entity extra =
  where
   coverRow c =
     summaryRow
-      ("Covers " <> coveredName c)
+      ((if coveredProven c then "Covers " else "Recorded boundary, not confirmed: ") <> coveredName c)
       ( "Events "
           <> number (coveredFrom c + 1)
           <> " to "
           <> number (coveredTo c)
           <> (if coveredCheckpoint c >= coveredTo c then "; you are caught up to there" else "; your check-in there is at event " <> number (coveredCheckpoint c))
       )
-  actions b key caughtUp
+  actions b key caughtUp legacy
     | briefingOpen (briefingState b) =
         [postForm (linkAction links key CancelBriefing) [E.button [submitType, classes "outline"] [E.text "Cancel"]]]
+    | legacy = []
     | briefingState b == BriefingComplete && T.null (briefingTopic b) && not caughtUp =
         [ E.p [] [E.text "Checking in marks you caught up, for each project above, to the last event this briefing covers there, and no further; anything it left out stays outstanding."]
         , postForm (linkAction links key CheckInBriefing) [E.button [submitType] [E.text "I'm caught up"]]

@@ -361,19 +361,21 @@ data Runtime
   }
   deriving (Eq, Ord, Show)
 
-{- | Whether the sign-in method the CLI's own status reports is the one the
-account is authorized for. A subscription is Claude Code's @claude.ai@ or
-Codex's @chatgpt@ sign-in, exactly; metered Claude Code is any other method
-the CLI says it is logged in with (the Anthropic Console); metered Codex is
-never authorized. Anything else, unknown included, does not match: nothing is
-sent. The invoker applies the same rule before every run
+{- | Whether the sign-in method the CLI's own status reports (its method,
+and the source of its key) is exactly the one the account is authorized for.
+A subscription is Claude Code's @claude.ai@ or Codex's @chatgpt@ sign-in;
+metered Claude Code is its Anthropic Console sign-in alone, which Claude Code
+2.1.312's status reports as an @api_key@ it manages itself (key source
+@/login managed key@): a key from the environment, or any other or unknown
+method, is not. Metered Codex is never authorized. Nothing that does not
+match is sent. The invoker applies the same rule before every run
 (@runtime/provider/invoker@, @method_matches@).
 -}
-signInMatches :: Provider -> AuthKind -> T.Text -> Bool
-signInMatches provider kind method =
+signInMatches :: Provider -> AuthKind -> T.Text -> T.Text -> Bool
+signInMatches provider kind method keySource =
   case (provider, kind) of
     (ClaudeCode, Subscription) -> method == T.pack "claude.ai"
-    (ClaudeCode, Metered) -> not (T.null method) && method `L.notElem` fmap T.pack ["claude.ai", "none"]
+    (ClaudeCode, Metered) -> method == T.pack "api_key" && keySource == T.pack "/login managed key"
     (Codex, Subscription) -> method == T.pack "chatgpt"
     (Codex, Metered) -> False
 
