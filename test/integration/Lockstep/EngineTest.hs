@@ -5062,15 +5062,17 @@ meteredAuthority =
     r <- started setup project unit
     waitsSaying "has no daily spending limit, so nothing is sent on it" r
     assertEqual "nothing is sent without a limit" 0 . L.length =<< invocations
-    -- A daily limit of 1.00 dollar, at most 0.40 dollar an invocation.
-    orville setup (saveAccountOf console (\a -> a {S.accountSpendLimitMicros = Just 1000000, S.accountInvocationCapMicros = Just 400000}))
+    {- A daily limit of 1.00 dollar, at most 0.70 dollar an invocation: the
+    Planner's 0.65 is within its bound (a cost above it is an overrun,
+    'costOverrunHeld'), and the next invocation's 0.70 would pass the limit. -}
+    orville setup (saveAccountOf console (\a -> a {S.accountSpendLimitMicros = Just 1000000, S.accountInvocationCapMicros = Just 700000}))
     waitsSaying "daily spending limit is spent or reserved by its invocations running now ($0.65 of $1.00" r
     planned <- invocations
-    assertEqual "the Planner was sent, bounded, and its cost recorded" [(Planner, Just 400000, Just 650000)] (fmap (\i -> (E.invocationRole i, E.invocationBudgetMicros i, E.invocationCostMicros i)) planned)
+    assertEqual "the Planner was sent, bounded, and its cost recorded" [(Planner, Just 700000, Just 650000)] (fmap (\i -> (E.invocationRole i, E.invocationBudgetMicros i, E.invocationCostMicros i)) planned)
     orville setup (saveAccountOf console (\a -> a {S.accountSpendLimitMicros = Just 2000000}))
     waitsSaying "cost is unknown, so what remains of its spending limit cannot be established" r
     implemented <- invocations
-    assertEqual "the Implementer was sent; what it cost is unknown, never zero" [(Implementer, Just 400000, Nothing)] [(E.invocationRole i, E.invocationBudgetMicros i, E.invocationCostMicros i) | i <- implemented, E.invocationRole i == Implementer]
+    assertEqual "the Implementer was sent; what it cost is unknown, never zero" [(Implementer, Just 700000, Nothing)] [(E.invocationRole i, E.invocationBudgetMicros i, E.invocationCostMicros i) | i <- implemented, E.invocationRole i == Implementer]
     threadDelay 3000000
     assertEqual "nothing more is sent while a cost is unknown" 2 . L.length =<< invocations
     -- The person authorizes spending again (Settings' Start counting again from now).
@@ -5079,7 +5081,7 @@ meteredAuthority =
     void (reaches setup r Accepted)
     everything <- invocations
     assertEqual "every activity was sent on the metered account it was configured with" [Planner, Implementer, Reviewer] (fmap E.invocationRole everything)
-    assertBool "each with its bound" (L.all ((== Just 400000) . E.invocationBudgetMicros) everything)
+    assertBool "each with its bound" (L.all ((== Just 700000) . E.invocationBudgetMicros) everything)
     others <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun r)))
     assertEqual "none of the run's invocations went to another account" 3 (L.length others)
 
@@ -5422,6 +5424,8 @@ reviewBoundAndDelivered =
       service = setupService setup
       cookie = Just (setupCookie setup)
       loaded = orville setup (loadResult human project run) >>= maybe (assertFailure "no result") pure
+    -- Its files are read once the launcher has confirmed the project's folder (two answers; acceptance does not wait for them).
+    until' "the project's folder to be confirmed, so its files can be read" (either (const False) (const True) . resultChanges <$> loaded)
     result <- loaded
     changes <- either (assertFailure . T.unpack) (pure . fst) (resultChanges result)
     (index, change) <- maybe (assertFailure "hello.txt did not change") pure (L.find ((== "hello.txt") . changePath . snd) (L.zip [0 ..] changes))
