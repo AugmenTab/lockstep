@@ -50,7 +50,7 @@ tests =
     , testCase "a reader's account cannot write the Implementer's workspace" readerCannotWrite
     , testCase "frames that are not one tree are refused before anything is written; nothing is written through a link" restoreNeverThroughLinks
     , testCase "between checks, what an earlier check left is removed but the declared outputs; links are removed, not followed" cleanBetweenChecks
-    , testCase "PR7 review N3: between checks, the check account's home (but its containers' storage) and its scratch files are reset; another account's are not" cleanOutsideWorkspace
+    , testCase "PR7 review N3a: between checks, the check account's whole home (its containers' storage and configuration included), a store it configured elsewhere and its scratch files are removed; another account's are not" cleanOutsideWorkspace
     , testCase "PR7 review N1: settling an account ends its rootless containers' processes (its subordinate ids); another account's containers and other accounts are untouched" settleContainers
     ]
 
@@ -338,9 +338,11 @@ cleanBetweenChecks =
     assertBool "a kept path that is not plain is refused" (exitedWith 64 refused)
 
 {- | Between checks, nothing a check left outside the workspace reaches the
-next: the check account's home is emptied but its containers' storage (here
-a stand-in file in it: this machine has no Podman), and its files in the
-scratch directories are removed; another account's are not.
+next: the check account's home is emptied entirely, its containers' storage
+and configuration with it (here stand-ins: this machine has no Podman; the
+real VM test runs Podman), as is a store the check configured elsewhere; its
+files in the scratch directories, its containers' (a subordinate id's) too,
+are removed; another account's are not.
 -}
 cleanOutsideWorkspace :: Assertion
 cleanOutsideWorkspace =
@@ -348,26 +350,37 @@ cleanOutsideWorkspace =
     let
       check command = as (Just "check") ["bash", "-c", command] Nothing
       storage = "/home/check/.local/share/containers/storage"
+      elsewhere = "/var/tmp/lockstep-check-store"
     restored <- guest Nothing ["--restore", "--protect", "--workspace", workspace] (Just (fileFrame "README" "x\n"))
     assertBool "restored" (exitedWith 0 restored)
     left <-
       check
         ( "mkdir -p ~/.config/containers ~/.local/lib/python3.11/site-packages "
             <> storage
+            <> " "
+            <> elsewhere
             <> " && echo 'unqualified-search-registries = [\"evil.example\"]' > ~/.config/containers/registries.conf"
+            <> " && printf '[storage]\\ndriver = \"vfs\"\\ngraphroot = \""
+            <> elsewhere
+            <> "\"\\n' > ~/.config/containers/storage.conf"
             <> " && echo 'import sys' > ~/.local/lib/python3.11/site-packages/sitecustomize.py"
             <> " && echo cached > "
             <> storage
+            <> "/layer && echo cached > "
+            <> elsewhere
             <> "/layer && echo left > /tmp/lockstep-check-left && mkdir /var/tmp/lockstep-check-dir"
+            <> " && { [ ! -w /run/lock ] || echo lock > /run/lock/lockstep-check-lock; }"
         )
     assertBool ("the check leaves things behind: " <> T.unpack (TE.decodeUtf8With lenientDecode (resultStderr left))) (exitedWith 0 left)
+    -- A file one of its containers' ids owns (as a container's root would leave it).
+    contained <- as Nothing ["bash", "-c", "echo x > /tmp/lockstep-check-container && chown 165600 /tmp/lockstep-check-container"] Nothing
+    assertBool "a container's file is left" (exitedWith 0 contained)
     others <- as (Just "engineer") ["bash", "-c", "echo mine > /tmp/lockstep-engineer-kept"] Nothing
     assertBool "the other account leaves a file" (exitedWith 0 others)
     cleaned <- guest Nothing ["--clean", "--workspace", workspace] Nothing
     assertBool ("cleaned: " <> T.unpack (TE.decodeUtf8With lenientDecode (resultStderr cleaned))) (exitedWith 0 cleaned)
-    assertEqual "the home holds only the containers' storage" [".local"] =<< listDirectory "/home/check"
-    assertEqual "and in it, what was there" "cached\n" =<< BS.readFile (storage <> "/layer")
-    for_ ["/tmp/lockstep-check-left", "/var/tmp/lockstep-check-dir"] $ \path -> do
+    assertEqual "the home is empty: no containers' storage or configuration is kept" [] =<< listDirectory "/home/check"
+    for_ ["/tmp/lockstep-check-left", "/var/tmp/lockstep-check-dir", elsewhere, "/run/lock/lockstep-check-lock", "/tmp/lockstep-check-container"] $ \path -> do
       here <- (||) <$> doesFileExist path <*> doesDirectoryExist path
       assertBool ("the check's scratch file is removed: " <> path) (not here)
     assertEqual "another account's scratch file is kept" "mine\n" =<< BS.readFile "/tmp/lockstep-engineer-kept"

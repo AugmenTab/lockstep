@@ -178,6 +178,7 @@ tests =
     , testCase "cancelling one of two invocations at once ends every process of it and none of the other's" invocationsApart
     , testCase "a receipt that does not say every process ended, or cannot be read, keeps the invocation quarantined and its usage unknown" receiptsAreProof
     , testCase "a project whose commands run a program its VM lacks asks a person before any model call; the Planner is told what the VMs have" readinessCheck
+    , testCase "PR7 review N3b: a first toolchain unit records its pins with no test-first red; the next unit's tests run in containers only through a protected runner, red then green; a check running the tests in the candidate's image is refused" containerFirstUse
     , testCase "through the pages: Start, the live run, Pause and the answer that resumes it, the evidence, the artifact, correcting and accepting" throughThePages
     , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it, which is then revalidated without a model call" decisions
     , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
@@ -2376,6 +2377,83 @@ readinessCheck =
       ("the Planner is told the VMs reach registries through the proxy, have Docker, python3 directly and not flutter: " <> show told)
       (L.any (\l -> "Docker" `T.isInfixOf` l && "python3" `T.isInfixOf` fst (T.breakOn "They do not have directly" l) && "flutter" `T.isInfixOf` snd (T.breakOn "They do not have directly" l)) told)
     assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+{- | A project's first use of containers, as the Planner (who cannot fetch)
+meets it: a toolchain unit, whose requirement is no behavior change, has the
+Implementer record the pinned image and locked dependencies, verified by the
+pins and the image building, with no test-first run; the next unit's Planner
+reads the pin and runs its protected tests in containers only through a
+protected runner (red on the basis, green on the candidate). A Contract that
+builds the protected image but runs the tests in the candidate's own is
+refused first. Docker here is a stand-in (@test/fixtures/docker-stand-in@):
+the real-VM test runs real containers.
+-}
+containerFirstUse :: Assertion
+containerFirstUse =
+  withDockerStandIn $ withEngine $ \setup -> do
+    (project, path) <- readyProject setup "Containers"
+    toolchain <- addUnit setup project "Toolchain"
+    feature <- addUnit setup project "Feature"
+    o <- owner setup
+    orville setup $ do
+      setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
+      saveSetting setting {E.settingUnreadable = 2}
+    let
+      digest = T.replicate 64 "c"
+      image = "docker.io/library/python@sha256:" <> digest
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson (contract [("toolchain", "grep -Eq '^FROM [^ ]+@sha256:[0-9a-f]{64}' Dockerfile && grep -q -- '--hash=sha256:' requirements.lock && docker build -t app .")] [] ["Dockerfile", "requirements.lock"])))
+      , (Implementer, candidate [("Dockerfile", "FROM " <> image <> "\nCOPY . /app\n"), ("requirements.lock", "pytest==8.3.3 --hash=sha256:" <> T.replicate 64 "d" <> "\n")])
+      , (Reviewer, accept)
+      ]
+    first <- started setup project toolchain
+    _ <- reaches setup first Accepted
+    firstChecks <- checksOf setup first
+    assertBool "the toolchain unit has no test-first run" (not (L.any ((== E.CheckFailedFirst) . E.checkOutcome) firstChecks))
+    assertBool "its pins are verified on the candidate" (L.any (\c -> E.checkName c == "toolchain" && E.checkOutcome c == E.CheckPassed) firstChecks)
+    let
+      runner = "set -e\ndocker build -f tests/Dockerfile.test -t tests .\ndocker run --rm -v \"$PWD:/work\" -w /work tests bash tests/feature.sh\n"
+      tests' =
+        [ ("tests/Dockerfile.test", "FROM " <> image <> "\n")
+        , ("tests/feature.sh", "test \"$(cat feature.txt 2>/dev/null)\" = on || { echo 'not done: feature'; exit 1; }\n")
+        , ("tests/run.sh", runner)
+        ]
+      good = (contract [("feature", "bash tests/run.sh")] tests' ["feature.txt"]) {specFailsWith = Just "not done: feature"}
+      candidateImage = good {specChecks = [("feature", "docker build -f tests/Dockerfile.test -t tests . && docker build -t app . && docker run --rm app bash tests/feature.sh")]}
+    seen <- newIORef []
+    script
+      (setupFixture setup)
+      [ (Planner, seeing seen ["Dockerfile"] (answering (contractJson candidateImage)))
+      , (Planner, answering (contractJson good))
+      , (Implementer, candidate [("feature.txt", "on")])
+      , (Reviewer, accept)
+      ]
+    second <- started setup project feature
+    _ <- reaches setup second Accepted
+    assertEqual "the feature's Planner read the recorded pin" [("Dockerfile", True)] =<< readIORef seen
+    planner <- promptsTo (setupFixture setup) Planner
+    assertBool "a check running the tests in the candidate's own image is refused" (L.any ("A behavior check runs containers itself: feature" `T.isInfixOf`) planner)
+    secondChecks <- checksOf setup second
+    assertEqual
+      "through the protected runner, the check failed for the missing behavior before the work, then passed"
+      [(E.CheckFailedFirst, 0), (E.CheckPassed, 1)]
+      (L.sortOn snd [(E.checkOutcome c, E.checkAttempt c) | c <- secondChecks, E.checkName c == "feature"])
+    assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+{- | Runs the action with the docker stand-in installed as the checks' docker
+(this machine has none), and removes it after.
+-}
+withDockerStandIn :: Assertion -> Assertion
+withDockerStandIn action = do
+  let
+    installed = "/usr/local/bin/docker"
+  present <- doesPathExist installed
+  when present (assertFailure "a docker is installed already; the stand-in would replace it")
+  standIn <- makeAbsolute "test/fixtures/docker-stand-in"
+  copyFile standIn installed
+  setFileMode installed 0o755
+  action `finally` removeFile installed
 
 -- | The invocation the invoker started, and its process group.
 startedInvocation :: IO (FilePath, Int)

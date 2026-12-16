@@ -652,14 +652,27 @@ contractRefusal criteria obligations =
           <> T.pack ". Pin every image a protected Dockerfile, Containerfile or compose file uses by its digest (IMAGE@sha256:...), so the test-first run and the verification use the same toolchain."
       )
     ,
-      ( not (L.null uncontrolled)
-      , T.pack "A behavior check that uses containers must run the protected tests by name, in an image the candidate does not control: "
-          <> named uncontrolled
-          <> T.pack ". Name the protected tests it runs (their paths or directory), and build the image from a protected Dockerfile or compose file (-f PATH) or run an image pulled by digest (IMAGE@sha256:...); the project's own Dockerfile may be built by another check."
+      ( not (L.null direct)
+      , T.pack "A behavior check runs containers itself: "
+          <> named direct
+          <> T.pack ". Run them through a protected runner: a protected file of yours (such as tests/run.sh) that builds the tests' image from your protected definition, or runs one pinned by digest, and runs the named protected tests in it; the check is then only: bash tests/run.sh. The image and the tests it runs are both yours, so the candidate's own image or entrypoint cannot stand in for them."
+      )
+    ,
+      ( not (L.null unboundRunners)
+      , T.pack "A protected runner that uses containers must name the protected tests it runs and the image they run in: "
+          <> named unboundRunners
+          <> T.pack ". Name the tests by path, and build from a protected Dockerfile or compose file (-f PATH) or run an image pinned by digest (IMAGE@sha256:...)."
       )
     ]
   unpinned = L.concatMap (\t -> [testPath t <> T.pack " (" <> ref <> T.pack ")" | ref <- unpinnedImages (testPath t) (testContent t)]) tests
-  uncontrolled = [checkName c | c <- behaviorChecks obligations, not (containerCheckControlled tests c)]
+  direct = [checkName c | c <- behaviorChecks obligations, usesContainers (checkCommand c)]
+  unboundRunners =
+    [ testPath t
+    | c <- behaviorChecks obligations
+    , Just t <- [protectedRunner tests c]
+    , usesContainers (testContent t)
+    , not (runnerBound tests t)
+    ]
   bothPolarities r =
     L.any ((== Positive) . casePolarity) (casesOf r) && L.any ((== Negative) . casePolarity) (casesOf r)
   vague = [checkName c | c <- behaviorChecks obligations, not (maybe False specificFailure (checkFailsWith c))]
@@ -720,10 +733,30 @@ commandWords command =
   , not (T.null w)
   ]
 
--- | Whether a command uses containers: Docker, Podman or a compose of either.
+{- | Whether a command (or a script, line by line) starts containers: Docker,
+Podman or a compose of either, as a program it starts ('commandPrograms'; a
+word elsewhere, such as grep docker, is not one). A lint, not a shell's
+reading: a program started through another (bash -c "docker ...") is not seen;
+the Reviewer and the red and green runs judge what actually runs.
+-}
 usesContainers :: T.Text -> Bool
 usesContainers command =
-  L.any (`L.elem` fmap T.pack ["docker", "podman", "docker-compose", "podman-compose"]) (commandWords command)
+  L.any (L.any (`L.elem` containerPrograms) . commandPrograms) (T.lines command)
+ where
+  containerPrograms = fmap T.pack ["docker", "podman", "docker-compose", "podman-compose"]
+
+{- | The protected runner a check is, if it is one: its whole command is
+@bash PATH@, @sh PATH@ or @./PATH@ of a protected test (the explicit form a
+behavior check runs containers through).
+-}
+protectedRunner :: [ContractTest] -> ContractCheck -> Maybe ContractTest
+protectedRunner tests check =
+  case T.words (checkCommand check) of
+    [shell, path] | shell `L.elem` fmap T.pack ["bash", "sh"] -> byPath path
+    [path] -> T.stripPrefix (T.pack "./") path >>= byPath
+    _ -> Nothing
+ where
+  byPath path = L.find ((== path) . testPath) tests
 
 {- | Whether a protected file defines containers: a Dockerfile or
 Containerfile (of any suffix), or a compose file.
@@ -775,21 +808,22 @@ unpinnedImages path content
       [] -> go stages rest
   froms args = [i | a <- args, Just i <- [T.stripPrefix (T.pack "--from=") a]]
 
-{- | Whether a behavior check that uses containers runs the protected tests
-in an image the candidate does not control: it names a protected test (its
-path, a directory of it, or its file name without extension), and builds from
-a protected container definition it names or runs an image pinned by digest.
-A check that uses no container is not concerned.
+{- | Whether a protected runner that uses containers names, in its text,
+another protected test (its path, a directory of it, or its file name without
+extension) and the image the tests run in: a protected container definition
+or an image pinned by digest. A lint of the Planner's own file: the Reviewer
+judges that it runs those tests in that image, and the test-first run and the
+verification show what it does.
 -}
-containerCheckControlled :: [ContractTest] -> ContractCheck -> Bool
-containerCheckControlled tests check =
-  not (usesContainers command)
-    || (L.any (namesTest . testPath) [t | t <- tests, not (containerDefinition (testPath t))] && (L.any (`L.elem` ws) definitions || pinned))
+runnerBound :: [ContractTest] -> ContractTest -> Bool
+runnerBound tests runner =
+  L.any (namesTest . testPath) [t | t <- tests, testPath t /= testPath runner, not (containerDefinition (testPath t))]
+    && (L.any (`L.elem` ws) definitions || pinned)
  where
-  command = checkCommand check
-  ws = commandWords command
+  content = testContent runner
+  ws = commandWords content
   definitions = [testPath t | t <- tests, containerDefinition (testPath t)]
-  pinned = L.any pinnedImage (T.words command)
+  pinned = L.any pinnedImage (T.words content)
   namesTest path =
     let
       segments = T.splitOn (T.pack "/") path

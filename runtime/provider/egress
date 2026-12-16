@@ -19,15 +19,17 @@
 # allowed, unchanged (package archives such as Ubuntu's are served over plain HTTP and signed).
 #
 # The VMs' egress also runs with --public-only: a name is resolved once, every address it resolves
-# to must be a public one (no loopback, private, link-local, shared, reserved, multicast or
-# unspecified address, nor an IPv6 address that embeds one: mapped, 6to4, Teredo or NAT64), and
-# the connection goes to an address so checked, never to the name again. A name that resolves to
-# any nonpublic address is refused. This is controlled transport access, not content control: an
-# allowed public service can still carry whatever its own protocol carries.
+# to must be a public unicast one (see public: IPv4 outside every special-purpose range, IPv6 in
+# global unicast 2000::/3 outside its special-purpose ranges; an address of a transition scheme,
+# mapped, 6to4, Teredo or NAT64, is refused, never translated), and the connection goes to an
+# address so checked, never to the name again. A name that resolves to any other address is
+# refused. This is controlled transport access, not content control: an allowed public service can
+# still carry whatever its own protocol carries.
 #
 # Its own resources are bounded: at most --max-connections at once (one more is answered 503 and
 # closed), a request head must arrive within --head-seconds, a connection idle for --idle-seconds
-# (nothing read, or a write that cannot proceed) is closed, and none lasts beyond --max-seconds.
+# (nothing read, or a write that cannot proceed) is closed, and none lasts beyond --max-seconds:
+# an absolute deadline that a blocked or slowly drained write does not extend.
 #
 #   egress serve --listen unix:PATH|HOST:PORT --allow [HOST:PORT[,HOST:PORT...]] [--http] [--public-only]
 #                [--max-connections N] [--head-seconds N] [--idle-seconds N] [--max-seconds N]
@@ -86,12 +88,22 @@ def answer(sock, status, why=""):
                   "\r\nConnection: close\r\n\r\n").encode() + body)
 
 
+def send_within(sock, data, end):
+    """Writes all of data before the monotonic time end; raises TimeoutError if a write cannot
+    proceed for Limits.idle_seconds or end comes first (a slowly drained peer gains no time)."""
+    view = memoryview(data)
+    while view:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the connection's lifetime ended")
+        sock.settimeout(min(Limits.idle_seconds, left))
+        view = view[sock.send(view):]
+
+
 def pump(a, b):
     """Copies both ways until either side closes, nothing passes (or a write cannot proceed) for
-    Limits.idle_seconds, or the connection has lasted Limits.max_seconds."""
+    Limits.idle_seconds, or the connection has lasted Limits.max_seconds, writes included."""
     end = time.monotonic() + Limits.max_seconds
-    a.settimeout(Limits.idle_seconds)
-    b.settimeout(Limits.idle_seconds)
     selector = selectors.DefaultSelector()
     selector.register(a, selectors.EVENT_READ, b)
     selector.register(b, selectors.EVENT_READ, a)
@@ -104,41 +116,44 @@ def pump(a, b):
             if not events:
                 return
             for key, _ in events:
+                key.fileobj.settimeout(0)
                 data = key.fileobj.recv(65536)
                 if not data:
                     return
-                key.data.sendall(data)
+                send_within(key.data, data, end)
     except OSError:
         return
     finally:
         selector.close()
 
 
-def embedded(ip):
-    """The IPv4 address an IPv6 address carries (mapped, 6to4, Teredo, NAT64), if it carries one."""
-    if ip.version != 6:
-        return None
-    if ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
-    if ip.sixtofour is not None:
-        return ip.sixtofour
-    if ip.teredo is not None:
-        return ip.teredo[1]
-    if ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("64:ff9b:1::/48"):
-        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
-    return None
+# The address ranges that are not public unicast destinations: IANA's IPv4 and IPv6
+# special-purpose registries (private, shared, loopback, link-local, documentation, benchmarking,
+# protocol assignments, reserved, multicast), and every transition scheme (6to4, Teredo, NAT64,
+# mapped and compatible addresses, which are outside 2000::/3 or listed here), refused rather than
+# translated.
+NONPUBLIC = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.0.2.0/24", "192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24",
+    "192.168.0.0/16", "192.175.48.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4",
+    "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
+)]
+# IPv6 global unicast; everything else (site-local fec0::/10, unique-local, link-local,
+# multicast, reserved such as 4000::/3, NAT64 64:ff9b::/96 and 64:ff9b:1::/48, ::ffff:0:0/96) is out.
+GLOBAL_UNICAST_V6 = ipaddress.ip_network("2000::/3")
 
 
 def public(address):
-    """Whether an address is a public unicast one, and so is any IPv4 address it carries."""
+    """Whether an address is a public unicast one, by the explicit ranges above (not Python's
+    is_global, which counts some reserved and deprecated ranges as global)."""
     try:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
-    inner = embedded(ip)
-    if inner is not None and not public(str(inner)):
+    if ip.version == 6 and ip not in GLOBAL_UNICAST_V6:
         return False
-    return ip.is_global and not ip.is_multicast
+    return not any(n.version == ip.version and ip in n for n in NONPUBLIC)
 
 
 def checked_addresses(host, port):
@@ -332,9 +347,22 @@ def target(text):
     return host + ":" + port
 
 
+def listen_address(text):
+    """HOST:PORT to listen on; port 0 takes a free one (logged once listening)."""
+    host, sep, port = text.strip().rpartition(":")
+    if not sep or not host or not port.isdigit() or not 0 <= int(port) < 65536:
+        raise argparse.ArgumentTypeError("not HOST:PORT: " + text)
+    return host, int(port)
+
+
 def tcp_server(listen, handler):
-    host, _, port = listen.rpartition(":")
-    return TcpServer((host, int(port)), handler)
+    return TcpServer(listen_address(listen), handler)
+
+
+def shown(server):
+    """Where a TCP server listens, its port as bound."""
+    host, port = server.server_address[:2]
+    return host + ":" + str(port)
 
 
 def positive(text):
@@ -352,7 +380,7 @@ def main():
     serve.add_argument("--http", action="store_true")
     serve.add_argument("--public-only", action="store_true")
     relay = modes.add_parser("relay")
-    relay.add_argument("--listen", required=True, type=target)
+    relay.add_argument("--listen", required=True)
     relay.add_argument("--to", required=True)
     for mode in (serve, relay):
         mode.add_argument("--max-connections", type=positive, default=Limits.connections)
@@ -375,14 +403,16 @@ def main():
             # Anyone who can reach the socket's folder may connect: the provider's account.
             os.umask(0)
             server = UnixServer(path, Boundary)
+            where = args.listen
         else:
-            server = tcp_server(target(args.listen), Boundary)
-        log("listening on " + args.listen + "; allowed " + (",".join(sorted(Boundary.allowed)) or "nothing") +
+            server = tcp_server(args.listen, Boundary)
+            where = shown(server)
+        log("listening on " + where + "; allowed " + (",".join(sorted(Boundary.allowed)) or "nothing") +
             ("; public addresses only" if Boundary.public_only else ""))
     else:
         Relay.to = args.to
         server = tcp_server(args.listen, Relay)
-        log("relaying " + args.listen + " to " + args.to)
+        log("relaying " + shown(server) + " to " + args.to)
     with server:
         server.serve_forever()
 

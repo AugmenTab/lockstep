@@ -36,9 +36,9 @@
 #   guest-exec --generated --workspace DIR (root) lists what is not part of the baseline (outputs)
 #   guest-exec --clean --workspace DIR [--keep PATH]...
 #       (root) removes what is not part of the baseline but the kept outputs, before the next check,
-#       and resets the check account (reset_check_account): its containers, volumes, networks and
-#       built images, its home and scratch files; pulled images stay, by digest only (--restore
-#       --protect does the same)
+#       and resets the check account (reset_check_account): its whole home (its containers'
+#       storage, every image included, and its configuration) and its scratch files, refusing
+#       (exit 6) if anything is left (--restore --protect does the same)
 #   guest-exec --intact --workspace DIR    (root) refuses (exit 5, the paths) if a file of the
 #                                          baseline was changed or removed
 #   guest-exec --fetch PATH --workspace DIR  prints one regular file of the workspace
@@ -386,16 +386,10 @@ def settle(names):
     return 6
 
 
-# What of the check account's home a check leaves to the next: its containers' storage (and in it,
-# only the images pulled from a registry; see reset_check_account).
-KEPT_IN_HOME = (".local/share/containers/storage",)
-SCRATCH = ("/tmp", "/var/tmp", "/dev/shm")
-
-
-def podman_as(name, *args):
-    """Podman as the account (rootless, its own storage), with its output."""
-    return subprocess.run(["sudo", "-n", "-u", name, "-H", "--", "podman"] + list(args), cwd="/",
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+# Where, besides its home and the workspace, the check account can leave anything: the
+# directories every account may write in the VMs' image (/tmp, /var/tmp, /dev/shm, /run/lock,
+# /var/crash), and its runtime directory.
+SCRATCH = ("/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/var/crash")
 
 
 def remove_entry(path):
@@ -407,76 +401,53 @@ def remove_entry(path):
         os.unlink(path)
 
 
-def wipe_except(top, rel, kept):
-    """Removes everything beneath top/rel but the kept paths (and the directories leading to them)."""
-    here = os.path.join(top, rel) if rel else top
-    for name in os.listdir(here):
-        path = rel + "/" + name if rel else name
-        full = os.path.join(here, name)
-        if path in kept:
-            continue
-        if any(k.startswith(path + "/") for k in kept) and stat.S_ISDIR(os.lstat(full).st_mode):
-            wipe_except(top, path, kept)
-            continue
-        remove_entry(full)
-
-
-def reset_check_account():
-    """(root, once the account is settled) The check account as the next check must find it, so no
-    check's state outside the workspace becomes another's input: no container, pod, volume or
-    network of an earlier check, and no image one built; images pulled from a registry stay only as
-    a cache addressed by their digest (every name is taken off them, so a later check either names
-    one by digest or pulls its name again); its home holds nothing else; its files in the scratch
-    directories are removed. Raises if Podman cannot reset it."""
-    name = "check"
-    account = pwd.getpwnam(name)
-    if shutil.which("podman") is not None:
-        reset_containers(name)
-    wipe_except(account.pw_dir, "", KEPT_IN_HOME)
-    ranges = subordinate_ranges(name, account.pw_uid)
-    for scratch in SCRATCH:
+def owned_entries(places, owners):
+    """The entries directly in the places that one of the ids owns."""
+    found = []
+    for place in places:
         try:
-            entries = os.listdir(scratch)
+            entries = os.listdir(place)
         except OSError:
             continue
         for entry in entries:
-            full = os.path.join(scratch, entry)
+            full = os.path.join(place, entry)
             try:
-                owner = os.lstat(full).st_uid
+                if owners(os.lstat(full).st_uid):
+                    found.append(full)
             except OSError:
                 continue
-            if owner == account.pw_uid or any(owner in r for r in ranges):
-                remove_entry(full)
+    return found
 
 
-def reset_containers(name):
-    """The account's Podman state but the pulled images, which lose every name (reset_check_account)."""
-    for args in (["pod", "rm", "--all", "--force"], ["rm", "--all", "--force", "--volumes"],
-                 ["volume", "rm", "--all", "--force"], ["network", "prune", "--force"]):
-        done = podman_as(name, *args)
-        if done.returncode != 0:
-            raise OSError("podman %s: %s" % (" ".join(args), done.stderr.decode("utf-8", "replace")[:300]))
-    listed = podman_as(name, "images", "--all", "--quiet", "--no-trunc")
-    if listed.returncode != 0:
-        raise OSError("podman images: %s" % listed.stderr.decode("utf-8", "replace")[:300])
-    ids = sorted(set(listed.stdout.decode().split()))
-    pulled, built = [], []
-    if ids:
-        inspected = podman_as(name, "image", "inspect", *ids)
-        if inspected.returncode != 0:
-            raise OSError("podman image inspect: %s" % inspected.stderr.decode("utf-8", "replace")[:300])
-        for image in json.loads(inspected.stdout or b"[]"):
-            # A registry's digest: an image Podman built has only a localhost/ one.
-            remote = [d for d in image.get("RepoDigests") or [] if not d.startswith("localhost/")]
-            (pulled if remote else built).append(image["Id"])
-    if built:
-        podman_as(name, "rmi", "--force", *built)
-    for image in pulled:
-        podman_as(name, "untag", image)
-    left = podman_as(name, "images", "--all", "--format", "{{.ID}} {{.Repository}}")
-    named = [line for line in left.stdout.decode().splitlines() if line.split()[1:2] not in ([], ["<none>"])]
-    if left.returncode != 0 or named:
-        raise OSError("images an earlier check named are still named: %s" % " ".join(named[:5]))
+def reset_check_account():
+    """(root, once the account is settled: nothing of it runs) The check account as the next check
+    must find it, so no check's state outside the workspace becomes another's input. Its home is
+    emptied entirely, its rootless containers' storage with it (containers, volumes, networks and
+    every image, pulled or built, and any configuration: nothing of an earlier check's store is
+    trusted as a cache, and no Podman runs for this, so nothing that check configured is used; the
+    next check pulls what it names, as pinned); its entries in the shared writable directories and
+    in its runtime directory are removed. Raises if anything of it is left."""
+    name = "check"
+    account = pwd.getpwnam(name)
+    ranges = subordinate_ranges(name, account.pw_uid)
+
+    def ours(owner):
+        return owner == account.pw_uid or any(owner in r for r in ranges)
+
+    home = account.pw_dir
+    runtime = "/run/user/%d" % account.pw_uid
+    for entry in os.listdir(home):
+        remove_entry(os.path.join(home, entry))
+    for entry in owned_entries(SCRATCH, ours):
+        remove_entry(entry)
+    if os.path.isdir(runtime) and not os.path.islink(runtime):
+        for entry in os.listdir(runtime):
+            remove_entry(os.path.join(runtime, entry))
+    left = [os.path.join(home, e) for e in os.listdir(home)] + owned_entries(SCRATCH, ours)
+    if os.path.isdir(runtime) and not os.path.islink(runtime):
+        left += [os.path.join(runtime, e) for e in os.listdir(runtime)]
+    if left:
+        raise OSError("still there: %s" % " ".join(left[:5]))
 
 
 def reset_or_refuse(what):

@@ -1378,6 +1378,7 @@ cmd_diagnose() {
   check "the VMs' image is prepared, with Docker's tools ($vm_dir/provisioned.img)" vm_image_current
   if [ -n "$(vm_pid_any)" ]; then
     check "the VMs' egress boundary is running (allowed hosts: $vm_allow)" vm_egress_running
+    check "each running VM's way out (its forward) is up" vm_forwards_running
   fi
   if [ -f "$state_dir/providers.status" ]; then
     say "Provider accounts:"

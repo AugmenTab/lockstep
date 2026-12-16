@@ -45,13 +45,21 @@ container's processes are a role's like any other: when a role's turn ends,
 every process of its account ends, its containers' included (they run as the
 account's subordinate ids), before the next turn or check starts.
 
-Checks run the Contract's protected tests by name, in an image the candidate
-cannot change: one built from a protected file of the Contract, or pulled by
-digest; images a protected file uses are pinned by digest, so the test-first
-run and the verification use the same toolchain. Between checks, nothing of
-an earlier check stays outside the workspace either: the checking account's
-containers, volumes, the images it built, its home and its temporary files are
-removed; images pulled from a registry stay only under their digest.
+A check that shows a behavior change runs containers only through a protected
+runner: a script of the Contract's (the Implementer cannot change it) that
+builds the tests' image from a protected file, or runs one pinned by digest,
+and runs the named protected tests in it; images a protected file uses are
+pinned by digest, so the test-first run and the verification use the same
+toolchain. The Contract's rules about this read the commands' text, as a lint;
+the Reviewer and the test-first and verification runs judge what actually runs.
+A project's first container unit can be its toolchain: the Implementer fetches
+the images and dependencies and records them pinned (the Planner cannot fetch,
+so it never guesses a digest), and later units' Planners read the pins. Between
+checks, nothing of an earlier check stays outside the workspace either: the
+checking account's whole home (its containers, volumes, every image and its
+container configuration) and its temporary files are removed, without running
+anything that check configured; the next check pulls what it uses again. The
+Engineers' own containers and caches are kept between their turns.
 
 The VMs reach the internet only through their egress boundary (a container,
 `lockstep-reset-vm-egress`, on 127.0.0.1 only): HTTPS and plain HTTP to the
@@ -60,16 +68,20 @@ Docker Hub and other container registries, npm, PyPI, crates.io, Go, Maven,
 Google's Maven and storage (Dart, Flutter, Android), RubyGems, GitHub, the
 Ubuntu, Debian and Alpine archives). Every other address is refused, with a 403
 that names the host. A name is resolved once and connected to only at a public
-address: an allowed name that resolves to this computer, its network or any
-other private, local or reserved address is refused, so nothing on this
-computer or its network is reachable. Edit the file to allow more (one host per
+unicast address (by explicit ranges: an allowed name that resolves to this
+computer, its network or any other private, local, reserved or documentation
+address, or to an IPv6 transition form such as NAT64, 6to4 or Teredo, is
+refused), so nothing on this computer or its network is reachable. Edit the file to allow more (one host per
 line, `*.example.com` for its subdomains), or empty it for an offline policy
 (every request refused); it applies when the next VM starts (an existing file
 is not changed when Lockstep's defaults are). `./lockstep vm-network` lists
-what was refused. The relay and the boundary are bounded: at most 32 of a VM's
-connections at once and 128 in all, a request head within 15 seconds, a
-connection idle for 10 minutes or open for 2 hours ended; beyond that a
-connection is refused at once, never queued on this computer. This controls
+what was refused. A VM's way out is one SSH connection from this computer
+(a remote forward, kept up while the VM runs): each of its connections is a
+channel of it, so none starts a process here, and that connection's
+descriptors bound a VM to about 40 at once. The boundary takes at most 128 in
+all, a request head within 15 seconds, and ends a connection idle for 10
+minutes or open for 2 hours (a deadline a stalled write does not extend);
+beyond that a connection is refused at once, never queued on this computer. This controls
 where the VMs connect, not what passes: a public service that is allowed (a
 source host, say) can carry whatever its own protocol carries.
 

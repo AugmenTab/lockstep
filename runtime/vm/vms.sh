@@ -26,19 +26,24 @@
 # Each VM: QEMU with hardware virtualization, a copy-on-write disk over the
 # VMs' image (the pinned Ubuntu image with Docker's tools, see vm_provision),
 # user-mode networking with restrict=on (no route out of the VM: no host
-# services, no address of its own on the internet) and two explicit forwards:
-# 127.0.0.1 to the VM's SSH, for the service, and from the VM's proxy address
-# (vm_proxy, 10.77.0.100:3128) to the VMs' egress boundary (vm-egress: the
+# services, no address of its own on the internet) and one forward in, from
+# 127.0.0.1 to the VM's SSH, for the service. Its one way out is the VM's proxy
+# address (vm_proxy, 10.77.0.100:3128, an address of the VM itself), served by
+# one SSH connection from this computer (runtime/vm/forward: a remote forward,
+# kept up while the VM runs) to the VMs' egress boundary (vm-egress: the
 # provider's egress program, in its own container, published on 127.0.0.1
-# only), which passes only HTTPS (CONNECT) and plain HTTP to the hosts in
-# vm-network.allow (package registries and source hosts; the owner may edit
-# it; with none, every request is refused), and only at public addresses: a
-# name is resolved once and connected to at an address checked to be public,
-# so an allowed name cannot lead to this computer, its network or a VM. Each
-# connection is relayed by runtime/vm/relay: at most vm_relay_slots of a VM's
-# at once, none idle or long-lived beyond its limits; the boundary bounds its
-# own connections the same way. This controls where the VMs connect, not what
-# an allowed public service carries. Every program in the VM is given that proxy (/etc/environment, which
+# only). Each of the VM's connections there is a channel of that one
+# connection, so it starts no process here, and the forward's descriptors
+# (vm_forward_files) bound how many a VM has at once before anything is
+# admitted. The boundary passes only HTTPS (CONNECT) and plain HTTP to the
+# hosts in vm-network.allow (package registries and source hosts; the owner
+# may edit it; with none, every request is refused), and only at public
+# addresses: a name is resolved once and connected to at an address checked
+# to be public, so an allowed name cannot lead to this computer, its network
+# or a VM; it bounds its own connections, a request's head, an idle
+# connection and every connection's lifetime (an absolute deadline). This
+# controls where the VMs connect, not what an allowed public service carries.
+# Every program in the VM is given that proxy (/etc/environment, which
 # sudo reads, apt's and the containers' configuration). Its first boot (cloud-init) creates the user
 # lockstep (the service's own SSH account, with sudo; no role runs as it), the
 # user engineer (the Implementer's tools; no sudo) and the user check (the
@@ -64,15 +69,18 @@ vm_first_port=${LOCKSTEP_VM_FIRST_PORT:-47500}
 vm_egress=lockstep-$instance-vm-egress
 vm_egress_port=${LOCKSTEP_VM_EGRESS_PORT:-$((vm_first_port - 1))}
 vm_allow=$data_dir/vm-network.allow
-# A VM's connections relayed at once, and the boundary's for every VM together.
-vm_relay_slots=32
+# The descriptors a VM's forward may hold (its connections to the boundary at
+# once, less a few of its own), and the boundary's connections for every VM together.
+vm_forward_files=48
 vm_egress_connections=128
 # The VMs' own network (QEMU's user-mode network), and the proxy's address in
 # it: apart from 10.0.2.0/24, which slirp4netns (the containers' network) uses
 # inside the VM. (Podman's other choice, pasta, needs a default route the
 # restricted network does not give.)
 vm_net=10.77.0.0/24
-vm_proxy=http://10.77.0.100:3128
+vm_proxy_host=10.77.0.100
+vm_proxy_port=3128
+vm_proxy=http://$vm_proxy_host:$vm_proxy_port
 # What every VMs' image holds beyond the pinned image (./lockstep vm-image adds more).
 vm_default_packages="podman podman-docker podman-compose uidmap fuse-overlayfs slirp4netns"
 
@@ -313,7 +321,18 @@ ssh_keys:
   ed25519_private: |
 $private
   ed25519_public: $public
+bootcmd:
+  - [ip, address, replace, ${vm_proxy_host}/32, dev, lo]
 write_files:
+  - path: /etc/ssh/sshd_config.d/50-lockstep.conf
+    permissions: "0644"
+    content: |
+      AllowTcpForwarding remote
+      GatewayPorts clientspecified
+      PermitListen ${vm_proxy_host}:${vm_proxy_port}
+      AllowStreamLocalForwarding no
+      PermitTunnel no
+      X11Forwarding no
   - path: /opt/lockstep/guest-exec
     permissions: "0755"
     encoding: b64
@@ -488,19 +507,19 @@ vm_pid_any() {
 # this lease's start (the same token, as a later request naming it again
 # says), or it is refused, never reused for another lease.
 vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
-  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel backing key relay
+  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel backing key
   [[ $cpus =~ ^[0-9]{1,2}$ ]] && [[ $mem =~ ^[0-9]{3,6}$ ]] && [[ $disk =~ ^[0-9]{1,4}$ ]] || { echo "the VM's resources are invalid"; return; }
   if [ "$kind" = verify ]; then
     [[ $token =~ ^[0-9a-f]{16,64}$ ]] || { echo "the verifier's token is invalid"; return; }
     if [ -n "$(vm_pid "$name")" ]; then
-      [ "$(cat "$d/token" 2>/dev/null || true)" = "$token" ] && { echo ok; return; }
+      [ "$(cat "$d/token" 2>/dev/null || true)" = "$token" ] && { vm_forward_ensure "$name"; echo ok; return; }
       echo "a previous verifier is still running"
       return
     fi
   fi
   if [ -n "$(vm_pid "$name")" ]; then
     # Running already: only as the size asked for (the service stops it before it asks for another).
-    [ "$(cat "$d/size" 2>/dev/null || true)" = "$(printf '%s\t%s\t%s' "$cpus" "$mem" "$disk")" ] && { echo ok; return; }
+    [ "$(cat "$d/size" 2>/dev/null || true)" = "$(printf '%s\t%s\t%s' "$cpus" "$mem" "$disk")" ] && { vm_forward_ensure "$name"; echo ok; return; }
     echo "it is running with another size"
     return
   fi
@@ -514,15 +533,9 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   [ "$backing" = "$vm_dir/base.img" ] || key="$backing $(cat "$vm_dir/provisioned.sha256")"
   # The disk's size is part of what it was made as: asked for at another size, it is made again at that size.
   key="$key ${disk}G"
-  # Each of the VM's connections to its proxy address is relayed to the egress boundary, bounded (runtime/vm/relay).
-  command -v perl > /dev/null 2>&1 || { echo "perl is not installed"; return; }
   why=$(vm_ensure_egress)
   [ "$why" = ok ] || { echo "$why"; return; }
   vm_prepare "$name"
-  mkdir -p "$d/relay"
-  # QEMU reads its options comma-separated: a comma of a path is written twice.
-  relay="perl '$root/runtime/vm/relay' '$d/relay' $vm_relay_slots $vm_egress_port"
-  relay=${relay//,/,,}
   vm_write_access
   vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
   # A verifier always starts from the clean image; a development VM's disk is
@@ -541,13 +554,56 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
     -bios edk2-aarch64-code.fd -nodefaults -monitor none -display none \
     -serial "file:$d/serial.log" -drive "if=virtio,file=$d/disk.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$d/seed.iso" \
-    -netdev "user,id=n,restrict=on,ipv6=off,net=$vm_net,hostfwd=tcp:127.0.0.1:$(cat "$d/port")-:22,guestfwd=tcp:${vm_proxy#http://}-cmd:$relay" \
+    -netdev "user,id=n,restrict=on,ipv6=off,net=$vm_net,hostfwd=tcp:127.0.0.1:$(cat "$d/port")-:22" \
     -device virtio-net-pci,netdev=n -device virtio-balloon-pci,free-page-reporting=on \
     -daemonize -pidfile "$d/qemu.pid" > "$d/qemu.log" 2>&1 8>&- 9>&- ||
     { echo "QEMU did not start (see $d/qemu.log)"; return; }
   printf '%s\t%s\t%s\n' "$cpus" "$mem" "$disk" > "$d/size"
   if [ "$kind" = verify ]; then printf '%s\n' "$token" > "$d/token"; else rm -f "$d/token"; fi
+  vm_forward_ensure "$name"
   echo ok
+}
+
+# The pid of the VM's forward (runtime/vm/forward), or nothing: only if that
+# process is still the forward of this VM.
+vm_forward_pid() { # NAME
+  local p args
+  p=$(head -n 1 "$vm_dir/$1/forward.pid" 2>/dev/null | tr -cd '0-9' || true)
+  [ -n "$p" ] || return 0
+  args=$(ps -ww -p "$p" -o args= 2>/dev/null || true)
+  case "$args" in
+    *"runtime/vm/forward $vm_dir/$1 $1 "*) echo "$p" ;;
+  esac
+}
+
+# Starts the running VM's forward unless it runs: the VM's one way out, while its QEMU runs.
+vm_forward_ensure() { # NAME
+  local d=$vm_dir/$1 qemu
+  [ -z "$(vm_forward_pid "$1")" ] || return 0
+  qemu=$(vm_pid "$1")
+  [ -n "$qemu" ] || return 0
+  nohup bash "$root/runtime/vm/forward" "$d" "$1" "$qemu" "$vm_proxy_host:$vm_proxy_port" "$vm_egress_port" "$vm_forward_files" "$vm_dir/access" \
+    >> "$d/forward.log" 2>&1 < /dev/null 8>&- 9>&- &
+  printf '%s\n' "$!" > "$d/forward.pid"
+}
+
+# Whether every running VM has its forward.
+vm_forwards_running() {
+  local d name
+  [ -d "$vm_dir" ] || return 0
+  for d in "$vm_dir"/*/; do
+    name=$(basename "$d")
+    [ -z "$(vm_pid "$name")" ] || [ -n "$(vm_forward_pid "$name")" ] || return 1
+  done
+}
+
+# Ends the VM's forward (and its ssh) if it runs.
+vm_forward_stop() { # NAME
+  local p
+  p=$(vm_forward_pid "$1")
+  [ -n "$p" ] || return 0
+  pkill -P "$p" 2>/dev/null || true
+  kill "$p" 2>/dev/null || true
 }
 
 # What Lockstep's VMs use of this computer, measured now, in vms.usage (the
@@ -612,7 +668,8 @@ vm_stop() { # NAME
       return
     fi
   fi
-  rm -f "$d/qemu.pid" "$d/token"
+  vm_forward_stop "$1"
+  rm -f "$d/qemu.pid" "$d/token" "$d/forward.pid"
   if [ -f "$d/kind" ] && [ "$(cat "$d/kind")" = verify ]; then
     rm -f "$d/disk.qcow2"
   fi
