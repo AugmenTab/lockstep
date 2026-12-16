@@ -41,6 +41,7 @@ module Lockstep.Effects.GitSupervisor
   , initializeRepository
   , stageRepository
   , cloneRepository
+  , cloneRepositoryWith
   , stageAdoptedFiles
   , publishStaged
   , checkOutPublished
@@ -913,6 +914,10 @@ ran): their requests and answers are removed, so a launcher still cloning one
 gets nothing from it and removes its clone, and a late answer is never read as
 this one's. What an earlier attempt left in the folder is removed by the
 launcher once every process of that attempt has ended, never by the service.
+This attempt stays asked for (its request and answer are kept) until its
+answer has been used, a clone taken into 'startingDirectory' included, or the
+call ends otherwise, so the launcher never removes a clone the service is about
+to take.
 
 The launcher clones only into a folder it shares with the service read-write
 under that very grant, still the directory the grant was bound to, into this
@@ -925,7 +930,14 @@ tree is untouched: once published, 'checkOutPublished' fills it. Nothing is
 pushed.
 -}
 cloneRepository :: FilePath -> FilePath -> T.Text -> T.Text -> T.Text -> Maybe T.Text -> IO (Either T.Text ())
-cloneRepository stateDirectory repo grant token address branch = do
+cloneRepository =
+  cloneRepositoryWith (pure ())
+
+{- | 'cloneRepository', running the given action once the launcher's @ok@ has
+been read and before its clone is taken (a test holds the handoff there).
+-}
+cloneRepositoryWith :: IO () -> FilePath -> FilePath -> T.Text -> T.Text -> T.Text -> Maybe T.Text -> IO (Either T.Text ())
+cloneRepositoryWith answered stateDirectory repo grant token address branch = do
   nonce <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 12 :: IO BS.ByteString)
   let
     staging = startingDirectory repo token
@@ -976,12 +988,15 @@ cloneRepository stateDirectory repo grant token address branch = do
       withdrawEarlier
       BS.writeFile (request <> ".partial") (TE.encodeUtf8 body)
       renameFile (request <> ".partial") (request <> ".request")
-      answer <- awaitAnswer 1320 `finally` removeFileQuietly (request <> ".request")
-      removeFileQuietly (request <> ".status")
+      -- Asked for until its answer has been used: the launcher removes an ended attempt's clone only once it is not.
+      (awaitAnswer 1320 >>= consume)
+        `finally` (removeFileQuietly (request <> ".request") >> removeFileQuietly (request <> ".status"))
+    consume answer =
       case answer of
         Nothing -> pure (Left (T.pack "clone-unanswered: the launcher did not answer; check that ./lockstep start is running its watcher"))
         Just (Left reason) -> pure (Left (T.pack "clone-failed: " <> reason))
         Just (Right ()) -> do
+          answered
           real <- isRealDirectory cloned
           if not real
             then pure (Left (T.pack "clone-missing: the launcher's clone is not in the folder"))

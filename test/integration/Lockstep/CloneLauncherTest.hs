@@ -39,7 +39,7 @@ import Text.Read (readMaybe)
 import Text.Show (show)
 import UnliftIO qualified
 
-import Lockstep.Effects.GitSupervisor (cloneRepository)
+import Lockstep.Effects.GitSupervisor (cloneRepository, cloneRepositoryWith)
 import Lockstep.Support.Service (Service (..), applyFolders, eventually, git, runLauncherWith, stubDirectory, withService)
 
 tests :: TestTree
@@ -53,6 +53,7 @@ tests =
     , testCase "PR6 review 2: an attempt is alive while any of its processes lives, even one that does not name its clone" survivingDescendant
     , testCase "PR6 review 2: an answer given before the attempt was interrupted stands, with its clone, until the service no longer asks for it" answerStands
     , testCase "PR6 review 2: what an ended attempt left is not touched when its folder's path now names another directory" orphanElsewhere
+    , testCase "PR6 review 3: a clone answered ok is still asked for while the service takes it; a look meanwhile leaves it, and the exchange is cleaned up after" heldHandoff
     ]
 
 -- | A service with one folder shared read-write under grant @R.1@, two remote repositories, and the stand-in Git.
@@ -390,3 +391,45 @@ orphanElsewhere =
     assertEqual "its marker and lock are settled" [] =<< listDirectory (clonesOf bench)
     logged <- TE.decodeUtf8 <$> BS.readFile (serviceRoot (benchService bench) <> "/data/logs/clones.log")
     assertBool ("and the log says what was left: " <> T.unpack logged) (T.pack "left in place" `T.isInfixOf` logged)
+
+heldHandoff :: Assertion
+heldHandoff =
+  withBench $ \bench -> do
+    let
+      folder = benchFolder bench
+      service = benchService bench
+      -- Nothing is asked for until the service has made its exchange directory.
+      attempts = do
+        made <- doesPathExist (clonesOf bench)
+        files <- if made then listDirectory (clonesOf bench) else pure []
+        pure [L.take (L.length file - L.length ".request") file | file <- files, ".request" `L.isSuffixOf` file]
+    reached <- UnliftIO.newEmptyMVar
+    release <- UnliftIO.newEmptyMVar
+    -- The service, held after it has read ok and before it takes the clone.
+    let
+      held = UnliftIO.putMVar reached () >> UnliftIO.takeMVar release
+    UnliftIO.withAsync (cloneRepositoryWith held (serviceState service) folder (T.pack grant) (T.pack token) (T.pack "https://example.invalid/one") Nothing) $ \consumer -> do
+      eventually "the attempt to be asked for" (not . L.null <$> attempts)
+      asked <- attempts
+      attempt <-
+        case asked of
+          [one] -> pure one
+          _ -> assertFailure ("one attempt was expected: " <> show asked)
+      -- The watcher starts the attempt, as in use.
+      look bench []
+      UnliftIO.takeMVar reached
+      eventually "the attempt's processes to end" ((/= ExitSuccess) . (\(c, _, _) -> c) <$> readProcessWithExitCode "pgrep" ["-f", "clone-one " <> attempt] "")
+      -- Every process of the attempt has ended; the watcher looks while the service is still taking the clone.
+      look bench []
+      assertEqual "the attempt is still asked for" True =<< doesFileExist (exchangeFile bench attempt ".request")
+      assertEqual "its answer stands" (Just (T.pack "ok")) =<< statusOf bench attempt
+      assertEqual "and its clone is left for the service" True =<< doesPathExist (folder <> "/.lockstep-clone-" <> attempt <> "/HEAD")
+      UnliftIO.putMVar release ()
+      result <- UnliftIO.wait consumer
+      assertEqual "the service takes the clone" (Right ()) result
+      assertEqual "the request is gone once the clone is taken" False =<< doesFileExist (exchangeFile bench attempt ".request")
+      assertEqual "and the answer" Nothing =<< statusOf bench attempt
+    assertEqual "the starting directory holds the commit asked for" (T.pack "one") =<< git (folder <> "/.lockstep-start-" <> token) ["log", "-1", "--format=%s"]
+    look bench []
+    assertEqual "the folder holds the starting directory alone" [".lockstep-start-" <> token] =<< entries folder
+    assertEqual "and the next look settles the rest of the exchange" [] =<< listDirectory (clonesOf bench)
