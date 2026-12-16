@@ -121,7 +121,7 @@ conversation (the message it was proposed in or captured from).
 data WorkSource
   = DirectRequest HumanId
   | PlanSource HumanId PlanId EntryKey
-  | ConversationSource HumanId MessageId
+  | ConversationSource HumanId MessageId (Maybe Int32)
   deriving (Eq)
 
 workSourceLabel :: WorkSource -> T.Text
@@ -129,7 +129,7 @@ workSourceLabel source =
   case source of
     DirectRequest _ -> T.pack "Direct request"
     PlanSource {} -> T.pack "Plan"
-    ConversationSource _ _ -> T.pack "Conversation"
+    ConversationSource {} -> T.pack "Conversation"
 
 -- | Every source's label, in the order the queue's filter offers them.
 workSourceLabels :: [T.Text]
@@ -141,7 +141,7 @@ workSourceDetail source =
   case source of
     DirectRequest _ -> T.pack "Entered in Lockstep as a request from a person."
     PlanSource _ _ key -> T.pack "Added from an approved implementation plan (entry " <> entryKeyText key <> T.pack ")."
-    ConversationSource _ _ -> T.pack "Proposed in the project's conversation with its Engineer and added by a person."
+    ConversationSource {} -> T.pack "Proposed in the project's conversation with its Engineer and added by a person."
 
 -- | Who put the unit in the queue.
 workSourceHuman :: WorkSource -> HumanId
@@ -149,7 +149,7 @@ workSourceHuman source =
   case source of
     DirectRequest h -> h
     PlanSource h _ _ -> h
-    ConversationSource h _ -> h
+    ConversationSource h _ _ -> h
 
 {- | The approved plan revision that governs a plan's unit now: the one that
 last took it as its own, else the one that made it. None for other work.

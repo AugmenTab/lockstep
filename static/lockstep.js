@@ -155,6 +155,7 @@
     // What the server sent, not the page's copy: htmx marks the page's copy while it works.
     if (next) { lastSent[target.id] = next.outerHTML; }
     if (target.id === 'conversation-transcript') {
+      keptEditors = captureEditors(target);
       keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
     }
   });
@@ -162,10 +163,43 @@
   // The conversation keeps its newest message in view, unless the person
   // scrolled up to read an earlier one.
   var keptScroll = null;
+  var keptEditors = null;
+
+  function captureEditors(transcript) {
+    var editors = new Map();
+    transcript.querySelectorAll('details[data-work-editor][open]').forEach(function (editor) {
+      var fields = Array.from(editor.querySelectorAll('input:not([type=hidden]), textarea'));
+      var focus = fields.indexOf(document.activeElement);
+      editors.set(editor.dataset.workEditor, {
+        values: fields.map(function (field) { return field.value; }),
+        focus: focus,
+        selection: focus < 0 ? null : [fields[focus].selectionStart, fields[focus].selectionEnd, fields[focus].selectionDirection]
+      });
+    });
+    return editors;
+  }
+
+  function restoreEditors(transcript) {
+    if (!keptEditors) { return; }
+    transcript.querySelectorAll('details[data-work-editor]').forEach(function (editor) {
+      var saved = keptEditors.get(editor.dataset.workEditor);
+      if (!saved) { return; }
+      editor.open = true;
+      var fields = editor.querySelectorAll('input:not([type=hidden]), textarea');
+      fields.forEach(function (field, index) { field.value = saved.values[index]; });
+      if (saved.focus >= 0) {
+        var field = fields[saved.focus];
+        field.focus({ preventScroll: true });
+        field.setSelectionRange.apply(field, saved.selection);
+      }
+    });
+    keptEditors = null;
+  }
 
   function scrollTranscript(root) {
     var transcript = (root.id === 'conversation-transcript') ? root : root.querySelector && root.querySelector('#conversation-transcript');
     if (!transcript) { return; }
+    restoreEditors(transcript);
     if (keptScroll && !keptScroll.atEnd) {
       transcript.scrollTop = keptScroll.top;
     } else {
@@ -191,16 +225,6 @@
     });
   }
   setInterval(tickWorking, 1000);
-
-  // A sent message shows that it is on its way; the page that comes back shows it.
-  document.addEventListener('submit', function (event) {
-    var form = event.target;
-    if (!form.matches('.conversation-compose, .conversation-dock form')) { return; }
-    var button = event.submitter || form.querySelector('button[type=submit]');
-    if (button) {
-      setTimeout(function () { button.disabled = true; button.classList.add('busy'); }, 0);
-    }
-  });
 
   function loaded(root) {
     initBoard(root);

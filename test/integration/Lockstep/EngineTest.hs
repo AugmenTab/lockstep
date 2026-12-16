@@ -41,6 +41,7 @@ import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (finally, throwString, tryAny)
 
 import Lockstep.Bard (BardScope (..), BardView (..), Covered (..), acknowledgeBriefing, askBriefing, briefingCovers, briefingOf, legacyRefusal, loadBard, sourceLimit)
+import Lockstep.BrowserSmokeTest qualified as Browser
 import Lockstep.Capacity
   ( AccountUse (..)
   , Authority (..)
@@ -116,7 +117,7 @@ import Lockstep.Projects (ProjectView (..), lockFolders, recheckProjectFolder)
 import Lockstep.ProviderAccount (authProgress, exchangeOf, runtimeOf)
 import Lockstep.Review (CommentInput (..), Result (..), Shown (..), addComment, loadResult, toggleMark)
 import Lockstep.Runs (artifactPath, sha256Hex)
-import Lockstep.Session (Owner (..), findOwner)
+import Lockstep.Session (Owner (..), findOwner, mintLaunchGrant)
 import Lockstep.Settings (saveNotifications)
 import Lockstep.Support.Engine
   ( ContractSpec (..)
@@ -3856,21 +3857,71 @@ approveAndStart =
       service = setupService setup
     (project, _) <- readyProject setup "Started"
     approvesRequirements setup project "# Calculator\n\nIt adds two numbers given on the command line."
+    working <- newIORef False
+    release <- newIORef False
     script
       fixture
-      [ (Conversation, answering (Aeson.object ["summary" Aeson..= ("Parse, then add." :: T.Text), "units" Aeson..= [planUnitJson "parse" "1" "Parse input" [], planUnitJson "add" "2" "Add numbers" [("parse", "technical")]]]))
+      [ (Conversation, answering (engineerAnswer "One independent proposal." [proposalJson "work" "Review the parser" "Look over the parser."]))
+      , (Conversation, answering (Aeson.object ["summary" Aeson..= ("Parse, then add." :: T.Text), "units" Aeson..= [planUnitJson "parse" "1" "Parse input" [], planUnitJson "add" "2" "Add numbers" [("parse", "technical")]]]))
+      , (Conversation, heldUntil working release (answering (engineerAnswer "The follow-up is complete." [])))
       , (Planner, simpleContract "parse" "test -f parse.txt" "tests/parse.sh" ["parse.txt"])
+      , (Implementer, answering (implementerJson "implementation-problem" "The first approach failed. Retrying with the standard parser."))
       , (Implementer, candidate [("parse.txt", "parsed")])
       , (Reviewer, accept)
+      , (Planner, simpleContract "add" "test -f add.txt" "tests/add.sh" ["add.txt"])
+      , (Implementer, answering (implementerJson "decision-needed" "Should accepting negative values change the approved requirements?"))
       ]
+    sent <- talkTo setup project "send" [("body", "Any independent proposals?"), ("submission", "proposal")]
+    assertEqual "the proposal is requested" 303 (replyStatus sent)
+    _ <- replied setup project ProjectThread
     asked <- talkTo setup project "ask-plan" [("submission", "plan-1")]
     assertEqual "a plan is asked for" 303 (replyStatus asked)
     _ <- replied setup project ProjectThread
     draft <- maybe (assertFailure "no plan draft") pure . documentsPlanDraft =<< documentsOf setup project
-    approved <- planningDo setup project "approve-and-start" [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (planEdits (DB.entity draft)))]
-    assertEqual "the plan is approved and the Engineer started" 303 (replyStatus approved)
+    let
+      draftFields = [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (planEdits (DB.entity draft)))]
+      editFields = [("index", "1"), ("unit_key", "add"), ("phase", "1"), ("subphase", "2"), ("title", "Add two numbers"), ("description", "Add the values after parsing."), ("acceptance", "Verify the two-number sum."), ("requires", "parse")]
+    edited <- planningDo setup project "save-plan-unit" (draftFields <> editFields)
+    assertEqual "the displayed draft is edited" 303 (replyStatus edited)
+    stale <- planningDo setup project "approve-and-start" draftFields
+    assertEqual "the stale approval is refused" 409 (replyStatus stale)
+    assertBool "the stale form starts nothing" . L.null . queueUnits . viewQueue =<< loadView service project
+    o <- owner setup
+    grant <- orville setup (mintLaunchGrant o)
+    let
+      browser = Browser.step
+      str = Browser.str
+      waitFor label expression = browser "wait_for" [str "label" label, str "expression" expression]
+      open label path = browser "open" [str "label" label, str "url" ("http://127.0.0.1:" <> show (servicePort service) <> path)]
+      press selector = browser "press" [str "selector" selector]
+      typeIn selector value = browser "type" [str "selector" selector, str "text" value]
+      editor = "details[data-work-editor]:has(summary) textarea[name=body]"
+      proposalEditor = ".comm-context " <> editor
+      query :: String -> String
+      query selector = "document.querySelector(" <> show selector <> ")"
+      steps =
+        [ open "session" ("/session/new#" <> T.unpack grant)
+        , waitFor "signed_in" "location.hash === ''"
+        , open "talk" (projectPath project <> "/talk")
+        , waitFor "current_plan" (query ".conversation-plan" <> ".innerText.includes('Add two numbers') && " <> query ".conversation-plan" <> ".textContent.includes('Verify the two-number sum.') && " <> query ".conversation-plan" <> ".textContent.includes('parse')")
+        , typeIn "#conversation-input" "Can you confirm?"
+        , press "form.conversation-compose button[type=submit]"
+        , waitFor "followup_visible" "document.querySelector('.conversation-working') !== null"
+        , press ".comm-context details[data-work-editor] summary"
+        , typeIn proposalEditor "Keep this unsaved text."
+        , browser "eval" [str "label" "reading_position", str "expression" "document.querySelector('#conversation-transcript').scrollTop = 10; window.readingPosition = document.querySelector('#conversation-transcript').scrollTop"]
+        , waitFor "poll_settled" "document.querySelector('#conversation-transcript').textContent.includes('The follow-up is complete.')"
+        , waitFor "editor_kept" ("document.activeElement === " <> query proposalEditor <> " && " <> query proposalEditor <> ".value.includes('Keep this unsaved text.') && document.querySelector('#conversation-transcript').scrollTop === window.readingPosition")
+        , press ".conversation-plan button[formaction]"
+        , waitFor "approved" "document.querySelector('.conversation-plan') === null"
+        ]
+      releaseReply = do
+        untilWithin 30 "the browser follow-up to be in progress" (readIORef working)
+        threadDelay 5000000
+        atomicModifyIORef' release (const (True, ()))
+    _ <- withAsync releaseReply (const (Browser.drive steps))
     parse <- unitNamed service project "Parse input"
-    add <- unitNamed service project "Add numbers"
+    add <- unitNamed service project "Add two numbers"
     -- The one scheduler takes the plan's work in its order: the prerequisite first, the dependent unit waits.
     untilWithin 30 "the first unit's run to start" (not . L.null <$> runsOf setup parse)
     assertBool "the dependent unit has no run while its prerequisite is not done" . L.null =<< runsOf setup add
@@ -3880,7 +3931,17 @@ approveAndStart =
         _ -> assertFailure "one run was expected"
     untilWithin 60 "the run to finish its work" ((== Accepted) . E.runStage <$> runOf setup key)
     assertBool "the dependent unit still waits: its prerequisite awaits the person" . L.null =<< runsOf setup add
-    o <- owner setup
+    assertEqual "a routine failure retried autonomously" 2 . L.length =<< promptsTo fixture Implementer
+    ran <- runOf setup key
+    result <- acceptedOf ran
+    assertEqual "a human accepts the first result separately" (Right ()) =<< accepts setup parse (Decided key result)
+    untilWithin 30 "the next unit to start without a second start action" (not . L.null <$> runsOf setup add)
+    next <-
+      runsOf setup add >>= \found -> case found of
+        [r] -> pure (DB.entityKey r)
+        _ -> assertFailure "one dependent run was expected"
+    held <- reaches setup next Attention
+    assertBool "the consequential question waits for a person" ("accepting negative values" `T.isInfixOf` E.runMessage held)
     entries <- orville setup (loadInbox (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)))
     assertEqual
       "the plan's entry says the Engineer was started"
@@ -3903,10 +3964,10 @@ addsAndStartsFromTheConversation =
         ( Conversation
         , answering
             ( engineerAnswer
-                "Two steps."
+                "Two independent tasks."
                 [ proposalJson "work" "Parse input" "Parse the input into tokens."
                 , proposalJson "decision" "A separate parser" "Parse before evaluating."
-                , proposalJson "work" "Add numbers" "Add the parsed numbers."
+                , proposalJson "work" "Add numbers" "Add numbers through the existing API."
                 ]
             )
         )
@@ -3921,8 +3982,16 @@ addsAndStartsFromTheConversation =
     assertBool "each proposed Work Unit can be added and started" ("/talk/add-and-start" `T.isInfixOf` replyBody page)
     assertBool "and all of them at once" ("/talk/add-all-and-start" `T.isInfixOf` replyBody page && "Add all 2 Work Units" `T.isInfixOf` replyBody page)
     assertBool "nothing is queued before the person acts" . L.null . queueUnits . viewQueue =<< loadView service project
-    added <- talkTo setup project "add-all-and-start" [("message", T.unpack (identityText (DB.entityKey reply)))]
-    assertEqual "they are added" 303 (replyStatus added)
+    let
+      messageFields = [("message", T.unpack (identityText (DB.entityKey reply)))]
+      firstFields = messageFields <> [("proposal", "0"), ("title", "Parse input"), ("body", "Parse a file.")]
+    invalid <- talkTo setup project "add-and-start" (messageFields <> [("proposal", "0"), ("title", " ")])
+    assertEqual "a Work Unit without a title is refused" 409 (replyStatus invalid)
+    first <- talkTo setup project "add-and-start" firstFields
+    assertEqual "one proposal is added" 303 (replyStatus first)
+    added <- talkTo setup project "add-all-and-start" messageFields
+    assertEqual "the batch discloses the skipped proposal" 200 (replyStatus added)
+    assertBool "the batch names the already added Work Unit" ("Already added: Parse input" `T.isInfixOf` replyBody added)
     parse <- unitNamed service project "Parse input"
     add <- unitNamed service project "Add numbers"
     columns <- traverse (columnOf setup) [parse, add]
@@ -3930,8 +3999,14 @@ addsAndStartsFromTheConversation =
     assertEqual "only the proposed Work Units, not the decision" 2 . L.length . queueUnits . viewQueue =<< loadView service project
     assertEqual "the Engineer is started" (Just Schedule.Running) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
     untilWithin 30 "the first proposed unit's run to start" (not . L.null <$> runsOf setup parse)
-    again <- talkTo setup project "add-and-start" [("message", T.unpack (identityText (DB.entityKey reply))), ("title", " "), ("body", "x")]
-    assertEqual "a Work Unit without a title is refused" 409 (replyStatus again)
+    paused <- post service (Just (setupCookie setup)) (projectPath project <> "/engineering/pause") []
+    assertEqual "the Engineer is paused" 303 (replyStatus paused)
+    again <- talkTo setup project "add-work" firstFields
+    assertEqual "the edited Backlog form cannot repeat the same proposal" 409 (replyStatus again)
+    replay <- talkTo setup project "add-all-and-start" messageFields
+    assertEqual "a batch replay adds nothing" 409 (replyStatus replay)
+    assertEqual "replay keeps the Engineer paused" (Just Schedule.Paused) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
+    assertEqual "replays created no duplicates" 2 . L.length . queueUnits . viewQueue =<< loadView service project
 
 {- | A reply being answered when the service stops is interrupted, never sent
 again by itself; the thread before it is kept, and the person can send it again.

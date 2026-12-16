@@ -7,6 +7,9 @@ and narrows the window, and saves screenshots in LOCKSTEP_SCREENSHOT_DIR
 -}
 module Lockstep.BrowserSmokeTest
   ( tests
+  , drive
+  , step
+  , str
   ) where
 
 import Control.Concurrent (threadDelay)

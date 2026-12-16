@@ -32,10 +32,10 @@ import Lockstep.Components.Conversation (Dock (..), conversationDock)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Conversation (ThreadView (..), cancelReply, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
-import Lockstep.Data.Conversation (Asked (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
+import Lockstep.Data.Conversation (Asked (..), Author (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
-import Lockstep.Data.Planning (Plan (..), Requirements (..))
+import Lockstep.Data.Planning (Plan (planNumber), Requirements (..))
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
@@ -174,7 +174,7 @@ talkPage status owner view thread message = do
               , basisPlan = planNumber . DB.entity =<< plan
               }
         , dockMessage = message
-        , dockDraft = fmap (\d -> (DB.entityKey d, planEdits (DB.entity d))) draft
+        , dockDraft = draft
         }
   status
     =<< ownerPageDocked
@@ -250,7 +250,7 @@ instance Orb.HasHandler TalkPost where
               let
                 back = threadLink project thread
                 -- The Work Unit as the person reviewed it in the form.
-                formUnit' = ProposedUnit (formTitle form) (formBody form) (formAcceptance form)
+                formUnit' index = ProposedUnit index (formTitle form) (formBody form) (formAcceptance form)
                 refused reason = talkPage Orb.return409 owner view thread (Just (True, reason))
                 -- The message acted on, only of this thread.
                 withMessage act =
@@ -265,6 +265,18 @@ instance Orb.HasHandler TalkPost where
                   case formProposal form of
                     Just i | i >= 0 -> listToMaybe (L.drop i (messageProposals m))
                     _ -> Nothing
+                addUnits key start units = do
+                  result <- addProposedUnits human project key start units
+                  case result of
+                    Left reason -> refused reason
+                    Right [] -> redirect (Common.projectQueueLink project)
+                    Right skipped ->
+                      talkPage Orb.return200 owner view thread (Just (False, T.pack "Added the remaining Work Units. Already added: " <> T.intercalate (T.pack ", ") skipped))
+                addOne start key m =
+                  case (messageAuthor m, formProposal form, proposalOf m) of
+                    (HumanAuthor _, Nothing, _) -> addUnits key start [formUnit' Nothing]
+                    (EngineerAuthor, Just i, Just p) | proposalKind p == ProposeWork -> addUnits key start [formUnit' (Just (fromIntegral i))]
+                    _ -> refused (T.pack "That message does not contain the selected Work Unit proposal.")
                 outcome :: B.RelativeURL B.Get -> Either T.Text a -> Respond
                 outcome go =
                   either refused (const (redirect go))
@@ -291,21 +303,16 @@ instance Orb.HasHandler TalkPost where
                     case proposalOf m of
                       Just p | proposalKind p == ProposeDecision -> outcome (Common.documentsLink project DecisionsSection) =<< recordDecision human project (proposalTitle p) (proposalText p) (Just key) Nothing
                       _ -> refused (T.pack "That proposal is not a decision.")
-                AddWorkAction ->
-                  withMessage $ \key _ ->
-                    outcome (Common.projectQueueLink project) =<< addProposedUnits human project key False [formUnit']
-                AddStartWorkAction ->
-                  withMessage $ \key _ ->
-                    outcome (Common.projectQueueLink project) =<< addProposedUnits human project key True [formUnit']
+                AddWorkAction -> withMessage (addOne False)
+                AddStartWorkAction -> withMessage (addOne True)
                 AddAllStartWorkAction ->
-                  withMessage $ \key m ->
-                    outcome (Common.projectQueueLink project) =<< addProposedUnits human project key True (proposedWork m)
+                  withMessage $ \key m -> addUnits key True (proposedWork m)
 
 -- | Every Work Unit a reply proposed, in its order.
 proposedWork :: Message -> [ProposedUnit]
 proposedWork m =
-  [ ProposedUnit (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
-  | p <- messageProposals m
+  [ ProposedUnit (Just i) (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
+  | (i, p) <- L.zip [0 ..] (messageProposals m)
   , proposalKind p == ProposeWork
   ]
 
