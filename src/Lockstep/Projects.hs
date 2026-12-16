@@ -1127,7 +1127,7 @@ startable path token = do
   listed <- try (listDirectory path)
   let
     notEmpty = Left (T.pack "The folder is not empty. Choose a new or empty folder, or adopt it as an existing project instead.")
-    -- An earlier clone attempt's directory, which its launcher or the next attempt removes ('cloneRepository').
+    -- An earlier clone attempt's directory, which the launcher removes once that attempt has ended ('cloneRepository').
     attempt entry = cloneName (T.unpack token <> "-") `L.isPrefixOf` entry
     contents = L.filter (not . attempt) <$> listed
   case contents of

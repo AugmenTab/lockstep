@@ -911,8 +911,8 @@ it, the address and the branch) and waits for the answer in
 repository's earlier attempts (a retry, or a service that restarted while one
 ran): their requests and answers are removed, so a launcher still cloning one
 gets nothing from it and removes its clone, and a late answer is never read as
-this one's. A clone directory an earlier attempt left with no launcher process
-working on it (no @ID.running@) is removed.
+this one's. What an earlier attempt left in the folder is removed by the
+launcher once every process of that attempt has ended, never by the service.
 
 The launcher clones only into a folder it shares with the service read-write
 under that very grant, still the directory the grant was bound to, into this
@@ -965,18 +965,12 @@ cloneRepository stateDirectory repo grant token address branch = do
       pure $ case found of
         Right s -> isDirectory s
         Left (_ :: IOException) -> False
-    -- The repository's earlier attempts, withdrawn; what one left with nothing working on it, removed.
+    -- The repository's earlier attempts, withdrawn: what they left is the launcher's to remove, once they have ended.
     withdrawEarlier = do
       exchanged <- listDirectory clones
       for_ exchanged $ \file ->
         when (prefix `L.isPrefixOf` file && L.any (`L.isSuffixOf` file) [".request", ".status", ".partial"]) $
           removeFileQuietly (clones <> "/" <> file)
-      inFolder <- fromRight [] <$> (try (listDirectory repo) :: IO (Either IOException [FilePath]))
-      for_ inFolder $ \entry ->
-        for_ (L.stripPrefix (cloneName prefix) entry) $ \rest -> do
-          working <- doesPathExist (clones <> "/" <> prefix <> rest <> ".running")
-          real <- isRealDirectory (repo <> "/" <> entry)
-          when (not working && real) (removeQuietly (repo <> "/" <> entry))
     steps = do
       createDirectoryIfMissing True clones
       withdrawEarlier
@@ -1006,7 +1000,7 @@ cloneRepository stateDirectory repo grant token address branch = do
       leftover <- isRealDirectory staging
       when leftover (removeQuietly staging)
       result <- steps
-      -- A clone still in .lockstep-clone-ID is the launcher's to remove (or the next attempt's, once nothing works on it).
+      -- A clone still in .lockstep-clone-ID is the launcher's to remove, once this attempt is no longer asked for.
       either (const (removeQuietly staging)) (const (pure ())) result
       pure result
   pure $ case made of

@@ -978,18 +978,29 @@ cmd_tick() {
 # answered meanwhile), into the folder's .lockstep-clone-ID, and answered in
 # clones/ID.status: "ok", or "failed", a tab and why.
 #
-# While its clone runs, an attempt has clones/ID.running: its process and,
-# once it has one, its clone directory. A marker whose process is gone (the
-# computer or the launcher was stopped) is found here: what it left is
-# removed and the attempt is answered as interrupted, so the next attempt is
-# never blocked by it.
+# An attempt, once begun, has clones/ID.running (the directory it clones in
+# and that directory's device and inode, once checked) and clones/ID.lock,
+# locked for as long as any process of the attempt lives: the lock is taken
+# before the attempt's process is started, and that process and everything it
+# starts (git, and git's own helpers) inherit it, so it is free only once
+# every one of them has ended, however they ended.
+#
+# An attempt whose lock is free is settled here, never before: an answer it
+# gave stands, its clone kept, until the service has used it or withdrawn the
+# attempt; one that ended without answering (the computer or the launcher was
+# stopped) is answered as interrupted. Only once the service no longer asks
+# for it (its request is gone) is what it left removed, and only from inside
+# the very directory it was made in (the same device and inode); if that
+# directory is no longer at its path, what it left is not touched, and that
+# is said in logs/clones.log. Then its marker and lock are removed. An attempt
+# is never begun again, so this never blocks the next one.
 apply_clones() {
   local dir=$state_dir/clones request marker id
   [ -d "$dir" ] || return 0
   for marker in "$dir"/*.running; do
     [ -f "$marker" ] || continue
     id=$(basename "$marker" .running)
-    clone_alive "$id" || clone_orphaned "$id"
+    clone_alive "$id" || clone_settle "$id"
   done
   for request in "$dir"/*.request; do
     [ -f "$request" ] || continue
@@ -997,48 +1008,42 @@ apply_clones() {
     if [ -e "$dir/$id.status" ] || [ -e "$dir/$id.running" ]; then
       continue
     fi
-    # Its process, known before it runs: it waits for this command's lock before it does anything.
-    nohup "$launcher" clone-one "$id" >> "$log_dir/clones.log" 2>&1 < /dev/null 8>&- 9>&- &
-    printf '%s\n' "$!" > "$dir/$id.running"
+    # The attempt's lock, taken here and handed to its process: it is held from before that process runs.
+    exec 7>> "$dir/$id.lock"
+    if hold 7 0; then
+      : > "$dir/$id.running"
+      nohup "$launcher" clone-one "$id" >> "$log_dir/clones.log" 2>&1 < /dev/null 8>&- 9>&- &
+    fi
+    exec 7>&-
   done
 }
 
-# Whether an attempt's clone still runs: its own process, or any process (git
-# itself, which outlives a killed launcher) working in its clone directory.
+# Whether any process of an attempt still lives: its lock is held.
 clone_alive() { # ID
-  local marker=$state_dir/clones/$1.running pid target listing
-  # Gone meanwhile: its process ended, as it does, and removed it.
-  [ -f "$marker" ] || return 0
-  IFS="$tab" read -r pid target < "$marker" || true
-  case $pid in
-    "" | *[!0-9]*) ;;
-    *) case $(ps -p "$pid" -o command= 2>/dev/null || true) in
-         *clone-one*) return 0 ;;
-       esac ;;
-  esac
-  # Read whole first: a search running beside ps would name the clone itself.
-  listing=$(ps -A -o command= 2>/dev/null || true)
-  case $listing in
-    *".lockstep-clone-$1"*) return 0 ;;
-  esac
-  return 1
+  ! (exec 6>> "$state_dir/clones/$1.lock" && hold 6 0)
 }
 
-# An attempt whose process is gone: its clone directory (only one named for
-# it, never a link) is removed, it is answered as interrupted if the service
-# still waits for it, and its marker is removed.
-clone_orphaned() { # ID
-  local id=$1 dir=$state_dir/clones pid target=""
-  IFS="$tab" read -r pid target < "$dir/$id.running" || true
-  case ${target:-} in
-    */.lockstep-clone-"$id")
-      [ -L "$target" ] || rm -rf "$target"
-      ;;
-  esac
-  # An answer it gave before it stopped stands.
-  [ -e "$dir/$id.status" ] || clone_reply "$id" failed "the clone was interrupted (Lockstep or this computer stopped while it ran)"
-  rm -f "$dir/$id.running"
-  say "$(date -u +%FT%TZ) clone $id: its process had stopped; cleaned up"
+# An attempt none of whose processes lives (see apply_clones).
+clone_settle() { # ID
+  local id=$1 dir=$state_dir/clones source="" bound="" name
+  name=.lockstep-clone-$1
+  if [ -f "$dir/$id.request" ]; then
+    # Still asked for: an answer it gave stands, with its clone; one it never gave is that it was interrupted.
+    if [ ! -e "$dir/$id.status" ]; then
+      clone_reply "$id" failed "the clone was interrupted (Lockstep or this computer stopped while it ran)"
+    fi
+    return 0
+  fi
+  IFS="$tab" read -r source bound < "$dir/$id.running" || true
+  if [ -n "$source" ] && [ -n "$bound" ]; then
+    # From inside the directory it was made in, proven by its device and inode, or not at all.
+    if (cd "$source" 2>/dev/null && [ "$(identity_of .)" = "$bound" ] && { [ -L "$name" ] || rm -rf "$name"; }); then
+      say "$(date -u +%FT%TZ) clone $id: ended and no longer asked for; what it left is removed" >> "$log_dir/clones.log"
+    else
+      say "$(date -u +%FT%TZ) clone $id: ended, but $source is no longer the folder it was made in; anything it left ($name, in that folder wherever it is now) is left in place" >> "$log_dir/clones.log"
+    fi
+  fi
+  rm -f "$dir/$id.running" "$dir/$id.lock"
 }
 
 # Answers an attempt, if the service still asks (its request is there).
@@ -1096,13 +1101,21 @@ clone_folder_problem() { # GRANT PATH
 # its clone is removed. An unfinished clone leaves nothing.
 cmd_clone_one() { # ID
   local id=${1:-} dir=$state_dir/clones key value repo="" grant="" address="" branch=""
-  local found source bound name target why problem
+  local found source bound name why problem
   case $id in
     "" | *[!A-Za-z0-9-]*) complain "not a clone request: $id"; exit 64 ;;
   esac
-  # Expanded now: the function's variables are gone when the command exits.
-  # shellcheck disable=SC2064
-  trap "rm -f $(printf '%q' "$dir/$id.running")" EXIT
+  # The attempt's lock (see apply_clones): handed over by the watcher, or taken
+  # here when this is run by hand. Everything started from here inherits it.
+  if ! { : >&7; } 2>/dev/null; then
+    mkdir -p "$dir"
+    exec 7>> "$dir/$id.lock"
+  fi
+  if ! hold 7 0; then
+    complain "clone $id is already running"
+    exit 0
+  fi
+  [ -e "$dir/$id.running" ] || : > "$dir/$id.running"
   # The installation's lock while the folder is checked (no folder change meanwhile), not for the clone itself.
   own_installation
   [ -f "$dir/$id.request" ] || exit 0
@@ -1133,12 +1146,12 @@ cmd_clone_one() { # ID
     return 0
   fi
   name=.lockstep-clone-$id
-  target=$source/$name
   if [ -e "$name" ] || [ -L "$name" ]; then
     clone_reply "$id" failed "this attempt's clone directory is already there"
     return 0
   fi
-  printf '%s\t%s\n' "$$" "$target" > "$dir/$id.running"
+  # Where it clones, as checked: what it leaves is removed only from inside that very directory (clone_settle).
+  printf '%s\t%s\n' "$source" "$bound" > "$dir/$id.running"
   exec 9>&-
   sync_point clone-checked
   local args=(-c transfer.fsckObjects=true -c submodule.recurse=false -c http.followRedirects=false

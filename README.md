@@ -87,9 +87,15 @@ read-write under that authorization, still the directory it was bound to
 (checked before Git is run and again when the clone ends), into that
 attempt's own `.lockstep-clone-ID`, over HTTPS, as a bare repository with no
 hooks or submodules, within ten minutes (`logs/clones.log`). A withdrawn
-attempt gets no answer and its clone is removed; one whose process stopped
-(the computer was shut down mid-clone) is cleaned up at the watcher's next
-look, so it never blocks the next attempt.
+attempt gets no answer and its clone is removed. Each attempt holds a lock
+(`clones/ID.lock`) that its process and everything it starts (git and git's
+helpers) inherit, so it is free only once all of them have ended. Only then
+does the watcher settle the attempt. If it ended without answering (the
+computer was shut down mid-clone), it is answered as interrupted. An answer it
+gave stands until the service uses it. What it left is removed once the
+service no longer asks for it, and only from inside the very directory it was
+made in. If that directory is no longer at its path, nothing is touched, and
+`logs/clones.log` says so. A stopped attempt never blocks the next one.
 
 The service and the launcher agree on folders through two files in
 `.local/reset/state` (`LOCKSTEP_DATA` moves `.local/reset`): the service
