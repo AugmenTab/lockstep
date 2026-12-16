@@ -406,6 +406,7 @@ run_app() { # LIST_FILE
     --volume "$state_dir:/state" \
     --volume "$bin_dir:/opt/lockstep:ro" \
     --volume "$vm_dir/access:/vm:ro" \
+    --volume "$root/runtime/vm/probe-forward:/probe-forward:ro" \
     --volume "$exchange:/exchange" \
     ${args[@]+"${args[@]}"} \
     "$image" /opt/lockstep/lockstep serve > "$log_dir/docker-run.log" 2>&1
@@ -1378,7 +1379,8 @@ cmd_diagnose() {
   check "the VMs' image is prepared, with Docker's tools ($vm_dir/provisioned.img)" vm_image_current
   if [ -n "$(vm_pid_any)" ]; then
     check "the VMs' egress boundary is running (allowed hosts: $vm_allow)" vm_egress_running
-    check "each running VM's way out (its forward) is up" vm_forwards_running
+    check "each running VM's forward supervisor is running" vm_forwards_running supervisor
+    check "each running VM reaches the egress boundary through its forward" vm_forwards_running probe
   fi
   if [ -f "$state_dir/providers.status" ]; then
     say "Provider accounts:"

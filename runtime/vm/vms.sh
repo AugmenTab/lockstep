@@ -588,12 +588,21 @@ vm_forward_ensure() { # NAME
 }
 
 # Whether every running VM has its forward.
-vm_forwards_running() {
+vm_forwards_running() { # supervisor | probe
   local d name
   [ -d "$vm_dir" ] || return 0
   for d in "$vm_dir"/*/; do
     name=$(basename "$d")
-    [ -z "$(vm_pid "$name")" ] || [ -n "$(vm_forward_pid "$name")" ] || return 1
+    [ -n "$(vm_pid "$name")" ] || continue
+    if [ "$1" = supervisor ]; then
+      [ -n "$(vm_forward_pid "$name")" ] || return 1
+    else
+      perl -e 'alarm 10; exec @ARGV or die "cannot run ssh: $!\n"' \
+        ssh -F /dev/null -i "$vm_dir/access/client" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
+        -o ConnectTimeout=5 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_dir/access/known_hosts" \
+        -o HostKeyAlias="$name" -p "$(cat "$d/port")" lockstep@127.0.0.1 python3 -I - 0 \
+        < "$root/runtime/vm/probe-forward" || return 1
+    fi
   done
 }
 

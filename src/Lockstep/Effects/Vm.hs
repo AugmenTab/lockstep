@@ -285,16 +285,29 @@ vmStarted stateDirectory request name = do
         Just (Left reason) -> Left reason
         Nothing -> Left (T.pack "the launcher did not start it")
 
--- | Waits until the VM answers over SSH (its first boot can take a minute), or the time runs out.
+-- | Waits for first boot and the independently started SSH forward within one budget.
 waitReachable :: VmName -> Int -> IO (Either T.Text ())
 waitReachable name seconds = do
   started <- getMonotonicTimeNSec
   let
     deadline = started + fromIntegral seconds * 1000000000
+    remaining now = if now >= deadline then 1 else max 1 (fromIntegral ((deadline - now) `div` 1000000))
     loop = do
-      result <- ssh name [T.pack "cloud-init", T.pack "status", T.pack "--wait"] Nothing 600000 65536
+      before <- getMonotonicTimeNSec
+      result <- ssh name [T.pack "cloud-init", T.pack "status", T.pack "--wait"] Nothing (remaining before) 65536
       case result of
-        Right r | resultOutcome r == Exited 0 || resultOutcome r == Exited 2 -> pure (Right ())
+        Right r | resultOutcome r == Exited 0 || resultOutcome r == Exited 2 -> do
+          probe <- try (BS.readFile "/probe-forward")
+          case probe of
+            Left e
+              | isDoesNotExistError e -> pure (Left (T.pack "the VM network probe is missing"))
+              | otherwise -> throwIO e
+            Right script -> do
+              now <- getMonotonicTimeNSec
+              path <- ssh name (fmap T.pack ["python3", "-I", "-", "30"]) (Just script) (min 35000 (remaining now)) 4096
+              pure $ case path of
+                Right reply | resultOutcome reply == Exited 0 -> Right ()
+                _ -> Left (T.pack "the VM network forward did not reach the egress boundary in time")
         _ -> do
           now <- getMonotonicTimeNSec
           if now > deadline

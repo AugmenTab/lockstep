@@ -1,0 +1,38 @@
+# Sent over SSH on stdin, including to existing development disks.
+import http.client
+import signal
+import socket
+import sys
+import time
+
+
+def ready(address):
+    # VM policies can only allow ports 80 and 443. Egress refuses this
+    # target before DNS, even when the allowed list is empty.
+    with socket.create_connection(address, timeout=2) as client:
+        client.sendall(b"CONNECT probe.invalid:1 HTTP/1.1\r\nHost: probe.invalid:1\r\n\r\n")
+        with http.client.HTTPResponse(client) as response:
+            response.begin()
+            return response.status == 403 and response.read(256).startswith(
+                b"Lockstep's egress boundary does not allow probe.invalid:1;"
+            )
+
+
+def wait(address, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            if ready(address):
+                return True
+        except (OSError, http.client.HTTPException):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(1, remaining))
+
+
+if __name__ == "__main__":
+    seconds = int(sys.argv[1])
+    signal.alarm(seconds + 3)
+    sys.exit(0 if wait(("10.77.0.100", 3128), seconds) else 1)
