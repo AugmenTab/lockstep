@@ -788,7 +788,7 @@ revalidationStep engine r accepted = do
 
 {- | Whether the project's VM has every program its build and test commands
 run, checked before any model call: a missing one asks a person, saying how
-to provide it (the VMs have no network; only their image's programs). And
+to provide it (through Docker, or the VMs' image). And
 which of the usual toolchains it has, for the Planner.
 -}
 readiness :: Engine -> ProjectId -> E.RunBinding -> IO (Either T.Text [(T.Text, Bool)])
@@ -806,7 +806,7 @@ readiness engine project binding = do
           Left
             ( "The project's VM does not have "
                 <> T.intercalate ", " missing
-                <> ", which its build or test command runs. The VMs have no network and only the programs of their image. Add the Ubuntu packages that provide them to the image (on the computer running Lockstep: ./lockstep vm-image PACKAGE...) and Resume; or Stop this run, change the project's build or test command, and Start again. Nothing was sent to the model."
+                <> ", which its build or test command runs directly in the VM. Run the command through Docker instead (the VMs have Docker and reach package registries), or add the Ubuntu packages that provide it to the VMs' image (on the computer running Lockstep: ./lockstep vm-image PACKAGE...) and Resume; or Stop this run, change the project's build or test command, and Start again. Nothing was sent to the model."
             )
 
 {- | Whether the Planner's Contract binds (R2-B5): it must pass the kernel's

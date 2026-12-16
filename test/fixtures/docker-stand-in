@@ -1,0 +1,25 @@
+#!/bin/bash
+# A stand-in for docker in the engine's tests (EngineTest containerFirstUse): this machine runs no
+# containers (the real-VM test runs real ones). pull and build only succeed; run runs its command
+# in the current directory (the workspace a check mounts), as the image's would, and says which
+# image it stood in for on standard error.
+set -u
+case ${1:-} in
+  pull | build) exit 0 ;;
+  run)
+    shift
+    while [ $# -gt 0 ]; do
+      case $1 in
+        -v | --volume | -w | --workdir | -e | --env) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+      esac
+    done
+    [ $# -ge 2 ] || exit 125
+    echo "docker stand-in: ran $1" >&2
+    shift
+    exec "$@"
+    ;;
+esac
+echo "docker stand-in: $* is not stood in for" >&2
+exit 125

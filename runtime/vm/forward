@@ -1,0 +1,30 @@
+#!/bin/bash
+# A VM's one way out: its proxy address (vms.sh vm_proxy, in the VM) forwarded to the VMs' egress
+# boundary on this computer, over one SSH connection to the VM (a remote forward), kept up while
+# the VM's QEMU runs (vms.sh vm_start starts it; it ends by itself when QEMU does).
+#
+#   forward VM-DIR NAME QEMU-PID PROXY-ADDRESS:PORT EGRESS-PORT FILES ACCESS-DIR
+#
+# Every connection a VM makes to its proxy address is a channel of that one connection: no process
+# is started on this computer for it. The ssh process may hold at most FILES descriptors (one per
+# channel's connection to the boundary, and a few of its own), so a VM's connections at once are
+# bounded before anything is admitted: one more is refused by ssh (the channel fails), and the
+# boundary bounds what it accepts again. The VM's SSH server allows only this remote forward
+# (vms.sh vm_write_seed). The owner's SSH configuration, keys and agent are never used.
+set -u
+d=$1 name=$2 qemu=$3 proxy=$4 egress_port=$5 files=$6 access=$7
+ulimit -n "$files" || exit 1
+alive() {
+  case $(ps -ww -p "$qemu" -o args= 2>/dev/null) in
+    *"-name lockstep-$name "*"file=$d/disk.qcow2"*) return 0 ;;
+  esac
+  return 1
+}
+while alive; do
+  ssh -F /dev/null -i "$access/client" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
+    -o ConnectTimeout=5 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$access/known_hosts" \
+    -o HostKeyAlias="$name" -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+    -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no -o LogLevel=ERROR \
+    -N -R "$proxy:127.0.0.1:$egress_port" -p "$(cat "$d/port")" lockstep@127.0.0.1 < /dev/null
+  sleep 2
+done

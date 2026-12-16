@@ -30,15 +30,66 @@ browser assets are files in `static/`, served by the executable
 ./lockstep stop       # stop Lockstep; data is kept
 ./lockstep build      # rebuild the service from this checkout
 ./lockstep folders    # apply the project folders Lockstep asked for, once
-./lockstep vm-image nodejs npm   # give the VMs Ubuntu packages a project needs (stop first)
+./lockstep vm-image nodejs npm   # give the VMs more Ubuntu packages, beside Docker (stop first)
+./lockstep vm-network # what the VMs may reach, and what they were refused
 ```
 
-The VMs that do a project's work have no network: they have only the programs
-of their image (the pinned Ubuntu 24.04 cloud image: Python 3, Git, Bash).
-Before it asks the model anything, a run checks that the project's VM has every
-program its build and test commands start, and otherwise waits, naming what is
-missing. `vm-image` boots the pinned image once with a network to install
-exactly the packages named; `vm-image --pinned` goes back to the pinned image.
+The VMs that do a project's work run the pinned Ubuntu 24.04 cloud image
+(ARM64) with Docker's tools added (rootless Podman with its `docker` command
+and `docker compose`: each role's containers run as that role's own account,
+which cannot become root). Lockstep's default approach, and what the Engineers
+are told, is to containerize the application: its toolchain is pinned in its
+Dockerfile, and its builds and tests run in containers. It is a default, not a
+rule: a project whose toolchain or target needs another way uses it. A
+container's processes are a role's like any other: when a role's turn ends,
+every process of its account ends, its containers' included (they run as the
+account's subordinate ids), before the next turn or check starts.
+
+A check that shows a behavior change runs containers only through a protected
+runner: a script of the Contract's (the Implementer cannot change it) that
+builds the tests' image from a protected file, or runs one pinned by digest,
+and runs the named protected tests in it; images a protected file uses are
+pinned by digest, so the test-first run and the verification use the same
+toolchain. The Contract's rules about this read the commands' text, as a lint;
+the Reviewer and the test-first and verification runs judge what actually runs.
+A project's first container unit can be its toolchain: the Implementer fetches
+the images and dependencies and records them pinned (the Planner cannot fetch,
+so it never guesses a digest), and later units' Planners read the pins. Between
+checks, nothing of an earlier check stays outside the workspace either: the
+checking account's whole home (its containers, volumes, every image and its
+container configuration) and its temporary files are removed, without running
+anything that check configured; the next check pulls what it uses again. The
+Engineers' own containers and caches are kept between their turns.
+
+The VMs reach the internet only through their egress boundary (a container,
+`lockstep-reset-vm-egress`, on 127.0.0.1 only): HTTPS and plain HTTP to the
+hosts in `.local/reset/vm-network.allow` (package registries and source hosts:
+Docker Hub and other container registries, npm, PyPI, crates.io, Go, Maven,
+Google's Maven and storage (Dart, Flutter, Android), RubyGems, GitHub, the
+Ubuntu, Debian and Alpine archives). Every other address is refused, with a 403
+that names the host. A name is resolved once and connected to only at a public
+unicast address (by explicit ranges: an allowed name that resolves to this
+computer, its network or any other private, local, reserved or documentation
+address, or to an IPv6 transition form such as NAT64, 6to4 or Teredo, is
+refused), so nothing on this computer or its network is reachable. Edit the file to allow more (one host per
+line, `*.example.com` for its subdomains), or empty it for an offline policy
+(every request refused); it applies when the next VM starts (an existing file
+is not changed when Lockstep's defaults are). `./lockstep vm-network` lists
+what was refused. A VM's way out is one SSH connection from this computer
+(a remote forward, kept up while the VM runs): each of its connections is a
+channel of it, so none starts a process here, and that connection's
+descriptors bound a VM to about 40 at once. The boundary takes at most 128 in
+all, a request head within 15 seconds, and ends a connection idle for 10
+minutes or open for 2 hours (a deadline a stalled write does not extend);
+beyond that a connection is refused at once, never queued on this computer. This controls
+where the VMs connect, not what passes: a public service that is allowed (a
+source host, say) can carry whatever its own protocol carries.
+
+The first `start` prepares the VMs' image (several minutes, once). Before it
+asks the model anything, a run checks that the project's VM has every program
+its build and test commands start directly, and otherwise waits, naming what
+is missing. `vm-image` makes the image again with the packages named added;
+`vm-image --pinned` goes back to Docker's tools alone.
 
 `start` prepares everything it needs on first use (the build image, the
 service, its PostgreSQL via `scripts/db`), starts the service container, opens

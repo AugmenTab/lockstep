@@ -10,9 +10,10 @@
 #   ./lockstep folders    apply the project folders Lockstep asked for now
 #                         (start keeps doing this in the background)
 #   ./lockstep vm-image PACKAGE...
-#                         give the VMs (which have no network) these Ubuntu
-#                         packages, for a project whose commands need them;
-#                         --pinned goes back to the pinned image. Stop first.
+#                         give the VMs these Ubuntu packages outside Docker,
+#                         for a project whose commands need them; --pinned
+#                         goes back to Docker's tools alone. Stop first.
+#   ./lockstep vm-network what the VMs may reach, and what they were refused
 #
 # Lockstep runs in Docker. It sees only the project folders you authorize when
 # you create or adopt a project, each at its own path; never your whole home
@@ -115,7 +116,7 @@ fail() {
 }
 
 usage() {
-  sed -n '3,27p' "$launcher" | sed 's/^# \{0,1\}//'
+  sed -n '3,28p' "$launcher" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------- prerequisites
@@ -405,6 +406,7 @@ run_app() { # LIST_FILE
     --volume "$state_dir:/state" \
     --volume "$bin_dir:/opt/lockstep:ro" \
     --volume "$vm_dir/access:/vm:ro" \
+    --volume "$root/runtime/vm/probe-forward:/probe-forward:ro" \
     --volume "$exchange:/exchange" \
     ${args[@]+"${args[@]}"} \
     "$image" /opt/lockstep/lockstep serve > "$log_dir/docker-run.log" 2>&1
@@ -1216,6 +1218,24 @@ open_browser() {
   say "$url"
 }
 
+# The VMs' image, made once (and again when it lacks a default package): the
+# pinned image with Docker's tools and whatever ./lockstep vm-image added. Only
+# while no VM runs, since a running VM's disk is over the image.
+prepare_vm_image() {
+  local d why
+  vm_image_current && return 0
+  command -v qemu-system-aarch64 > /dev/null 2>&1 || return 0
+  for d in "$vm_dir"/*/; do
+    [ -d "$d" ] || continue
+    [ -z "$(vm_pid "$(basename "$d")")" ] || return 0
+  done
+  mkdir -p "$vm_dir"
+  say "Preparing the VMs' image with Docker's tools (once; this can take several minutes)..."
+  # shellcheck disable=SC2046
+  why=$(vm_provision $vm_default_packages $(vm_extra_packages))
+  [ "$why" = ok ] || fail "The VMs' image could not be prepared: $why"
+}
+
 cmd_start() {
   require_docker
   own_installation
@@ -1227,6 +1247,7 @@ cmd_start() {
     scripts/db up > "$log_dir/db.log" 2>&1 || fail "The database did not start; see $log_dir/db.log"
     write_config
     run_provider
+    prepare_vm_image
     apply_folders
     wait_healthy
   fi
@@ -1270,37 +1291,63 @@ cmd_stop() {
   docker rm -f "$provider" >/dev/null 2>&1 || true
   docker rm -f "$egress" "$egress-codex" >/dev/null 2>&1 || true
   stop_vms
+  docker rm -f "$vm_egress" >/dev/null 2>&1 || true
   scripts/db down >/dev/null 2>&1 || true
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
 }
 
-# Makes the VMs' image: the pinned image with the Ubuntu packages named (and
-# only those) installed. It is the way to give a project's build, test or
-# checks a program the pinned image lacks, which a run asks for before it
-# starts. With --pinned, the VMs go back to the pinned image. Lockstep must be
-# stopped: no VM may run while its image changes.
+# Makes the VMs' image: the pinned image with Docker's tools (the default
+# packages) and the Ubuntu packages named installed. It is the way to give a
+# project's build, test or checks a program the image lacks outside Docker,
+# which a run asks for before it starts. With --pinned, the VMs go back to the
+# default packages alone. Lockstep must be stopped: no VM may run while its
+# image changes.
 cmd_vm_image() {
   local p d why
   own_installation
-  [ $# -gt 0 ] || fail "Name the Ubuntu packages the VMs need (for example: ./lockstep vm-image nodejs npm), or --pinned for the pinned image alone."
+  [ $# -gt 0 ] || fail "Name the Ubuntu packages the VMs need (for example: ./lockstep vm-image nodejs npm), or --pinned for Docker's tools alone."
   running && fail "Stop Lockstep first (./lockstep stop): no VM may run while its image changes."
   for d in "$vm_dir"/*/; do
     [ -d "$d" ] || continue
     [ -z "$(vm_pid "$(basename "$d")")" ] || fail "The VM $(basename "$d") is still running; stop Lockstep first (./lockstep stop)."
   done
   if [ "$*" = --pinned ]; then
-    rm -f "$vm_dir/provisioned.img" "$vm_dir/provisioned.sha256" "$vm_dir/provisioned.packages"
-    say "The VMs start from the pinned image again; each project's development VM is made again when it next starts."
-    return
+    set --
   fi
   for p in "$@"; do
     [[ $p =~ ^[a-z0-9][a-z0-9.+-]{0,62}$ ]] || fail "Not an Ubuntu package name: $p"
   done
   mkdir -p "$vm_dir"
-  say "Making the VMs' image with: $*. It boots the pinned image once, with a network, to install them; this can take several minutes."
-  why=$(vm_provision "$@")
+  say "Making the VMs' image with Docker's tools${1:+ and: $*}. It boots the pinned image once, with a network, to install them; this can take several minutes."
+  # shellcheck disable=SC2086
+  why=$(vm_provision $vm_default_packages "$@")
   [ "$why" = ok ] || fail "The VMs' image could not be made: $why"
-  say "The VMs now start from an image with: $*. Each project's development VM is made again from it when it next starts."
+  say "The VMs now start from an image with Docker's tools${1:+ and: $*}. Each project's development VM is made again from it when it next starts."
+}
+
+# What the VMs may reach (vm-network.allow, which the owner edits), and the
+# destinations their egress boundary refused since it started, most frequent
+# first: a project that needs one of them waits for the owner to allow it.
+cmd_vm_network() {
+  local targets refused
+  mkdir -p "$data_dir"
+  targets=$(vm_allow_targets)
+  if [ -n "$targets" ]; then
+    say "The VMs may reach the hosts in $vm_allow (HTTPS, and plain HTTP on port 80), at public addresses only."
+  else
+    say "The VMs are offline: $vm_allow allows no host, so every request is refused."
+  fi
+  if ! vm_egress_running; then
+    say "Their egress boundary is not running now (it starts with the first VM)."
+    return 0
+  fi
+  refused=$(docker logs "$vm_egress" 2>&1 | sed -n 's/^refused \([a-z0-9.-]*:[0-9][0-9]*\).*/\1/p' | sort | uniq -c | sort -rn | head -40)
+  if [ -n "$refused" ]; then
+    say "Refused since it started (count, destination); add a host to $vm_allow to allow it, then stop and start Lockstep:"
+    printf '%s\n' "$refused"
+  else
+    say "Nothing was refused since it started."
+  fi
 }
 
 cmd_diagnose() {
@@ -1329,6 +1376,12 @@ cmd_diagnose() {
   check "the main account's provider container is running" provider_running
   check "Claude Code's egress boundary is running" egress_running
   check "QEMU is installed (qemu-system-aarch64)" command -v qemu-system-aarch64
+  check "the VMs' image is prepared, with Docker's tools ($vm_dir/provisioned.img)" vm_image_current
+  if [ -n "$(vm_pid_any)" ]; then
+    check "the VMs' egress boundary is running (allowed hosts: $vm_allow)" vm_egress_running
+    check "each running VM's forward supervisor is running" vm_forwards_running supervisor
+    check "each running VM reaches the egress boundary through its forward" vm_forwards_running probe
+  fi
   if [ -f "$state_dir/providers.status" ]; then
     say "Provider accounts:"
     while IFS="$tab" read -r verdict path reason; do
@@ -1364,6 +1417,7 @@ case "${1:-}" in
   vms) own_installation; apply_vms; cat "$state_dir/vms.status" ;;
   build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
   vm-image) shift; cmd_vm_image "$@" ;;
+  vm-network) cmd_vm_network ;;
   "" | help | -h | --help) usage ;;
   *) complain "unknown command: $1"; usage >&2; exit 64 ;;
 esac

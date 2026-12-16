@@ -57,8 +57,10 @@ data UnitBrief
 environment :: T.Text
 environment =
   T.unlines
-    [ "Your tools act on the project's repository, the workspace, inside a Linux VM (Ubuntu 24.04) with no network access."
-    , "Available there: bash, coreutils, git, Python 3 with its standard library. Nothing can be downloaded or installed, so the work must use only what is available."
+    [ "Your tools act on the project's repository, the workspace, inside a Linux VM (Ubuntu 24.04)."
+    , "Available there: bash, coreutils, git, Python 3, and Docker (the docker command, rootless, with docker compose). The VM reaches the internet only through a proxy that allows the hosts the owner allows: by default package registries and source hosts (Docker Hub and other container registries, npm, PyPI, crates.io, Go modules, Maven, Google's Maven and storage for Dart, Flutter and Android, RubyGems, GitHub, the Ubuntu and Debian archives); every other address is refused, with a 403 from the proxy naming the host. The proxy is already configured for every program and inside containers. A project may also have no network at all, when the owner allows no host."
+    , "Containers are the default way to build, run and test a project: a Dockerfile pins its toolchain (and a compose file its services) rather than assuming the VM's. They are a default, not a rule: when the project's toolchain or target needs another way (a device, an SDK that does not run in a container on this machine), use it and say why. Containers inherit the proxy settings: when services talk to each other by name (compose), add those names to NO_PROXY and no_proxy."
+    , "Fetch dependencies yourself, as the project's tools do (a package manager, docker pull or build): that is part of the work. Pin what you fetch: images by digest (IMAGE@sha256:...), packages by exact version in a lock file the tools verify (with hashes where they support them). A fetch the proxy refuses (403) is not yours to work around: name the host as a missing prerequisite, so the owner can allow it."
     , "Paths are relative to the repository root."
     ]
 
@@ -74,7 +76,9 @@ plannerSystem =
     , "Write the protected tests now: complete test files that encode the cases. A behavior change needs at least one. The Implementer may not change them."
     , "Give verification commands (checks) that run those tests and any other necessary verification from the repository root, each naming the cases it shows; every case must be shown by a check. A check must be able to fail: never `true`, `|| true` or the like."
     , "Test first: before the Contract binds, the Supervisor runs the checks that show a behavior change on the project as it is now with your tests added. Each must fail there, and fail because the behavior is missing: give each such check fails_with, text its output contains in that failure (the failing test's name or assertion message). A check that passes before the work shows nothing, and one that fails otherwise (it does not build, a tool is missing, the test errors before it asserts) does not show the behavior is missing: either way the Contract is refused."
-    , "Each check runs in order, on the exact candidate; whatever an earlier check left beside it is removed first, except what that check declares as its outputs (a build directory a later check uses) and the artifact. A check that needs something built builds it, or follows the check that declares it."
+    , "Each check runs in order, on the exact candidate; whatever an earlier check left beside it is removed first, except what that check declares as its outputs (a build directory a later check uses) and the artifact. Nothing else of an earlier check stays either: its containers, volumes, every image (pulled or built), the checking account's home and temporary files are removed, so each check pulls what it uses, by the digest your files pin. A check that needs something built builds it, or follows the check that declares it."
+    , "A check that shows a behavior change and runs containers does so only through a protected runner: a protected file you write now, such as tests/run.sh, that builds the tests' image from another protected file of yours (for example tests/Dockerfile.test, its FROM image pinned by digest) or runs an image pinned by digest, and runs the named protected tests in it with the workspace mounted (docker build -f tests/Dockerfile.test -t tests . then docker run --rm -v \"$PWD:/work\" -w /work tests pytest tests/test_x.py); the check is then exactly: bash tests/run.sh. Never the project's own image or entrypoint for the tests: the Implementer writes those. Every image a protected Dockerfile, Containerfile or compose file uses is pinned by digest. So test first works in the unit that first adds a Dockerfile too: the tests' image comes from your files and fails for the missing behavior, not for a missing Dockerfile. Build the project's own image in a check that shows no behavior change, or as the artifact."
+    , "You cannot fetch, so you cannot learn a digest: take it from a file of the repository that records it (a Dockerfile's FROM IMAGE@sha256:..., a lock file), never guess one. If no file records the toolchain's image yet: when this Work Unit is the one that sets up the toolchain, its requirements are not behavior changes (the Implementer fetches the images and dependencies and records them pinned: images by digest, dependencies in a lock file with hashes; checks show the pins are recorded and the project's image builds); otherwise run the tests with what the VMs have directly, or, if that cannot show the behavior, say in the notes that a toolchain Work Unit must come first."
     , "The project's own build and test commands, if it has any, are added as binding checks by the Supervisor; do not repeat them."
     , "Name the scope: the files and directories the Implementer may change. A candidate that changes anything else is refused."
     , "If the work produces something a person would try (a program, a package), name it as the artifact and make a check build it. Keep build outputs out of version control (a .gitignore in scope)."
@@ -95,11 +99,11 @@ plannerPrompt brief programs previous feedback =
   T.unlines $
     [ unitSection brief
     , "## The VMs"
-    , "They have no network: nothing can be installed or downloaded while the work is done. Of the usual toolchains they have: "
+    , "They reach package registries and source hosts through the proxy (the hosts the owner allows), and have Docker. Of the usual toolchains they have directly: "
         <> listed [p | (p, True) <- programs]
-        <> ". They do not have: "
+        <> ". They do not have directly: "
         <> listed [p | (p, False) <- programs]
-        <> ". Every check, and the protected tests, must run with what they have."
+        <> ". A toolchain they lack directly runs in a container (its image pinned by digest); a check that runs a VM program directly may use only those they have."
     ]
       <> case previous of
         Nothing -> ["## Feedback" | not (T.null feedback)] <> [feedback | not (T.null feedback)]
@@ -152,6 +156,7 @@ reviewerSystem =
     , "Accept only if the candidate is correct, meets every requirement and acceptance case of the Contract, has meaningful tests (the test-first run below shows they failed before the work), stays in scope and is simple."
     , "If the Contract was refined, judge each refinement: does the Contract still ask for what the Work Unit asks? A refinement that weakens a test or check, or drops intent, is a blocking finding."
     , "Look at the generated files too: a file the checks produced must not change what the checks show (for example a new test configuration that skips tests)."
+    , "Where a check runs a protected runner (a protected script that runs the tests in containers), read it and the candidate together: the protected tests must actually run, in the image the runner builds from its protected definition or pins by digest; anything of the candidate that changes which tests run or where (an ignore file the build reads, a configuration the tests load, an image the runner falls back to) is a blocking finding."
     , "Otherwise ask for changes with precise, actionable findings."
     , "Answer only with the structured output."
     ]
@@ -216,7 +221,8 @@ conversationEnvironment :: T.Text
 conversationEnvironment =
   T.unlines
     [ "Your tools (read, list, search) read the project's repository exactly as it is at one commit, the work Lockstep has accepted so far. They cannot change anything, and nothing you say changes the project by itself."
-    , "Paths are relative to the repository root. There is no shell and no network."
+    , "Paths are relative to the repository root. There is no shell and no network here."
+    , "The work itself runs in Linux VMs (ARM64) with Docker and, through a proxy, the package registries and source hosts the owner allows: by default the application is containerized (a Dockerfile, and a compose file for several services; builds and tests run in containers), unless its toolchain or target needs another way or the people decide otherwise. Do not promise what the VMs cannot show (a build for a device or an SDK they cannot run); say what would need to be checked elsewhere."
     ]
 
 conversationSystem :: T.Text
@@ -226,7 +232,7 @@ conversationSystem =
     , conversationEnvironment
     , "Help the person shape what to build and how: answer questions about the project and its code, explain tradeoffs, point out what is ambiguous, and say plainly what you do not know. Read the code before you describe it; never claim the project does something you have not seen."
     , "You never start, change or accept work yourself. When the conversation produces something worth recording, propose it: text for the product requirements, a decision to agree (with its rationale), or a Work Unit for the queue (with how its result is verified). A person decides whether to record each proposal. Propose only what the conversation calls for; usually nothing."
-    , "Be concise and concrete. Answer only with the structured output."
+    , "Be brief: a few sentences, or a short list when a list is clearer. Answer what was asked, then stop; no preamble, no restating the question, no summary of what you just said. Put detail in proposals, not in the reply. Answer only with the structured output."
     ]
 
 conversationPrompt :: ConversationBrief -> T.Text
@@ -248,6 +254,7 @@ planSystem =
     , "Name each unit's prerequisites: the units, in the same or an earlier phase, whose accepted result it needs (technical), or that a person must accept first (human). No cycles. A unit with no prerequisites may start at once."
     , "Give each unit a stable identifier (lowercase letters, digits, '.', '_' or '-'). When a plan is approved already, keep the identifiers of the units you keep, and never drop a unit that is already queued: revise it, or keep it as it is."
     , "Cover every requirement; add nothing the requirements do not ask for. Prefer a small number of substantial units over many trivial ones."
+    , "When the project will build or test in containers and nothing in the repository pins its toolchain yet, make the first unit the toolchain: the Implementer fetches the base images and dependencies the project needs and records them pinned (each image by its digest in the Dockerfile, dependencies in a lock file with hashes), verified by the pins being recorded and the image building, not by behavior tests; every unit that builds on it names it as a technical prerequisite, so its Planner reads the pins instead of guessing them."
     , "Answer only with the structured output."
     ]
 

@@ -78,6 +78,7 @@ module Lockstep.Kernel.Engineering
 
 import Data.Char qualified as Char
 import Data.List qualified as L
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (Show, show)
@@ -571,7 +572,7 @@ effortText effort =
 -- | The usual toolchains: the Planner is told which of them the VMs have.
 toolchainPrograms :: [T.Text]
 toolchainPrograms =
-  fmap T.pack ["bash", "python3", "git", "make", "gcc", "node", "npm", "cargo", "go", "java", "dart", "flutter"]
+  fmap T.pack ["bash", "python3", "git", "docker", "make", "gcc", "node", "npm", "cargo", "go", "java", "dart", "flutter"]
 
 -- | A plain relative path, or a directory of one ending in @/@.
 scopeEntryValid :: T.Text -> Bool
@@ -644,6 +645,33 @@ contractRefusal criteria obligations =
     , (not (L.all scopeEntryValid (obligationScope obligations)), T.pack "A scope entry must be a plain relative path, or a directory ending in /.")
     , (maybe False (not . protectedPathValid) (obligationArtifact obligations), T.pack "The artifact must be a plain relative path.")
     , (not (L.all (L.all scopeEntryValid . checkOutputs) checks), T.pack "A check's output must be a plain relative path, or a directory ending in /.")
+    ,
+      ( not (L.null unpinned)
+      , T.pack "A protected container definition uses an image without its digest: "
+          <> named unpinned
+          <> T.pack ". Pin every image a protected Dockerfile, Containerfile or compose file uses by its digest (IMAGE@sha256:...), so the test-first run and the verification use the same toolchain."
+      )
+    ,
+      ( not (L.null direct)
+      , T.pack "A behavior check runs containers itself: "
+          <> named direct
+          <> T.pack ". Run them through a protected runner: a protected file of yours (such as tests/run.sh) that builds the tests' image from your protected definition, or runs one pinned by digest, and runs the named protected tests in it; the check is then only: bash tests/run.sh. The image and the tests it runs are both yours, so the candidate's own image or entrypoint cannot stand in for them."
+      )
+    ,
+      ( not (L.null unboundRunners)
+      , T.pack "A protected runner that uses containers must name the protected tests it runs and the image they run in: "
+          <> named unboundRunners
+          <> T.pack ". Name the tests by path, and build from a protected Dockerfile or compose file (-f PATH) or run an image pinned by digest (IMAGE@sha256:...)."
+      )
+    ]
+  unpinned = L.concatMap (\t -> [testPath t <> T.pack " (" <> ref <> T.pack ")" | ref <- unpinnedImages (testPath t) (testContent t)]) tests
+  direct = [checkName c | c <- behaviorChecks obligations, usesContainers (checkCommand c)]
+  unboundRunners =
+    [ testPath t
+    | c <- behaviorChecks obligations
+    , Just t <- [protectedRunner tests c]
+    , usesContainers (testContent t)
+    , not (runnerBound tests t)
     ]
   bothPolarities r =
     L.any ((== Positive) . casePolarity) (casesOf r) && L.any ((== Negative) . casePolarity) (casesOf r)
@@ -694,6 +722,115 @@ next check runs, so no check's leftovers become another's inputs.
 declaredOutputs :: Obligations -> [T.Text]
 declaredOutputs obligations =
   L.nub (L.concatMap checkOutputs (obligationChecks obligations) <> maybe [] pure (obligationArtifact obligations))
+
+{- | A command's words, as a person reads its paths: split at spaces, quotes
+and shell punctuation, without a leading @./@ or a trailing @/@.
+-}
+commandWords :: T.Text -> [T.Text]
+commandWords command =
+  [ T.dropWhileEnd (== '/') (fromMaybe w (T.stripPrefix (T.pack "./") w))
+  | w <- T.split (\c -> Char.isSpace c || c `L.elem` ("\"'`;&|()<>=:," :: String)) command
+  , not (T.null w)
+  ]
+
+{- | Whether a command (or a script, line by line) starts containers: Docker,
+Podman or a compose of either, as a program it starts ('commandPrograms'; a
+word elsewhere, such as grep docker, is not one). A lint, not a shell's
+reading: a program started through another (bash -c "docker ...") is not seen;
+the Reviewer and the red and green runs judge what actually runs.
+-}
+usesContainers :: T.Text -> Bool
+usesContainers command =
+  L.any (L.any (`L.elem` containerPrograms) . commandPrograms) (T.lines command)
+ where
+  containerPrograms = fmap T.pack ["docker", "podman", "docker-compose", "podman-compose"]
+
+{- | The protected runner a check is, if it is one: its whole command is
+@bash PATH@, @sh PATH@ or @./PATH@ of a protected test (the explicit form a
+behavior check runs containers through).
+-}
+protectedRunner :: [ContractTest] -> ContractCheck -> Maybe ContractTest
+protectedRunner tests check =
+  case T.words (checkCommand check) of
+    [shell, path] | shell `L.elem` fmap T.pack ["bash", "sh"] -> byPath path
+    [path] -> T.stripPrefix (T.pack "./") path >>= byPath
+    _ -> Nothing
+ where
+  byPath path = L.find ((== path) . testPath) tests
+
+{- | Whether a protected file defines containers: a Dockerfile or
+Containerfile (of any suffix), or a compose file.
+-}
+containerDefinition :: T.Text -> Bool
+containerDefinition path =
+  L.any ((`T.isPrefixOf` base) . T.pack) ["dockerfile", "containerfile"]
+    || L.any ((`T.isSuffixOf` base) . T.pack) [".dockerfile", ".containerfile"]
+    || (T.pack "compose" `T.isInfixOf` base && L.any ((`T.isSuffixOf` base) . T.pack) [".yml", ".yaml"])
+ where
+  base = T.toLower (T.takeWhileEnd (/= '/') path)
+
+-- | Whether an image reference names its content by digest.
+pinnedImage :: T.Text -> Bool
+pinnedImage ref =
+  case T.breakOn (T.pack "@sha256:") ref of
+    (_, rest) -> T.length (T.drop 8 rest) >= 64 && T.all Char.isHexDigit (T.take 64 (T.drop 8 rest))
+
+{- | The images a protected container definition uses without their digest:
+in a Dockerfile, each @FROM@ image and @--from=@ image that is not an earlier
+stage (nor @scratch@); in a compose file, each @image:@.
+-}
+unpinnedImages :: T.Text -> T.Text -> [T.Text]
+unpinnedImages path content
+  | not (containerDefinition path) = []
+  | T.pack "compose" `T.isInfixOf` T.toLower path = L.filter (not . pinnedImage) composeImages
+  | otherwise = L.filter (not . pinnedImage) (L.nub (go [] (T.lines content)))
+ where
+  composeImages =
+    [ T.dropAround (`L.elem` ("\"'" :: String)) (T.strip rest)
+    | line <- T.lines content
+    , Just rest <- [T.stripPrefix (T.pack "image:") (T.stripStart line)]
+    ]
+  go _ [] = []
+  go stages (line : rest) =
+    case T.words line of
+      keyword : args
+        | T.toUpper keyword == T.pack "FROM" ->
+            let
+              plain = L.filter (not . (T.pack "--" `T.isPrefixOf`)) args
+              image = L.take 1 plain
+              alias = case L.drop 1 plain of
+                as' : name : _ | T.toUpper as' == T.pack "AS" -> [T.toLower name]
+                _ -> []
+              used = [i | i <- image <> froms args, T.toLower i `L.notElem` (T.pack "scratch" : stages)]
+            in
+              used <> go (alias <> stages) rest
+        | otherwise -> [i | i <- froms args, T.toLower i `L.notElem` stages, not (T.all Char.isDigit i)] <> go stages rest
+      [] -> go stages rest
+  froms args = [i | a <- args, Just i <- [T.stripPrefix (T.pack "--from=") a]]
+
+{- | Whether a protected runner that uses containers names, in its text,
+another protected test (its path, a directory of it, or its file name without
+extension) and the image the tests run in: a protected container definition
+or an image pinned by digest. A lint of the Planner's own file: the Reviewer
+judges that it runs those tests in that image, and the test-first run and the
+verification show what it does.
+-}
+runnerBound :: [ContractTest] -> ContractTest -> Bool
+runnerBound tests runner =
+  L.any (namesTest . testPath) [t | t <- tests, testPath t /= testPath runner, not (containerDefinition (testPath t))]
+    && (L.any (`L.elem` ws) definitions || pinned)
+ where
+  content = testContent runner
+  ws = commandWords content
+  definitions = [testPath t | t <- tests, containerDefinition (testPath t)]
+  pinned = L.any pinnedImage (T.words content)
+  namesTest path =
+    let
+      segments = T.splitOn (T.pack "/") path
+      ancestors = [T.intercalate (T.pack "/") (L.take n segments) | n <- [1 .. L.length segments - 1]]
+      stem = T.takeWhile (/= '.') (T.takeWhileEnd (/= '/') path)
+    in
+      L.any (`L.elem` ws) (path : stem : ancestors)
 
 {- | The checks that must fail on the basis with the protected tests in place
 (R2-B5's test-first gate): those that show a case of a behavior change. A

@@ -19,7 +19,7 @@ import Control.Exception (finally)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.List qualified as L
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -30,6 +30,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (fileOwner, getFileStatus, setFileMode, setOwnerAndGroup)
 import System.Posix.Types (UserID)
 import System.Posix.User (getUserEntryForName, userGroupID, userID)
+import System.Process (getPid, getProcessExitCode, spawnProcess, terminateProcess)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
 import Text.Read (readMaybe)
@@ -49,6 +50,8 @@ tests =
     , testCase "a reader's account cannot write the Implementer's workspace" readerCannotWrite
     , testCase "frames that are not one tree are refused before anything is written; nothing is written through a link" restoreNeverThroughLinks
     , testCase "between checks, what an earlier check left is removed but the declared outputs; links are removed, not followed" cleanBetweenChecks
+    , testCase "PR7 review N3a: between checks, the check account's whole home (its containers' storage and configuration included), a store it configured elsewhere and its scratch files are removed; another account's are not" cleanOutsideWorkspace
+    , testCase "PR7 review N1: settling an account ends its rootless containers' processes (its subordinate ids); another account's containers and other accounts are untouched" settleContainers
     ]
 
 -- Harness ----------------------------------------------------------------------------------
@@ -333,3 +336,83 @@ cleanBetweenChecks =
     sentinelUnchanged outside
     refused <- guest Nothing ["--clean", "--workspace", workspace, "--keep", "../outside"] Nothing
     assertBool "a kept path that is not plain is refused" (exitedWith 64 refused)
+
+{- | Between checks, nothing a check left outside the workspace reaches the
+next: the check account's home is emptied entirely, its containers' storage
+and configuration with it (here stand-ins: this machine has no Podman; the
+real VM test runs Podman), as is a store the check configured elsewhere; its
+files in the scratch directories, its containers' (a subordinate id's) too,
+are removed; another account's are not.
+-}
+cleanOutsideWorkspace :: Assertion
+cleanOutsideWorkspace =
+  withWorkspace $ \workspace -> settled $ do
+    let
+      check command = as (Just "check") ["bash", "-c", command] Nothing
+      storage = "/home/check/.local/share/containers/storage"
+      elsewhere = "/var/tmp/lockstep-check-store"
+    restored <- guest Nothing ["--restore", "--protect", "--workspace", workspace] (Just (fileFrame "README" "x\n"))
+    assertBool "restored" (exitedWith 0 restored)
+    left <-
+      check
+        ( "mkdir -p ~/.config/containers ~/.local/lib/python3.11/site-packages "
+            <> storage
+            <> " "
+            <> elsewhere
+            <> " && echo 'unqualified-search-registries = [\"evil.example\"]' > ~/.config/containers/registries.conf"
+            <> " && printf '[storage]\\ndriver = \"vfs\"\\ngraphroot = \""
+            <> elsewhere
+            <> "\"\\n' > ~/.config/containers/storage.conf"
+            <> " && echo 'import sys' > ~/.local/lib/python3.11/site-packages/sitecustomize.py"
+            <> " && echo cached > "
+            <> storage
+            <> "/layer && echo cached > "
+            <> elsewhere
+            <> "/layer && echo left > /tmp/lockstep-check-left && mkdir /var/tmp/lockstep-check-dir"
+            <> " && { [ ! -w /run/lock ] || echo lock > /run/lock/lockstep-check-lock; }"
+        )
+    assertBool ("the check leaves things behind: " <> T.unpack (TE.decodeUtf8With lenientDecode (resultStderr left))) (exitedWith 0 left)
+    -- A file one of its containers' ids owns (as a container's root would leave it).
+    contained <- as Nothing ["bash", "-c", "echo x > /tmp/lockstep-check-container && chown 165600 /tmp/lockstep-check-container"] Nothing
+    assertBool "a container's file is left" (exitedWith 0 contained)
+    others <- as (Just "engineer") ["bash", "-c", "echo mine > /tmp/lockstep-engineer-kept"] Nothing
+    assertBool "the other account leaves a file" (exitedWith 0 others)
+    cleaned <- guest Nothing ["--clean", "--workspace", workspace] Nothing
+    assertBool ("cleaned: " <> T.unpack (TE.decodeUtf8With lenientDecode (resultStderr cleaned))) (exitedWith 0 cleaned)
+    assertEqual "the home is empty: no containers' storage or configuration is kept" [] =<< listDirectory "/home/check"
+    for_ ["/tmp/lockstep-check-left", "/var/tmp/lockstep-check-dir", elsewhere, "/run/lock/lockstep-check-lock", "/tmp/lockstep-check-container"] $ \path -> do
+      here <- (||) <$> doesFileExist path <*> doesDirectoryExist path
+      assertBool ("the check's scratch file is removed: " <> path) (not here)
+    assertEqual "another account's scratch file is kept" "mine\n" =<< BS.readFile "/tmp/lockstep-engineer-kept"
+    void (as Nothing ["rm", "-f", "/tmp/lockstep-engineer-kept"] Nothing)
+
+{- | Processes as a role's rootless containers run them: as ids of the
+account's subordinate range (@/etc/subuid@: engineer 100000-165535, check
+165536-231071 here, as in the VMs), with no login id of the account.
+-}
+settleContainers :: Assertion
+settleContainers =
+  settled $ do
+    let
+      start uid command = spawnProcess "setpriv" (["--reuid=" <> show uid, "--regid=" <> show uid, "--clear-groups", "--"] <> command)
+      sleeping = ["sleep", "300"]
+      ended p = isJust <$> getProcessExitCode p
+    engineerContainer <- start (100999 :: Int) sleeping
+    checkContainer <- start (166535 :: Int) sleeping
+    unrelated <- start (65534 :: Int) sleeping
+    let
+      everything = [engineerContainer, checkContainer, unrelated]
+    ( do
+        pids <- traverse getPid everything
+        eventually "the processes to run" (and <$> traverse (maybe (pure False) (alive . fromIntegral)) pids)
+        settledEngineer <- guest Nothing ["--settle", "engineer"] Nothing
+        assertBool ("settling engineer succeeds: " <> T.unpack (TE.decodeUtf8With lenientDecode (resultStderr settledEngineer))) (exitedWith 0 settledEngineer)
+        eventually "engineer's container process to be ended" (ended engineerContainer)
+        assertEqual "check's container process is untouched" False =<< ended checkContainer
+        assertEqual "another account's process is untouched" False =<< ended unrelated
+        settledCheck <- guest Nothing ["--settle", "check"] Nothing
+        assertBool "settling check succeeds" (exitedWith 0 settledCheck)
+        eventually "check's container process to be ended" (ended checkContainer)
+        assertEqual "another account's process is still untouched" False =<< ended unrelated
+      )
+      `finally` for_ everything terminateProcess

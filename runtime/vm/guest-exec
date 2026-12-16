@@ -15,8 +15,9 @@
 #   guest-exec --cancel ID SEQ   ends the process group of the running call SEQ of invocation ID, if
 #                                the recorded process is still that call's (its start time), and
 #                                says whether it is gone
-#   guest-exec --settle USER...  (root) kills every process of these accounts and says whether none
-#                                is left: a role's processes cannot outlive its turn
+#   guest-exec --settle USER...  (root) kills every process of these accounts, their rootless
+#                                containers' (their /etc/subuid ids) included, and says whether
+#                                none is left: a role's processes cannot outlive its turn
 #   guest-exec --which NAME...   where each program is on the role accounts' search path, or
 #                                nothing ("NAME TAB PATH" lines): what the VM's image provides
 #
@@ -34,7 +35,10 @@
 #                                          files not ignored) as frames
 #   guest-exec --generated --workspace DIR (root) lists what is not part of the baseline (outputs)
 #   guest-exec --clean --workspace DIR [--keep PATH]...
-#       (root) removes what is not part of the baseline but the kept outputs, before the next check
+#       (root) removes what is not part of the baseline but the kept outputs, before the next check,
+#       and resets the check account (reset_check_account): its whole home (its containers'
+#       storage, every image included, and its configuration) and its scratch files, refusing
+#       (exit 6) if anything is left (--restore --protect does the same)
 #   guest-exec --intact --workspace DIR    (root) refuses (exit 5, the paths) if a file of the
 #                                          baseline was changed or removed
 #   guest-exec --fetch PATH --workspace DIR  prints one regular file of the workspace
@@ -271,22 +275,89 @@ def uid_of(name):
         return None
 
 
-def processes_of(uids):
+class Unsettleable(Exception):
+    """The accounts' processes cannot be told apart from others': nothing is killed."""
+
+
+def subordinate_ranges(name, uid, path="/etc/subuid"):
+    """The account's subordinate user ids (/etc/subuid, by name or number): the ids its rootless
+    containers' processes run as. A range that would take in another account's id, root's or a
+    system account's (below 1000), is refused: its processes could not be told apart."""
+    ranges = []
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return ranges
+    others = {p.pw_uid for p in pwd.getpwall() if p.pw_uid != uid}
+    for line in lines:
+        fields = line.strip().split(":")
+        if len(fields) != 3 or fields[0] not in (name, str(uid)):
+            continue
+        try:
+            start, count = int(fields[1]), int(fields[2])
+        except ValueError:
+            raise Unsettleable("an unreadable %s line for %s" % (path, name))
+        if count <= 0:
+            continue
+        if start < 1000 or any(start <= o < start + count for o in others):
+            raise Unsettleable("%s gives %s ids of other accounts (%d-%d)" % (path, name, start, start + count - 1))
+        ranges.append(range(start, start + count))
+    return ranges
+
+
+def ids_of(pid):
+    """The process's real, effective, saved and file-system user ids, as the kernel records them
+    (its status); None once it is gone or has ended (a zombie, which runs nothing, only waits for
+    its parent to collect its exit status)."""
+    state, ids = None, None
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("State:"):
+                    state = line.split()[1]
+                elif line.startswith("Uid:"):
+                    ids = [int(v) for v in line.split()[1:5]]
+    except (OSError, ValueError):
+        return None
+    return None if state in ("Z", "X") else ids
+
+
+def processes_of(uids, ranges):
+    """Every process running as one of the accounts or one of their containers' ids."""
     found = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
-        try:
-            if os.stat("/proc/" + entry).st_uid in uids:
-                found.append(int(entry))
-        except OSError:
-            pass
+        ids = ids_of(int(entry))
+        if ids is not None and any(i in uids or any(i in r for r in ranges) for i in ids):
+            found.append(int(entry))
     return found
 
 
+def forget_runtime(uid):
+    """(root, once none of the account's processes is left) Removes its rootless Podman's runtime
+    state, as a reboot would: what it holds names processes that settling ended (the user
+    namespace's pause process, the containers' monitors), and Podman refuses to work over it. Its
+    next use starts afresh, as after a reboot; images, containers' records and volumes are kept."""
+    places = ["/tmp/podman-run-%d" % uid, "/tmp/storage-run-%d" % uid, "/tmp/containers-user-%d" % uid,
+              "/run/user/%d/libpod" % uid, "/run/user/%d/containers" % uid, "/dev/shm/libpod_rootless_lock_%d" % uid]
+    for place in places:
+        try:
+            st = os.lstat(place)
+        except OSError:
+            continue
+        # Only the account's own: a name another account made is not its state.
+        if st.st_uid == uid:
+            remove_entry(place)
+
+
 def settle(names):
-    """Kills every process of the accounts; 0 once none is left (within about 10 s), else 6."""
+    """Kills every process of the accounts, their rootless containers' processes included (which
+    run as the accounts' subordinate ids); 0 once none is left (within about 10 s), else 6: the
+    caller keeps holding what they had."""
     uids = set()
+    ranges = []
     for name in names:
         if not NAME.fullmatch(name) or name not in ROLE_ACCOUNTS:
             sys.stderr.write("not a role account: %s\n" % name)
@@ -294,9 +365,16 @@ def settle(names):
         uid = uid_of(name)
         if uid is not None and uid != 0:
             uids.add(uid)
+            try:
+                ranges.extend(subordinate_ranges(name, uid))
+            except Unsettleable as e:
+                sys.stderr.write("cannot settle safely: %s\n" % e)
+                return 6
     for _ in range(100):
-        left = [p for p in processes_of(uids) if p != os.getpid()]
+        left = [p for p in processes_of(uids, ranges) if p != os.getpid()]
         if not left:
+            for uid in uids:
+                forget_runtime(uid)
             return 0
         for pid in left:
             try:
@@ -304,8 +382,82 @@ def settle(names):
             except (ProcessLookupError, PermissionError):
                 pass
         time.sleep(0.1)
-    sys.stderr.write("still running: %s\n" % " ".join(str(p) for p in processes_of(uids)))
+    sys.stderr.write("still running: %s\n" % " ".join(str(p) for p in processes_of(uids, ranges)))
     return 6
+
+
+# Where, besides its home and the workspace, the check account can leave anything: the
+# directories every account may write in the VMs' image (/tmp, /var/tmp, /dev/shm, /run/lock,
+# /var/crash), and its runtime directory.
+SCRATCH = ("/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/var/crash")
+
+
+def remove_entry(path):
+    """Removes a file, link or directory, never following a link."""
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def owned_entries(places, owners):
+    """The entries directly in the places that one of the ids owns."""
+    found = []
+    for place in places:
+        try:
+            entries = os.listdir(place)
+        except OSError:
+            continue
+        for entry in entries:
+            full = os.path.join(place, entry)
+            try:
+                if owners(os.lstat(full).st_uid):
+                    found.append(full)
+            except OSError:
+                continue
+    return found
+
+
+def reset_check_account():
+    """(root, once the account is settled: nothing of it runs) The check account as the next check
+    must find it, so no check's state outside the workspace becomes another's input. Its home is
+    emptied entirely, its rootless containers' storage with it (containers, volumes, networks and
+    every image, pulled or built, and any configuration: nothing of an earlier check's store is
+    trusted as a cache, and no Podman runs for this, so nothing that check configured is used; the
+    next check pulls what it names, as pinned); its entries in the shared writable directories and
+    in its runtime directory are removed. Raises if anything of it is left."""
+    name = "check"
+    account = pwd.getpwnam(name)
+    ranges = subordinate_ranges(name, account.pw_uid)
+
+    def ours(owner):
+        return owner == account.pw_uid or any(owner in r for r in ranges)
+
+    home = account.pw_dir
+    runtime = "/run/user/%d" % account.pw_uid
+    for entry in os.listdir(home):
+        remove_entry(os.path.join(home, entry))
+    for entry in owned_entries(SCRATCH, ours):
+        remove_entry(entry)
+    if os.path.isdir(runtime) and not os.path.islink(runtime):
+        for entry in os.listdir(runtime):
+            remove_entry(os.path.join(runtime, entry))
+    left = [os.path.join(home, e) for e in os.listdir(home)] + owned_entries(SCRATCH, ours)
+    if os.path.isdir(runtime) and not os.path.islink(runtime):
+        left += [os.path.join(runtime, e) for e in os.listdir(runtime)]
+    if left:
+        raise OSError("still there: %s" % " ".join(left[:5]))
+
+
+def reset_or_refuse(what):
+    """reset_check_account, or 6 and why not: the next check does not run over what is left."""
+    try:
+        reset_check_account()
+    except (OSError, ValueError, KeyError, Unsettleable) as e:
+        sys.stderr.write("what an earlier %s left outside the workspace could not be removed: %s\n" % (what, e))
+        return 6
+    return 0
 
 
 GIT_ENV = {"GIT_AUTHOR_NAME": "Lockstep", "GIT_AUTHOR_EMAIL": "basis@lockstep.invalid",
@@ -404,6 +556,9 @@ def restore(ws, owner, protect):
     if settle(ROLE_ACCOUNTS) != 0:
         sys.stderr.write("an earlier role's process is still running\n")
         return 6
+    # The verifier's checks start from a check account holding nothing of earlier ones.
+    if protect and reset_or_refuse("check") != 0:
+        return 6
     os.umask(0o022)
     os.makedirs(ws, mode=0o755, exist_ok=True)
     root = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -459,6 +614,9 @@ def clean(ws, keep):
     # No process of the earlier check may change the workspace while it is swept.
     if settle(ROLE_ACCOUNTS) != 0:
         sys.stderr.write("an earlier check's process is still running\n")
+        return 6
+    # Nor may its state outside the workspace (containers, images it built, its home, scratch files).
+    if reset_or_refuse("check") != 0:
         return 6
     tracked = set(p.decode("utf-8", "surrogateescape") for p in git(ws, "ls-files", "-z").split(b"\0") if p)
     kept = [k.rstrip("/") for k in keep]

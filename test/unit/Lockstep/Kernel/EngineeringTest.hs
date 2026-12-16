@@ -223,6 +223,36 @@ contracts = do
   contractRefusal criteria building @?= Nothing
   declaredOutputs building @?= ["build/", "app.bin"]
   declaredOutputs valid @?= []
+  -- PR7 review N3b: a behavior check runs containers only through a protected runner (the check
+  -- is exactly bash PATH of a protected file), which names the protected tests and their image;
+  -- protected container definitions pin their images. The text rules are a lint.
+  let
+    digest = T.replicate 64 "a"
+    testImage body = ContractTest "tests/Dockerfile.test" body []
+    pinnedImage = testImage ("FROM docker.io/library/python@sha256:" <> digest <> " AS base\nRUN pip install pytest==8.3.3\nFROM base\nCOPY --from=base /a /b\n")
+    runner body = ContractTest "tests/run.sh" body []
+    boundRunner = runner "set -e\ndocker build -t tests -f tests/Dockerfile.test .\ndocker run --rm -v \"$PWD:/w\" -w /w tests python3 -m pytest tests/test_cli.py\n"
+    containers command extra = valid {obligationChecks = [unitCheck command [oid "A1", oid "A2"]], obligationTests = obligationTests valid <> extra}
+    direct = "A behavior check runs containers itself: unit"
+    unbound = "must name the protected tests it runs and the image they run in: tests/run.sh"
+  contractRefusal criteria (containers "bash tests/run.sh" [pinnedImage, boundRunner]) @?= Nothing
+  contractRefusal criteria (containers "./tests/run.sh" [pinnedImage, boundRunner]) @?= Nothing
+  contractRefusal criteria (containers "sh tests/run.sh" [runner ("docker run --rm -v \"$PWD:/w\" -w /w python@sha256:" <> digest <> " python3 -m unittest tests/test_cli.py\n")]) @?= Nothing
+  -- The case the review names: the protected image is built, but the tests run in the candidate's.
+  assertBool "a check that builds the protected image but runs the tests in the candidate's own" (refusedWith direct (containers "docker build -t t -f tests/Dockerfile.test . && docker run --rm app python3 -m pytest tests/test_cli.py" [pinnedImage]))
+  assertBool "even one naming the protected image and tests: containers go through a runner" (refusedWith direct (containers "docker build -t t -f tests/Dockerfile.test . && docker run --rm -v \"$PWD:/w\" -w /w t python3 -m pytest tests/test_cli.py" [pinnedImage]))
+  assertBool "a runner beside a direct container run" (refusedWith direct (containers "bash tests/run.sh && docker run --rm app" [pinnedImage, boundRunner]))
+  assertBool "a runner running the candidate's own image" (refusedWith unbound (containers "bash tests/run.sh" [runner "docker build -t app .\ndocker run --rm app\n"]))
+  assertBool "a runner running the tests in an image pulled by name" (refusedWith unbound (containers "bash tests/run.sh" [runner "docker run --rm -v \"$PWD:/w\" python:3.12 python3 -m pytest tests/test_cli.py\n"]))
+  assertBool "a runner that is not protected is not a runner" (refusedWith direct (containers "bash tests/run.sh; docker run x" []))
+  assertBool "a protected Dockerfile whose image has no digest" (refusedWith "without its digest: tests/Dockerfile.test (python:3.12-slim)" (containers "bash tests/run.sh" [testImage "FROM python:3.12-slim\n", boundRunner]))
+  assertBool "a protected Dockerfile copying from an image by name" (refusedWith "(alpine:3)" (containers "bash tests/run.sh" [testImage ("FROM python@sha256:" <> digest <> "\nCOPY --from=alpine:3 /bin/sh /sh\n"), boundRunner]))
+  assertBool "a protected compose file whose image has no digest" (refusedWith "(python:3.12)" (containers "bash tests/run.sh" [ContractTest "tests/compose.test.yaml" "services:\n  t:\n    image: python:3.12\n" [], runner "docker compose -f tests/compose.test.yaml run t pytest tests/test_cli.py\n"]))
+  -- Only a program a command starts is a container run: a word elsewhere is not.
+  contractRefusal criteria (containers "grep -q docker README.md || python3 -m unittest" []) @?= Nothing
+  assertBool "a check that uses no container is not concerned" (not (refusedWith "containers" valid))
+  -- A check that shows no behavior change may run containers directly (building the project's own image).
+  contractRefusal criteria valid {obligationChecks = obligationChecks valid <> [check "image" "docker build -t app ."]} @?= Nothing
 
 obligationsAndScope :: IO ()
 obligationsAndScope = do
