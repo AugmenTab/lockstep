@@ -22,6 +22,7 @@ import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
 import Brigid.Types qualified as B
 import Data.List qualified as L
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import Orb qualified
@@ -40,7 +41,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Identity (MessageId (..), ProjectId, RunId, WorkUnitId)
-import Lockstep.Planning (addProposedUnit, approvedPlan, approvedRequirements, captureRequirements, recordDecision)
+import Lockstep.Planning (ProposedUnit (..), addProposedUnits, approvedPlan, approvedRequirements, captureRequirements, planDraft, recordDecision)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
@@ -155,6 +156,7 @@ talkPage status owner view thread message = do
   submission <- liftIO newSubmissionKey
   requirements <- approvedRequirements project
   plan <- approvedPlan project
+  draft <- planDraft project
   let
     dock =
       Dock
@@ -172,6 +174,7 @@ talkPage status owner view thread message = do
               , basisPlan = planNumber . DB.entity =<< plan
               }
         , dockMessage = message
+        , dockDraft = fmap (\d -> (DB.entityKey d, planEdits (DB.entity d))) draft
         }
   status
     =<< ownerPageDocked
@@ -246,6 +249,8 @@ instance Orb.HasHandler TalkPost where
             Right thread -> do
               let
                 back = threadLink project thread
+                -- The Work Unit as the person reviewed it in the form.
+                formUnit' = ProposedUnit (formTitle form) (formBody form) (formAcceptance form)
                 refused reason = talkPage Orb.return409 owner view thread (Just (True, reason))
                 -- The message acted on, only of this thread.
                 withMessage act =
@@ -288,7 +293,21 @@ instance Orb.HasHandler TalkPost where
                       _ -> refused (T.pack "That proposal is not a decision.")
                 AddWorkAction ->
                   withMessage $ \key _ ->
-                    outcome (Common.projectQueueLink project) =<< addProposedUnit human project key (formTitle form) (formBody form) (formAcceptance form)
+                    outcome (Common.projectQueueLink project) =<< addProposedUnits human project key False [formUnit']
+                AddStartWorkAction ->
+                  withMessage $ \key _ ->
+                    outcome (Common.projectQueueLink project) =<< addProposedUnits human project key True [formUnit']
+                AddAllStartWorkAction ->
+                  withMessage $ \key m ->
+                    outcome (Common.projectQueueLink project) =<< addProposedUnits human project key True (proposedWork m)
+
+-- | Every Work Unit a reply proposed, in its order.
+proposedWork :: Message -> [ProposedUnit]
+proposedWork m =
+  [ ProposedUnit (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
+  | p <- messageProposals m
+  , proposalKind p == ProposeWork
+  ]
 
 listToMaybe :: [a] -> Maybe a
 listToMaybe xs =

@@ -22,6 +22,7 @@ module Lockstep.Planning
   , recordDecision
   , withdrawDecision
   , startPlanDraft
+  , planDraft
   , PlanBasis (..)
   , currentBasis
   , basisChanges
@@ -33,7 +34,8 @@ module Lockstep.Planning
   , approvePlan
   , discardPlan
   , recordProposedPlan
-  , addProposedUnit
+  , ProposedUnit (..)
+  , addProposedUnits
   , linkedUnits
   ) where
 
@@ -651,9 +653,33 @@ plannedUnit change =
  where
   entry = changeEntry change
 
--- | A Work Unit the Engineer proposed in the conversation, added to Backlog by the person.
-addProposedUnit :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> T.Text -> T.Text -> T.Text -> m (Either T.Text WorkUnitId)
-addProposedUnit human project message title description acceptance =
-  case WorkUnit.workUnitTitleFromText (T.strip title) of
-    Left problem -> pure (Left (T.pack problem))
-    Right t -> createUnitFrom (WorkUnit.ConversationSource human message) project (NewUnit t (T.strip description) (T.strip acceptance) Backlog)
+-- | A Work Unit the Engineer proposed: its title, description and acceptance requirements.
+data ProposedUnit
+  = ProposedUnit
+  { proposedTitle :: T.Text
+  , proposedDescription :: T.Text
+  , proposedAcceptance :: T.Text
+  }
+
+{- | Work Units the Engineer proposed in the conversation, added by the person
+in the order given, all or none: to Backlog, or (started) to Ready with the
+Engineer set to work, in one transaction.
+-}
+addProposedUnits :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> Bool -> [ProposedUnit] -> m (Either T.Text [WorkUnitId])
+addProposedUnits human project message start proposed =
+  case traverse newUnit proposed of
+    Left problem -> pure (Left problem)
+    Right [] -> pure (Left (T.pack "There is no Work Unit to add."))
+    Right units ->
+      O.withTransaction $ do
+        made <- traverse (createUnitFrom (WorkUnit.ConversationSource human message) project) units
+        case sequenceA made of
+          Left reason -> pure (Left reason)
+          Right keys -> do
+            when start (setIntent human project Schedule.Running)
+            pure (Right keys)
+ where
+  newUnit p =
+    case WorkUnit.workUnitTitleFromText (T.strip (proposedTitle p)) of
+      Left problem -> Left (T.pack problem)
+      Right t -> Right (NewUnit t (T.strip (proposedDescription p)) (T.strip (proposedAcceptance p)) (if start then Ready else Backlog))

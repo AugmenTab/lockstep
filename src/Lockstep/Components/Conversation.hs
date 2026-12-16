@@ -3,10 +3,13 @@ pass 04): a dock beside the project's pages, about the project, one Work Unit
 or the review of one result.
 
 A person's message is shown at once with the Engineer's reply, which says
-whether it waits, is being answered, or how it ended. While a reply is open
-the transcript (only it, never the message being written) asks the server
-again every two seconds. What the Engineer proposes changes nothing until the
-person records it with one of the buttons under it.
+whether it waits, is being answered (with how long, counted on the page), or
+how it ended. While a reply is open the transcript (only it, never the message
+being written) asks the server again every two seconds; the page script
+replaces it only when the server's answer changed. What the Engineer proposes
+changes nothing until the person acts on it with a button under it: a proposed
+plan is approved and started in one step, proposed Work Units are added (one,
+or all of a reply's) and started in one step, or reviewed and edited first.
 -}
 module Lockstep.Components.Conversation
   ( Dock (..)
@@ -18,7 +21,7 @@ import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Types qualified as HTML
 import Brigid.Types qualified as B
 import Data.List qualified as L
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
@@ -43,8 +46,8 @@ import Lockstep.Data.Conversation
   )
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Identity (MessageId (..), ProjectId, RunId (..), WorkUnitId (..), identityText)
-import Lockstep.Routes.Common (DocSection (..), TalkAction (..))
+import Lockstep.Kernel.Identity (MessageId (..), PlanId (..), ProjectId, RunId (..), WorkUnitId (..), identityText)
+import Lockstep.Routes.Common (DocSection (..), PlanningAction (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
 
 -- | What the dock shows.
@@ -65,6 +68,8 @@ data Dock
   , dockNow :: Basis
   -- ^ the approved requirements and plan now, to say when a reply was answered against older ones
   , dockMessage :: Maybe (Bool, T.Text)
+  , dockDraft :: Maybe (PlanId, Int32)
+  -- ^ the project's plan draft, as shown: a plan reply's own draft can be approved from the reply
   }
 
 conversationDock :: Dock -> E.ChildHTML E.Division E.Body
@@ -83,7 +88,7 @@ conversationDock dock =
         , case dockThread dock of
             ProjectThread -> E.span [classes "small"] [E.text (T.pack "To talk about one Work Unit or result, use Discuss on it.")]
             _ -> E.a [classes "small source-link", A.href (Common.projectTalkLink (dockProject dock))] [E.text (T.pack "Project conversation "), icon Arrow]
-        , E.span [classes "small"] [E.text (T.pack "The Engineer reads the project as accepted last. It cannot change anything; you record what it proposes.")]
+        , E.span [classes "small"] [E.text (T.pack "The Engineer reads the project as accepted last. What it proposes changes nothing until you add or approve it with the buttons under it.")]
         ]
     , transcript dock
     , feedback "planning-status" (dockMessage dock)
@@ -156,6 +161,11 @@ timeText :: Time.UTCTime -> T.Text
 timeText =
   T.pack . Time.formatTime Time.defaultTimeLocale "%Y-%m-%d %H:%M"
 
+-- | The time as the page script reads it.
+isoText :: Time.UTCTime -> T.Text
+isoText =
+  T.pack . Time.formatTime Time.defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ"
+
 message :: Dock -> Maybe MessageId -> DB.Entity Message -> E.ChildHTML E.Division grandparent
 message dock lastKey entity =
   case messageAuthor m of
@@ -167,7 +177,7 @@ message dock lastKey entity =
         , E.div
             [classes "capture-actions"]
             [ actionForm CaptureRequirementAction [hiddenField F.titleField (T.pack "From the conversation")] "+ Requirements draft"
-            , workForm (firstLine (messageBody m)) (messageBody m) T.empty
+            , workForm "+ Work Unit" (firstLine (messageBody m)) (messageBody m) T.empty
             ]
         ]
     EngineerAuthor ->
@@ -178,6 +188,7 @@ message dock lastKey entity =
             <> body
             <> basisNote
             <> fmap (uncurry proposal) (L.zip [0 :: Int ..] (messageProposals m))
+            <> addAll
         )
  where
   m = DB.entity entity
@@ -194,21 +205,60 @@ message dock lastKey entity =
     case state of
       Just ReplyAnswered ->
         [E.p [] [E.text (messageBody m)]]
-          <> [ E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review the proposed plan "), icon Arrow]
-             | isJust (messagePlan m)
-             ]
+          <> case messagePlan m of
+            Just plan
+              | Just (draft, edits) <- dockDraft dock
+              , draft == plan ->
+                  [planActions draft edits]
+            Just _ -> [E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review the proposed plan "), icon Arrow]]
+            Nothing -> []
       Just s
         | replyOpen s ->
-            [ E.p [classes "small"] [E.text (if T.null (messageDetail m) then waitingText s else messageDetail m)]
+            [ working s
+            , E.p [classes "small"] [E.text (if T.null (messageDetail m) then waitingText s else messageDetail m)]
             , actionForm CancelReplyAction [] "Cancel"
             ]
       Just _ ->
-        E.p [classes "small"] [E.text (if T.null (messageDetail m) then T.pack "The Engineer could not answer." else messageDetail m)]
+        E.p [classes "conversation-failed", A.customAttribute (T.pack "role") (T.pack "alert")] [E.text (if T.null (messageDetail m) then T.pack "The Engineer could not answer." else messageDetail m)]
           : [actionForm SendAgainAction [] "Send again" | lastKey == Just key]
       Nothing -> [E.p [] [E.text (messageBody m)]]
+  -- How long it has been at it is counted on the page, from when it was asked: the server's copy stays the same, so it is not replaced each time it is asked again.
+  working s =
+    E.div
+      [classes "conversation-working", A.customAttribute (T.pack "data-working-since") (isoText (DB.entityInsertedAt entity))]
+      [ E.span [classes "working-dot", A.customAttribute (T.pack "aria-hidden") (T.pack "true")] []
+      , E.strong [] [E.text (T.pack (if s == ReplyWaiting then "Waiting to start" else "Working"))]
+      , E.span [classes "working-clock", A.customAttribute (T.pack "data-elapsed") T.empty] []
+      ]
+  limitMinutes :: Int
+  limitMinutes =
+    if messageAsked m == AskedPlan then 30 else 15
   waitingText s =
-    T.pack $
-      if s == ReplyWaiting then "Waiting to be sent." else "The Engineer is answering. It may read the project's files first."
+    if s == ReplyWaiting
+      then T.pack "Waiting to be sent."
+      else T.pack "The Engineer is answering. It may read the project's files first. If it has not answered within " <> number limitMinutes <> T.pack " minutes, Lockstep stops it and says so here."
+  -- The plan this reply proposed, still the project's draft as it made it: approved (and started) from here.
+  planActions draft edits =
+    E.form
+      [classes "conversation-plan", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.planningLink project ApprovePlanAction)]
+      [ hiddenField F.draftField (identityText draft)
+      , hiddenField F.editsField (T.pack (show edits))
+      , E.div
+          [classes "capture-actions"]
+          [ E.button [submitType, classes "primary", A.customAttribute (T.pack "formaction") (Common.linkText (Common.planningLink project ApproveStartAction))] [E.text (T.pack "Approve plan & start")]
+          , E.button [submitType] [E.text (T.pack "Approve & queue")]
+          , E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review it first "), icon Arrow]
+          ]
+      , E.p [classes "small"] [E.text (T.pack "Approve & start puts its Work Units in Ready and starts the Engineer; Approve & queue puts them in Backlog.")]
+      ]
+  workProposals =
+    [p | p <- messageProposals m, proposalKind p == ProposeWork]
+  addAll =
+    [ E.div
+        [classes "capture-actions"]
+        [actionForm AddAllStartWorkAction [] ("Add all " <> show (L.length workProposals) <> " Work Units & start")]
+    | L.length workProposals > 1
+    ]
   basisNote =
     case messageBasis m of
       Just b
@@ -231,7 +281,17 @@ message dock lastKey entity =
           [ case proposalKind p of
               ProposeRequirement -> actionForm CaptureRequirementAction [hiddenField F.proposalField (number index)] "+ Requirements draft"
               ProposeDecision -> actionForm CaptureDecisionAction [hiddenField F.proposalField (number index)] "Record as agreed decision"
-              ProposeWork -> workForm (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
+              ProposeWork ->
+                actionForm
+                  AddStartWorkAction
+                  [ hiddenField F.titleField (T.take 200 (proposalTitle p))
+                  , hiddenField F.bodyField (proposalText p)
+                  , hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))
+                  ]
+                  "Add & start"
+          , case proposalKind p of
+              ProposeWork -> workForm "Edit, then add" (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
+              _ -> E.noElement
           ]
       ]
   -- A small form of its own: the message, and what the action needs.
@@ -244,10 +304,10 @@ message dock lastKey entity =
           <> [E.button [submitType] [E.text (T.pack label)]]
       )
   -- The person reviews the Work Unit before it is added to Backlog.
-  workForm title description acceptance =
+  workForm summary title description acceptance =
     E.details
       []
-      [ E.summary [] [E.text (T.pack "+ Work Unit")]
+      [ E.summary [] [E.text (T.pack summary)]
       , E.form
           [classes "plan-editor-fields", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project AddWorkAction)]
           ( threadFields (dockThread dock)
@@ -255,8 +315,12 @@ message dock lastKey entity =
                  , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Title")], E.input [A.type_ HTML.InputText, A.name F.titleField, valueText (T.take 200 title), A.required]]
                  , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Description")], E.textarea [A.name F.bodyField, A.rows 4] description]
                  , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Acceptance requirements")], E.textarea [A.name F.acceptanceField, A.rows 3] acceptance]
-                 , E.button [submitType, classes "primary"] [E.text (T.pack "Add to Backlog")]
-                 , E.p [classes "small"] [E.text (T.pack "It waits in Backlog; it does not start by itself.")]
+                 , E.div
+                     [classes "actions"]
+                     [ E.button [submitType, classes "primary", A.customAttribute (T.pack "formaction") (Common.linkText (Common.talkLink project AddStartWorkAction))] [E.text (T.pack "Add & start")]
+                     , E.button [submitType] [E.text (T.pack "Add to Backlog")]
+                     ]
+                 , E.p [classes "small"] [E.text (T.pack "Add & start puts it in Ready and starts the Engineer. In Backlog it waits until you move it.")]
                  ]
           )
       ]

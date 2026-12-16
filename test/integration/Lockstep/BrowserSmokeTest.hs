@@ -180,6 +180,7 @@ conversationPages =
         , press "form.conversation-compose button[type=submit]"
         , waitFor "message_kept" (shows' "How should the parser be structured?")
         , waitFor "reply_settled" (reloading (shows' "Send again"))
+        , waitFor "failure_shown" "document.querySelector('.conversation-failed') !== null"
         , shot "talk"
         , open "requirements" (projectPath <> "/documents/requirements")
         , waitFor "requirements_ready" (shows' "Requirements")
@@ -209,7 +210,7 @@ conversationPages =
     observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
     [ key
       | key <-
-          ["home", "talk_ready", "message_kept", "reply_settled", "requirements_ready", "plan_ready", "inbox_ready", "review_shown", "started", "fits_talk", "fits_inbox", "fits_plan"]
+          ["home", "talk_ready", "message_kept", "reply_settled", "failure_shown", "requirements_ready", "plan_ready", "inbox_ready", "review_shown", "started", "fits_talk", "fits_inbox", "fits_plan"]
       , L.lookup key observed /= Just "true"
       ]
       @?= []
@@ -279,6 +280,8 @@ capacityPages =
           step "type" [str "selector" "textarea[name='answer']", str "text" "A long considered answer"]
         , step "eval" [str "label" "waited", str "expression" "new Promise(r => setTimeout(() => r('yes'), 5000))"]
         , waitFor "answer_kept" "document.querySelector('textarea[name=\"answer\"]').value === 'A long considered answer'"
+        , -- A panel that asks again every two seconds is not replaced while what it shows is unchanged: the same element stays for six seconds.
+          waitFor "panel_kept" "(function () { var el = document.getElementById('engineer-run'); if (!el || (el.getAttribute('hx-trigger') || '').indexOf('every') !== 0) { return false; } if (!el.__kept) { el.__kept = Date.now(); return false; } return Date.now() - el.__kept > 6000; })()"
         , viewport 390 844 True
         ]
           <> L.concat
@@ -305,6 +308,7 @@ capacityPages =
           , "working"
           , "asked"
           , "answer_kept"
+          , "panel_kept"
           , "fits_engineers"
           , "fits_overview"
           , "fits_resources"
