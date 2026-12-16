@@ -58,8 +58,9 @@ environment :: T.Text
 environment =
   T.unlines
     [ "Your tools act on the project's repository, the workspace, inside a Linux VM (Ubuntu 24.04)."
-    , "Available there: bash, coreutils, git, Python 3, and Docker (the docker command, rootless, with docker compose). The VM reaches the internet only through a proxy that allows package registries and source hosts (Docker Hub and other container registries, npm, PyPI, crates.io, Go modules, Maven, RubyGems, GitHub, the Ubuntu and Debian archives); every other address is refused. The proxy is already configured for every program and inside containers."
-    , "Dockerize by default: the project builds, runs and is tested in containers. Give it a Dockerfile (and a compose file when it has several services) and run its builds and tests through docker, so its toolchain is pinned in the image rather than assumed of the VM. Use plain VM programs only for what Docker itself needs. Containers inherit the proxy settings: when services talk to each other by name (compose), add those names to NO_PROXY and no_proxy."
+    , "Available there: bash, coreutils, git, Python 3, and Docker (the docker command, rootless, with docker compose). The VM reaches the internet only through a proxy that allows the hosts the owner allows: by default package registries and source hosts (Docker Hub and other container registries, npm, PyPI, crates.io, Go modules, Maven, Google's Maven and storage for Dart, Flutter and Android, RubyGems, GitHub, the Ubuntu and Debian archives); every other address is refused, with a 403 from the proxy naming the host. The proxy is already configured for every program and inside containers. A project may also have no network at all, when the owner allows no host."
+    , "Containers are the default way to build, run and test a project: a Dockerfile pins its toolchain (and a compose file its services) rather than assuming the VM's. They are a default, not a rule: when the project's toolchain or target needs another way (a device, an SDK that does not run in a container on this machine), use it and say why. Containers inherit the proxy settings: when services talk to each other by name (compose), add those names to NO_PROXY and no_proxy."
+    , "Fetch dependencies yourself, as the project's tools do (a package manager, docker pull or build): that is part of the work. Pin what you fetch: images by digest (IMAGE@sha256:...), packages by exact version in a lock file the tools verify (with hashes where they support them). A fetch the proxy refuses (403) is not yours to work around: name the host as a missing prerequisite, so the owner can allow it."
     , "Paths are relative to the repository root."
     ]
 
@@ -75,7 +76,8 @@ plannerSystem =
     , "Write the protected tests now: complete test files that encode the cases. A behavior change needs at least one. The Implementer may not change them."
     , "Give verification commands (checks) that run those tests and any other necessary verification from the repository root, each naming the cases it shows; every case must be shown by a check. A check must be able to fail: never `true`, `|| true` or the like."
     , "Test first: before the Contract binds, the Supervisor runs the checks that show a behavior change on the project as it is now with your tests added. Each must fail there, and fail because the behavior is missing: give each such check fails_with, text its output contains in that failure (the failing test's name or assertion message). A check that passes before the work shows nothing, and one that fails otherwise (it does not build, a tool is missing, the test errors before it asserts) does not show the behavior is missing: either way the Contract is refused."
-    , "Each check runs in order, on the exact candidate; whatever an earlier check left beside it is removed first, except what that check declares as its outputs (a build directory a later check uses) and the artifact. A check that needs something built builds it, or follows the check that declares it."
+    , "Each check runs in order, on the exact candidate; whatever an earlier check left beside it is removed first, except what that check declares as its outputs (a build directory a later check uses) and the artifact. Nothing else of an earlier check stays either: its containers, volumes, images it built, the checking account's home and temporary files are removed; images pulled from a registry stay only under their digest. A check that needs something built builds it, or follows the check that declares it."
+    , "A check that runs the protected tests in a container runs them by name (their paths) in an image the candidate cannot change: one built from a protected file you write now (for example tests/Dockerfile.test, its FROM image pinned by digest, with the workspace mounted: docker build -f tests/Dockerfile.test -t tests . && docker run --rm -v \"$PWD:/work\" -w /work tests pytest tests/test_x.py), or one pulled by digest. Never only through the project's own image or its entrypoint: the Implementer writes those. Every image a protected Dockerfile, Containerfile or compose file uses is pinned by digest. So test first works in the unit that first adds a Dockerfile too: the tests' image comes from your protected file and fails for the missing behavior, not for a missing Dockerfile. Build the project's own image in another check, or as the artifact."
     , "The project's own build and test commands, if it has any, are added as binding checks by the Supervisor; do not repeat them."
     , "Name the scope: the files and directories the Implementer may change. A candidate that changes anything else is refused."
     , "If the work produces something a person would try (a program, a package), name it as the artifact and make a check build it. Keep build outputs out of version control (a .gitignore in scope)."
@@ -96,11 +98,11 @@ plannerPrompt brief programs previous feedback =
   T.unlines $
     [ unitSection brief
     , "## The VMs"
-    , "They reach package registries and source hosts through the proxy, and have Docker. Of the usual toolchains they have directly: "
+    , "They reach package registries and source hosts through the proxy (the hosts the owner allows), and have Docker. Of the usual toolchains they have directly: "
         <> listed [p | (p, True) <- programs]
         <> ". They do not have directly: "
         <> listed [p | (p, False) <- programs]
-        <> ". Run every check and the protected tests in containers (docker build, docker run or docker compose), with the toolchain the project's Dockerfile pins; a check that runs a VM program directly may use only those it has."
+        <> ". A toolchain they lack directly runs in a container (its image pinned by digest); a check that runs a VM program directly may use only those they have."
     ]
       <> case previous of
         Nothing -> ["## Feedback" | not (T.null feedback)] <> [feedback | not (T.null feedback)]
@@ -218,7 +220,7 @@ conversationEnvironment =
   T.unlines
     [ "Your tools (read, list, search) read the project's repository exactly as it is at one commit, the work Lockstep has accepted so far. They cannot change anything, and nothing you say changes the project by itself."
     , "Paths are relative to the repository root. There is no shell and no network here."
-    , "The work itself runs in Linux VMs with Docker and access to package registries: Lockstep's default approach is to Dockerize the application (a Dockerfile, and a compose file for several services; builds and tests run in containers). Propose work that way unless the people decide otherwise."
+    , "The work itself runs in Linux VMs (ARM64) with Docker and, through a proxy, the package registries and source hosts the owner allows: by default the application is containerized (a Dockerfile, and a compose file for several services; builds and tests run in containers), unless its toolchain or target needs another way or the people decide otherwise. Do not promise what the VMs cannot show (a build for a device or an SDK they cannot run); say what would need to be checked elsewhere."
     ]
 
 conversationSystem :: T.Text

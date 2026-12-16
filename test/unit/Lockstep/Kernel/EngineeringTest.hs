@@ -223,6 +223,23 @@ contracts = do
   contractRefusal criteria building @?= Nothing
   declaredOutputs building @?= ["build/", "app.bin"]
   declaredOutputs valid @?= []
+  -- PR7 review N3: a behavior check that uses containers runs the protected tests by name, in an
+  -- image the candidate does not control; protected container definitions pin their images.
+  let
+    digest = T.replicate 64 "a"
+    testImage body = ContractTest "tests/Dockerfile.test" body []
+    pinnedImage = testImage ("FROM docker.io/library/python@sha256:" <> digest <> " AS base\nRUN pip install pytest==8.3.3\nFROM base\nCOPY --from=base /a /b\n")
+    containers command extra = valid {obligationChecks = [unitCheck command [oid "A1", oid "A2"]], obligationTests = obligationTests valid <> extra}
+    uncontrolled = "in an image the candidate does not control: unit"
+  contractRefusal criteria (containers "docker build -t t -f tests/Dockerfile.test . && docker run --rm -v \"$PWD:/w\" -w /w t python3 -m pytest tests/test_cli.py" [pinnedImage]) @?= Nothing
+  contractRefusal criteria (containers ("docker run --rm -v \"$PWD:/w\" -w /w python@sha256:" <> digest <> " python3 -m unittest discover tests") []) @?= Nothing
+  assertBool "a check that runs the candidate's own image, naming no test" (refusedWith uncontrolled (containers "docker build -t app . && docker run --rm app" [pinnedImage]))
+  assertBool "a check that runs the tests in the candidate's own image" (refusedWith uncontrolled (containers "docker build -t app . && docker run --rm app python3 -m pytest tests/test_cli.py" []))
+  assertBool "a check that runs the tests in an image pulled by name" (refusedWith uncontrolled (containers "docker run --rm -v \"$PWD:/w\" python:3.12 python3 -m pytest tests/test_cli.py" []))
+  assertBool "a protected Dockerfile whose image has no digest" (refusedWith "without its digest: tests/Dockerfile.test (python:3.12-slim)" (containers "docker build -t t -f tests/Dockerfile.test . && docker run t pytest tests/test_cli.py" [testImage "FROM python:3.12-slim\n"]))
+  assertBool "a protected Dockerfile copying from an image by name" (refusedWith "(alpine:3)" (containers "docker build -f tests/Dockerfile.test . && docker run t pytest tests" [testImage ("FROM python@sha256:" <> digest <> "\nCOPY --from=alpine:3 /bin/sh /sh\n")]))
+  assertBool "a protected compose file whose image has no digest" (refusedWith "(python:3.12)" (containers "docker compose -f tests/compose.test.yaml run t pytest tests" [ContractTest "tests/compose.test.yaml" "services:\n  t:\n    image: python:3.12\n" []]))
+  assertBool "a check that uses no container is not concerned" (not (refusedWith "does not control" valid))
 
 obligationsAndScope :: IO ()
 obligationsAndScope = do

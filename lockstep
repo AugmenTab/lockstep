@@ -10,9 +10,10 @@
 #   ./lockstep folders    apply the project folders Lockstep asked for now
 #                         (start keeps doing this in the background)
 #   ./lockstep vm-image PACKAGE...
-#                         give the VMs (which have no network) these Ubuntu
-#                         packages, for a project whose commands need them;
-#                         --pinned goes back to the pinned image. Stop first.
+#                         give the VMs these Ubuntu packages outside Docker,
+#                         for a project whose commands need them; --pinned
+#                         goes back to Docker's tools alone. Stop first.
+#   ./lockstep vm-network what the VMs may reach, and what they were refused
 #
 # Lockstep runs in Docker. It sees only the project folders you authorize when
 # you create or adopt a project, each at its own path; never your whole home
@@ -115,7 +116,7 @@ fail() {
 }
 
 usage() {
-  sed -n '3,27p' "$launcher" | sed 's/^# \{0,1\}//'
+  sed -n '3,28p' "$launcher" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------- prerequisites
@@ -1323,6 +1324,31 @@ cmd_vm_image() {
   say "The VMs now start from an image with Docker's tools${1:+ and: $*}. Each project's development VM is made again from it when it next starts."
 }
 
+# What the VMs may reach (vm-network.allow, which the owner edits), and the
+# destinations their egress boundary refused since it started, most frequent
+# first: a project that needs one of them waits for the owner to allow it.
+cmd_vm_network() {
+  local targets refused
+  mkdir -p "$data_dir"
+  targets=$(vm_allow_targets)
+  if [ -n "$targets" ]; then
+    say "The VMs may reach the hosts in $vm_allow (HTTPS, and plain HTTP on port 80), at public addresses only."
+  else
+    say "The VMs are offline: $vm_allow allows no host, so every request is refused."
+  fi
+  if ! vm_egress_running; then
+    say "Their egress boundary is not running now (it starts with the first VM)."
+    return 0
+  fi
+  refused=$(docker logs "$vm_egress" 2>&1 | sed -n 's/^refused \([a-z0-9.-]*:[0-9][0-9]*\).*/\1/p' | sort | uniq -c | sort -rn | head -40)
+  if [ -n "$refused" ]; then
+    say "Refused since it started (count, destination); add a host to $vm_allow to allow it, then stop and start Lockstep:"
+    printf '%s\n' "$refused"
+  else
+    say "Nothing was refused since it started."
+  fi
+}
+
 cmd_diagnose() {
   local ok=true verdict path reason
   mkdir -p "$state_dir" "$log_dir"
@@ -1388,6 +1414,7 @@ case "${1:-}" in
   vms) own_installation; apply_vms; cat "$state_dir/vms.status" ;;
   build) require_docker; mkdir -p "$log_dir"; build; say "Built $bin_dir/lockstep." ;;
   vm-image) shift; cmd_vm_image "$@" ;;
+  vm-network) cmd_vm_network ;;
   "" | help | -h | --help) usage ;;
   *) complain "unknown command: $1"; usage >&2; exit 64 ;;
 esac

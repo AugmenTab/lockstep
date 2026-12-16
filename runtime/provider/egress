@@ -18,19 +18,35 @@
 # ("GET http://HOST/PATH HTTP/1.1", as a client sends it to a proxy) is passed to HOST:80 if that is
 # allowed, unchanged (package archives such as Ubuntu's are served over plain HTTP and signed).
 #
-#   egress serve --listen unix:PATH|HOST:PORT --allow HOST:PORT[,HOST:PORT...] [--http]
-#   egress relay --listen HOST:PORT --to PATH
+# The VMs' egress also runs with --public-only: a name is resolved once, every address it resolves
+# to must be a public one (no loopback, private, link-local, shared, reserved, multicast or
+# unspecified address, nor an IPv6 address that embeds one: mapped, 6to4, Teredo or NAT64), and
+# the connection goes to an address so checked, never to the name again. A name that resolves to
+# any nonpublic address is refused. This is controlled transport access, not content control: an
+# allowed public service can still carry whatever its own protocol carries.
+#
+# Its own resources are bounded: at most --max-connections at once (one more is answered 503 and
+# closed), a request head must arrive within --head-seconds, a connection idle for --idle-seconds
+# (nothing read, or a write that cannot proceed) is closed, and none lasts beyond --max-seconds.
+#
+#   egress serve --listen unix:PATH|HOST:PORT --allow [HOST:PORT[,HOST:PORT...]] [--http] [--public-only]
+#                [--max-connections N] [--head-seconds N] [--idle-seconds N] [--max-seconds N]
+#   egress relay --listen HOST:PORT --to PATH [--max-connections N]
+#
+# An empty --allow refuses every request (an offline policy), still answering and logging each.
 import argparse
+import ipaddress
 import os
 import re
 import selectors
 import socket
 import socketserver
 import sys
+import threading
+import time
 
 HEAD_LIMIT = 8192
 CONNECT_TIMEOUT = 15
-IDLE_TIMEOUT = 600
 
 
 def log(line):
@@ -38,12 +54,23 @@ def log(line):
     sys.stdout.flush()
 
 
+class Limits:
+    connections = 64
+    head_seconds = 15
+    idle_seconds = 600
+    max_seconds = 7200
+
+
 def read_head(sock):
-    """The request head (up to its blank line), and whatever followed it; None if there is none."""
+    """The request head (up to its blank line), and whatever followed it; None if there is none
+    within Limits.head_seconds in all (a slow sender gets no more time by sending little)."""
+    deadline = time.monotonic() + Limits.head_seconds
     data = b""
     while b"\r\n\r\n" not in data:
-        if len(data) > HEAD_LIMIT:
+        left = deadline - time.monotonic()
+        if len(data) > HEAD_LIMIT or left <= 0:
             return None, b""
+        sock.settimeout(left)
         chunk = sock.recv(4096)
         if not chunk:
             return None, b""
@@ -52,18 +79,28 @@ def read_head(sock):
     return head, rest
 
 
-def answer(sock, status):
-    sock.sendall(("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").encode())
+def answer(sock, status, why=""):
+    """A whole answer, with why as its body (a client may show it), then the connection ends."""
+    body = (why + "\n").encode() if why else b""
+    sock.sendall(("HTTP/1.1 " + status + "\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) +
+                  "\r\nConnection: close\r\n\r\n").encode() + body)
 
 
 def pump(a, b):
-    """Copies both ways until either side closes or nothing passes for IDLE_TIMEOUT seconds."""
+    """Copies both ways until either side closes, nothing passes (or a write cannot proceed) for
+    Limits.idle_seconds, or the connection has lasted Limits.max_seconds."""
+    end = time.monotonic() + Limits.max_seconds
+    a.settimeout(Limits.idle_seconds)
+    b.settimeout(Limits.idle_seconds)
     selector = selectors.DefaultSelector()
     selector.register(a, selectors.EVENT_READ, b)
     selector.register(b, selectors.EVENT_READ, a)
     try:
         while True:
-            events = selector.select(IDLE_TIMEOUT)
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            events = selector.select(min(Limits.idle_seconds, left))
             if not events:
                 return
             for key, _ in events:
@@ -75,6 +112,67 @@ def pump(a, b):
         return
     finally:
         selector.close()
+
+
+def embedded(ip):
+    """The IPv4 address an IPv6 address carries (mapped, 6to4, Teredo, NAT64), if it carries one."""
+    if ip.version != 6:
+        return None
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip.sixtofour is not None:
+        return ip.sixtofour
+    if ip.teredo is not None:
+        return ip.teredo[1]
+    if ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("64:ff9b:1::/48"):
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return None
+
+
+def public(address):
+    """Whether an address is a public unicast one, and so is any IPv4 address it carries."""
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    inner = embedded(ip)
+    if inner is not None and not public(str(inner)):
+        return False
+    return ip.is_global and not ip.is_multicast
+
+
+def checked_addresses(host, port):
+    """The name resolved once: its addresses, or why it is refused (a name with no address, or
+    one with any nonpublic address: one unsafe answer among safe ones refuses the name)."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        return None, "does not resolve: " + str(e)
+    addresses = []
+    for family, _, _, _, sockaddr in infos:
+        if family in (socket.AF_INET, socket.AF_INET6) and (family, sockaddr[0]) not in addresses:
+            addresses.append((family, sockaddr[0]))
+    if not addresses:
+        return None, "has no address"
+    unsafe = [a for _, a in addresses if not public(a)]
+    if unsafe:
+        return None, "resolves to a nonpublic address (" + ", ".join(unsafe) + ")"
+    return addresses, None
+
+
+def connect_checked(addresses, port):
+    """A connection to the first checked address that answers: by the address, never the name."""
+    last = None
+    for family, address in addresses:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.settimeout(CONNECT_TIMEOUT)
+        try:
+            sock.connect((address, port))
+            return sock, address
+        except OSError as e:
+            sock.close()
+            last = e
+    raise last if last is not None else OSError("no address")
 
 
 HOST_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
@@ -92,48 +190,67 @@ def permitted(allowed, target):
     return any("*." + ".".join(labels[i:]) + ":" + port in allowed for i in range(1, len(labels) - 1))
 
 
+NOT_ALLOWED = "Lockstep's egress boundary does not allow %s; the owner can allow it (for the VMs: vm-network.allow)"
+
+
 class Boundary(socketserver.BaseRequestHandler):
     allowed = frozenset()
     http = False
+    public_only = False
 
     def handle(self):
         client = self.request
-        client.settimeout(CONNECT_TIMEOUT)
         try:
             head, rest = read_head(client)
         except OSError:
+            log("refused an incomplete request")
             return
         if head is None:
             log("refused an incomplete request")
             return
+        client.settimeout(CONNECT_TIMEOUT)
         parts = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")
         if len(parts) == 3 and parts[0] != "CONNECT" and self.http and parts[1].lower().startswith("http://"):
             self.forward(client, head, rest, parts)
             return
         if len(parts) != 3 or parts[0] != "CONNECT":
             log("refused " + (parts[0] if parts else "") + " (only CONNECT)")
-            answer(client, "405 Method Not Allowed")
+            answer(client, "405 Method Not Allowed", "Lockstep's egress boundary passes only CONNECT")
             return
         target = parts[1].lower()
         if not permitted(self.allowed, target):
             log("refused " + target)
-            answer(client, "403 Forbidden")
+            answer(client, "403 Forbidden", NOT_ALLOWED % target)
             return
-        host, _, port = target.rpartition(":")
-        try:
-            upstream = socket.create_connection((host, int(port)), timeout=CONNECT_TIMEOUT)
-        except OSError as e:
-            log("unreachable " + target + ": " + str(e))
-            answer(client, "502 Bad Gateway")
+        upstream = self.connect(client, target)
+        if upstream is None:
             return
-        log("allowed " + target)
         with upstream:
-            client.settimeout(None)
-            upstream.settimeout(None)
             client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
             if rest:
                 upstream.sendall(rest)
             pump(client, upstream)
+
+    def connect(self, client, target, how=""):
+        """The connection to an allowed HOST:PORT, logged; or None, the client answered why not."""
+        host, _, port = target.rpartition(":")
+        try:
+            if self.public_only:
+                addresses, why = checked_addresses(host, int(port))
+                if why is not None:
+                    log("refused " + target + " (it " + why + ")")
+                    answer(client, "403 Forbidden", "Lockstep's egress boundary refuses " + target + ": it " + why)
+                    return None
+                upstream, address = connect_checked(addresses, int(port))
+            else:
+                upstream = socket.create_connection((host, int(port)), timeout=CONNECT_TIMEOUT)
+                address = upstream.getpeername()[0]
+        except OSError as e:
+            log("unreachable " + target + ": " + str(e))
+            answer(client, "502 Bad Gateway", target + " could not be reached")
+            return None
+        log("allowed " + target + how + " at " + address)
+        return upstream
 
     def forward(self, client, head, rest, parts):
         """A plain-HTTP request in absolute form, passed unchanged to its host on port 80 if that is
@@ -143,23 +260,17 @@ class Boundary(socketserver.BaseRequestHandler):
         host, sep, port = authority.partition(":")
         if (sep and port != "80") or "@" in host or not host:
             log("refused http://" + authority + " (only a host name, on port 80)")
-            answer(client, "403 Forbidden")
+            answer(client, "403 Forbidden", "Lockstep's egress boundary passes plain HTTP only to a host name, on port 80")
             return
         target = host + ":80"
         if not permitted(self.allowed, target):
             log("refused " + target)
-            answer(client, "403 Forbidden")
+            answer(client, "403 Forbidden", NOT_ALLOWED % target)
             return
-        try:
-            upstream = socket.create_connection((host, 80), timeout=CONNECT_TIMEOUT)
-        except OSError as e:
-            log("unreachable " + target + ": " + str(e))
-            answer(client, "502 Bad Gateway")
+        upstream = self.connect(client, target, " (http)")
+        if upstream is None:
             return
-        log("allowed " + target + " (http)")
         with upstream:
-            client.settimeout(None)
-            upstream.settimeout(None)
             upstream.sendall(head + b"\r\n\r\n" + rest)
             pump(client, upstream)
 
@@ -178,12 +289,39 @@ class Relay(socketserver.BaseRequestHandler):
             pump(self.request, upstream)
 
 
-class TcpServer(socketserver.ThreadingTCPServer):
+class Bounded:
+    """At most Limits.connections handled at once: one more is answered 503 and closed at once,
+    before a thread is started for it."""
+
+    def server_activate(self):
+        self.slots = threading.BoundedSemaphore(Limits.connections)
+        super().server_activate()
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            log("refused a connection (" + str(Limits.connections) + " already open)")
+            try:
+                request.settimeout(1)
+                answer(request, "503 Service Unavailable", "Lockstep's egress boundary has too many connections open")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+class TcpServer(Bounded, socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
 
-class UnixServer(socketserver.ThreadingUnixStreamServer):
+class UnixServer(Bounded, socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
 
@@ -199,20 +337,37 @@ def tcp_server(listen, handler):
     return TcpServer((host, int(port)), handler)
 
 
+def positive(text):
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError("not a positive number: " + text)
+    return int(text)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="egress")
     modes = parser.add_subparsers(dest="mode", required=True)
     serve = modes.add_parser("serve")
     serve.add_argument("--listen", required=True)
-    serve.add_argument("--allow", required=True, type=lambda s: [target(t) for t in s.split(",")])
+    serve.add_argument("--allow", required=True, type=lambda s: [target(t) for t in s.split(",") if t.strip()])
     serve.add_argument("--http", action="store_true")
+    serve.add_argument("--public-only", action="store_true")
     relay = modes.add_parser("relay")
     relay.add_argument("--listen", required=True, type=target)
     relay.add_argument("--to", required=True)
+    for mode in (serve, relay):
+        mode.add_argument("--max-connections", type=positive, default=Limits.connections)
+    serve.add_argument("--head-seconds", type=positive, default=Limits.head_seconds)
+    serve.add_argument("--idle-seconds", type=positive, default=Limits.idle_seconds)
+    serve.add_argument("--max-seconds", type=positive, default=Limits.max_seconds)
     args = parser.parse_args()
+    Limits.connections = args.max_connections
     if args.mode == "serve":
+        Limits.head_seconds = args.head_seconds
+        Limits.idle_seconds = args.idle_seconds
+        Limits.max_seconds = args.max_seconds
         Boundary.allowed = frozenset(args.allow)
         Boundary.http = args.http
+        Boundary.public_only = args.public_only
         if args.listen.startswith("unix:"):
             path = args.listen[len("unix:"):]
             if os.path.exists(path):
@@ -222,7 +377,8 @@ def main():
             server = UnixServer(path, Boundary)
         else:
             server = tcp_server(target(args.listen), Boundary)
-        log("listening on " + args.listen + "; allowed " + ",".join(sorted(Boundary.allowed)))
+        log("listening on " + args.listen + "; allowed " + (",".join(sorted(Boundary.allowed)) or "nothing") +
+            ("; public addresses only" if Boundary.public_only else ""))
     else:
         Relay.to = args.to
         server = tcp_server(args.listen, Relay)

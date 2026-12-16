@@ -31,24 +31,47 @@ browser assets are files in `static/`, served by the executable
 ./lockstep build      # rebuild the service from this checkout
 ./lockstep folders    # apply the project folders Lockstep asked for, once
 ./lockstep vm-image nodejs npm   # give the VMs more Ubuntu packages, beside Docker (stop first)
+./lockstep vm-network # what the VMs may reach, and what they were refused
 ```
 
-The VMs that do a project's work run the pinned Ubuntu 24.04 cloud image with
-Docker's tools added (rootless Podman with its `docker` command and
-`docker compose`: each role's containers run as that role's own account, which
-cannot become root). Lockstep's default approach, and what the Engineers are
-told, is to Dockerize the application: its toolchain is pinned in its
-Dockerfile, and its builds and tests run in containers.
+The VMs that do a project's work run the pinned Ubuntu 24.04 cloud image
+(ARM64) with Docker's tools added (rootless Podman with its `docker` command
+and `docker compose`: each role's containers run as that role's own account,
+which cannot become root). Lockstep's default approach, and what the Engineers
+are told, is to containerize the application: its toolchain is pinned in its
+Dockerfile, and its builds and tests run in containers. It is a default, not a
+rule: a project whose toolchain or target needs another way uses it. A
+container's processes are a role's like any other: when a role's turn ends,
+every process of its account ends, its containers' included (they run as the
+account's subordinate ids), before the next turn or check starts.
+
+Checks run the Contract's protected tests by name, in an image the candidate
+cannot change: one built from a protected file of the Contract, or pulled by
+digest; images a protected file uses are pinned by digest, so the test-first
+run and the verification use the same toolchain. Between checks, nothing of
+an earlier check stays outside the workspace either: the checking account's
+containers, volumes, the images it built, its home and its temporary files are
+removed; images pulled from a registry stay only under their digest.
 
 The VMs reach the internet only through their egress boundary (a container,
 `lockstep-reset-vm-egress`, on 127.0.0.1 only): HTTPS and plain HTTP to the
 hosts in `.local/reset/vm-network.allow` (package registries and source hosts:
 Docker Hub and other container registries, npm, PyPI, crates.io, Go, Maven,
-RubyGems, GitHub, the Ubuntu, Debian and Alpine archives). Every other address
-is refused, and nothing on this computer or its network is reachable. Edit the
-file to allow more (one host per line, `*.example.com` for its subdomains); it
-applies when the next VM starts. `docker logs lockstep-reset-vm-egress` shows
-each connection allowed or refused.
+Google's Maven and storage (Dart, Flutter, Android), RubyGems, GitHub, the
+Ubuntu, Debian and Alpine archives). Every other address is refused, with a 403
+that names the host. A name is resolved once and connected to only at a public
+address: an allowed name that resolves to this computer, its network or any
+other private, local or reserved address is refused, so nothing on this
+computer or its network is reachable. Edit the file to allow more (one host per
+line, `*.example.com` for its subdomains), or empty it for an offline policy
+(every request refused); it applies when the next VM starts (an existing file
+is not changed when Lockstep's defaults are). `./lockstep vm-network` lists
+what was refused. The relay and the boundary are bounded: at most 32 of a VM's
+connections at once and 128 in all, a request head within 15 seconds, a
+connection idle for 10 minutes or open for 2 hours ended; beyond that a
+connection is refused at once, never queued on this computer. This controls
+where the VMs connect, not what passes: a public service that is allowed (a
+source host, say) can carry whatever its own protocol carries.
 
 The first `start` prepares the VMs' image (several minutes, once). Before it
 asks the model anything, a run checks that the project's VM has every program

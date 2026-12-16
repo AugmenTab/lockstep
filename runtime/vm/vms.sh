@@ -32,7 +32,13 @@
 # provider's egress program, in its own container, published on 127.0.0.1
 # only), which passes only HTTPS (CONNECT) and plain HTTP to the hosts in
 # vm-network.allow (package registries and source hosts; the owner may edit
-# it). Every program in the VM is given that proxy (/etc/environment, which
+# it; with none, every request is refused), and only at public addresses: a
+# name is resolved once and connected to at an address checked to be public,
+# so an allowed name cannot lead to this computer, its network or a VM. Each
+# connection is relayed by runtime/vm/relay: at most vm_relay_slots of a VM's
+# at once, none idle or long-lived beyond its limits; the boundary bounds its
+# own connections the same way. This controls where the VMs connect, not what
+# an allowed public service carries. Every program in the VM is given that proxy (/etc/environment, which
 # sudo reads, apt's and the containers' configuration). Its first boot (cloud-init) creates the user
 # lockstep (the service's own SSH account, with sudo; no role runs as it), the
 # user engineer (the Implementer's tools; no sudo) and the user check (the
@@ -58,6 +64,9 @@ vm_first_port=${LOCKSTEP_VM_FIRST_PORT:-47500}
 vm_egress=lockstep-$instance-vm-egress
 vm_egress_port=${LOCKSTEP_VM_EGRESS_PORT:-$((vm_first_port - 1))}
 vm_allow=$data_dir/vm-network.allow
+# A VM's connections relayed at once, and the boundary's for every VM together.
+vm_relay_slots=32
+vm_egress_connections=128
 # The VMs' own network (QEMU's user-mode network), and the proxy's address in
 # it: apart from 10.0.2.0/24, which slirp4netns (the containers' network) uses
 # inside the VM. (Podman's other choice, pasta, needs a default route the
@@ -74,8 +83,11 @@ vm_allow_defaults() {
   cat <<'EOF'
 # Hosts Lockstep's VMs may reach (HTTPS on 443, plain HTTP on 80), through
 # their egress boundary. One name per line; "*.example.com" allows the
-# subdomains of example.com. Every other address is refused. Changes apply
-# when the next VM starts (or ./lockstep stop, then start).
+# subdomains of example.com. Every other address is refused, and so is an
+# allowed name that resolves to a private or local address. With no name at all
+# the VMs are offline: every request is refused (and logged). Changes apply
+# when the next VM starts (or ./lockstep stop, then start). What was refused:
+# ./lockstep vm-network.
 
 # Container registries
 *.docker.io
@@ -116,14 +128,21 @@ dl.google.com
 repo.maven.apache.org
 repo1.maven.org
 plugins.gradle.org
+plugins-artifacts.gradle.org
 services.gradle.org
 downloads.gradle.org
 
-# Ruby, PHP, Dart
+# Ruby, PHP
 rubygems.org
 index.rubygems.org
 repo.packagist.org
+
+# Dart and Flutter (the SDK, packages and the engine's Android artifacts), Android
 pub.dev
+pub.dartlang.org
+storage.googleapis.com
+maven.google.com
+dl-ssl.google.com
 
 # Source hosts
 github.com
@@ -158,13 +177,14 @@ vm_allow_targets() {
 }
 
 # The VMs' egress boundary, started if it is not running as the allowed list
-# now says: no capabilities, read-only, as nobody, published on 127.0.0.1 only.
-# Prints ok or a reason.
+# now says: no capabilities, read-only, as nobody, published on 127.0.0.1 only,
+# public addresses only, its connections bounded. An empty list is an offline
+# policy: the boundary runs and refuses (and logs) every request. Prints ok or
+# a reason.
 vm_ensure_egress() {
   local targets digest
   targets=$(vm_allow_targets)
-  [ -n "$targets" ] || { echo "$vm_allow allows no host"; return; }
-  digest=$(printf '%s' "$targets" | shasum -a 256 2>/dev/null | cut -c 1-16 || true)
+  digest=$(printf 'public-only %s %s' "$vm_egress_connections" "$targets" | shasum -a 256 2>/dev/null | cut -c 1-16 || true)
   if [ "$(docker container inspect -f '{{.State.Running}} {{index .Config.Labels "lockstep.allow"}}' "$vm_egress" 2>/dev/null || true)" = "true $digest" ]; then
     echo ok
     return
@@ -181,6 +201,7 @@ vm_ensure_egress() {
     --security-opt no-new-privileges \
     --read-only \
     "$provider_image" /opt/lockstep/egress serve --listen 0.0.0.0:3128 --allow "$targets" --http \
+    --public-only --max-connections "$vm_egress_connections" \
     >> "$log_dir/vm-egress.log" 2>&1 || { echo "the VMs' egress boundary did not start (see $log_dir/vm-egress.log)"; return; }
   echo ok
 }
@@ -467,7 +488,7 @@ vm_pid_any() {
 # this lease's start (the same token, as a later request naming it again
 # says), or it is refused, never reused for another lease.
 vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
-  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel backing key
+  local kind=$1 name=$2 cpus=$3 mem=$4 disk=$5 token=${6:-} d=$vm_dir/$2 why accel backing key relay
   [[ $cpus =~ ^[0-9]{1,2}$ ]] && [[ $mem =~ ^[0-9]{3,6}$ ]] && [[ $disk =~ ^[0-9]{1,4}$ ]] || { echo "the VM's resources are invalid"; return; }
   if [ "$kind" = verify ]; then
     [[ $token =~ ^[0-9a-f]{16,64}$ ]] || { echo "the verifier's token is invalid"; return; }
@@ -493,11 +514,15 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   [ "$backing" = "$vm_dir/base.img" ] || key="$backing $(cat "$vm_dir/provisioned.sha256")"
   # The disk's size is part of what it was made as: asked for at another size, it is made again at that size.
   key="$key ${disk}G"
-  # Each of the VM's connections to its proxy address is relayed to the egress boundary by its own nc.
-  command -v nc > /dev/null 2>&1 || { echo "nc (netcat) is not installed"; return; }
+  # Each of the VM's connections to its proxy address is relayed to the egress boundary, bounded (runtime/vm/relay).
+  command -v perl > /dev/null 2>&1 || { echo "perl is not installed"; return; }
   why=$(vm_ensure_egress)
   [ "$why" = ok ] || { echo "$why"; return; }
   vm_prepare "$name"
+  mkdir -p "$d/relay"
+  # QEMU reads its options comma-separated: a comma of a path is written twice.
+  relay="perl '$root/runtime/vm/relay' '$d/relay' $vm_relay_slots $vm_egress_port"
+  relay=${relay//,/,,}
   vm_write_access
   vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
   # A verifier always starts from the clean image; a development VM's disk is
@@ -516,7 +541,7 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
     -bios edk2-aarch64-code.fd -nodefaults -monitor none -display none \
     -serial "file:$d/serial.log" -drive "if=virtio,file=$d/disk.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$d/seed.iso" \
-    -netdev "user,id=n,restrict=on,ipv6=off,net=$vm_net,hostfwd=tcp:127.0.0.1:$(cat "$d/port")-:22,guestfwd=tcp:${vm_proxy#http://}-cmd:nc 127.0.0.1 $vm_egress_port" \
+    -netdev "user,id=n,restrict=on,ipv6=off,net=$vm_net,hostfwd=tcp:127.0.0.1:$(cat "$d/port")-:22,guestfwd=tcp:${vm_proxy#http://}-cmd:$relay" \
     -device virtio-net-pci,netdev=n -device virtio-balloon-pci,free-page-reporting=on \
     -daemonize -pidfile "$d/qemu.pid" > "$d/qemu.log" 2>&1 8>&- 9>&- ||
     { echo "QEMU did not start (see $d/qemu.log)"; return; }
