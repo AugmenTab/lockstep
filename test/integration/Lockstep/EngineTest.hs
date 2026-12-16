@@ -3734,7 +3734,7 @@ talksAndRecords =
     assertEqual "a proposal of another kind is not a decision" 409 (replyStatus notADecision)
     recorded <- fmap DB.entity . documentsDecisions <$> documentsOf setup project
     assertEqual "as proposed, from this reply" [("A separate parser", Just (DB.entityKey reply))] [(decisionTitle d, decisionMessage d) | d <- recorded]
-    added <- talkTo setup project "add-work" [("message", replyKey), ("title", "Parser"), ("body", "Parse the input into tokens."), ("acceptance", "make test")]
+    added <- talkTo setup project "add-work" [("message", replyKey), ("proposal", "1"), ("title", "Parser"), ("body", "Parse the input into tokens."), ("acceptance", "make test")]
     assertEqual "the Work Unit is added" 303 (replyStatus added)
     unit <- unitNamed (setupService setup) project "Parser"
     assertEqual "to the Backlog, not started" Backlog =<< columnOf setup unit
