@@ -206,6 +206,7 @@ tests =
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
     , testCase "R4: a remote repository is cloned only from a public HTTPS address; a clone that fails leaves its folder empty and says why" cloneIntake
     , testCase "R4: Approve & start puts the plan's work in Ready and the one scheduler starts its first unit" approveAndStart
+    , testCase "an unindexed capture prevents replay of its reply after upgrade" legacyCapture
     , testCase "the Work Units a reply proposed are added to Ready and started in one step, in the reply's order" addsAndStartsFromTheConversation
     , testCase "R4: a reply in progress when the service restarts is interrupted, never resent by itself; the thread is kept" conversationRestart
     , testCase "R4: an adopted folder without Git is reviewed before anything is written; version control starts only as allowed, with what was reviewed" nonGitAdoption
@@ -3924,29 +3925,62 @@ approveAndStart =
     add <- unitNamed service project "Add two numbers"
     -- The one scheduler takes the plan's work in its order: the prerequisite first, the dependent unit waits.
     untilWithin 30 "the first unit's run to start" (not . L.null <$> runsOf setup parse)
-    assertBool "the dependent unit has no run while its prerequisite is not done" . L.null =<< runsOf setup add
     key <-
       runsOf setup parse >>= \found -> case found of
         [r] -> pure (DB.entityKey r)
         _ -> assertFailure "one run was expected"
     untilWithin 60 "the run to finish its work" ((== Accepted) . E.runStage <$> runOf setup key)
-    assertBool "the dependent unit still waits: its prerequisite awaits the person" . L.null =<< runsOf setup add
-    assertEqual "a routine failure retried autonomously" 2 . L.length =<< promptsTo fixture Implementer
-    ran <- runOf setup key
-    result <- acceptedOf ran
-    assertEqual "a human accepts the first result separately" (Right ()) =<< accepts setup parse (Decided key result)
-    untilWithin 30 "the next unit to start without a second start action" (not . L.null <$> runsOf setup add)
+    untilWithin 30 "the technical dependent to start without human acceptance" (not . L.null <$> runsOf setup add)
+    assertEqual "the prerequisite still awaits human acceptance" InReview =<< columnOf setup parse
     next <-
       runsOf setup add >>= \found -> case found of
         [r] -> pure (DB.entityKey r)
         _ -> assertFailure "one dependent run was expected"
     held <- reaches setup next Attention
     assertBool "the consequential question waits for a person" ("accepting negative values" `T.isInfixOf` E.runMessage held)
+    assertEqual "the first unit retried and the second asked a question" 3 . L.length =<< promptsTo fixture Implementer
+    result <- acceptedOf =<< runOf setup key
+    assertEqual "a human accepts the first result separately" (Right ()) =<< accepts setup parse (Decided key result)
+    assertEqual "human acceptance completes the prerequisite" Done =<< columnOf setup parse
+    assertEqual "the second unit still needs an answer" Attention . E.runStage =<< runOf setup next
     entries <- orville setup (loadInbox (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)))
     assertEqual
       "the plan's entry says the Engineer was started"
       ["Approved, and the Engineer started"]
       [noticeResolution (DB.entity (entryNotice e)) | e <- entries, noticeKind (DB.entity (entryNotice e)) == NoticePlan]
+
+legacyCapture :: Assertion
+legacyCapture =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      proposals = [proposalJson "work" "Parse input" "Parse a file.", proposalJson "work" "Print output" "Print a file."]
+    (project, _) <- readyProject setup "Legacy"
+    script (setupFixture setup) [(Conversation, answering (engineerAnswer "Two proposals." proposals))]
+    _ <- talkTo setup project "send" [("body", "What next?"), ("submission", "legacy")]
+    reply <- lastReply =<< replied setup project ProjectThread
+    let
+      message = DB.entityKey reply
+      fields = [("message", T.unpack (identityText message))]
+      selected = fields <> [("proposal", "0"), ("title", "Edited before upgrade"), ("body", "Different text.")]
+    captured <- talkTo setup project "add-work" selected
+    assertEqual "captured to Backlog" 303 (replyStatus captured)
+    unit <- unitNamed service project "Edited before upgrade"
+    o <- owner setup
+    original <- maybe (assertFailure "missing capture") (pure . DB.entity) =<< orville setup (O.findEntity DB.workUnitTable unit)
+    let
+      legacy = WorkUnit.ConversationSource (DB.entityKey (ownerHuman o)) message Nothing
+    orville setup (O.updateEntity DB.workUnitTable unit original {WorkUnit.workUnitSource = legacy})
+    before <- orville setup (engineerOf project)
+    for_ [("add-and-start", selected), ("add-all-and-start", fields)] $ \(action, form) -> do
+      refused <- talkTo setup project action form
+      assertEqual "an ambiguous capture prevents automatic additions" 409 (replyStatus refused)
+      assertBool "the owner can reconcile the queue manually" ("before proposal tracking" `T.isInfixOf` replyBody refused)
+    assertEqual "the original capture is preserved" [unit] . fmap DB.entityKey . queueUnits . viewQueue =<< loadView service project
+    assertEqual "the capture stays in Backlog" Backlog =<< columnOf setup unit
+    let
+      intent = fmap (Engineer.engineerIntentRevision . DB.entity)
+    assertEqual "no start was issued" (intent before) . intent =<< orville setup (engineerOf project)
 
 {- | The Work Units a reply proposed are added and started in one step: all of
 them, in the reply's order, into Ready with the Engineer started.

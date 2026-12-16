@@ -676,7 +676,13 @@ addProposedUnits human project message start proposed =
       used = [index | WorkUnit.ConversationSource _ origin (Just index) <- sources, origin == message]
       (already, pending) = L.partition (maybe False (`L.elem` used) . proposedIndex) proposed
       skipped = fmap proposedTitle already
-    case traverse newUnit pending of
+      -- Older captures have no proposal identity. Edited text cannot identify them.
+      legacy = [origin | WorkUnit.ConversationSource _ origin Nothing <- sources]
+      validate
+        | message `L.elem` legacy && L.any (isJust . proposedIndex) proposed =
+            Left (T.pack "A Work Unit was already added from this reply before proposal tracking. Review the queue and add any missing work as a new direct request.")
+        | otherwise = traverse newUnit pending
+    case validate of
       Left problem -> pure (Left problem)
       Right []
         | L.null already -> pure (Left (T.pack "There is no Work Unit to add."))
