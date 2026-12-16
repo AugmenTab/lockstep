@@ -236,6 +236,7 @@ test-suite lockstep-integration
   main-is: Main.hs
   other-modules:
       Lockstep.BrowserSmokeTest
+      Lockstep.CloneLauncherTest
       Lockstep.EgressTest
       Lockstep.EngineTest
       Lockstep.FolderTest

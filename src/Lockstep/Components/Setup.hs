@@ -267,7 +267,7 @@ section advanced step draft =
       , choiceList F.repositoryField (repositoryChoices draft)
       , E.div
           [classes "setup-fields"]
-          [ textField F.cloneSourceField (T.pack "Remote repository address (for a remote repository)") (draftCloneSource draft) (T.pack "The HTTPS address of a public repository. Lockstep clones it anonymously into a new folder; it keeps no credentials and never pushes.") (T.pack "https://github.com/owner/project.git") []
+          [ textField F.cloneSourceField (T.pack "Remote repository address (for a remote repository)") (draftCloneSource draft) (T.pack "The repository's HTTPS address, public or private. It is cloned on this computer with your own Git sign-in (for example gh auth login) into a new folder; Lockstep keeps no credentials and never pushes.") (T.pack "https://github.com/owner/project.git") []
           , case draftRepository draft of
               LocalFolder -> textField F.locationField (T.pack "Existing folder") (draftLocation draft) (T.pack "The full path of a folder on this computer, on any drive. Lockstep is given access to this folder only.") (T.pack "/Users/me/projects/my-app") []
               _ -> textField F.locationField (T.pack "Project folder (optional)") (draftLocation draft) (T.pack "Leave blank to use the default projects directory, or enter a full path anywhere on this computer. It must be new or empty.") (T.pack "Default projects directory") []

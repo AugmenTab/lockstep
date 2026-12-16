@@ -75,6 +75,28 @@ the host: after each restart, a ready project whose folder now holds another
 Git directory (even a clone with the same commits) is refused until you save
 its configuration again, while an intact one stays ready.
 
+A remote repository (public or private) is cloned by that same background
+process, on this computer, with your own Git sign-in (your credential helper,
+for example `gh auth login` or the keychain): Lockstep itself never sees or
+keeps a credential. Each attempt (a Try again, or the service asking again
+after a restart, is a new one) has its own exchange: the service asks in
+`clones/ID.request` in its state directory, naming the folder's authorization,
+withdraws the repository's earlier attempts first, and the launcher answers in
+`clones/ID.status`. It clones only into a folder it shares with the service
+read-write under that authorization, still the directory it was bound to
+(checked before Git is run and again when the clone ends), into that
+attempt's own `.lockstep-clone-ID`, over HTTPS, as a bare repository with no
+hooks or submodules, within ten minutes (`logs/clones.log`). A withdrawn
+attempt gets no answer and its clone is removed. Each attempt holds a lock
+(`clones/ID.lock`) that its process and everything it starts (git and git's
+helpers) inherit, so it is free only once all of them have ended. Only then
+does the watcher settle the attempt. If it ended without answering (the
+computer was shut down mid-clone), it is answered as interrupted. An answer it
+gave stands until the service uses it. What it left is removed once the
+service no longer asks for it, and only from inside the very directory it was
+made in. If that directory is no longer at its path, nothing is touched, and
+`logs/clones.log` says so. A stopped attempt never blocks the next one.
+
 The service and the launcher agree on folders through two files in
 `.local/reset/state` (`LOCKSTEP_DATA` moves `.local/reset`): the service
 publishes `mounts.desired` (a numbered request id, then each folder with its
