@@ -966,36 +966,139 @@ cmd_tick() {
 # ---------------------------------------------------------------- cloning
 
 # The service asks for a remote repository to be cloned by writing
-# clones/TOKEN.request in its state directory (repo, staging, address and
-# branch, one per line, a tab after the key). The clone is made here, on this
-# computer, with the owner's own Git sign-in (their credential helper, such as
-# gh or the keychain), so a private repository can be cloned while the service
-# never sees a credential. Each request is cloned once, in the background (a
-# clone may take minutes; folder requests keep being answered meanwhile), and
-# answered in clones/TOKEN.status: "ok", or "failed", a tab and why.
+# clones/ID.request in its state directory (repo, grant, address and branch,
+# one per line, a tab after the key). ID names this one attempt (the
+# repository's and a new one for each attempt): a retry, or the service asking
+# again after a restart, is another attempt, and the service withdraws its
+# earlier ones (it removes their requests) before asking. The clone is made
+# here, on this computer, with the owner's own Git sign-in (their credential
+# helper, such as gh or the keychain), so a private repository can be cloned
+# while the service never sees a credential. Each request is cloned once, in
+# the background (a clone may take minutes; folder requests keep being
+# answered meanwhile), into the folder's .lockstep-clone-ID, and answered in
+# clones/ID.status: "ok", or "failed", a tab and why.
+#
+# While its clone runs, an attempt has clones/ID.running: its process and,
+# once it has one, its clone directory. A marker whose process is gone (the
+# computer or the launcher was stopped) is found here: what it left is
+# removed and the attempt is answered as interrupted, so the next attempt is
+# never blocked by it.
 apply_clones() {
-  local dir=$state_dir/clones request id
+  local dir=$state_dir/clones request marker id
   [ -d "$dir" ] || return 0
+  for marker in "$dir"/*.running; do
+    [ -f "$marker" ] || continue
+    id=$(basename "$marker" .running)
+    clone_alive "$id" || clone_orphaned "$id"
+  done
   for request in "$dir"/*.request; do
     [ -f "$request" ] || continue
     id=$(basename "$request" .request)
     if [ -e "$dir/$id.status" ] || [ -e "$dir/$id.running" ]; then
       continue
     fi
-    : > "$dir/$id.running"
+    # Its process, known before it runs: it waits for this command's lock before it does anything.
     nohup "$launcher" clone-one "$id" >> "$log_dir/clones.log" 2>&1 < /dev/null 8>&- 9>&- &
+    printf '%s\n' "$!" > "$dir/$id.running"
   done
 }
 
-# Clones one request (see apply_clones): only into a folder the service has
-# read-write now, only into its staging directory (.lockstep-start-TOKEN), only
-# over HTTPS, as a bare repository with no hooks, templates or submodules,
-# every object checked, within ten minutes. An unfinished clone leaves nothing.
+# Whether an attempt's clone still runs: its own process, or any process (git
+# itself, which outlives a killed launcher) working in its clone directory.
+clone_alive() { # ID
+  local marker=$state_dir/clones/$1.running pid target listing
+  # Gone meanwhile: its process ended, as it does, and removed it.
+  [ -f "$marker" ] || return 0
+  IFS="$tab" read -r pid target < "$marker" || true
+  case $pid in
+    "" | *[!0-9]*) ;;
+    *) case $(ps -p "$pid" -o command= 2>/dev/null || true) in
+         *clone-one*) return 0 ;;
+       esac ;;
+  esac
+  # Read whole first: a search running beside ps would name the clone itself.
+  listing=$(ps -A -o command= 2>/dev/null || true)
+  case $listing in
+    *".lockstep-clone-$1"*) return 0 ;;
+  esac
+  return 1
+}
+
+# An attempt whose process is gone: its clone directory (only one named for
+# it, never a link) is removed, it is answered as interrupted if the service
+# still waits for it, and its marker is removed.
+clone_orphaned() { # ID
+  local id=$1 dir=$state_dir/clones pid target=""
+  IFS="$tab" read -r pid target < "$dir/$id.running" || true
+  case ${target:-} in
+    */.lockstep-clone-"$id")
+      [ -L "$target" ] || rm -rf "$target"
+      ;;
+  esac
+  # An answer it gave before it stopped stands.
+  [ -e "$dir/$id.status" ] || clone_reply "$id" failed "the clone was interrupted (Lockstep or this computer stopped while it ran)"
+  rm -f "$dir/$id.running"
+  say "$(date -u +%FT%TZ) clone $id: its process had stopped; cleaned up"
+}
+
+# Answers an attempt, if the service still asks (its request is there).
+clone_reply() { # ID VERDICT [REASON]
+  local dir=$state_dir/clones id=$1
+  shift
+  [ -f "$dir/$id.request" ] || return 0
+  if [ $# -gt 1 ]; then
+    printf '%s\t%s\n' "$1" "$2" > "$dir/$id.status.partial"
+  else
+    printf '%s\n' "$1" > "$dir/$id.status.partial"
+  fi
+  mv -f "$dir/$id.status.partial" "$dir/$id.status"
+  say "$(date -u +%FT%TZ) clone $id: $*"
+}
+
+# The directory the folder at PATH is shared read-write from under exactly
+# GRANT, and the device and inode that grant was bound to (tab between), or
+# nothing.
+clone_folder() { # GRANT PATH
+  local want=$1 repo=$2 grant identity access src path shared="" bound
+  [ -n "$want" ] && [ -f "$state_dir/mounts.running" ] || return 0
+  while IFS="$tab" read -r grant identity access src path; do
+    if [ "$grant" = "$want" ] && [ "$path" = "$repo" ] && [ "$access" = rw ]; then
+      shared=$src
+    fi
+  done < "$state_dir/mounts.running"
+  [ -n "$shared" ] || return 0
+  bound=$(line_for "$state_dir/mounts.grants" "$want")
+  [ -n "$bound" ] && [ "$(printf '%s' "$bound" | cut -f3)" = "$shared" ] || return 0
+  printf '%s\t%s' "$shared" "$(printf '%s' "$bound" | cut -f2)"
+}
+
+# Why the folder at PATH cannot be cloned into under GRANT now, or nothing:
+# only a folder the service has read-write under exactly that grant, still
+# the very directory the grant was bound to (bound_problem, as for sharing it).
+clone_folder_problem() { # GRANT PATH
+  local found
+  found=$(clone_folder "$1" "$2")
+  if [ -z "$found" ]; then
+    say "the folder $2 is not shared with Lockstep read-write under this authorization (it was authorized again, or is no longer shared)"
+    return
+  fi
+  bound_problem "$2" "$(physical "$2" || true)" "${found%%"$tab"*}" "${found#*"$tab"}"
+}
+
+# Clones one attempt (see apply_clones): only into a folder the service has
+# read-write under the request's grant, still the directory that grant was
+# bound to, only into this attempt's own .lockstep-clone-ID, only over HTTPS,
+# as a bare repository with no hooks, templates or submodules, every object
+# checked, within ten minutes. The clone is made from inside that directory,
+# entered once it is confirmed, so it is written there even if something is
+# put at its path meanwhile. The folder is checked again when the clone ends:
+# an attempt withdrawn meanwhile, or a folder that changed, gets nothing, and
+# its clone is removed. An unfinished clone leaves nothing.
 cmd_clone_one() { # ID
-  local id=${1:-} dir=$state_dir/clones key value repo="" staging="" address="" branch=""
-  local grant identity access src path source="" target why
+  local id=${1:-} dir=$state_dir/clones key value repo="" grant="" address="" branch=""
+  local found source bound name target why problem
   case $id in
-    "" | .* | *[!A-Za-z0-9._-]*) complain "not a clone request: $id"; exit 64 ;;
+    "" | *[!A-Za-z0-9-]*) complain "not a clone request: $id"; exit 64 ;;
   esac
   # Expanded now: the function's variables are gone when the command exits.
   # shellcheck disable=SC2064
@@ -1006,61 +1109,74 @@ cmd_clone_one() { # ID
   while IFS="$tab" read -r key value; do
     case $key in
       repo) repo=$value ;;
-      staging) staging=$value ;;
+      grant) grant=$value ;;
       address) address=$value ;;
       branch) branch=$value ;;
     esac
   done < "$dir/$id.request"
   say "$(date -u +%FT%TZ) cloning $address into $repo"
-  clone_answer() { # VERDICT [REASON]
-    # The service gave up waiting: nobody reads an answer.
-    [ -f "$dir/$id.request" ] || return 0
-    if [ $# -gt 1 ]; then
-      printf '%s\t%s\n' "$1" "$2" > "$dir/$id.status.partial"
-    else
-      printf '%s\n' "$1" > "$dir/$id.status.partial"
-    fi
-    mv -f "$dir/$id.status.partial" "$dir/$id.status"
-    say "$(date -u +%FT%TZ) clone $id: $*"
-  }
-  if [ -f "$state_dir/mounts.running" ]; then
-    while IFS="$tab" read -r grant identity access src path; do
-      if [ -n "$repo" ] && [ "$path" = "$repo" ] && [ "$access" = rw ]; then
-        source=$src
-      fi
-    done < "$state_dir/mounts.running"
-  fi
-  if [ -z "$source" ]; then
-    clone_answer failed "the folder $repo is not shared with Lockstep read-write"
-    return 0
-  fi
-  case $staging in
-    .lockstep-start-* ) ;;
-    *) clone_answer failed "not a staging directory: $staging"; return 0 ;;
-  esac
-  case $staging in
-    */* | *..*) clone_answer failed "not a staging directory: $staging"; return 0 ;;
-  esac
   case $address in
     https://*) ;;
-    *) clone_answer failed "only https:// addresses are cloned"; return 0 ;;
+    *) clone_reply "$id" failed "only https:// addresses are cloned"; return 0 ;;
   esac
-  target=$source/$staging
-  rm -rf "$target"
+  problem=$(clone_folder_problem "$grant" "$repo")
+  if [ -n "$problem" ]; then
+    clone_reply "$id" failed "$problem"
+    return 0
+  fi
+  found=$(clone_folder "$grant" "$repo")
+  source=${found%%"$tab"*}
+  bound=${found#*"$tab"}
+  # Inside the very directory the grant was bound to, or nowhere.
+  if ! cd "$source" 2>/dev/null || [ "$(identity_of .)" != "$bound" ]; then
+    clone_reply "$id" failed "the folder $repo changed while it was being checked"
+    return 0
+  fi
+  name=.lockstep-clone-$id
+  target=$source/$name
+  if [ -e "$name" ] || [ -L "$name" ]; then
+    clone_reply "$id" failed "this attempt's clone directory is already there"
+    return 0
+  fi
+  printf '%s\t%s\n' "$$" "$target" > "$dir/$id.running"
   exec 9>&-
+  sync_point clone-checked
   local args=(-c transfer.fsckObjects=true -c submodule.recurse=false -c http.followRedirects=false
     clone --bare --quiet --template= --no-recurse-submodules)
   if [ -n "$branch" ]; then
     args+=(--branch "$branch")
   fi
-  args+=(-- "$address" "$target")
+  args+=(-- "$address" "$name")
   # No prompt can be answered here: a missing sign-in fails at once, and perl's alarm ends a clone after ten minutes.
   if why=$(GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https perl -e 'alarm 600; exec @ARGV or die "cannot run git: $!\n"' git "${args[@]}" 2>&1 < /dev/null); then
-    clone_answer ok
+    why=""
   else
-    rm -rf "$target"
     why=$(printf '%s' "$why" | tr '\n\t' '  ' | cut -c1-300)
-    clone_answer failed "${why:-git was stopped after ten minutes}"
+    why=${why:-git was stopped after ten minutes}
+  fi
+  # The lock again: the folder as it is now, and whether this attempt is still asked for.
+  own_installation
+  if [ ! -f "$dir/$id.request" ]; then
+    [ -L "$name" ] || rm -rf "$name"
+    say "$(date -u +%FT%TZ) clone $id: withdrawn while it ran; its clone was removed"
+    return 0
+  fi
+  if [ -z "$why" ]; then
+    problem=$(clone_folder_problem "$grant" "$repo")
+    if [ -n "$problem" ]; then
+      why="the folder changed while it was being cloned: $problem"
+    elif [ "$(identity_of "$source" 2>/dev/null || true)" != "$(identity_of .)" ]; then
+      why="the folder changed while it was being cloned: another folder is at its path now"
+    elif [ -L "$name" ] || [ ! -d "$name" ]; then
+      why="the clone directory changed while it was being cloned"
+    fi
+  fi
+  if [ -z "$why" ]; then
+    clone_reply "$id" ok
+  else
+    # From inside the directory it was made in, wherever that is now.
+    [ -L "$name" ] || rm -rf "$name"
+    clone_reply "$id" failed "$why"
   fi
 }
 

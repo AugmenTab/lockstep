@@ -78,11 +78,18 @@ its configuration again, while an intact one stays ready.
 A remote repository (public or private) is cloned by that same background
 process, on this computer, with your own Git sign-in (your credential helper,
 for example `gh auth login` or the keychain): Lockstep itself never sees or
-keeps a credential. The service asks in `clones/TOKEN.request` in its state
-directory and the launcher answers in `clones/TOKEN.status`; it clones only
-into a folder it shares with the service read-write, over HTTPS, as a bare
-repository with no hooks or submodules, within ten minutes
-(`logs/clones.log`).
+keeps a credential. Each attempt (a Try again, or the service asking again
+after a restart, is a new one) has its own exchange: the service asks in
+`clones/ID.request` in its state directory, naming the folder's authorization,
+withdraws the repository's earlier attempts first, and the launcher answers in
+`clones/ID.status`. It clones only into a folder it shares with the service
+read-write under that authorization, still the directory it was bound to
+(checked before Git is run and again when the clone ends), into that
+attempt's own `.lockstep-clone-ID`, over HTTPS, as a bare repository with no
+hooks or submodules, within ten minutes (`logs/clones.log`). A withdrawn
+attempt gets no answer and its clone is removed; one whose process stopped
+(the computer was shut down mid-clone) is cleaned up at the watcher's next
+look, so it never blocks the next attempt.
 
 The service and the launcher agree on folders through two files in
 `.local/reset/state` (`LOCKSTEP_DATA` moves `.local/reset`): the service

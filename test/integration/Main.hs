@@ -6,6 +6,7 @@ import Flipstone.Prelude
 import Test.Tasty (defaultMain, testGroup)
 
 import Lockstep.BrowserSmokeTest qualified as BrowserSmokeTest
+import Lockstep.CloneLauncherTest qualified as CloneLauncherTest
 import Lockstep.EgressTest qualified as EgressTest
 import Lockstep.EngineTest qualified as EngineTest
 import Lockstep.FolderTest qualified as FolderTest
@@ -29,6 +30,7 @@ main =
       , EngineTest.tests
       , FolderTest.tests
       , LauncherTest.tests
+      , CloneLauncherTest.tests
       , GitInspectionTest.tests
       , BrowserSmokeTest.tests
       , GitSupervisorTest.tests

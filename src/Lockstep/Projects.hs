@@ -95,7 +95,7 @@ import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..), Repository
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Git (WorktreeState (..), observeRepository, observeWorktreeState)
-import Lockstep.Effects.GitSupervisor (CommitMeta (..), checkOutPublished, cloneRepository, holdsCommit, indexPublished, publishStaged, stageAdoptedFiles, stageRepository, startedBy, startingDirectory, startingName)
+import Lockstep.Effects.GitSupervisor (CommitMeta (..), checkOutPublished, cloneName, cloneRepository, holdsCommit, indexPublished, publishStaged, stageAdoptedFiles, stageRepository, startedBy, startingDirectory, startingName)
 import Lockstep.Effects.Inventory (readInventory)
 import Lockstep.Effects.Sync (SyncPoint (..), syncPoint)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
@@ -754,7 +754,8 @@ settleSetup stateDirectory seen answer = do
       published <- liftIO (publishStaged path token)
       when (isRight published) (void (liftIO (fillPublished fill path)))
     CloneInto r path token source branch -> do
-      cloned <- liftIO (cloneRepository stateDirectory path token (cloneSourceToText source) (branchNameToText <$> branch))
+      -- Bound to the folder's authorization this attempt was made under: the launcher clones only into the directory bound to it.
+      cloned <- liftIO (cloneRepository stateDirectory path (Repository.grantToken (DB.entityKey r) (Repository.repositoryGrant (DB.entity r))) token (cloneSourceToText source) (branchNameToText <$> branch))
       O.withTransaction $ do
         lockFolders
         current <- lockRepository (DB.entityKey r)
@@ -1123,9 +1124,12 @@ is refused and never written to.
 -}
 startable :: FilePath -> T.Text -> IO (Either T.Text ())
 startable path token = do
-  contents <- try (listDirectory path)
+  listed <- try (listDirectory path)
   let
     notEmpty = Left (T.pack "The folder is not empty. Choose a new or empty folder, or adopt it as an existing project instead.")
+    -- An earlier clone attempt's directory, which its launcher or the next attempt removes ('cloneRepository').
+    attempt entry = cloneName (T.unpack token <> "-") `L.isPrefixOf` entry
+    contents = L.filter (not . attempt) <$> listed
   case contents of
     Left (_ :: IOException) -> pure (Left (T.pack "Lockstep cannot read the project folder."))
     Right [] -> pure (Right ())

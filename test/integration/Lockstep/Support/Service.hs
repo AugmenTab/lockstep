@@ -26,6 +26,7 @@ module Lockstep.Support.Service
   , loadStatements
   , sqlStatements
   , syncDirectory
+  , stubDirectory
   , inertMachinery
   , Reply (..)
   , header

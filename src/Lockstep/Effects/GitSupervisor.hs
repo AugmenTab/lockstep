@@ -47,6 +47,7 @@ module Lockstep.Effects.GitSupervisor
   , indexPublished
   , startingDirectory
   , startingName
+  , cloneName
   , startedBy
   , holdsCommit
   , advanceBranch
@@ -900,19 +901,32 @@ publishStaged repo token = do
 into 'startingDirectory'. The clone itself is made by the launcher, on the
 owner's computer, with the owner's own Git sign-in (their credential helper,
 such as @gh auth git-credential@ or the keychain), so a private repository can
-be cloned while Lockstep itself never sees or keeps a credential. The service
-asks for it in @clones/TOKEN.request@ in its state directory (the folder, the
-staging directory's name, the address and the branch) and waits for the answer
-in @clones/TOKEN.status@: @ok@, or @failed@ and why. The launcher clones only
-into a folder it shares with the service read-write, over HTTPS only, with no
-hooks, templates or submodules, every object checked, and within ten minutes;
-on the given branch, or the remote's default one. The result is marked for the
-token and left unpublished, like a built repository, and an unfinished clone
-leaves nothing behind. The working tree is untouched: once published,
-'checkOutPublished' fills it. Nothing is pushed.
+be cloned while Lockstep itself never sees or keeps a credential.
+
+Each call is one attempt, named for the repository (the token) and anew
+(@TOKEN-NONCE@): the service asks for it in @clones/ID.request@ in its state
+directory (the folder, the folder's authorization @grant@ as the launcher knows
+it, the address and the branch) and waits for the answer in
+@clones/ID.status@: @ok@, or @failed@ and why. Before asking, it withdraws the
+repository's earlier attempts (a retry, or a service that restarted while one
+ran): their requests and answers are removed, so a launcher still cloning one
+gets nothing from it and removes its clone, and a late answer is never read as
+this one's. A clone directory an earlier attempt left with no launcher process
+working on it (no @ID.running@) is removed.
+
+The launcher clones only into a folder it shares with the service read-write
+under that very grant, still the directory the grant was bound to, into this
+attempt's own @.lockstep-clone-ID@, over HTTPS only, with no hooks, templates
+or submodules, every object checked, and within ten minutes; on the given
+branch, or the remote's default one. On @ok@, that directory (not a link) is
+renamed to 'startingDirectory', marked for the token and left unpublished, like
+a built repository; an unfinished clone leaves nothing behind. The working
+tree is untouched: once published, 'checkOutPublished' fills it. Nothing is
+pushed.
 -}
-cloneRepository :: FilePath -> FilePath -> T.Text -> T.Text -> Maybe T.Text -> IO (Either T.Text ())
-cloneRepository stateDirectory repo token address branch = do
+cloneRepository :: FilePath -> FilePath -> T.Text -> T.Text -> T.Text -> Maybe T.Text -> IO (Either T.Text ())
+cloneRepository stateDirectory repo grant token address branch = do
+  nonce <- TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 12 :: IO BS.ByteString)
   let
     staging = startingDirectory repo token
     removeQuietly dir =
@@ -920,10 +934,13 @@ cloneRepository stateDirectory repo token address branch = do
     removeFileQuietly file =
       void (try (removeFile file) :: IO (Either IOException ()))
     clones = stateDirectory <> "/clones"
-    request = clones <> "/" <> T.unpack token
+    prefix = T.unpack token <> "-"
+    attempt = prefix <> T.unpack nonce
+    request = clones <> "/" <> attempt
+    cloned = repo <> "/" <> cloneName attempt
     fields =
       [ (T.pack "repo", T.pack repo)
-      , (T.pack "staging", T.pack (startingName token))
+      , (T.pack "grant", grant)
       , (T.pack "address", address)
       ]
         <> maybe [] (\b -> [(T.pack "branch", b)]) branch
@@ -942,9 +959,27 @@ cloneRepository stateDirectory repo token address branch = do
             Right _ -> wait remaining
             Left (_ :: IOException) -> wait remaining
     wait remaining = threadDelay 500000 >> awaitAnswer (remaining - 1)
+    -- A directory, never what a link leads to.
+    isRealDirectory path = do
+      found <- try (getSymbolicLinkStatus path)
+      pure $ case found of
+        Right s -> isDirectory s
+        Left (_ :: IOException) -> False
+    -- The repository's earlier attempts, withdrawn; what one left with nothing working on it, removed.
+    withdrawEarlier = do
+      exchanged <- listDirectory clones
+      for_ exchanged $ \file ->
+        when (prefix `L.isPrefixOf` file && L.any (`L.isSuffixOf` file) [".request", ".status", ".partial"]) $
+          removeFileQuietly (clones <> "/" <> file)
+      inFolder <- fromRight [] <$> (try (listDirectory repo) :: IO (Either IOException [FilePath]))
+      for_ inFolder $ \entry ->
+        for_ (L.stripPrefix (cloneName prefix) entry) $ \rest -> do
+          working <- doesPathExist (clones <> "/" <> prefix <> rest <> ".running")
+          real <- isRealDirectory (repo <> "/" <> entry)
+          when (not working && real) (removeQuietly (repo <> "/" <> entry))
     steps = do
       createDirectoryIfMissing True clones
-      removeFileQuietly (request <> ".status")
+      withdrawEarlier
       BS.writeFile (request <> ".partial") (TE.encodeUtf8 body)
       renameFile (request <> ".partial") (request <> ".request")
       answer <- awaitAnswer 1320 `finally` removeFileQuietly (request <> ".request")
@@ -953,22 +988,25 @@ cloneRepository stateDirectory repo token address branch = do
         Nothing -> pure (Left (T.pack "clone-unanswered: the launcher did not answer; check that ./lockstep start is running its watcher"))
         Just (Left reason) -> pure (Left (T.pack "clone-failed: " <> reason))
         Just (Right ()) -> do
-          worktree <- git [] staging ["config", "core.bare", "false"]
-          taken <- doesPathExist (repo <> "/.git")
-          case worktree of
-            Left code' -> pure (Left code')
-            Right _
-              | taken -> pure (Left (T.pack "git-exists"))
-              | otherwise -> Right () <$ BS.writeFile (startedMarker staging) (TE.encodeUtf8 token)
+          real <- isRealDirectory cloned
+          if not real
+            then pure (Left (T.pack "clone-missing: the launcher's clone is not in the folder"))
+            else do
+              renameDirectory cloned staging
+              worktree <- git [] staging ["config", "core.bare", "false"]
+              taken <- doesPathExist (repo <> "/.git")
+              case worktree of
+                Left code' -> pure (Left code')
+                Right _
+                  | taken -> pure (Left (T.pack "git-exists"))
+                  | otherwise -> Right () <$ BS.writeFile (startedMarker staging) (TE.encodeUtf8 token)
   made <-
     try $ do
       -- An earlier clone for this token that was interrupted was never published: begin again.
-      leftover <- try (getSymbolicLinkStatus staging)
-      case leftover of
-        Right s | isDirectory s -> removeQuietly staging
-        Right _ -> pure ()
-        Left (_ :: IOException) -> pure ()
+      leftover <- isRealDirectory staging
+      when leftover (removeQuietly staging)
       result <- steps
+      -- A clone still in .lockstep-clone-ID is the launcher's to remove (or the next attempt's, once nothing works on it).
       either (const (removeQuietly staging)) (const (pure ())) result
       pure result
   pure $ case made of
@@ -1117,6 +1155,11 @@ startingDirectory repo token =
 startingName :: T.Text -> FilePath
 startingName token =
   ".lockstep-start-" <> T.unpack token
+
+-- | The directory the launcher clones one attempt into ('cloneRepository'), in the folder.
+cloneName :: FilePath -> FilePath
+cloneName attempt =
+  ".lockstep-clone-" <> attempt
 
 startedMarker :: FilePath -> FilePath
 startedMarker gitDir =
