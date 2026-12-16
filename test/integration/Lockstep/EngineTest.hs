@@ -2342,7 +2342,8 @@ recoveredRefusal =
 {- | A project whose test command runs a program its VM does not have (here
 flutter): the run asks a person before any model call, saying what is
 missing and how to provide it. A project whose commands run what the VM has
-is planned, and its Planner is told which toolchains the VMs have.
+is planned, and its Planner is told the VMs reach package registries, have
+Docker, and which toolchains they have directly.
 -}
 readinessCheck :: Assertion
 readinessCheck =
@@ -2370,10 +2371,10 @@ readinessCheck =
     _ <- reaches setup accepted Accepted
     planner <- promptsTo (setupFixture setup) Planner
     let
-      told = [l | p <- planner, l <- T.lines p, "have no network" `T.isInfixOf` l]
+      told = [l | p <- planner, l <- T.lines p, "reach package registries" `T.isInfixOf` l]
     assertBool
-      ("the Planner is told the VMs have python3 and no network: " <> show told)
-      (L.any (\l -> "python3" `T.isInfixOf` fst (T.breakOn "They do not have" l) && "flutter" `T.isInfixOf` snd (T.breakOn "They do not have" l)) told)
+      ("the Planner is told the VMs reach registries through the proxy, have Docker, python3 directly and not flutter: " <> show told)
+      (L.any (\l -> "Docker" `T.isInfixOf` l && "python3" `T.isInfixOf` fst (T.breakOn "They do not have directly" l) && "flutter" `T.isInfixOf` snd (T.breakOn "They do not have directly" l)) told)
     assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
 
 -- | The invocation the invoker started, and its process group.

@@ -571,7 +571,7 @@ effortText effort =
 -- | The usual toolchains: the Planner is told which of them the VMs have.
 toolchainPrograms :: [T.Text]
 toolchainPrograms =
-  fmap T.pack ["bash", "python3", "git", "make", "gcc", "node", "npm", "cargo", "go", "java", "dart", "flutter"]
+  fmap T.pack ["bash", "python3", "git", "docker", "make", "gcc", "node", "npm", "cargo", "go", "java", "dart", "flutter"]
 
 -- | A plain relative path, or a directory of one ending in @/@.
 scopeEntryValid :: T.Text -> Bool

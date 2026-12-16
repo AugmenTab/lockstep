@@ -12,10 +12,17 @@
 #     provider, which it verifies itself (no credential, no inspection, no termination here);
 #   - it logs one line for each request: "allowed HOST:PORT" or "refused WHAT".
 #
-#   egress serve --listen unix:PATH|HOST:PORT --allow HOST:PORT[,HOST:PORT...]
+# The VMs' egress (the launcher's vm-egress container) uses the same boundary with two more
+# abilities, both off unless asked for: an allowed entry may be "*.DOMAIN:PORT" (DOMAIN's
+# subdomains, not DOMAIN itself), and with --http a plain-HTTP request in absolute form
+# ("GET http://HOST/PATH HTTP/1.1", as a client sends it to a proxy) is passed to HOST:80 if that is
+# allowed, unchanged (package archives such as Ubuntu's are served over plain HTTP and signed).
+#
+#   egress serve --listen unix:PATH|HOST:PORT --allow HOST:PORT[,HOST:PORT...] [--http]
 #   egress relay --listen HOST:PORT --to PATH
 import argparse
 import os
+import re
 import selectors
 import socket
 import socketserver
@@ -70,8 +77,24 @@ def pump(a, b):
         selector.close()
 
 
+HOST_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
+
+
+def permitted(allowed, target):
+    """Whether HOST:PORT is allowed: exactly, or as a subdomain of a "*.DOMAIN:PORT" entry. A
+    wildcard only ever matches a plain DNS name (never an address or anything unusual)."""
+    if target in allowed:
+        return True
+    host, _, port = target.rpartition(":")
+    if not HOST_NAME.fullmatch(host):
+        return False
+    labels = host.split(".")
+    return any("*." + ".".join(labels[i:]) + ":" + port in allowed for i in range(1, len(labels) - 1))
+
+
 class Boundary(socketserver.BaseRequestHandler):
     allowed = frozenset()
+    http = False
 
     def handle(self):
         client = self.request
@@ -84,12 +107,15 @@ class Boundary(socketserver.BaseRequestHandler):
             log("refused an incomplete request")
             return
         parts = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")
+        if len(parts) == 3 and parts[0] != "CONNECT" and self.http and parts[1].lower().startswith("http://"):
+            self.forward(client, head, rest, parts)
+            return
         if len(parts) != 3 or parts[0] != "CONNECT":
             log("refused " + (parts[0] if parts else "") + " (only CONNECT)")
             answer(client, "405 Method Not Allowed")
             return
         target = parts[1].lower()
-        if target not in self.allowed:
+        if not permitted(self.allowed, target):
             log("refused " + target)
             answer(client, "403 Forbidden")
             return
@@ -107,6 +133,34 @@ class Boundary(socketserver.BaseRequestHandler):
             client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
             if rest:
                 upstream.sendall(rest)
+            pump(client, upstream)
+
+    def forward(self, client, head, rest, parts):
+        """A plain-HTTP request in absolute form, passed unchanged to its host on port 80 if that is
+        allowed. Later requests on the same connection go to the same host (an origin server must
+        accept the absolute form)."""
+        authority = parts[1][len("http://"):].split("/", 1)[0].lower()
+        host, sep, port = authority.partition(":")
+        if (sep and port != "80") or "@" in host or not host:
+            log("refused http://" + authority + " (only a host name, on port 80)")
+            answer(client, "403 Forbidden")
+            return
+        target = host + ":80"
+        if not permitted(self.allowed, target):
+            log("refused " + target)
+            answer(client, "403 Forbidden")
+            return
+        try:
+            upstream = socket.create_connection((host, 80), timeout=CONNECT_TIMEOUT)
+        except OSError as e:
+            log("unreachable " + target + ": " + str(e))
+            answer(client, "502 Bad Gateway")
+            return
+        log("allowed " + target + " (http)")
+        with upstream:
+            client.settimeout(None)
+            upstream.settimeout(None)
+            upstream.sendall(head + b"\r\n\r\n" + rest)
             pump(client, upstream)
 
 
@@ -151,12 +205,14 @@ def main():
     serve = modes.add_parser("serve")
     serve.add_argument("--listen", required=True)
     serve.add_argument("--allow", required=True, type=lambda s: [target(t) for t in s.split(",")])
+    serve.add_argument("--http", action="store_true")
     relay = modes.add_parser("relay")
     relay.add_argument("--listen", required=True, type=target)
     relay.add_argument("--to", required=True)
     args = parser.parse_args()
     if args.mode == "serve":
         Boundary.allowed = frozenset(args.allow)
+        Boundary.http = args.http
         if args.listen.startswith("unix:"):
             path = args.listen[len("unix:"):]
             if os.path.exists(path):

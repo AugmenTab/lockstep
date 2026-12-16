@@ -1216,6 +1216,24 @@ open_browser() {
   say "$url"
 }
 
+# The VMs' image, made once (and again when it lacks a default package): the
+# pinned image with Docker's tools and whatever ./lockstep vm-image added. Only
+# while no VM runs, since a running VM's disk is over the image.
+prepare_vm_image() {
+  local d why
+  vm_image_current && return 0
+  command -v qemu-system-aarch64 > /dev/null 2>&1 || return 0
+  for d in "$vm_dir"/*/; do
+    [ -d "$d" ] || continue
+    [ -z "$(vm_pid "$(basename "$d")")" ] || return 0
+  done
+  mkdir -p "$vm_dir"
+  say "Preparing the VMs' image with Docker's tools (once; this can take several minutes)..."
+  # shellcheck disable=SC2046
+  why=$(vm_provision $vm_default_packages $(vm_extra_packages))
+  [ "$why" = ok ] || fail "The VMs' image could not be prepared: $why"
+}
+
 cmd_start() {
   require_docker
   own_installation
@@ -1227,6 +1245,7 @@ cmd_start() {
     scripts/db up > "$log_dir/db.log" 2>&1 || fail "The database did not start; see $log_dir/db.log"
     write_config
     run_provider
+    prepare_vm_image
     apply_folders
     wait_healthy
   fi
@@ -1270,37 +1289,38 @@ cmd_stop() {
   docker rm -f "$provider" >/dev/null 2>&1 || true
   docker rm -f "$egress" "$egress-codex" >/dev/null 2>&1 || true
   stop_vms
+  docker rm -f "$vm_egress" >/dev/null 2>&1 || true
   scripts/db down >/dev/null 2>&1 || true
   say "Lockstep stopped. Your projects and data are kept; ./lockstep start opens it again."
 }
 
-# Makes the VMs' image: the pinned image with the Ubuntu packages named (and
-# only those) installed. It is the way to give a project's build, test or
-# checks a program the pinned image lacks, which a run asks for before it
-# starts. With --pinned, the VMs go back to the pinned image. Lockstep must be
-# stopped: no VM may run while its image changes.
+# Makes the VMs' image: the pinned image with Docker's tools (the default
+# packages) and the Ubuntu packages named installed. It is the way to give a
+# project's build, test or checks a program the image lacks outside Docker,
+# which a run asks for before it starts. With --pinned, the VMs go back to the
+# default packages alone. Lockstep must be stopped: no VM may run while its
+# image changes.
 cmd_vm_image() {
   local p d why
   own_installation
-  [ $# -gt 0 ] || fail "Name the Ubuntu packages the VMs need (for example: ./lockstep vm-image nodejs npm), or --pinned for the pinned image alone."
+  [ $# -gt 0 ] || fail "Name the Ubuntu packages the VMs need (for example: ./lockstep vm-image nodejs npm), or --pinned for Docker's tools alone."
   running && fail "Stop Lockstep first (./lockstep stop): no VM may run while its image changes."
   for d in "$vm_dir"/*/; do
     [ -d "$d" ] || continue
     [ -z "$(vm_pid "$(basename "$d")")" ] || fail "The VM $(basename "$d") is still running; stop Lockstep first (./lockstep stop)."
   done
   if [ "$*" = --pinned ]; then
-    rm -f "$vm_dir/provisioned.img" "$vm_dir/provisioned.sha256" "$vm_dir/provisioned.packages"
-    say "The VMs start from the pinned image again; each project's development VM is made again when it next starts."
-    return
+    set --
   fi
   for p in "$@"; do
     [[ $p =~ ^[a-z0-9][a-z0-9.+-]{0,62}$ ]] || fail "Not an Ubuntu package name: $p"
   done
   mkdir -p "$vm_dir"
-  say "Making the VMs' image with: $*. It boots the pinned image once, with a network, to install them; this can take several minutes."
-  why=$(vm_provision "$@")
+  say "Making the VMs' image with Docker's tools${1:+ and: $*}. It boots the pinned image once, with a network, to install them; this can take several minutes."
+  # shellcheck disable=SC2086
+  why=$(vm_provision $vm_default_packages "$@")
   [ "$why" = ok ] || fail "The VMs' image could not be made: $why"
-  say "The VMs now start from an image with: $*. Each project's development VM is made again from it when it next starts."
+  say "The VMs now start from an image with Docker's tools${1:+ and: $*}. Each project's development VM is made again from it when it next starts."
 }
 
 cmd_diagnose() {
@@ -1329,6 +1349,10 @@ cmd_diagnose() {
   check "the main account's provider container is running" provider_running
   check "Claude Code's egress boundary is running" egress_running
   check "QEMU is installed (qemu-system-aarch64)" command -v qemu-system-aarch64
+  check "the VMs' image is prepared, with Docker's tools ($vm_dir/provisioned.img)" vm_image_current
+  if [ -n "$(vm_pid_any)" ]; then
+    check "the VMs' egress boundary is running (allowed hosts: $vm_allow)" vm_egress_running
+  fi
   if [ -f "$state_dir/providers.status" ]; then
     say "Provider accounts:"
     while IFS="$tab" read -r verdict path reason; do

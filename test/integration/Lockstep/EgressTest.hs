@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-{- | The provider's egress boundary (@runtime/provider/egress@) with real
+{- | The egress boundary (@runtime/provider/egress@) with real
 sockets and processes (R2 carry-forward: provider-only egress), as the
 provider container uses it: the relay on a local port, the boundary on a Unix
 socket. The boundary connects a CONNECT request for an allowed host:port and
@@ -40,7 +40,54 @@ tests =
   testGroup
     "Provider egress boundary (real sockets)"
     [ testCase "only CONNECT to an allowed host:port is connected and relayed; every other target, method or name is refused and connects nowhere" boundary
+    , testCase "the VMs' boundary: a *.DOMAIN entry allows only DOMAIN's subdomains on its port; with --http a plain request goes only to an allowed host on port 80" vmBoundary
     ]
+
+{- | The VMs' egress (as the launcher's vm-egress container runs it: on a TCP
+port, with wildcard entries and --http). The names are under @.invalid@, which
+never resolves: an allowed target is answered 502 (allowed, then unreachable),
+a refused one 403 before anything is tried, so the answer shows the decision.
+-}
+vmBoundary :: Assertion
+vmBoundary =
+  withSystemTempDirectory "lockstep-vm-egress" $ \directory -> do
+    listen <- freePort
+    egress <- makeAbsolute "runtime/provider/egress"
+    boundaryLog <- openFile (directory <> "/egress.log") WriteMode
+    let
+      serving =
+        (proc "python3" [egress, "serve", "--listen", "127.0.0.1:" <> show listen, "--allow", "*.lockstep-allowed.invalid:443,pkg.lockstep-allowed.invalid:80", "--http"])
+          { std_out = UseHandle boundaryLog
+          , std_err = UseHandle boundaryLog
+          }
+      connect target = statusOf listen ("CONNECT " <> target <> " HTTP/1.1\r\n\r\n")
+      get url = statusOf listen ("GET " <> url <> " HTTP/1.1\r\nHost: x\r\n\r\n")
+      allowed = "HTTP/1.1 502 Bad Gateway"
+      refused = "HTTP/1.1 403 Forbidden"
+    withCreateProcess serving $ \_ _ _ process -> do
+      ready listen
+      for_
+        [ ("a subdomain", "a.lockstep-allowed.invalid:443", allowed)
+        , ("a deeper subdomain", "b.c.lockstep-allowed.invalid:443", allowed)
+        , ("the domain itself", "lockstep-allowed.invalid:443", refused)
+        , ("a subdomain on another port", "a.lockstep-allowed.invalid:80", refused)
+        , ("a name that only ends alike", "evil-lockstep-allowed.invalid:443", refused)
+        , ("an address", "127.0.0.1:443", refused)
+        ]
+        $ \(what, target, expected) -> connect target >>= assertEqual ("CONNECT, " <> what) expected
+      for_
+        [ ("an allowed host on port 80", "http://pkg.lockstep-allowed.invalid/dists/Release", allowed)
+        , ("an allowed host on another port", "http://pkg.lockstep-allowed.invalid:8080/", refused)
+        , ("a host allowed only for HTTPS", "http://a.lockstep-allowed.invalid/", refused)
+        , ("a credential in the address", "http://user@pkg.lockstep-allowed.invalid/", refused)
+        , ("another host", "http://other.invalid/", refused)
+        ]
+        $ \(what, url, expected) -> get url >>= assertEqual ("plain HTTP, " <> what) expected
+      terminateProcess process
+      _ <- waitForProcess process
+      logged <- TE.decodeUtf8With lenientDecode <$> BS.readFile (directory <> "/egress.log")
+      for_ ["refused lockstep-allowed.invalid:443", "refused other.invalid:80", "unreachable a.lockstep-allowed.invalid:443"] $ \line ->
+        assertBool ("logged: " <> T.unpack line <> "\n" <> T.unpack logged) (line `T.isInfixOf` logged)
 
 boundary :: Assertion
 boundary =

@@ -57,8 +57,9 @@ data UnitBrief
 environment :: T.Text
 environment =
   T.unlines
-    [ "Your tools act on the project's repository, the workspace, inside a Linux VM (Ubuntu 24.04) with no network access."
-    , "Available there: bash, coreutils, git, Python 3 with its standard library. Nothing can be downloaded or installed, so the work must use only what is available."
+    [ "Your tools act on the project's repository, the workspace, inside a Linux VM (Ubuntu 24.04)."
+    , "Available there: bash, coreutils, git, Python 3, and Docker (the docker command, rootless, with docker compose). The VM reaches the internet only through a proxy that allows package registries and source hosts (Docker Hub and other container registries, npm, PyPI, crates.io, Go modules, Maven, RubyGems, GitHub, the Ubuntu and Debian archives); every other address is refused. The proxy is already configured for every program and inside containers."
+    , "Dockerize by default: the project builds, runs and is tested in containers. Give it a Dockerfile (and a compose file when it has several services) and run its builds and tests through docker, so its toolchain is pinned in the image rather than assumed of the VM. Use plain VM programs only for what Docker itself needs. Containers inherit the proxy settings: when services talk to each other by name (compose), add those names to NO_PROXY and no_proxy."
     , "Paths are relative to the repository root."
     ]
 
@@ -95,11 +96,11 @@ plannerPrompt brief programs previous feedback =
   T.unlines $
     [ unitSection brief
     , "## The VMs"
-    , "They have no network: nothing can be installed or downloaded while the work is done. Of the usual toolchains they have: "
+    , "They reach package registries and source hosts through the proxy, and have Docker. Of the usual toolchains they have directly: "
         <> listed [p | (p, True) <- programs]
-        <> ". They do not have: "
+        <> ". They do not have directly: "
         <> listed [p | (p, False) <- programs]
-        <> ". Every check, and the protected tests, must run with what they have."
+        <> ". Run every check and the protected tests in containers (docker build, docker run or docker compose), with the toolchain the project's Dockerfile pins; a check that runs a VM program directly may use only those it has."
     ]
       <> case previous of
         Nothing -> ["## Feedback" | not (T.null feedback)] <> [feedback | not (T.null feedback)]
@@ -216,7 +217,8 @@ conversationEnvironment :: T.Text
 conversationEnvironment =
   T.unlines
     [ "Your tools (read, list, search) read the project's repository exactly as it is at one commit, the work Lockstep has accepted so far. They cannot change anything, and nothing you say changes the project by itself."
-    , "Paths are relative to the repository root. There is no shell and no network."
+    , "Paths are relative to the repository root. There is no shell and no network here."
+    , "The work itself runs in Linux VMs with Docker and access to package registries: Lockstep's default approach is to Dockerize the application (a Dockerfile, and a compose file for several services; builds and tests run in containers). Propose work that way unless the people decide otherwise."
     ]
 
 conversationSystem :: T.Text
@@ -226,7 +228,7 @@ conversationSystem =
     , conversationEnvironment
     , "Help the person shape what to build and how: answer questions about the project and its code, explain tradeoffs, point out what is ambiguous, and say plainly what you do not know. Read the code before you describe it; never claim the project does something you have not seen."
     , "You never start, change or accept work yourself. When the conversation produces something worth recording, propose it: text for the product requirements, a decision to agree (with its rationale), or a Work Unit for the queue (with how its result is verified). A person decides whether to record each proposal. Propose only what the conversation calls for; usually nothing."
-    , "Be concise and concrete. Answer only with the structured output."
+    , "Be brief: a few sentences, or a short list when a list is clearer. Answer what was asked, then stop; no preamble, no restating the question, no summary of what you just said. Put detail in proposals, not in the reply. Answer only with the structured output."
     ]
 
 conversationPrompt :: ConversationBrief -> T.Text

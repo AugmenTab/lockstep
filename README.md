@@ -30,15 +30,31 @@ browser assets are files in `static/`, served by the executable
 ./lockstep stop       # stop Lockstep; data is kept
 ./lockstep build      # rebuild the service from this checkout
 ./lockstep folders    # apply the project folders Lockstep asked for, once
-./lockstep vm-image nodejs npm   # give the VMs Ubuntu packages a project needs (stop first)
+./lockstep vm-image nodejs npm   # give the VMs more Ubuntu packages, beside Docker (stop first)
 ```
 
-The VMs that do a project's work have no network: they have only the programs
-of their image (the pinned Ubuntu 24.04 cloud image: Python 3, Git, Bash).
-Before it asks the model anything, a run checks that the project's VM has every
-program its build and test commands start, and otherwise waits, naming what is
-missing. `vm-image` boots the pinned image once with a network to install
-exactly the packages named; `vm-image --pinned` goes back to the pinned image.
+The VMs that do a project's work run the pinned Ubuntu 24.04 cloud image with
+Docker's tools added (rootless Podman with its `docker` command and
+`docker compose`: each role's containers run as that role's own account, which
+cannot become root). Lockstep's default approach, and what the Engineers are
+told, is to Dockerize the application: its toolchain is pinned in its
+Dockerfile, and its builds and tests run in containers.
+
+The VMs reach the internet only through their egress boundary (a container,
+`lockstep-reset-vm-egress`, on 127.0.0.1 only): HTTPS and plain HTTP to the
+hosts in `.local/reset/vm-network.allow` (package registries and source hosts:
+Docker Hub and other container registries, npm, PyPI, crates.io, Go, Maven,
+RubyGems, GitHub, the Ubuntu, Debian and Alpine archives). Every other address
+is refused, and nothing on this computer or its network is reachable. Edit the
+file to allow more (one host per line, `*.example.com` for its subdomains); it
+applies when the next VM starts. `docker logs lockstep-reset-vm-egress` shows
+each connection allowed or refused.
+
+The first `start` prepares the VMs' image (several minutes, once). Before it
+asks the model anything, a run checks that the project's VM has every program
+its build and test commands start directly, and otherwise waits, naming what
+is missing. `vm-image` makes the image again with the packages named added;
+`vm-image --pinned` goes back to Docker's tools alone.
 
 `start` prepares everything it needs on first use (the build image, the
 service, its PostgreSQL via `scripts/db`), starts the service container, opens

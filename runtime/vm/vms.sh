@@ -24,9 +24,16 @@
 # process's command line names this VM's disk), never on a PID file alone.
 #
 # Each VM: QEMU with hardware virtualization, a copy-on-write disk over the
-# pinned Ubuntu image, user-mode networking with restrict=on (no route out of
-# the VM: no internet, no host services) and one forwarded port, 127.0.0.1 to
-# the VM's SSH, for the service. Its first boot (cloud-init) creates the user
+# VMs' image (the pinned Ubuntu image with Docker's tools, see vm_provision),
+# user-mode networking with restrict=on (no route out of the VM: no host
+# services, no address of its own on the internet) and two explicit forwards:
+# 127.0.0.1 to the VM's SSH, for the service, and from the VM's proxy address
+# (vm_proxy, 10.77.0.100:3128) to the VMs' egress boundary (vm-egress: the
+# provider's egress program, in its own container, published on 127.0.0.1
+# only), which passes only HTTPS (CONNECT) and plain HTTP to the hosts in
+# vm-network.allow (package registries and source hosts; the owner may edit
+# it). Every program in the VM is given that proxy (/etc/environment, which
+# sudo reads, apt's and the containers' configuration). Its first boot (cloud-init) creates the user
 # lockstep (the service's own SSH account, with sudo; no role runs as it), the
 # user engineer (the Implementer's tools; no sudo) and the user check (the
 # Planner's and Reviewer's read-only tools and the checks; no sudo), installs
@@ -36,13 +43,149 @@
 # (folders, credentials, Docker) is given to a VM; the provider's sign-in never
 # leaves the provider container.
 #
+# Docker in the VMs is Podman, rootless, with its docker command and compose:
+# each role's containers run as that role's own account, so no role can become
+# root or the other through them (a docker group would give it root).
+#
 # Derived from the Phase 5/6 QEMU backend (scripts/capsule/qemu-backend.sh),
-# without its egress proxy, Docker provisioning and audit records.
+# without its audit records.
 
 vm_dir=$data_dir/vm
 vm_image_url=https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img
 vm_image_digest=50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
 vm_first_port=${LOCKSTEP_VM_FIRST_PORT:-47500}
+# The VMs' egress boundary, on this computer's loopback only.
+vm_egress=lockstep-$instance-vm-egress
+vm_egress_port=${LOCKSTEP_VM_EGRESS_PORT:-$((vm_first_port - 1))}
+vm_allow=$data_dir/vm-network.allow
+# The VMs' own network (QEMU's user-mode network), and the proxy's address in
+# it: apart from 10.0.2.0/24, which slirp4netns (the containers' network) uses
+# inside the VM. (Podman's other choice, pasta, needs a default route the
+# restricted network does not give.)
+vm_net=10.77.0.0/24
+vm_proxy=http://10.77.0.100:3128
+# What every VMs' image holds beyond the pinned image (./lockstep vm-image adds more).
+vm_default_packages="podman podman-docker podman-compose uidmap fuse-overlayfs slirp4netns"
+
+# The hosts the VMs may reach, as the owner can edit them: one name per line
+# (a "*.DOMAIN" line allows DOMAIN's subdomains), # comments. Written with the
+# defaults the first time.
+vm_allow_defaults() {
+  cat <<'EOF'
+# Hosts Lockstep's VMs may reach (HTTPS on 443, plain HTTP on 80), through
+# their egress boundary. One name per line; "*.example.com" allows the
+# subdomains of example.com. Every other address is refused. Changes apply
+# when the next VM starts (or ./lockstep stop, then start).
+
+# Container registries
+*.docker.io
+*.docker.com
+ghcr.io
+pkg-containers.githubusercontent.com
+quay.io
+*.quay.io
+mcr.microsoft.com
+*.data.mcr.microsoft.com
+registry.k8s.io
+public.ecr.aws
+gcr.io
+mirror.gcr.io
+
+# JavaScript
+registry.npmjs.org
+registry.yarnpkg.com
+repo.yarnpkg.com
+nodejs.org
+
+# Python
+pypi.org
+files.pythonhosted.org
+
+# Rust
+crates.io
+index.crates.io
+static.crates.io
+static.rust-lang.org
+
+# Go
+proxy.golang.org
+sum.golang.org
+dl.google.com
+
+# Java
+repo.maven.apache.org
+repo1.maven.org
+plugins.gradle.org
+services.gradle.org
+downloads.gradle.org
+
+# Ruby, PHP, Dart
+rubygems.org
+index.rubygems.org
+repo.packagist.org
+pub.dev
+
+# Source hosts
+github.com
+api.github.com
+codeload.github.com
+objects.githubusercontent.com
+raw.githubusercontent.com
+release-assets.githubusercontent.com
+gitlab.com
+
+# Linux package archives (inside containers)
+ports.ubuntu.com
+archive.ubuntu.com
+security.ubuntu.com
+deb.debian.org
+security.debian.org
+dl-cdn.alpinelinux.org
+EOF
+}
+
+# The allowed list as the egress boundary takes it: each name on 443 and 80.
+vm_allow_targets() {
+  local line out=""
+  [ -f "$vm_allow" ] || vm_allow_defaults > "$vm_allow"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line=$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')
+    [[ $line =~ ^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || continue
+    out="$out,$line:443,$line:80"
+  done < "$vm_allow"
+  printf '%s' "${out#,}"
+}
+
+# The VMs' egress boundary, started if it is not running as the allowed list
+# now says: no capabilities, read-only, as nobody, published on 127.0.0.1 only.
+# Prints ok or a reason.
+vm_ensure_egress() {
+  local targets digest
+  targets=$(vm_allow_targets)
+  [ -n "$targets" ] || { echo "$vm_allow allows no host"; return; }
+  digest=$(printf '%s' "$targets" | shasum -a 256 2>/dev/null | cut -c 1-16 || true)
+  if [ "$(docker container inspect -f '{{.State.Running}} {{index .Config.Labels "lockstep.allow"}}' "$vm_egress" 2>/dev/null || true)" = "true $digest" ]; then
+    echo ok
+    return
+  fi
+  docker rm -f "$vm_egress" > /dev/null 2>&1 || true
+  docker run -d \
+    --name "$vm_egress" \
+    --label "lockstep.instance=$instance" \
+    --label "lockstep.allow=$digest" \
+    --network bridge \
+    --publish "127.0.0.1:$vm_egress_port:3128" \
+    --user 65534:65534 \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --read-only \
+    "$provider_image" /opt/lockstep/egress serve --listen 0.0.0.0:3128 --allow "$targets" --http \
+    >> "$log_dir/vm-egress.log" 2>&1 || { echo "the VMs' egress boundary did not start (see $log_dir/vm-egress.log)"; return; }
+  echo ok
+}
+
+vm_egress_running() { [ "$(docker container inspect -f '{{.State.Running}}' "$vm_egress" 2>/dev/null || echo false)" = true ]; }
 
 vm_sha() { shasum -a 256 "$1" 2>/dev/null | cut -d ' ' -f 1 || sha256sum "$1" | cut -d ' ' -f 1; }
 
@@ -157,6 +300,40 @@ write_files:
   - path: /opt/lockstep/instance
     permissions: "0644"
     content: $token
+  - path: /etc/environment
+    append: true
+    content: |
+      http_proxy=$vm_proxy
+      https_proxy=$vm_proxy
+      HTTP_PROXY=$vm_proxy
+      HTTPS_PROXY=$vm_proxy
+      no_proxy=localhost,127.0.0.1,::1
+      NO_PROXY=localhost,127.0.0.1,::1
+  - path: /etc/apt/apt.conf.d/95lockstep-proxy
+    permissions: "0644"
+    content: |
+      Acquire::http::Proxy "$vm_proxy";
+      Acquire::https::Proxy "$vm_proxy";
+  - path: /etc/containers/registries.conf.d/50-lockstep.conf
+    permissions: "0644"
+    content: |
+      unqualified-search-registries = ["docker.io"]
+      short-name-mode = "permissive"
+  - path: /etc/containers/containers.conf.d/50-lockstep.conf
+    permissions: "0644"
+    content: |
+      [containers]
+      http_proxy = true
+      [engine]
+      cgroup_manager = "cgroupfs"
+      events_logger = "file"
+      compose_providers = ["/usr/bin/podman-compose"]
+      compose_warning_logs = false
+      [network]
+      default_rootless_network_cmd = "slirp4netns"
+  - path: /etc/containers/nodocker
+    permissions: "0644"
+    content: ""
 EOF
   instance=$(vm_sha "$s/user-data" | cut -c 1-16)
   printf 'instance-id: lockstep-%s-%s\nlocal-hostname: lockstep-%s\n' "$1" "$instance" "$1" > "$s/meta-data"
@@ -175,13 +352,14 @@ vm_make_iso() { # FOLDER ISO
   [ -f "$2" ]
 }
 
-# The image VMs start from: the one ./lockstep vm-image provisioned from the
-# pinned image, if there is one, else the pinned image. Prints its path, or a
-# reason (a provisioned image that is not the one recorded is refused).
+# The image VMs start from: the one provisioned from the pinned image with the
+# default packages (and any ./lockstep vm-image added). Prints its path, or a
+# reason (one that is missing, lacks a default package or is not the one
+# recorded is refused).
 vm_backing() {
   local p=$vm_dir/provisioned
-  if [ ! -f "$p.img" ]; then
-    echo "$vm_dir/base.img"
+  if ! vm_image_current; then
+    echo "the VMs' image is not prepared; stop Lockstep (./lockstep stop) and start it again (./lockstep start) to prepare it"
   elif [ -f "$p.sha256" ] && [ ! -L "$p.img" ] && [ "$(vm_sha "$p.img")" = "$(cat "$p.sha256")" ]; then
     echo "$p.img"
   else
@@ -189,9 +367,30 @@ vm_backing() {
   fi
 }
 
+# Whether the provisioned image exists and holds every default package.
+vm_image_current() {
+  local p=$vm_dir/provisioned package
+  [ -f "$p.img" ] && [ -f "$p.packages" ] || return 1
+  for package in $vm_default_packages; do
+    grep -qx "$package" "$p.packages" || return 1
+  done
+}
+
+# The packages the provisioned image holds beyond the defaults.
+vm_extra_packages() {
+  local package
+  [ -f "$vm_dir/provisioned.packages" ] || return 0
+  while IFS= read -r package; do
+    case " $vm_default_packages " in
+      *" $package "*) ;;
+      *) [ -n "$package" ] && printf '%s\n' "$package" ;;
+    esac
+  done < "$vm_dir/provisioned.packages"
+}
+
 # Makes the provisioned image: the pinned image with these Ubuntu packages
-# installed, by booting it once with a network (the only time a VM has one)
-# and nothing of Lockstep's; it is checked to hold every package, cleaned for
+# installed, by booting it once with an unrestricted network (the only time
+# a VM has one) and nothing of Lockstep's; it is checked to hold every package, cleaned for
 # a first boot, and recorded with its digest and packages. Prints ok or a
 # reason. Its log is $vm_dir/image/serial.log.
 vm_provision() { # PACKAGE...
@@ -253,6 +452,16 @@ vm_pid() { # NAME
   esac
 }
 
+# The QEMU pid of some running VM of this installation, or nothing.
+vm_pid_any() {
+  local d
+  [ -d "$vm_dir" ] || return 0
+  for d in "$vm_dir"/*/; do
+    [ -d "$d" ] || continue
+    vm_pid "$(basename "$d")"
+  done | head -n 1
+}
+
 # Starts the VM (its disk made first if it has none). Prints ok or a reason. A
 # verifier slot is only ever started fresh for a lease: the one running is
 # this lease's start (the same token, as a later request naming it again
@@ -284,6 +493,10 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   [ "$backing" = "$vm_dir/base.img" ] || key="$backing $(cat "$vm_dir/provisioned.sha256")"
   # The disk's size is part of what it was made as: asked for at another size, it is made again at that size.
   key="$key ${disk}G"
+  # Each of the VM's connections to its proxy address is relayed to the egress boundary by its own nc.
+  command -v nc > /dev/null 2>&1 || { echo "nc (netcat) is not installed"; return; }
+  why=$(vm_ensure_egress)
+  [ "$why" = ok ] || { echo "$why"; return; }
   vm_prepare "$name"
   vm_write_access
   vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
@@ -303,7 +516,7 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
     -bios edk2-aarch64-code.fd -nodefaults -monitor none -display none \
     -serial "file:$d/serial.log" -drive "if=virtio,file=$d/disk.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$d/seed.iso" \
-    -netdev "user,id=n,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:$(cat "$d/port")-:22" \
+    -netdev "user,id=n,restrict=on,ipv6=off,net=$vm_net,hostfwd=tcp:127.0.0.1:$(cat "$d/port")-:22,guestfwd=tcp:${vm_proxy#http://}-cmd:nc 127.0.0.1 $vm_egress_port" \
     -device virtio-net-pci,netdev=n -device virtio-balloon-pci,free-page-reporting=on \
     -daemonize -pidfile "$d/qemu.pid" > "$d/qemu.log" 2>&1 8>&- 9>&- ||
     { echo "QEMU did not start (see $d/qemu.log)"; return; }
