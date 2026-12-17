@@ -41,6 +41,7 @@ import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (finally, throwString, tryAny)
 
 import Lockstep.Bard (BardScope (..), BardView (..), Covered (..), acknowledgeBriefing, askBriefing, briefingCovers, briefingOf, legacyRefusal, loadBard, sourceLimit)
+import Lockstep.BrowserSmokeTest qualified as Browser
 import Lockstep.Capacity
   ( AccountUse (..)
   , Authority (..)
@@ -116,7 +117,7 @@ import Lockstep.Projects (ProjectView (..), lockFolders, recheckProjectFolder)
 import Lockstep.ProviderAccount (authProgress, exchangeOf, runtimeOf)
 import Lockstep.Review (CommentInput (..), Result (..), Shown (..), addComment, loadResult, toggleMark)
 import Lockstep.Runs (artifactPath, sha256Hex)
-import Lockstep.Session (Owner (..), findOwner)
+import Lockstep.Session (Owner (..), findOwner, mintLaunchGrant)
 import Lockstep.Settings (saveNotifications)
 import Lockstep.Support.Engine
   ( ContractSpec (..)
@@ -205,6 +206,8 @@ tests =
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
     , testCase "R4: a remote repository is cloned only from a public HTTPS address; a clone that fails leaves its folder empty and says why" cloneIntake
     , testCase "R4: Approve & start puts the plan's work in Ready and the one scheduler starts its first unit" approveAndStart
+    , testCase "an unindexed capture prevents replay of its reply after upgrade" legacyCapture
+    , testCase "the Work Units a reply proposed are added to Ready and started in one step, in the reply's order" addsAndStartsFromTheConversation
     , testCase "R4: a reply in progress when the service restarts is interrupted, never resent by itself; the thread is kept" conversationRestart
     , testCase "R4: an adopted folder without Git is reviewed before anything is written; version control starts only as allowed, with what was reviewed" nonGitAdoption
     , testCase "R4 B1: a late plan never replaces a draft changed after it was asked for; a plan from revised requirements is approved only once confirmed against the revision shown" delayedProposal
@@ -3732,7 +3735,7 @@ talksAndRecords =
     assertEqual "a proposal of another kind is not a decision" 409 (replyStatus notADecision)
     recorded <- fmap DB.entity . documentsDecisions <$> documentsOf setup project
     assertEqual "as proposed, from this reply" [("A separate parser", Just (DB.entityKey reply))] [(decisionTitle d, decisionMessage d) | d <- recorded]
-    added <- talkTo setup project "add-work" [("message", replyKey), ("title", "Parser"), ("body", "Parse the input into tokens."), ("acceptance", "make test")]
+    added <- talkTo setup project "add-work" [("message", replyKey), ("proposal", "1"), ("title", "Parser"), ("body", "Parse the input into tokens."), ("acceptance", "make test")]
     assertEqual "the Work Unit is added" 303 (replyStatus added)
     unit <- unitNamed (setupService setup) project "Parser"
     assertEqual "to the Backlog, not started" Backlog =<< columnOf setup unit
@@ -3746,6 +3749,8 @@ talksAndRecords =
     assertEqual "nothing more is sent while a reply is open" 409 (replyStatus meanwhile')
     ThreadView open <- orville setup (loadThread project ProjectThread)
     answering' <- lastReply open
+    workingPage <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk")
+    assertBool "the page shows the Engineer at work, with when it was asked for the clock" ("data-working-since" `T.isInfixOf` replyBody workingPage)
     cancelled <- talkTo setup project "cancel" [("message", T.unpack (identityText (DB.entityKey answering')))]
     assertEqual "the reply is cancelled" 303 (replyStatus cancelled)
     ended <- lastReply =<< replied setup project ProjectThread
@@ -3797,6 +3802,8 @@ plansIntoTheQueue =
     assertBool "the Engineer was given the approved requirements" (L.any ("It adds two numbers" `T.isInfixOf`) prompted)
     draft <- maybe (assertFailure "no plan draft") pure . documentsPlanDraft =<< documentsOf setup project
     assertEqual "the reply links its draft" (Just (DB.entityKey draft)) (messagePlan (DB.entity reply))
+    talkPage' <- get service (Just (setupCookie setup)) (projectPath project <> "/talk")
+    assertBool "the reply offers to approve its draft and start" ("Approve plan" `T.isInfixOf` replyBody talkPage' && identityText (DB.entityKey draft) `T.isInfixOf` replyBody talkPage')
     o <- owner setup
     let
       inboxNow = orville setup (loadInbox (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)))
@@ -3851,36 +3858,189 @@ approveAndStart =
       service = setupService setup
     (project, _) <- readyProject setup "Started"
     approvesRequirements setup project "# Calculator\n\nIt adds two numbers given on the command line."
+    working <- newIORef False
+    release <- newIORef False
     script
       fixture
-      [ (Conversation, answering (Aeson.object ["summary" Aeson..= ("Parse, then add." :: T.Text), "units" Aeson..= [planUnitJson "parse" "1" "Parse input" [], planUnitJson "add" "2" "Add numbers" [("parse", "technical")]]]))
+      [ (Conversation, answering (engineerAnswer "One independent proposal." [proposalJson "work" "Review the parser" "Look over the parser."]))
+      , (Conversation, answering (Aeson.object ["summary" Aeson..= ("Parse, then add." :: T.Text), "units" Aeson..= [planUnitJson "parse" "1" "Parse input" [], planUnitJson "add" "2" "Add numbers" [("parse", "technical")]]]))
+      , (Conversation, heldUntil working release (answering (engineerAnswer "The follow-up is complete." [])))
       , (Planner, simpleContract "parse" "test -f parse.txt" "tests/parse.sh" ["parse.txt"])
+      , (Implementer, answering (implementerJson "implementation-problem" "The first approach failed. Retrying with the standard parser."))
       , (Implementer, candidate [("parse.txt", "parsed")])
       , (Reviewer, accept)
+      , (Planner, simpleContract "add" "test -f add.txt" "tests/add.sh" ["add.txt"])
+      , (Implementer, answering (implementerJson "decision-needed" "Should accepting negative values change the approved requirements?"))
       ]
+    sent <- talkTo setup project "send" [("body", "Any independent proposals?"), ("submission", "proposal")]
+    assertEqual "the proposal is requested" 303 (replyStatus sent)
+    _ <- replied setup project ProjectThread
     asked <- talkTo setup project "ask-plan" [("submission", "plan-1")]
     assertEqual "a plan is asked for" 303 (replyStatus asked)
     _ <- replied setup project ProjectThread
     draft <- maybe (assertFailure "no plan draft") pure . documentsPlanDraft =<< documentsOf setup project
-    approved <- planningDo setup project "approve-and-start" [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (planEdits (DB.entity draft)))]
-    assertEqual "the plan is approved and the Engineer started" 303 (replyStatus approved)
+    let
+      draftFields = [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (planEdits (DB.entity draft)))]
+      editFields = [("index", "1"), ("unit_key", "add"), ("phase", "1"), ("subphase", "2"), ("title", "Add two numbers"), ("description", "Add the values after parsing."), ("acceptance", "Verify the two-number sum."), ("requires", "parse")]
+    edited <- planningDo setup project "save-plan-unit" (draftFields <> editFields)
+    assertEqual "the displayed draft is edited" 303 (replyStatus edited)
+    stale <- planningDo setup project "approve-and-start" draftFields
+    assertEqual "the stale approval is refused" 409 (replyStatus stale)
+    assertBool "the stale form starts nothing" . L.null . queueUnits . viewQueue =<< loadView service project
+    o <- owner setup
+    grant <- orville setup (mintLaunchGrant o)
+    let
+      browser = Browser.step
+      str = Browser.str
+      waitFor label expression = browser "wait_for" [str "label" label, str "expression" expression]
+      open label path = browser "open" [str "label" label, str "url" ("http://127.0.0.1:" <> show (servicePort service) <> path)]
+      press selector = browser "press" [str "selector" selector]
+      typeIn selector value = browser "type" [str "selector" selector, str "text" value]
+      editor = "details[data-work-editor]:has(summary) textarea[name=body]"
+      proposalEditor = ".comm-context " <> editor
+      query :: String -> String
+      query selector = "document.querySelector(" <> show selector <> ")"
+      steps =
+        [ open "session" ("/session/new#" <> T.unpack grant)
+        , waitFor "signed_in" "location.hash === ''"
+        , open "talk" (projectPath project <> "/talk")
+        , waitFor "current_plan" (query ".conversation-plan" <> ".innerText.includes('Add two numbers') && " <> query ".conversation-plan" <> ".textContent.includes('Verify the two-number sum.') && " <> query ".conversation-plan" <> ".textContent.includes('parse')")
+        , typeIn "#conversation-input" "Can you confirm?"
+        , press "form.conversation-compose button[type=submit]"
+        , waitFor "followup_visible" "document.querySelector('.conversation-working') !== null"
+        , press ".comm-context details[data-work-editor] summary"
+        , typeIn proposalEditor "Keep this unsaved text."
+        , browser "eval" [str "label" "reading_position", str "expression" "document.querySelector('#conversation-transcript').scrollTop = 10; window.readingPosition = document.querySelector('#conversation-transcript').scrollTop"]
+        , waitFor "poll_settled" "document.querySelector('#conversation-transcript').textContent.includes('The follow-up is complete.')"
+        , waitFor "editor_kept" ("document.activeElement === " <> query proposalEditor <> " && " <> query proposalEditor <> ".value.includes('Keep this unsaved text.') && document.querySelector('#conversation-transcript').scrollTop === window.readingPosition")
+        , press ".conversation-plan button[formaction]"
+        , waitFor "approved" "document.querySelector('.conversation-plan') === null"
+        ]
+      releaseReply = do
+        untilWithin 30 "the browser follow-up to be in progress" (readIORef working)
+        threadDelay 5000000
+        atomicModifyIORef' release (const (True, ()))
+    _ <- withAsync releaseReply (const (Browser.drive steps))
     parse <- unitNamed service project "Parse input"
-    add <- unitNamed service project "Add numbers"
+    add <- unitNamed service project "Add two numbers"
     -- The one scheduler takes the plan's work in its order: the prerequisite first, the dependent unit waits.
     untilWithin 30 "the first unit's run to start" (not . L.null <$> runsOf setup parse)
-    assertBool "the dependent unit has no run while its prerequisite is not done" . L.null =<< runsOf setup add
     key <-
       runsOf setup parse >>= \found -> case found of
         [r] -> pure (DB.entityKey r)
         _ -> assertFailure "one run was expected"
     untilWithin 60 "the run to finish its work" ((== Accepted) . E.runStage <$> runOf setup key)
-    assertBool "the dependent unit still waits: its prerequisite awaits the person" . L.null =<< runsOf setup add
-    o <- owner setup
+    untilWithin 30 "the technical dependent to start without human acceptance" (not . L.null <$> runsOf setup add)
+    assertEqual "the prerequisite still awaits human acceptance" InReview =<< columnOf setup parse
+    next <-
+      runsOf setup add >>= \found -> case found of
+        [r] -> pure (DB.entityKey r)
+        _ -> assertFailure "one dependent run was expected"
+    held <- reaches setup next Attention
+    assertBool "the consequential question waits for a person" ("accepting negative values" `T.isInfixOf` E.runMessage held)
+    assertEqual "the first unit retried and the second asked a question" 3 . L.length =<< promptsTo fixture Implementer
+    result <- acceptedOf =<< runOf setup key
+    assertEqual "a human accepts the first result separately" (Right ()) =<< accepts setup parse (Decided key result)
+    assertEqual "human acceptance completes the prerequisite" Done =<< columnOf setup parse
+    assertEqual "the second unit still needs an answer" Attention . E.runStage =<< runOf setup next
     entries <- orville setup (loadInbox (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)))
     assertEqual
       "the plan's entry says the Engineer was started"
       ["Approved, and the Engineer started"]
       [noticeResolution (DB.entity (entryNotice e)) | e <- entries, noticeKind (DB.entity (entryNotice e)) == NoticePlan]
+
+legacyCapture :: Assertion
+legacyCapture =
+  withEngine $ \setup -> do
+    let
+      service = setupService setup
+      proposals = [proposalJson "work" "Parse input" "Parse a file.", proposalJson "work" "Print output" "Print a file."]
+    (project, _) <- readyProject setup "Legacy"
+    script (setupFixture setup) [(Conversation, answering (engineerAnswer "Two proposals." proposals))]
+    _ <- talkTo setup project "send" [("body", "What next?"), ("submission", "legacy")]
+    reply <- lastReply =<< replied setup project ProjectThread
+    let
+      message = DB.entityKey reply
+      fields = [("message", T.unpack (identityText message))]
+      selected = fields <> [("proposal", "0"), ("title", "Edited before upgrade"), ("body", "Different text.")]
+    captured <- talkTo setup project "add-work" selected
+    assertEqual "captured to Backlog" 303 (replyStatus captured)
+    unit <- unitNamed service project "Edited before upgrade"
+    o <- owner setup
+    original <- maybe (assertFailure "missing capture") (pure . DB.entity) =<< orville setup (O.findEntity DB.workUnitTable unit)
+    let
+      legacy = WorkUnit.ConversationSource (DB.entityKey (ownerHuman o)) message Nothing
+    orville setup (O.updateEntity DB.workUnitTable unit original {WorkUnit.workUnitSource = legacy})
+    before <- orville setup (engineerOf project)
+    for_ [("add-and-start", selected), ("add-all-and-start", fields)] $ \(action, form) -> do
+      refused <- talkTo setup project action form
+      assertEqual "an ambiguous capture prevents automatic additions" 409 (replyStatus refused)
+      assertBool "the owner can reconcile the queue manually" ("before proposal tracking" `T.isInfixOf` replyBody refused)
+    assertEqual "the original capture is preserved" [unit] . fmap DB.entityKey . queueUnits . viewQueue =<< loadView service project
+    assertEqual "the capture stays in Backlog" Backlog =<< columnOf setup unit
+    let
+      intent = fmap (Engineer.engineerIntentRevision . DB.entity)
+    assertEqual "no start was issued" (intent before) . intent =<< orville setup (engineerOf project)
+
+{- | The Work Units a reply proposed are added and started in one step: all of
+them, in the reply's order, into Ready with the Engineer started.
+-}
+addsAndStartsFromTheConversation :: Assertion
+addsAndStartsFromTheConversation =
+  withEngine $ \setup -> do
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+    (project, _) <- readyProject setup "Proposed"
+    script
+      fixture
+      [
+        ( Conversation
+        , answering
+            ( engineerAnswer
+                "Two independent tasks."
+                [ proposalJson "work" "Parse input" "Parse the input into tokens."
+                , proposalJson "decision" "A separate parser" "Parse before evaluating."
+                , proposalJson "work" "Add numbers" "Add numbers through the existing API."
+                ]
+            )
+        )
+      , (Planner, simpleContract "parse" "test -f parse.txt" "tests/parse.sh" ["parse.txt"])
+      , (Implementer, candidate [("parse.txt", "parsed")])
+      , (Reviewer, accept)
+      ]
+    sent <- talkTo setup project "send" [("body", "What first?"), ("submission", "first")]
+    assertEqual "the message is sent" 303 (replyStatus sent)
+    reply <- lastReply =<< replied setup project ProjectThread
+    page <- get service (Just (setupCookie setup)) (projectPath project <> "/talk")
+    assertBool "each proposed Work Unit can be added and started" ("/talk/add-and-start" `T.isInfixOf` replyBody page)
+    assertBool "and all of them at once" ("/talk/add-all-and-start" `T.isInfixOf` replyBody page && "Add all 2 Work Units" `T.isInfixOf` replyBody page)
+    assertBool "nothing is queued before the person acts" . L.null . queueUnits . viewQueue =<< loadView service project
+    let
+      messageFields = [("message", T.unpack (identityText (DB.entityKey reply)))]
+      firstFields = messageFields <> [("proposal", "0"), ("title", "Parse input"), ("body", "Parse a file.")]
+    invalid <- talkTo setup project "add-and-start" (messageFields <> [("proposal", "0"), ("title", " ")])
+    assertEqual "a Work Unit without a title is refused" 409 (replyStatus invalid)
+    first <- talkTo setup project "add-and-start" firstFields
+    assertEqual "one proposal is added" 303 (replyStatus first)
+    added <- talkTo setup project "add-all-and-start" messageFields
+    assertEqual "the batch discloses the skipped proposal" 200 (replyStatus added)
+    assertBool "the batch names the already added Work Unit" ("Already added: Parse input" `T.isInfixOf` replyBody added)
+    parse <- unitNamed service project "Parse input"
+    add <- unitNamed service project "Add numbers"
+    columns <- traverse (columnOf setup) [parse, add]
+    assertBool ("none waits in the Backlog: " <> show columns) (Backlog `L.notElem` columns)
+    assertEqual "only the proposed Work Units, not the decision" 2 . L.length . queueUnits . viewQueue =<< loadView service project
+    assertEqual "the Engineer is started" (Just Schedule.Running) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
+    untilWithin 30 "the first proposed unit's run to start" (not . L.null <$> runsOf setup parse)
+    paused <- post service (Just (setupCookie setup)) (projectPath project <> "/engineering/pause") []
+    assertEqual "the Engineer is paused" 303 (replyStatus paused)
+    again <- talkTo setup project "add-work" firstFields
+    assertEqual "the edited Backlog form cannot repeat the same proposal" 409 (replyStatus again)
+    replay <- talkTo setup project "add-all-and-start" messageFields
+    assertEqual "a batch replay adds nothing" 409 (replyStatus replay)
+    assertEqual "replay keeps the Engineer paused" (Just Schedule.Paused) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
+    assertEqual "replays created no duplicates" 2 . L.length . queueUnits . viewQueue =<< loadView service project
 
 {- | A reply being answered when the service stops is interrupted, never sent
 again by itself; the thread before it is kept, and the person can send it again.

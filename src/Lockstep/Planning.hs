@@ -22,6 +22,7 @@ module Lockstep.Planning
   , recordDecision
   , withdrawDecision
   , startPlanDraft
+  , planDraft
   , PlanBasis (..)
   , currentBasis
   , basisChanges
@@ -33,7 +34,8 @@ module Lockstep.Planning
   , approvePlan
   , discardPlan
   , recordProposedPlan
-  , addProposedUnit
+  , ProposedUnit (..)
+  , addProposedUnits
   , linkedUnits
   ) where
 
@@ -66,7 +68,7 @@ import Lockstep.Data.Planning
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Engine (setIntent)
-import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId, WorkUnitId)
+import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId)
 import Lockstep.Kernel.Plan (Change (..), EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcile)
 import Lockstep.Kernel.Plan qualified as Plan
 import Lockstep.Kernel.Queue (Column (..))
@@ -651,9 +653,50 @@ plannedUnit change =
  where
   entry = changeEntry change
 
--- | A Work Unit the Engineer proposed in the conversation, added to Backlog by the person.
-addProposedUnit :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> T.Text -> T.Text -> T.Text -> m (Either T.Text WorkUnitId)
-addProposedUnit human project message title description acceptance =
-  case WorkUnit.workUnitTitleFromText (T.strip title) of
-    Left problem -> pure (Left (T.pack problem))
-    Right t -> createUnitFrom (WorkUnit.ConversationSource human message) project (NewUnit t (T.strip description) (T.strip acceptance) Backlog)
+-- | A Work Unit the Engineer proposed: its title, description and acceptance requirements.
+data ProposedUnit
+  = ProposedUnit
+  { proposedIndex :: Maybe Int32
+  , proposedTitle :: T.Text
+  , proposedDescription :: T.Text
+  , proposedAcceptance :: T.Text
+  }
+
+{- | Work Units the Engineer proposed in the conversation, added by the person
+in the order given, all or none: to Backlog, or (started) to Ready with the
+Engineer set to work, in one transaction.
+-}
+addProposedUnits :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> Bool -> [ProposedUnit] -> m (Either T.Text [T.Text])
+addProposedUnits human project message start proposed =
+  O.withTransaction $ do
+    lockProject project
+    queue <- loadQueue project
+    let
+      sources = fmap (WorkUnit.workUnitSource . DB.entity) (queueUnits queue)
+      used = [index | WorkUnit.ConversationSource _ origin (Just index) <- sources, origin == message]
+      (already, pending) = L.partition (maybe False (`L.elem` used) . proposedIndex) proposed
+      skipped = fmap proposedTitle already
+      -- Older captures have no proposal identity. Edited text cannot identify them.
+      legacy = [origin | WorkUnit.ConversationSource _ origin Nothing <- sources]
+      validate
+        | message `L.elem` legacy && L.any (isJust . proposedIndex) proposed =
+            Left (T.pack "A Work Unit was already added from this reply before proposal tracking. Review the queue and add any missing work as a new direct request.")
+        | otherwise = traverse newUnit pending
+    case validate of
+      Left problem -> pure (Left problem)
+      Right []
+        | L.null already -> pure (Left (T.pack "There is no Work Unit to add."))
+        | otherwise -> pure (Left (T.pack "Already added: " <> T.intercalate (T.pack ", ") skipped))
+      Right units -> do
+        made <- traverse (uncurry add) (L.zip pending units)
+        case sequenceA made of
+          Left reason -> pure (Left reason)
+          Right _ -> do
+            when start (setIntent human project Schedule.Running)
+            pure (Right skipped)
+ where
+  add p = createUnitFrom (WorkUnit.ConversationSource human message (proposedIndex p)) project
+  newUnit p =
+    case WorkUnit.workUnitTitleFromText (T.strip (proposedTitle p)) of
+      Left problem -> Left (T.pack problem)
+      Right t -> Right (NewUnit t (T.strip (proposedDescription p)) (T.strip (proposedAcceptance p)) (if start then Ready else Backlog))

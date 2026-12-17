@@ -421,11 +421,17 @@ data TalkAction
   | CaptureRequirementAction
   | CaptureDecisionAction
   | AddWorkAction
+  | -- | the Work Unit into Ready, and the Engineer started
+    AddStartWorkAction
+  | -- | every Work Unit the reply proposed into Ready, and the Engineer started
+    AddAllStartWorkAction
   deriving (Bounded, Enum, Eq)
 
 talkActionText :: TalkAction -> T.Text
 talkActionText action =
   case action of
+    AddStartWorkAction -> "add-and-start"
+    AddAllStartWorkAction -> "add-all-and-start"
     SendAction -> "send"
     AskPlanAction -> "ask-plan"
     CancelReplyAction -> "cancel"

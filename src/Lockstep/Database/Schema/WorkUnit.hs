@@ -37,6 +37,7 @@ workUnitTable =
   O.addTableConstraints
     [ O.uniqueConstraint (O.fieldName workUnitProjectField :| [O.fieldName Entity.entityIdField])
     , O.uniqueConstraint (O.fieldName workUnitProjectField :| [O.fieldName workUnitPlanEntryField])
+    , O.uniqueConstraint (O.fieldName sourceMessageField :| [O.fieldName sourceProposalField])
     ]
     . O.addTableIndexes
       [ O.nonUniqueIndex (O.fieldName workUnitProjectField :| [O.fieldName WorkUnit.columnField, O.fieldName WorkUnit.positionField])
@@ -100,13 +101,14 @@ sourceMarshaller =
       <*> O.marshallField WorkUnit.workSourceHuman (O.prefixField "requested_by" humanIdField)
       <*> O.marshallField planOf (O.nullableField (identityField "source_plan_id"))
       <*> O.marshallField entryOf workUnitPlanEntryField
-      <*> O.marshallField messageOf (O.nullableField (identityField "source_message_id"))
+      <*> O.marshallField messageOf sourceMessageField
+      <*> O.marshallField proposalOf sourceProposalField
  where
   kindOf source =
     case source of
       WorkUnit.DirectRequest _ -> DirectRequestSource
       WorkUnit.PlanSource {} -> PlanEntrySource
-      WorkUnit.ConversationSource _ _ -> ConversationMessageSource
+      WorkUnit.ConversationSource {} -> ConversationMessageSource
   planOf source =
     case source of
       WorkUnit.PlanSource _ plan _ -> Just plan
@@ -117,14 +119,26 @@ sourceMarshaller =
       _ -> Nothing
   messageOf source =
     case source of
-      WorkUnit.ConversationSource _ message -> Just message
+      WorkUnit.ConversationSource _ message _ -> Just message
       _ -> Nothing
-  toSource kind human plan entry message =
-    case (kind, plan, entry, message) of
-      (DirectRequestSource, Nothing, Nothing, Nothing) -> Right (WorkUnit.DirectRequest human)
-      (PlanEntrySource, Just p, Just e, Nothing) -> Right (WorkUnit.PlanSource human p e)
-      (ConversationMessageSource, Nothing, Nothing, Just m) -> Right (WorkUnit.ConversationSource human m)
+  proposalOf source =
+    case source of
+      WorkUnit.ConversationSource _ _ proposal -> proposal
+      _ -> Nothing
+  toSource kind human plan entry message proposal =
+    case (kind, plan, entry, message, proposal) of
+      (DirectRequestSource, Nothing, Nothing, Nothing, Nothing) -> Right (WorkUnit.DirectRequest human)
+      (PlanEntrySource, Just p, Just e, Nothing, Nothing) -> Right (WorkUnit.PlanSource human p e)
+      (ConversationMessageSource, Nothing, Nothing, Just m, index) -> Right (WorkUnit.ConversationSource human m index)
       _ -> Left "a Work Unit's source does not match its kind"
+
+sourceMessageField :: O.FieldDefinition O.Nullable (Maybe MessageId)
+sourceMessageField =
+  O.nullableField (identityField "source_message_id")
+
+sourceProposalField :: O.FieldDefinition O.Nullable (Maybe Int32)
+sourceProposalField =
+  O.nullableField (O.integerField "source_proposal_index")
 
 {- | The plan entry a unit was made from: one unit per entry key per project
 (the table's unique constraint), so approving a plan twice never makes two.

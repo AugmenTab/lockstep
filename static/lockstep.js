@@ -130,13 +130,113 @@
     }
   });
 
-  // The conversation keeps its newest message in view.
-  function scrollTranscript(root) {
-    var transcript = (root.id === 'conversation-transcript') ? root : root.querySelector && root.querySelector('#conversation-transcript');
-    if (transcript) { transcript.scrollTop = transcript.scrollHeight; }
+  // A part of a page that asks the server again every few seconds is replaced
+  // only when the server's answer for it differs from what it last sent: an
+  // unchanged answer leaves the part, its scroll place and its focus alone.
+  var lastSent = {};
+
+  function remember(root) {
+    var parts = [];
+    if (root.matches && root.matches('[hx-trigger^="every"][id]')) { parts.push(root); }
+    if (root.querySelectorAll) { root.querySelectorAll('[hx-trigger^="every"][id]').forEach(function (p) { parts.push(p); }); }
+    parts.forEach(function (p) { lastSent[p.id] = p.outerHTML; });
   }
 
-  document.addEventListener('htmx:load', function (event) { initBoard(event.target); scrollTranscript(event.target); });
-  document.addEventListener('DOMContentLoaded', function () { scrollTranscript(document); });
-  document.addEventListener('DOMContentLoaded', function () { initBoard(document); });
+  document.addEventListener('htmx:beforeSwap', function (event) {
+    var target = event.detail.target;
+    var trigger = target && target.getAttribute && target.getAttribute('hx-trigger');
+    if (!trigger || trigger.indexOf('every') !== 0 || !target.id) { return; }
+    var page = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
+    var next = page.getElementById(target.id);
+    if (next && lastSent[target.id] === next.outerHTML) {
+      event.detail.shouldSwap = false;
+      return;
+    }
+    // What the server sent, not the page's copy: htmx marks the page's copy while it works.
+    if (next) { lastSent[target.id] = next.outerHTML; }
+    if (target.id === 'conversation-transcript') {
+      keptEditors = captureEditors(target);
+      keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
+    }
+  });
+
+  // The conversation keeps its newest message in view, unless the person
+  // scrolled up to read an earlier one.
+  var keptScroll = null;
+  var keptEditors = null;
+
+  function captureEditors(transcript) {
+    var editors = new Map();
+    transcript.querySelectorAll('details[data-work-editor][open]').forEach(function (editor) {
+      var fields = Array.from(editor.querySelectorAll('input:not([type=hidden]), textarea'));
+      var focus = fields.indexOf(document.activeElement);
+      editors.set(editor.dataset.workEditor, {
+        values: fields.map(function (field) { return field.value; }),
+        focus: focus,
+        selection: focus < 0 ? null : [fields[focus].selectionStart, fields[focus].selectionEnd, fields[focus].selectionDirection]
+      });
+    });
+    return editors;
+  }
+
+  function restoreEditors(transcript) {
+    if (!keptEditors) { return; }
+    transcript.querySelectorAll('details[data-work-editor]').forEach(function (editor) {
+      var saved = keptEditors.get(editor.dataset.workEditor);
+      if (!saved) { return; }
+      editor.open = true;
+      var fields = editor.querySelectorAll('input:not([type=hidden]), textarea');
+      fields.forEach(function (field, index) { field.value = saved.values[index]; });
+      if (saved.focus >= 0) {
+        var field = fields[saved.focus];
+        field.focus({ preventScroll: true });
+        field.setSelectionRange.apply(field, saved.selection);
+      }
+    });
+    keptEditors = null;
+  }
+
+  function scrollTranscript(root) {
+    var transcript = (root.id === 'conversation-transcript') ? root : root.querySelector && root.querySelector('#conversation-transcript');
+    if (!transcript) { return; }
+    restoreEditors(transcript);
+    if (keptScroll && !keptScroll.atEnd) {
+      transcript.scrollTop = keptScroll.top;
+    } else {
+      transcript.scrollTop = transcript.scrollHeight;
+    }
+    keptScroll = null;
+  }
+
+  // How long the Engineer has been at a reply, counted here between the
+  // server's answers.
+  function elapsedText(since) {
+    var seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
+    var minutes = Math.floor(seconds / 60);
+    var rest = seconds % 60;
+    return minutes + ':' + (rest < 10 ? '0' : '') + rest;
+  }
+
+  function tickWorking() {
+    document.querySelectorAll('[data-working-since]').forEach(function (el) {
+      var since = Date.parse(el.getAttribute('data-working-since'));
+      var clock = el.querySelector('[data-elapsed]');
+      if (clock && !isNaN(since)) { clock.textContent = elapsedText(since); }
+    });
+  }
+  setInterval(tickWorking, 1000);
+
+  function loaded(root) {
+    initBoard(root);
+    scrollTranscript(root);
+    tickWorking();
+  }
+
+  document.addEventListener('htmx:load', function (event) {
+    // A new page (a followed link or a sent form): only its own parts are remembered.
+    if (event.target === document.body) { lastSent = {}; remember(document.body); }
+    loaded(event.target);
+  });
+  // The page as the server sent it, before anything here changes it.
+  document.addEventListener('DOMContentLoaded', function () { remember(document); loaded(document); });
 })();
