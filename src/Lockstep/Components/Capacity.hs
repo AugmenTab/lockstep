@@ -428,7 +428,7 @@ accountPanel now (entity, use) =
           Just since ->
             E.div
               []
-              [ summaryRow "Held" ("since " <> utc since <> " \183 the provider kept saying the account reached a limit, so nothing is sent on it")
+              [ summaryRow "Held" (fromMaybe ("since " <> utc since <> " \183 the provider kept saying the account reached a limit, so nothing is sent on it") (S.accountIncident account))
               , postForm (Common.providerActionLink key ReleaseHoldAction) [E.button [submitType, classes "outline"] [E.text "Release the hold"]]
               ]
       , maybe
@@ -513,8 +513,8 @@ inherited, as each hint says. Options a provider does not offer are refused
 when saved, each saying why.
 -}
 roleFields :: [DB.Entity S.ProviderAccount] -> Maybe [S.RoleOverride] -> (Role -> T.Text) -> [Child grandparent]
-roleFields accounts overrides inherited =
-  activityFields False accounts overrides inherited
+roleFields =
+  activityFields False
 
 activityFields :: Bool -> [DB.Entity S.ProviderAccount] -> Maybe [S.RoleOverride] -> (Role -> T.Text) -> [Child grandparent]
 activityFields defaults accounts overrides inherited =

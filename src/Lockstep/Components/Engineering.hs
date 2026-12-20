@@ -23,15 +23,16 @@ import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Types qualified as HTML
 import Brigid.Types qualified as B
+import Data.Char (isAlphaNum)
 import Data.List qualified as L
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Text.Show (show)
 
 import Lockstep.Capacity (EngineerState (..))
-import Lockstep.Components.Attributes (classes, elementId, hx, idSelector, submitType)
+import Lockstep.Components.Attributes (buttonType, classes, elementId, hx, idSelector, submitType)
 import Lockstep.Components.Capacity (decisionText, roleFields, skippedText, stopButton)
 import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Components.Review (ReviewContext, reviewSections)
@@ -526,7 +527,7 @@ in or out with the CLI's own flow, in the account's own runtime.
 providerSettings :: DB.Entity S.ProviderAccount -> Account -> [Child grandparent]
 providerSettings entity account =
   [ E.div
-      ([classes "panel", A.id (panelId "account")] <> polling (panelId "account") (anyRunning && not standingStill))
+      ([classes "panel", A.id (panelId "account"), hx "history" "false", hx "sync" "this:replace"] <> if anyRunning && not standingStill then polling (panelId "account") True else [hx "target" (idSelector (panelId "account")), hx "select" ("div" <> idSelector (panelId "account")), hx "swap" "outerHTML show:none"])
       ( [ E.div
             [classes "run-top"]
             [ E.h2 [] [E.text (S.accountLabel stored)]
@@ -586,7 +587,8 @@ providerSettings entity account =
   polling target refreshing =
     if refreshing
       then
-        [ hx "get" (Common.linkText (Common.settingsSectionLink Providers))
+        [ hx "target" "this"
+        , hx "get" (Common.linkText (Common.settingsSectionLink Providers))
         , hx "trigger" "every 2s"
         , hx "select" (idSelector target)
         , hx "swap" "outerHTML"
@@ -594,6 +596,12 @@ providerSettings entity account =
       else []
   signInBody check =
     case (checkEnding check, signInAddress (checkOutput check)) of
+      (Just _, _)
+        | provider == Codex && S.accountAuthChange stored == Just (checkName check) && isNothing (S.accountAuthClosedAt stored) ->
+            [ E.form
+                [A.id progressId, A.customAttribute "method" "post", A.action (action CheckStatusAction), hx "post" (Common.linkText (action CheckStatusAction)), hx "trigger" "load delay:250ms"]
+                [hiddenField F.signInField (checkName check), E.button [submitType] [E.text "Checking sign-in…"]]
+            ]
       (Just ending, _) -> [E.p [classes "small", A.id progressId] [E.text ("This sign-in has ended: " <> endingText ending <> ". Press Check again above to see whether the account is signed in.")]]
       (Nothing, Nothing) -> [E.pre [classes "signin-output"] [E.text (if T.null (checkOutput check) then "Starting\8230" else checkOutput check)]]
       (Nothing, Just address) ->
@@ -609,7 +617,9 @@ providerSettings entity account =
                   ]
               ]
             Codex ->
-              [ E.pre [classes "signin-output"] [E.text (checkOutput check)]
+              [ case L.find (\word -> T.length word == 9 && T.take 1 (T.drop 4 word) == "-" && T.all isAlphaNum (T.filter (/= '-') word) && T.count "-" word == 1) (T.words (checkOutput check)) of
+                  Nothing -> E.pre [classes "signin-output"] [E.text (checkOutput check)]
+                  Just code -> E.div [classes "device-code"] [E.pre [classes "signin-output"] [E.text code], E.button [buttonType, classes "copy-device"] [E.text "Copy code"], E.span [classes "copy-result"] []]
               , E.p
                   ([classes "small", A.id progressId] <> polling progressId True)
                   [E.text "Waiting for you to finish on OpenAI's page. This line updates by itself; the code above stays as it is."]

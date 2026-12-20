@@ -87,6 +87,7 @@ import Lockstep.Capacity
   , providerAccounts
   , recordProviderLimit
   , recordSignInNeeded
+  , saveAccountOf
   )
 import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.Conversation
@@ -699,6 +700,9 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
         , E.invocationReported = Just (E.usageReportOf (roleUsage result))
         , E.invocationCostMicros = roleCostMicros result
         }
+    when (outcome == E.OutcomeFailed && T.isInfixOf "Codex integration failure:" detail) $
+      for_ account $
+        \a -> saveAccountOf a (\row -> row {S.accountIncident = Just "Codex tool integration failed. Check the runtime and bridge before releasing the hold in Settings.", S.accountHeldSince = Just now})
     when signedOut (for_ account recordSignInNeeded)
     case account of
       Just _ | signedOut -> pure ()

@@ -447,7 +447,9 @@ instance Orb.HasHandler ProviderActionPost where
                   Right () -> (name <$) <$> publishAuthChange key name (launchAuth directory runtime kind operation)
             done <-
               case action of
-                CheckStatusAction -> checked
+                CheckStatusAction
+                  | not (T.null (providerFormSignIn form)) && Just (providerFormSignIn form) /= S.accountAuthChange stored -> pure (Left (T.pack "This sign-in was replaced."))
+                  | otherwise -> checked
                 SignInAction -> void <$> changing SigningIn
                 {- The code goes only to the sign-in the page showed it from,
                 while that is still the account's last, published and not
@@ -467,7 +469,14 @@ instance Orb.HasHandler ProviderActionPost where
                     Right name -> do
                       ended <- liftIO (awaitAuth runtime name)
                       if ended then checked else pure (Right ())
-                ReleaseHoldAction -> Right () <$ releaseHoldOf key
+                ReleaseHoldAction ->
+                  case S.accountIncident stored of
+                    Nothing -> Right () <$ releaseHoldOf key
+                    Just _ -> do
+                      said <- liftIO (checkSignIn directory runtime kind)
+                      case said of
+                        Right True -> Right () <$ releaseHoldOf key
+                        _ -> pure (Left (T.pack "Confirm sign-in before releasing the integration hold."))
                 DisconnectAction -> Right () <$ disconnectAccount key
                 ReconnectAction -> Right () <$ reconnectAccount key
                 SaveAccountAction ->

@@ -2,6 +2,7 @@ module Lockstep.RoutingTest
   ( tests
   ) where
 
+import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Text qualified as T
