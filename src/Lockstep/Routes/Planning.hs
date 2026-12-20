@@ -39,9 +39,11 @@ import Lockstep.Planning
   , rebasePlan
   , recordDecision
   , removePlanUnit
+  , reviewedQueue
   , savePlanUnit
   , saveRequirements
   , startPlanDraft
+  , startStaged
   , withdrawDecision
   )
 import Lockstep.Projects (ProjectView (..))
@@ -102,7 +104,9 @@ planningPost =
 -- | Every field a planning form sends; each action reads the ones it needs.
 data PlanningForm
   = PlanningForm
-  { formDraft :: Maybe T.Text
+  { formIntent :: Maybe Int32
+  , formQueue :: Maybe Int32
+  , formDraft :: Maybe T.Text
   , formEdits :: Maybe Int32
   , formBody :: T.Text
   , formFileName :: T.Text
@@ -131,7 +135,9 @@ instance Orb.HasHandler PlanningPost where
     formHandler
       "Planning.Change"
       ( PlanningForm
-          <$> V.optional F.draftField V.text
+          <$> V.optional F.revisionField V.integral
+          <*> V.optional F.queueRevisionField V.integral
+          <*> V.optional F.draftField V.text
           <*> V.optional F.editsField V.integral
           <*> V.optionalText F.bodyField
           <*> V.optionalText F.fileNameField
@@ -172,7 +178,9 @@ sectionOf action =
 
 change :: Owner -> ProjectView -> PlanningAction -> PlanningForm -> Respond
 change owner view action form = do
-  outcome <- O.withTransaction (perform action)
+  outcome <- O.withTransaction $ do
+    valid <- if action == ApproveStartAction || action == StartStagedAction then reviewedQueue project (formIntent form) (formQueue form) else pure True
+    if valid then perform action else pure (Left stale)
   case outcome of
     Right () ->
       redirect $
@@ -232,6 +240,7 @@ change owner view action form = do
           Just decisions' -> withShown parseIdentity (\(key, edits) -> rebasePlan project key edits (formShownRequirements form) decisions')
       ApprovePlanAction ->
         withShown parseIdentity (\(key, edits) -> approvePlan human project key edits ApproveQueue)
+      StartStagedAction -> maybe (pure (Left stale)) (startStaged human project) (formDraft form >>= parseIdentity)
       ApproveStartAction ->
         withShown parseIdentity (\(key, edits) -> approvePlan human project key edits ApproveStart)
       DiscardPlanAction ->

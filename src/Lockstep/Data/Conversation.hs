@@ -39,7 +39,7 @@ module Lockstep.Data.Conversation
   , engineerAnswerSchema
   , maxMessageLength
   , maxProposals
-  , boundedProposals
+  , validProposals
   ) where
 
 import Data.List qualified as L
@@ -262,7 +262,7 @@ engineerAnswerSchema =
     . FC.object
     $ FC.constructor EngineerAnswer
       #+ FC.required "reply" answerReply (described "Your reply, in plain prose (Markdown lists and short code spans are fine)." FC.text)
-      #+ FC.required "proposals" answerProposals (described "At most 5 concrete proposals, only when the conversation calls for them; usually none." proposalsSchema)
+      #+ FC.required "proposals" answerProposals (described "At most 60 independent suggestions. Use a plan for dependent work. Return concrete proposals, only when the conversation calls for them; usually none." proposalsSchema)
 
 -- | The longest message a person sends, in characters.
 maxMessageLength :: Int
@@ -271,14 +271,15 @@ maxMessageLength =
 
 maxProposals :: Int
 maxProposals =
-  5
+  60
 
--- | At most 'maxProposals', each with a title and text, cut to sensible lengths.
-boundedProposals :: [Proposal] -> [Proposal]
-boundedProposals =
-  L.take maxProposals
-    . fmap (\p -> p {proposalTitle = T.take 200 (T.strip (proposalTitle p)), proposalText = T.take 8000 (proposalText p), proposalAcceptance = T.take 8000 <$> proposalAcceptance p})
-    . L.filter (\p -> not (T.null (T.strip (proposalTitle p))) && not (T.null (T.strip (proposalText p))))
+-- | Validate the whole reply before assigning any proposal indexes.
+validProposals :: [Proposal] -> Bool
+validProposals proposals =
+  L.length proposals <= maxProposals && L.all valid proposals
+ where
+  present limit value = not (T.null (T.strip value)) && T.length value <= limit
+  valid p = present 200 (proposalTitle p) && present 8000 (proposalText p) && maybe True ((<= 8000) . T.length) (proposalAcceptance p)
 
 -- | One message of a thread.
 data Message

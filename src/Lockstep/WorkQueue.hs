@@ -38,6 +38,7 @@ module Lockstep.WorkQueue
   , engineeringMove
   ) where
 
+import Control.Applicative ((<|>))
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
@@ -54,7 +55,7 @@ import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Kernel.Identity (DependencyId, HumanId, PlanId, ProjectId, WorkUnitId, WorkspaceId)
-import Lockstep.Kernel.Plan (EntryKey, findCycle)
+import Lockstep.Kernel.Plan (EntryKey, existingUnit, findCycle)
 import Lockstep.Kernel.Queue
   ( Card (..)
   , Column (..)
@@ -234,11 +235,13 @@ applyPlan human plan project column planned = do
   let
     planUnits = Set.fromList [u | u <- fmap DB.entityKey (queueUnits queue), Just _ <- [planEntryOf queue u]]
     keep e = not (Set.member (Dependency.dependencyPrerequisiteId e) planUnits && Set.member (Dependency.dependencyUnitId e) planUnits)
-    nodeOf key = maybe (Left key) Right (L.lookup key [(plannedKey p, u) | p <- planned, Just u <- [plannedUnitOf (plannedChange p)]])
+    nodeOf key = maybe (Left key) Right (existingUnit key <|> L.lookup key [(plannedKey p, u) | p <- planned, Just u <- [plannedUnitOf (plannedChange p)]])
     kept = [(Right (Dependency.dependencyUnitId e), Right (Dependency.dependencyPrerequisiteId e)) | e <- fmap DB.entity (queueDependencies queue), keep e]
     wanted = [(nodeOf (plannedKey p), nodeOf k) | p <- planned, (k, _) <- plannedPrerequisites p]
     graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- kept <> wanted]
+    unknown = [u | p <- planned, (k, _) <- plannedPrerequisites p, Just u <- [existingUnit k], u `L.notElem` fmap DB.entityKey (queueUnits queue) || Set.member u planUnits]
   case findCycle graph of
+    _ | not (L.null unknown) -> pure (Left (T.pack "Unknown or ambiguous existing Work Unit. Use the local key for plan entries and a project ID for other work."))
     Just _ -> pure (Left (T.pack "The plan's prerequisites, with those already recorded in the queue, would form a cycle. Remove the prerequisite in the queue or in the plan."))
     Nothing -> do
       made <-
@@ -265,7 +268,7 @@ applyPlan human plan project column planned = do
               unit <- insertUnit now (WorkUnit.PlanSource human plan (plannedKey p)) project (NewUnit (plannedTitle p) (plannedDescription p) (plannedAcceptance p) column)
               pure (plannedKey p, unit)
       let
-        unitOf key = L.lookup key made
+        unitOf key = existingUnit key <|> L.lookup key made
         allPlanUnits = Set.union planUnits (Set.fromList (fmap snd made))
       for_ planned $ \p ->
         for_ (unitOf (plannedKey p)) $ \unit -> do
@@ -273,7 +276,7 @@ applyPlan human plan project column planned = do
             current = [d | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit, Set.member (Dependency.dependencyPrerequisiteId (DB.entity d)) allPlanUnits]
             target = [(u, kind) | (k, kind) <- plannedPrerequisites p, Just u <- [unitOf k]]
             stale = [d | d <- current, (Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) `L.notElem` target]
-            missing = [t | t <- target, t `L.notElem` [(Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) | d <- current]]
+            missing = [t | t <- target, t `L.notElem` [(Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit]]
           for_ stale (O.deleteEntity DB.dependencyTable . DB.entityKey)
           for_ missing $ \(prerequisite, kind) ->
             O.insertEntity DB.dependencyTable $

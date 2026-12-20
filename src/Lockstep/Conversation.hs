@@ -99,12 +99,12 @@ import Lockstep.Data.Conversation
   , Message (..)
   , ReplyState (..)
   , Thread (..)
-  , boundedProposals
   , emptyBasis
   , engineerAnswerSchema
   , maxMessageLength
   , replyOpen
   , threadKind
+  , validProposals
   )
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
@@ -127,16 +127,16 @@ import Lockstep.Engine.Machinery (Checkpoint (..), Machinery (..), RoleEnding (.
 import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conversationSystem, planPrompt, planSystem)
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText, commitIdText)
-import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId)
+import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId (..), identityText)
 import Lockstep.Kernel.Provider (Provider (..), noOptions)
-import Lockstep.Kernel.Queue (columnLabel)
+import Lockstep.Kernel.Queue (Edge (..), columnLabel, dependencyKindText)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
 import Lockstep.Notices (recordPlanNotice)
 import Lockstep.Planning (PlanBasis (..), agreedDecisions, approvedPlan, approvedRequirements, basisChanges, currentBasis, draftSeen, recordProposedPlan)
 import Lockstep.Projects (lockFolders, seenGitDirectory)
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), runEvidence)
 import Lockstep.Skills (instructionsOf)
-import Lockstep.WorkQueue (Queue (..), loadQueue)
+import Lockstep.WorkQueue (Queue (..), loadQueue, queueEdges)
 
 -- | A form's one-time key: the same form sent twice is one message.
 newSubmissionKey :: IO T.Text
@@ -746,12 +746,13 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
               | otherwise ->
                   case FA.decode engineerAnswerSchema (Aeson.encode value) of
                     Left problem -> failed ("The answer does not have the required shape: " <> T.pack problem)
+                    Right answer | not (validProposals (answerProposals answer)) -> failed "Invalid suggestions. Return at most 60, with nonempty titles up to 200 characters and descriptions and acceptance up to 8000 characters. No suggestions were added."
                     Right answer ->
                       finish $ \x ->
                         x
                           { messageState = Just ReplyAnswered
                           , messageBody = T.strip (answerReply answer)
-                          , messageProposals = boundedProposals (answerProposals answer)
+                          , messageProposals = answerProposals answer
                           , messageDetail = ""
                           }
             (E.OutcomeUnsettled, _) -> failed ("Lockstep could not confirm that the model call ended: " <> detail <> " Nothing new is sent to the provider until it can.")
@@ -974,8 +975,8 @@ projectRecords project = do
       | u <- documentUnits document
       ]
     queueLines =
-      [ "- [" <> columnLabel (WorkUnit.workUnitColumn (DB.entity u)) <> "] " <> titleOf u
-      | u <- L.take 80 (queueUnits queue)
+      [ "- existing-" <> identityText (DB.entityKey u) <> " [" <> columnLabel (WorkUnit.workUnitColumn (DB.entity u)) <> "] " <> titleOf u <> " requires " <> T.intercalate ", " [dependencyKindText (edgeKind edge) <> " existing-" <> identityText (edgePrerequisite edge) | edge <- queueEdges queue, edgeUnit edge == DB.entityKey u]
+      | u <- queueUnits queue
       ]
   pure
     ( requirements

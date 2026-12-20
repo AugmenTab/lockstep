@@ -32,6 +32,8 @@ module Lockstep.Planning
   , savePlanUnit
   , removePlanUnit
   , approvePlan
+  , startStaged
+  , reviewedQueue
   , discardPlan
   , recordProposedPlan
   , ProposedUnit (..)
@@ -53,6 +55,7 @@ import Orville.PostgreSQL qualified as O
 import Text.Show (show)
 
 import Lockstep.Data.Dependency qualified as Dependency
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Planning
   ( ApprovalMode (..)
   , Decision (..)
@@ -65,6 +68,7 @@ import Lockstep.Data.Planning
   , planDocumentSchema
   , planEntries
   )
+import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Engine (setIntent)
@@ -74,7 +78,7 @@ import Lockstep.Kernel.Plan qualified as Plan
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (resolvePlan)
-import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), applyPlan, createUnitFrom, loadQueue, lockProject)
+import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), applyPlan, createUnitFrom, engineeringMove, loadQueue, lockProject)
 
 -- | Everything the Requirements & plan page shows of a project.
 data Documents
@@ -580,6 +584,27 @@ would rewrite or drop work already queued ('reconcile'). New Work Units go
 into Backlog ('ApproveQueue'), or into Ready with the Engineer started
 ('ApproveStart'). The approved revision's number.
 -}
+reviewedQueue :: O.MonadOrville m => ProjectId -> Maybe Int32 -> Maybe Int32 -> m Bool
+reviewedQueue project intent revision = do
+  lockProject project
+  engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project))
+  queue <- loadQueue project
+  pure (isJust intent && fmap (Engineer.engineerIntentRevision . DB.entity) engineer == intent && Just (queueRevision queue) == fmap Project.QueueRevision revision)
+
+startStaged :: O.MonadOrville m => HumanId -> ProjectId -> PlanId -> m (Either T.Text ())
+startStaged human project plan = O.withTransaction $ do
+  lockProject project
+  current <- approvedPlan project
+  queue <- loadQueue project
+  let
+    selected = [DB.entityKey u | u <- queueUnits queue, WorkUnit.workUnitColumn (DB.entity u) == Backlog, WorkUnit.PlanSource _ source _ <- [WorkUnit.workUnitSource (DB.entity u)], source == plan]
+  if fmap DB.entityKey current /= Just plan || L.null selected
+    then pure (Left (T.pack "This plan has no current staged work."))
+    else do
+      for_ selected (`engineeringMove` Ready)
+      setIntent human project Schedule.Running
+      pure (Right ())
+
 approvePlan :: O.MonadOrville m => HumanId -> ProjectId -> PlanId -> Int32 -> ApprovalMode -> m (Either T.Text Int32)
 approvePlan human project key edits mode =
   withPlanDraft project key edits $ \d -> do

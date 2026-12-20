@@ -69,6 +69,8 @@ data Dock
   , dockNow :: Basis
   -- ^ the approved requirements and plan now, to say when a reply was answered against older ones
   , dockMessage :: Maybe (Bool, T.Text)
+  , dockIntentRevision :: Int32
+  , dockQueueRevision :: Int32
   , dockDraft :: Maybe (DB.Entity Plan)
   -- ^ the project's plan draft, as shown: a plan reply's own draft can be approved from the reply
   }
@@ -111,6 +113,7 @@ conversationDock dock =
                    [classes "actions"]
                    [ E.span [classes "small"] [E.text (T.pack "Uses your provider allowance")]
                    , E.button [submitType, classes "primary"] [E.text (T.pack "Send")]
+                   , E.button [submitType, A.customAttribute (T.pack "formaction") (Common.linkText (Common.talkLink (dockProject dock) AskPlanAction))] [E.text (T.pack "Request plan · 60 units, 20 prerequisites each")]
                    ]
                ]
         )
@@ -212,7 +215,7 @@ message dock lastKey entity =
               , DB.entityKey draft == plan ->
                   [planActions draft]
             Just _ -> [E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review the proposed plan "), icon Arrow]]
-            Nothing -> []
+            Nothing -> [actionForm AskPlanAction [hiddenField F.submissionField (dockSubmission dock)] "Turn suggestion into a plan"]
       Just s
         | replyOpen s ->
             [ working s
@@ -242,17 +245,19 @@ message dock lastKey entity =
   planActions draft =
     E.form
       [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "conversation-plan", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.planningLink project ApprovePlanAction)]
-      [ hiddenField F.draftField (identityText (DB.entityKey draft))
+      [ hiddenField F.revisionField (T.pack (show (dockIntentRevision dock)))
+      , hiddenField F.queueRevisionField (T.pack (show (dockQueueRevision dock)))
+      , hiddenField F.draftField (identityText (DB.entityKey draft))
       , hiddenField F.editsField (T.pack (show (planEdits (DB.entity draft))))
       , E.strong [] [E.text (T.pack "Current plan draft")]
       , E.ol [] (fmap planUnit (documentUnits (planDocument (DB.entity draft))))
       , E.div
           [classes "capture-actions"]
           [ E.button [submitType, classes "primary", A.customAttribute (T.pack "formaction") (Common.linkText (Common.planningLink project ApproveStartAction))] [E.text (T.pack "Approve plan & start")]
-          , E.button [submitType] [E.text (T.pack "Approve & queue")]
+          , E.button [submitType] [E.text (T.pack "Approve plan to Backlog")]
           , E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review it first "), icon Arrow]
           ]
-      , E.p [classes "small"] [E.text (T.pack "Approve & start puts its Work Units in Ready and starts the Engineer; Approve & queue puts them in Backlog.")]
+      , E.p [classes "small"] [E.text (T.pack "Approve & start puts its Work Units in Ready and starts the Engineer; Approve plan to Backlog puts them in Backlog.")]
       ]
   planUnit unit =
     E.li
@@ -280,7 +285,8 @@ message dock lastKey entity =
   addAll =
     [ E.div
         [classes "capture-actions"]
-        [ actionForm AddAllStartWorkAction [] ("Add all " <> show (L.length workProposals) <> " Work Units & start")
+        [ actionForm AddAllWorkAction [] "Add all to Backlog"
+        , actionForm AddAllStartWorkAction [] ("Add all " <> show (L.length workProposals) <> " Work Units & start")
         , E.p [classes "small"] [E.text (T.pack "These Work Units can run independently. For work with prerequisites, ask for a plan.")]
         ]
     | L.length workProposals > 1
@@ -311,7 +317,7 @@ message dock lastKey entity =
                 actionForm
                   AddStartWorkAction
                   [ hiddenField F.proposalField (number index)
-                  , hiddenField F.titleField (T.take 200 (proposalTitle p))
+                  , hiddenField F.titleField (proposalTitle p)
                   , hiddenField F.bodyField (proposalText p)
                   , hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))
                   ]
@@ -340,7 +346,7 @@ message dock lastKey entity =
           ( threadFields (dockThread dock)
               <> [hiddenField F.proposalField (number i) | i <- maybe [] pure index]
               <> [ hiddenField F.messageField (identityText key)
-                 , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Title")], E.input [A.type_ HTML.InputText, A.name F.titleField, valueText (T.take 200 title), A.required]]
+                 , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Title")], E.input [A.type_ HTML.InputText, A.name F.titleField, valueText title, A.required]]
                  , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Description")], E.textarea [A.name F.bodyField, A.rows 4] description]
                  , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Acceptance requirements")], E.textarea [A.name F.acceptanceField, A.rows 3] acceptance]
                  , E.div
