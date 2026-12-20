@@ -157,6 +157,8 @@ card queue next unit =
     (kind, status) = cardStatus queue unit
     isNext = next == Just (DB.entityKey unit)
     source = WorkUnit.workUnitSource (DB.entity unit)
+    links = L.filter ((== DB.entityKey unit) . edgeUnit) (queueEdges queue)
+    describe e = dependencyKindLabel (edgeKind e) <> T.pack " · " <> maybe (T.pack "Missing prerequisite") (\u -> title u <> T.pack " · " <> columnLabel (columnOf u)) (L.find ((== edgePrerequisite e) . DB.entityKey) (queueUnits queue))
   in
     E.a
       [ classes (if isNext then "work-card next-card" else "work-card")
@@ -171,6 +173,7 @@ card queue next unit =
       ]
       [ E.strong [] [E.text (title unit)]
       , pill kind status
+      , E.span [classes "small"] [E.text (if L.null links then T.pack "No prerequisites recorded" else T.intercalate (T.pack ", ") (fmap describe links))]
       , if isNext then E.span [classes "next-tag"] [E.text (T.pack "Next eligible")] else E.noElement
       , E.span [classes "source"] [E.text (WorkUnit.workSourceLabel source)]
       ]
@@ -253,7 +256,7 @@ workEditor projectName queue unit message =
             ]
         , E.h2 [] [E.text (T.pack "Dependencies")]
         , if L.null dependencies
-            then E.p [classes "small"] [E.text (T.pack "No prerequisites.")]
+            then E.p [classes "small"] [E.text (T.pack "No prerequisites recorded")]
             else
               E.div
                 []

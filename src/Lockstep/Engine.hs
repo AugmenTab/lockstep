@@ -63,6 +63,7 @@ module Lockstep.Engine
   , startEngineer
   , pauseEngineer
   , stopEngineer
+  , stopEngineerAt
   , pauseAll
   , resumeAll
   , movePriority
@@ -247,7 +248,7 @@ import Lockstep.Kernel.Engineering
 import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode (..), commitIdFromText, commitIdText, developmentBranch, treeModeText)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), mainRuntime, modelProblem, noOptions)
-import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
+import Lockstep.Kernel.Queue (Column (..), Edge (..), unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
@@ -2416,7 +2417,10 @@ startRun stateDirectory vm authority human workspace project unit = do
             size <- runSize vm project
             run <- O.insertAndReturnEntity DB.runTable =<< newRun human setting configured size project unit (admittedHead a) bound (listToMaybe revalidates)
             engineeringMove unit InProgress
-            recordStarted (DB.entityKey run) (DB.entity run)
+            let
+              Project.QueueRevision revision = queueRevision queue
+              links = L.filter ((== unit) . edgeUnit) (queueEdges queue)
+            recordStarted (DB.entityKey run) (DB.entity run) ("Queue revision " <> T.pack (show revision) <> ". Satisfied prerequisites " <> T.pack (show links))
             pure (Right (DB.entityKey run))
 
 {- | The size the project's run is given now and keeps ('E.runAllocation'):
@@ -2821,15 +2825,26 @@ pauseEngineer human project = do
   executing <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) activeStages))
   for_ executing (requestPause human . DB.entityKey)
 
-{- | Stop: the Engineer takes no more work, and its run (executing, waiting
-for a person or paused) is stopped ('requestStop'): nothing of it is
-accepted, its evidence is kept.
--}
+-- | Withdraw dispatch and select only the current writer or paused continuation.
 stopEngineer :: O.MonadOrville m => HumanId -> ProjectId -> m ()
-stopEngineer human project = do
-  O.withTransaction (lockProjectRow project >> setIntent human project Schedule.Idle)
-  held <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused]))))
-  for_ held (requestStop . DB.entityKey)
+stopEngineer human project = void (stopEngineerAt human project Nothing)
+
+stopEngineerAt :: O.MonadOrville m => HumanId -> ProjectId -> Maybe Int32 -> m (Either T.Text ())
+stopEngineerAt human project expected =
+  O.withTransaction $ do
+    lockProjectRow project
+    current <- engineerOf project
+    case expected of
+      Just revision
+        | fmap (Engineer.engineerIntentRevision . DB.entity) current /= Just revision ->
+            pure (Left "The Engineer changed. Check its current activity before stopping.")
+      _ -> do
+        setIntent human project Schedule.Idle
+        held <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Paused]))) <> O.orderBy (O.orderByField DB.runStageSinceField O.ascendingOrder))
+        let
+          active = L.find (stageActive . E.runStage . DB.entity) held
+        for_ (active <|> listToMaybe held) (requestStop . DB.entityKey)
+        pure (Right ())
 
 {- | Pause all: nothing new is dispatched anywhere, and every executing run
 reaches its next safe boundary and waits there; every Engineer keeps its own

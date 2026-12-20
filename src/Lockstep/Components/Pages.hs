@@ -31,7 +31,7 @@ import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..)
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, submitType, valueText)
 import Lockstep.Components.Bard (bardTab, briefingPage)
 import Lockstep.Components.Board (ReturnTo (..), board)
-import Lockstep.Components.Capacity (Inherited (..), accountSettings, decisionText, engineerConfiguration, engineerRow, pauseAllControl, resourceSettings)
+import Lockstep.Components.Capacity (Inherited (..), accountSettings, decisionText, engineerActions, engineerConfiguration, engineerRow, pauseAllControl, resourceSettings)
 import Lockstep.Components.Common
   ( Option (..)
   , ProjectState (..)
@@ -303,9 +303,11 @@ projectPage view tab message =
           ]
       , E.div
           [classes "actions"]
-          [ statusBadge (projectState view)
-          , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
-          ]
+          ( engineerActions (projectKey view) (DB.entity (viewEngineer view))
+              <> [ statusBadge (projectState view)
+                 , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
+                 ]
+          )
       ]
   , E.nav
       [classes "tabs", ariaLabel (T.pack "Project navigation")]

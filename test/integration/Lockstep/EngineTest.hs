@@ -96,7 +96,7 @@ import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), vie
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
 import Lockstep.Effects.Provider (Ending (..), Stream (..), prepareLogout, runtimeRoot, streamFrom)
 import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
-import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer, stopEngineerAt)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
 import Lockstep.Engine.Machinery qualified as M
 import Lockstep.Events (currentBoundary, eventsBetween, recordEvent)
@@ -2573,7 +2573,9 @@ staleClaims =
     script (setupFixture setup) [(Planner, waitingForCancel planning)]
     key <- startedWhenAdmitted setup project unit
     until' "the person's own Start to be planned" (readIORef planning)
-    orville setup (requestStop key)
+    stale <- orville setup (stopEngineerAt human project (Just (-1)))
+    assertBool "an old Stop cannot cancel a later run" (isLeft stale)
+    orville setup (stopEngineer human project)
     void (reaches setup key Stopped)
 
 {- | B1: A is running (with no work yet, so nothing is claimed). B's row is

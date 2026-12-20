@@ -29,8 +29,8 @@ import Flipstone.Prelude
 import Text.Show (show)
 
 import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..), Spend (..), effectiveRoles, fromVmAllocation, microsText, overridableRoles, overrideFor)
-import Lockstep.Components.Attributes (ariaLabel, classes, submitType)
-import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, pill, postForm, selectField, summaryRow, textField)
+import Lockstep.Components.Attributes (ariaLabel, classes, hx, submitType)
+import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Project qualified as Project
@@ -68,15 +68,15 @@ number n =
 -- Engineers --------------------------------------------------------------------------
 
 -- | Start, or Pause and Stop, or Continue and Stop: what the person can do to the Engineer now.
-engineerActions :: ProjectId -> Intent -> [Child grandparent]
-engineerActions project intent =
-  case intent of
+engineerActions :: ProjectId -> Engineer.Engineer -> [Child grandparent]
+engineerActions project engineer =
+  case Engineer.engineerIntent engineer of
     Idle -> [act StartAction "primary" "Start the Engineer"]
-    Running -> [act PauseAction "outline" "Pause", act StopAction "outline" "Stop"]
-    Paused -> [act ContinueAction "primary" "Continue", act StopAction "outline" "Stop"]
+    Running -> [act PauseAction "outline" "Pause", act StopAction "outline" "Stop Engineer"]
+    Paused -> [act ContinueAction "primary" "Continue", act StopAction "outline" "Stop Engineer"]
  where
   act action kind label =
-    postForm (Common.engineeringLink project action) [E.button [submitType, classes kind] [E.text label]]
+    E.form [classes "inline-form", A.customAttribute "method" "post", A.action (Common.engineeringLink project action), hx "target" "#content", hx "select" "#content", hx "swap" "outerHTML show:none", hx "sync" "#content:drop"] [hiddenField F.revisionField (number (Engineer.engineerIntentRevision engineer)), E.button [submitType, classes kind] [E.text label]]
 
 decisionText :: Decision -> T.Text
 decisionText decision =
@@ -133,7 +133,7 @@ engineerRow setting installation place state =
       , E.div [] (fmap (uncurry summaryRow) (roleRows setting installation engineer))
       , E.div
           [classes "actions"]
-          ( engineerActions project intent
+          ( engineerActions project engineer
               <> [ move PriorityUp "Raise the priority of " "\8593"
                  , move PriorityDown "Lower the priority of " "\8595"
                  , E.a [classes "outline", A.href (Common.projectLink project)] [E.text "Open project"]

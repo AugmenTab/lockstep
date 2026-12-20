@@ -78,7 +78,7 @@ import Lockstep.Engine
   , resumeRun
   , retryUnit
   , startEngineer
-  , stopEngineer
+  , stopEngineerAt
   )
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
@@ -117,7 +117,8 @@ usage is unknown (Resume and Approve).
 -}
 data EngineeringForm
   = EngineeringForm
-  { formAnswer :: T.Text
+  { formIntentRevision :: Maybe Int32
+  , formAnswer :: T.Text
   , formShownRun :: Maybe RunId
   , formShownRevision :: Maybe Int32
   , formRenewUsage :: Bool
@@ -137,7 +138,8 @@ instance Orb.HasHandler EngineeringPost where
     formHandler
       "Engineering.Action"
       ( EngineeringForm
-          <$> V.optionalText F.answerField
+          <$> V.optional F.revisionField V.integral
+          <*> V.optionalText F.answerField
           <*> V.optional F.runField identityValidator
           <*> V.optional F.contractRevisionField V.integral
           <*> V.checkbox F.renewUsageField
@@ -167,7 +169,7 @@ instance Orb.HasHandler EngineeringPost where
               StartAction -> start
               ContinueAction -> start
               PauseAction -> Right () <$ pauseEngineer human project
-              StopAction -> Right () <$ stopEngineer human project
+              StopAction -> maybe (pure (Left outdated)) (stopEngineerAt human project . Just) (formIntentRevision body)
               StopRunAction -> waiting (fmap Right . requestStop)
               ResumeAction ->
                 case formEpisode body of

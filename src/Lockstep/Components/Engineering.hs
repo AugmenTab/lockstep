@@ -145,11 +145,14 @@ runPanel state view =
         ]
   controls =
     [ summaryRow "Engineer" (Schedule.intentLabel intent)
+    , if stage == Just Accepting
+        then E.p [classes "small"] [E.text "Acceptance finishes recording this result. Stop prevents the next claim."]
+        else E.noElement
     , maybe E.noElement (summaryRow "Now" . decisionText . stateDecision) state
     , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (maybe [] skippedText state))
     , if intent == Schedule.Idle && not (ready view)
         then E.p [classes "small"] [E.text "The repository must be ready before the Engineer can start."]
-        else E.div [classes "actions"] (engineerActions (projectKey view) intent)
+        else E.div [classes "actions"] (engineerActions (projectKey view) (DB.entity (viewEngineer view)))
     ]
   polling =
     if working || intent == Schedule.Running
@@ -209,7 +212,7 @@ workingBody view summary =
     , if T.null (Eng.runWaiting run) then E.noElement else summaryRow "Waiting" (Eng.runWaiting run)
     , activityList (summaryActivity summary)
     , if Eng.runStopRequested run || Eng.runPauseRequested run
-        then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stopping\8230" else "Pausing once what it is doing now ends\8230")]
+        then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stop requested. Waiting for termination." else "Pausing once what it is doing now ends\8230")]
         else E.noElement
     , E.div [classes "actions"] [E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence so far"]]
     ]
