@@ -134,15 +134,23 @@ def exercise(db, project, data, delta, folder):
           UPDATE work_unit SET revision=revision+1 WHERE id IN (SELECT unit_id FROM added) RETURNING id
         ) UPDATE project SET queue_revision=queue_revision+1 WHERE id='{pid}' AND EXISTS (SELECT FROM bumped);""")
     def apply(end):
-        run('docker','exec','-i',db,'psql','-Xq','-U','lockstep','-v','ON_ERROR_STOP=1',
-            input=('\\n'.join(statements)+end).encode())
+        return run('docker','exec','-i',db,'psql','-XAtq','-U','lockstep','-v','ON_ERROR_STOP=1',
+            stderr=sp.PIPE, input=('\n'.join(statements)+end).encode())
     try:
         apply('SELECT 1/0; COMMIT;')
-    except sp.CalledProcessError:
+    except sp.CalledProcessError as failure:
+        if b'division by zero' not in (failure.stderr or b''): raise
         compare(data,snapshot(db,project))
     else:
         raise ValueError("Fault injection failed")
-    apply('COMMIT;')
+    updated=json.loads(apply('SELECT to_json(now()); COMMIT;').splitlines()[-1])
+    expected['project'][pid]['updated_at']=updated
+    for c in delta['add']: expected['work_unit'][c['unit']]['updated_at']=updated
+    compare(expected,snapshot(db,project))
+    run('docker','restart',db)
+    for _ in range(60):
+        if not sp.call(['docker','exec',db,'pg_isready','-q','-U','lockstep']): break
+        time.sleep(1)
     compare(expected,snapshot(db,project))
     apply('COMMIT;')
     compare(expected,snapshot(db,project))
