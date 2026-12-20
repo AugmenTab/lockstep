@@ -26,14 +26,16 @@ import Text.Show (show)
 
 import Lockstep.Capacity (EngineerState (..))
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, placeholderText, submitType, valueText)
-import Lockstep.Components.Capacity (decisionText)
+import Lockstep.Components.Capacity (decisionText, stopButton)
 import Lockstep.Components.Common (Option (..), areaField, feedback, hiddenField, pill, selectField, textField)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.Dependency qualified as Dependency
+import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
+import Lockstep.Kernel.Engineering (stageActive)
 import Lockstep.Kernel.Identity (ProjectId, WorkUnitId, identityText)
 import Lockstep.Kernel.Queue
   ( Column (..)
@@ -101,6 +103,14 @@ board returnTo state project fallback message =
     queue = maybe fallback stateQueue state
     total = L.length (queueUnits queue)
     next = nextEligible queue
+    active =
+      [ Eng.runUnitId run
+      | Just s <- [state]
+      , row <- stateRuns s
+      , let
+          run = DB.entity row
+      , stageActive (Eng.runStage run)
+      ]
   in
     [ E.div
         [classes "board-toolbar"]
@@ -119,11 +129,11 @@ board returnTo state project fallback message =
             , E.a [classes "outline", A.href (Common.newWorkLink project)] [icon Plus, E.text (T.pack "Add work")]
             ]
         ]
-    , maybe E.noElement (\s -> E.p [classes "small"] [E.text (decisionText s)]) state
+    , maybe E.noElement (\s -> E.p [classes "small", A.id (elementId 'q' "ueue-decision")] [E.text (decisionText s)]) state
     , feedback "board-feedback" (Just (fromMaybe (False, T.pack "Drag to reorder or request a status change. Open a card for its details and keyboard controls.") message))
     , E.div
         [classes "board", A.id (elementId 'b' "oard"), ariaLabel (T.pack "Work queue")]
-        (fmap (columnSection queue next) allColumns)
+        (fmap (columnSection project active queue next) allColumns)
     , E.form
         [A.id (elementId 'm' "ove-form"), A.customAttribute (T.pack "method") (T.pack "post"), A.hidden]
         [ hiddenField F.columnField T.empty
@@ -142,8 +152,8 @@ queueRevisionText queue =
   in
     T.pack (show n)
 
-columnSection :: Queue -> Maybe WorkUnitId -> Column -> E.ChildHTML E.Division E.Division
-columnSection queue next column =
+columnSection :: ProjectId -> [WorkUnitId] -> Queue -> Maybe WorkUnitId -> Column -> E.ChildHTML E.Division E.Division
+columnSection project active queue next column =
   let
     units = unitsIn column queue
     count = T.pack (show (L.length units))
@@ -153,12 +163,12 @@ columnSection queue next column =
       [ E.div [classes "column-head"] [E.span [] [E.text (columnLabel column)], E.span [classes "column-count"] [E.text count]]
       , E.div
           [classes "column-cards", A.customData (T.pack "column") (columnText column)]
-          (fmap (card queue next) units)
+          (fmap (card project active queue next) units)
       , if L.null units then E.div [classes "empty"] [E.text (T.pack "No work")] else E.noElement
       ]
 
-card :: Queue -> Maybe WorkUnitId -> Unit -> E.ChildHTML E.Division E.Section
-card queue next unit =
+card :: ProjectId -> [WorkUnitId] -> Queue -> Maybe WorkUnitId -> Unit -> E.ChildHTML E.Division E.Section
+card project active queue next unit =
   let
     (kind, status) = cardStatus queue unit
     isNext = next == Just (DB.entityKey unit)
@@ -183,6 +193,7 @@ card queue next unit =
       ]
       [ E.a [A.href (Common.workUnitLink (DB.entityKey unit)), noDrag] [E.strong [] [E.text (title unit)]]
       , pill kind status
+      , if L.elem (DB.entityKey unit) active then stopButton project else E.noElement
       , if L.null links then E.span [classes "small"] [E.text (T.pack "No prerequisites recorded")] else E.div [] (fmap describe links)
       , if isNext then E.span [classes "next-tag"] [E.text (T.pack "Next eligible")] else E.noElement
       , E.span [classes "source"] [E.text (WorkUnit.workSourceLabel source)]

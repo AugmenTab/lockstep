@@ -35,6 +35,7 @@ module Lockstep.Routes.Engineering
 import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Render.ByteString (renderLazyHTML)
+import Brigid.Types qualified as B
 import Control.Exception (IOException, try)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
@@ -42,7 +43,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.Char qualified as Char
 import Data.List qualified as L
-import Data.Maybe (listToMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time qualified as Time
@@ -53,7 +54,7 @@ import Orville.PostgreSQL qualified as O
 import Lockstep.Capacity (configurationProblems, configureEngineer, effectiveRoles, mainAccount, providerAccounts)
 import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Page (Active (..))
-import Lockstep.Components.Pages (ProjectTab (..), projectPage)
+import Lockstep.Components.Pages (ProjectTab (..), projectPage, projectPageFrom)
 import Lockstep.Components.Review (ReviewContext (..))
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
@@ -123,8 +124,8 @@ data EngineeringForm
   , formRenewUsage :: Bool
   , formEpisode :: Maybe Time.UTCTime
   -- ^ when the question answered began, as the page showed it
-  , formFromInbox :: Bool
-  -- ^ answered from the Inbox, which is shown again after
+  , formReturn :: T.Text
+  -- ^ the originating page, matched against routes owned by the server
   }
 
 instance Orb.HasHandler EngineeringPost where
@@ -143,7 +144,7 @@ instance Orb.HasHandler EngineeringPost where
           <*> V.optional F.contractRevisionField V.integral
           <*> V.checkbox F.renewUsageField
           <*> V.optional F.episodeField (V.text `V.chain` V.eitherValidator episodeFromText)
-          <*> fmap (== T.pack "inbox") (V.optionalText F.returnField)
+          <*> V.optionalText F.returnField
       )
       $ \req owner -> do
         let
@@ -183,11 +184,27 @@ instance Orb.HasHandler EngineeringPost where
                   (Just _, Just shown, Just episode) -> waiting (\run -> approveRevision workspace human run episode shown consent)
                   _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
           case outcome of
-            Right () -> redirect (if formFromInbox body then Common.inboxLink else Common.projectLink project)
-            Left reason -> overviewWith Orb.return409 owner view reason
+            Right () -> redirect (controlDestination project (formReturn body))
+            Left reason -> withProject owner project $ \fresh ->
+              controlRefusal (controlDestination project (formReturn body)) Orb.return409 owner fresh reason
+
+-- Never redirect to a submitted URL. Only select a known local destination.
+controlDestination :: ProjectId -> T.Text -> B.RelativeURL B.Get
+controlDestination project origin
+  | origin == T.pack "inbox" = Common.inboxLink
+  | otherwise =
+      fromMaybe (Common.projectLink project) $
+        L.find
+          ((== origin) . Common.linkText)
+          ( [Common.engineersLink, Common.projectQueueLink project, Common.projectReviewLink project, Common.projectSettingsLink project, Common.projectTalkLink project, Common.bardLink project]
+              <> fmap (Common.documentsLink project) [minBound .. maxBound]
+          )
 
 overviewWith :: (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond
-overviewWith status owner view reason = do
+overviewWith status owner view = controlRefusal (Common.projectLink (DB.entityKey (viewProject view))) status owner view
+
+controlRefusal :: B.RelativeURL B.Get -> (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond
+controlRefusal origin status owner view reason = do
   found <- installation
   status
     =<< ownerPage
@@ -196,7 +213,7 @@ overviewWith status owner view reason = do
       (viewName view)
       [T.pack "Projects", viewName view]
       Nothing
-      (projectPage view (OverviewTab found) (Just (True, reason)))
+      (projectPageFrom origin (Just reason) view (OverviewTab found) (Just (True, reason)))
 
 -- Every Engineer ------------------------------------------------------------------
 

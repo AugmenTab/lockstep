@@ -30,7 +30,7 @@ import Orville.PostgreSQL qualified as O
 
 import Lockstep.Components.Conversation (Dock (..), conversationDock)
 import Lockstep.Components.Page (Active (..))
-import Lockstep.Components.Pages (ProjectTab (..), projectPage)
+import Lockstep.Components.Pages (ProjectTab (..), projectPageFrom)
 import Lockstep.Conversation (ThreadView (..), cancelReply, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
 import Lockstep.Data.Conversation (Asked (..), Author (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
 import Lockstep.Data.Engineering qualified as Eng
@@ -185,7 +185,7 @@ talkPage status owner view thread message = do
       [T.pack "Projects", viewName view, T.pack "Talk to Engineer"]
       Nothing
       (Just (conversationDock dock))
-      (projectPage view tab Nothing)
+      (projectPageFrom (threadLink project thread) Nothing view tab Nothing)
 
 threadLink :: ProjectId -> Thread -> B.RelativeURL B.Get
 threadLink project thread =

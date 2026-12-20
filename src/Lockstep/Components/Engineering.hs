@@ -32,7 +32,7 @@ import Text.Show (show)
 
 import Lockstep.Capacity (EngineerState (..))
 import Lockstep.Components.Attributes (classes, elementId, hx, idSelector, submitType)
-import Lockstep.Components.Capacity (decisionText, engineerActions, roleFields, skippedText)
+import Lockstep.Components.Capacity (decisionText, roleFields, skippedText, stopButton)
 import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Components.Review (ReviewContext, reviewSections)
 import Lockstep.Data.Engineer qualified as Engineer
@@ -152,7 +152,7 @@ runPanel state view =
     , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (maybe [] skippedText state))
     , if intent == Schedule.Idle && not (ready view)
         then E.p [classes "small"] [E.text "The repository must be ready before the Engineer can start."]
-        else E.div [classes "actions"] (engineerActions (projectKey view) (DB.entity (viewEngineer view)))
+        else if working then stopButton (projectKey view) else E.noElement
     ]
   polling =
     if working || intent == Schedule.Running
@@ -375,6 +375,7 @@ evidence view context found =
     , E.div
         [classes "panel"]
         [ summaryRow "Stage" (stageLabel (Eng.runStage run))
+        , if stageActive (Eng.runStage run) then stopButton (projectKey view) else E.noElement
         , summaryRow "Message" (Eng.runMessage run)
         , summaryRow "Basis" (T.take 12 (commitIdText (Eng.runBasis run)))
         , summaryRow "Candidate" (maybe "None yet" (T.take 12 . commitIdText) (Eng.runCandidate run))

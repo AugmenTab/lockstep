@@ -8,6 +8,7 @@ unknown are always told apart.
 -}
 module Lockstep.Components.Capacity
   ( engineerActions
+  , stopButton
   , decisionText
   , skippedText
   , pauseAllControl
@@ -21,6 +22,7 @@ module Lockstep.Components.Capacity
 
 import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
+import Brigid.Types qualified as B
 import Data.List qualified as L
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
@@ -29,7 +31,7 @@ import Flipstone.Prelude
 import Text.Show (show)
 
 import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..), ScheduleView (..), Spend (..), effectiveRoles, fromVmAllocation, microsText, overridableRoles, overrideFor)
-import Lockstep.Components.Attributes (ariaLabel, classes, hx, submitType)
+import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, idSelector, submitType)
 import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
@@ -68,16 +70,66 @@ number n =
 
 -- Engineers --------------------------------------------------------------------------
 
--- | Start, or Pause and Stop, or Continue and Stop: what the person can do to the Engineer now.
-engineerActions :: ProjectId -> Engineer.Engineer -> [Child grandparent]
-engineerActions project engineer =
-  case Engineer.engineerIntent engineer of
-    Idle -> [act StartAction "primary" "Start the Engineer"]
-    Running -> [act PauseAction "outline" "Pause", act StopAction "outline" "Stop Engineer"]
-    Paused -> [act ContinueAction "primary" "Continue", act StopAction "outline" "Stop Engineer"]
+-- | The activity panel and active card submit the header's one Stop form.
+stopButton :: ProjectId -> Child grandparent
+stopButton project =
+  E.button [submitType, classes "outline stop-engineer", A.customAttribute "form" (B.idToText (stopId project))] [E.text "Stop Engineer"]
+
+stopId :: ProjectId -> B.Id
+stopId project = elementId 's' ("top-engineer-" <> T.unpack (identityText project))
+
+{- | Swap only the controls, with the current activity as a secondary update.
+Polling yields to a submission. Stop supersedes an in-flight request and
+a losing revision gets the current forms back with an explicit refusal.
+-}
+engineerActions :: ProjectId -> Engineer.Engineer -> [DB.Entity Eng.Run] -> B.RelativeURL B.Get -> Maybe T.Text -> [Child grandparent]
+engineerActions project engineer runs origin problem =
+  [ E.div
+      ([classes "actions engineer-controls", A.id key, A.customAttribute "aria-live" "polite"] <> swap <> polling)
+      ( [pill (if working then "working" else "paused") status]
+          <> [E.p [classes "setup-error", A.customAttribute "role" "alert"] [E.text reason] | Just reason <- [problem]]
+          <> [E.span [classes "control-failure", A.hidden, A.customAttribute "role" "alert"] [E.text "No confirmation received. Refresh the controls and try again."]]
+          <> actions
+      )
+  ]
  where
+  key = elementId 'e' ("ngineer-controls-" <> T.unpack (identityText project))
+  selector = idSelector key
+  intent = Engineer.engineerIntent engineer
+  active = L.find (stageActive . Eng.runStage . DB.entity) runs
+  working = isJust active
+  pending = maybe False (Eng.runStopRequested . DB.entity) active
+  accepting = fmap (Eng.runStage . DB.entity) active == Just Engineering.Accepting
+  status
+    | pending = "Stop requested. Waiting for termination."
+    | accepting && intent == Idle = "Dispatch stopped. Acceptance is finishing."
+    | working = intentLabel intent <> " · " <> maybe "" (stageLabel . Eng.runStage . DB.entity) active
+    | otherwise = intentLabel intent
+  actions
+    | pending || (accepting && intent == Idle) = []
+    | otherwise = case intent of
+        Idle | working -> [stop]
+        Idle -> [act StartAction "primary" "Start the Engineer"]
+        Running -> [act PauseAction "outline" "Pause", stop]
+        Paused -> [act ContinueAction "primary" "Continue", stop]
+  stop = act StopAction "outline" "Stop Engineer"
+  swap = [hx "target" selector, hx "select" selector, hx "swap" "outerHTML show:none"]
+  related
+    | Common.linkText origin == Common.linkText Common.engineersLink = "#work-" <> identityText project
+    | otherwise = "#project-status,#queue-decision"
+  polling
+    | isJust problem = []
+    | otherwise = [hx "get" (Common.linkText origin), hx "trigger" "every 3s", hx "select-oob" related, hx "sync" "this:abort"]
   act action kind label =
-    E.form [classes "inline-form", A.customAttribute "method" "post", A.action (Common.engineeringLink project action), hx "target" "#content", hx "select" "#content", hx "swap" "outerHTML show:none", hx "sync" "#content:drop"] [hiddenField F.revisionField (number (Engineer.engineerIntentRevision engineer)), E.button [submitType, classes kind] [E.text label]]
+    let
+      url = Common.engineeringLink project action
+      sync = if action == StopAction then ":replace" else ":queue all"
+    in
+      E.form
+        ( [classes "inline-form", A.customAttribute "method" "post", A.action url, hx "post" (Common.linkText url), hx "sync" (selector <> sync), hx "select-oob" ("#engineer-run," <> related)]
+            <> [A.id (stopId project) | action == StopAction]
+        )
+        [hiddenField F.returnField (Common.linkText origin), hiddenField F.revisionField (number (Engineer.engineerIntentRevision engineer)), E.button [submitType, classes kind] [E.text label]]
 
 decisionText :: EngineerState -> T.Text
 decisionText state =
@@ -126,7 +178,6 @@ engineerRow setting installation place state =
     project = DB.entityKey (stateProject state)
     name = Project.projectNameToText (Project.projectName (DB.entity (stateProject state)))
     engineer = DB.entity (stateEngineer state)
-    intent = Engineer.engineerIntent engineer
     move direction label text =
       postForm (Common.priorityLink project direction) [E.button [submitType, classes "small", ariaLabel (label <> name)] [E.text text]]
   in
@@ -135,16 +186,14 @@ engineerRow setting installation place state =
       [ E.div
           [classes "run-top"]
           [ E.h2 [] [E.text (number place <> ". " <> name <> " Engineer")]
-          , pill (if stateWriting state then "working" else "paused") (if stateWriting state then "Working" else intentLabel intent)
           ]
-      , summaryRow "Now" (decisionText state)
-      , E.div [] (currentWork installation state)
+      , E.div [A.id (elementId 'w' ("ork-" <> T.unpack (identityText project)))] (summaryRow "Now" (decisionText state) : currentWork installation state)
       , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (skippedText state))
       , summaryRow "Development VM" (allocationLabel (stateAllocation state) <> maybe " (installation's size)" (const " (its own size)") (Engineer.engineerAllocation engineer))
       , E.div [] (fmap (uncurry summaryRow) (roleRows setting installation engineer))
       , E.div
           [classes "actions"]
-          ( engineerActions project engineer
+          ( engineerActions project engineer (stateRuns state) Common.engineersLink Nothing
               <> [ move PriorityUp "Raise the priority of " "\8593"
                  , move PriorityDown "Lower the priority of " "\8595"
                  , E.a [classes "outline", A.href (Common.projectLink project)] [E.text "Open project"]
@@ -157,7 +206,7 @@ its attempts and tokens so far (and whether some usage is unknown), the
 account and model its step's activity was fixed with when the run started
 (not today's settings), and what it waits for.
 -}
-currentWork :: Installation -> EngineerState -> [Child E.Section]
+currentWork :: Installation -> EngineerState -> [Child E.Division]
 currentWork installation state =
   [summaryRow (titleOf (DB.entity r)) (detail (DB.entity r)) | r <- stateRuns state]
  where

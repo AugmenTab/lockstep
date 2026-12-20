@@ -10,6 +10,7 @@ module Lockstep.Components.Pages
   ( homePage
   , ProjectTab (..)
   , projectPage
+  , projectPageFrom
   , repositoryPanel
   , settingsPage
   , engineersPage
@@ -83,7 +84,7 @@ import Lockstep.ProviderAccount (Account)
 import Lockstep.Review (FileView, Result)
 import Lockstep.Routes.Common (DocSection (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Runs (RunEvidence, RunSummary)
+import Lockstep.Runs (RunEvidence, RunSummary (..))
 import Lockstep.Session (Owner (..))
 import Lockstep.Static qualified as Static
 import Lockstep.WorkQueue (Queue (..), nextEligible, unitsIn)
@@ -292,7 +293,24 @@ data ProjectTab
   | SettingsTab Inherited
 
 projectPage :: ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
-projectPage view tab message =
+projectPage view tab =
+  let
+    project = projectKey view
+    origin = case tab of
+      QueueTab _ -> Common.projectQueueLink project
+      DocumentsTab _ section _ -> Common.documentsLink project section
+      ReviewTab {} -> Common.projectReviewLink project
+      FileTab {} -> Common.projectReviewLink project
+      GroupTab _ -> Common.projectReviewLink project
+      BardTab _ -> Common.bardLink project
+      BriefingTab {} -> Common.bardLink project
+      SettingsTab _ -> Common.projectSettingsLink project
+      OverviewTab _ -> Common.projectLink project
+  in
+    projectPageFrom origin Nothing view tab
+
+projectPageFrom :: B.RelativeURL B.Get -> Maybe T.Text -> ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
+projectPageFrom origin problem view tab message =
   [ E.div
       [classes "head"]
       [ E.div
@@ -303,8 +321,8 @@ projectPage view tab message =
           ]
       , E.div
           [classes "actions"]
-          ( engineerActions (projectKey view) (DB.entity (viewEngineer view))
-              <> [ statusBadge (projectState view)
+          ( engineerActions (projectKey view) (DB.entity (viewEngineer view)) (maybe [] (pure . summaryRun) (viewRun view)) origin problem
+              <> [ E.div [A.id (elementId 'p' "roject-status")] [statusBadge (projectState view)]
                  , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
                  ]
           )

@@ -148,7 +148,7 @@
     if (!trigger || trigger.indexOf('every') !== 0 || !target.id) { return; }
     var page = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
     var next = page.getElementById(target.id);
-    if (next && lastSent[target.id] === next.outerHTML) {
+    if (event.detail.requestConfig.verb === 'get' && next && lastSent[target.id] === next.outerHTML) {
       event.detail.shouldSwap = false;
       return;
     }
@@ -157,6 +157,16 @@
     if (target.id === 'conversation-transcript') {
       keptEditors = captureEditors(target);
       keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
+    }
+  });
+
+  // A failed request has no server fragment to convey its outcome.
+  document.addEventListener('htmx:afterRequest', function (event) {
+    var target = event.detail.target;
+    if (!target || !target.matches('.engineer-controls')) { return; }
+    if (event.detail.failed || (event.detail.requestConfig.verb === 'post' &&
+        !(event.detail.xhr.responseText || '').includes(target.id))) {
+      target.querySelector('.control-failure').hidden = false;
     }
   });
 
