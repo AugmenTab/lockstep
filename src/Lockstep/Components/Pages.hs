@@ -310,7 +310,7 @@ projectPage view tab message =
           )
       ]
   , E.nav
-      [classes "tabs", ariaLabel (T.pack "Project navigation")]
+      [classes "tabs", ariaLabel (T.pack "Project navigation"), hx "target" (T.pack "#content"), hx "select" (T.pack "#content"), hx "swap" (T.pack "outerHTML show:none"), hx "sync" (T.pack "#content:replace"), hx "push-url" (T.pack "true")]
       [ tabLink isOverview (Common.projectLink (projectKey view)) "Overview"
       , tabLink isQueue (Common.projectQueueLink (projectKey view)) "Work queue"
       , tabLink isDocuments (Common.documentsLink (projectKey view) RequirementsSection) "Requirements & plan"
