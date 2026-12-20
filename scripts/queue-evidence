@@ -44,62 +44,191 @@ def capture(instance, name, folder):
 
 def snapshot(db, project):
     pid = str(uuid.UUID(project[0]))
-    clauses = dict(project=f"id='{pid}'",repository=f"engineer_id in (select id from engineer where project_id='{pid}')")
-    for table in 'engineer work_unit work_unit_dependency engineering_run message plan_revision requirements_revision decision review_mark review_comment notice project_event delivery briefing briefing_cover checkpoint'.split():
-        clauses[table]=f"project_id='{pid}'"
-    for table in 'contract invocation artifact check_result'.split():
-        clauses[table]=f"engineering_run_id in (select id from engineering_run where project_id='{pid}')"
-    clauses['invocation']+=f" or message_id in (select id from message where project_id='{pid}')"
-    fields = [f"'{t}',(select coalesce(json_object_agg(id,row_to_json(r)),'{{}}') from {t} r where {where})" for t,where in clauses.items()]
-    data = sql(db,"select json_build_object("+','.join(fields)+")")
+    scoped = f"project_id='{pid}'"
+    clauses = dict(project=f"id='{pid}'", repository=f"engineer_id in (select id from engineer where {scoped})")
+    for table in ('engineer work_unit work_unit_dependency engineering_run message plan_revision '
+                  'requirements_revision decision review_mark review_comment notice project_event '
+                  'delivery briefing_cover checkpoint').split():
+        clauses[table] = scoped
+    clauses['notice_read'] = f"notice_id in (select id from notice where {scoped})"
+    clauses['briefing'] = (f"{scoped} or id in (select briefing_id from briefing_cover where {scoped} "
+                           f"union select briefing_id from checkpoint where {scoped})")
+    for table in ['contract', 'invocation', 'artifact', 'check_result']:
+        clauses[table] = f"engineering_run_id in (select id from engineering_run where {scoped})"
+    clauses['invocation'] += (f" or message_id in (select id from message where {scoped})"
+                              f" or id in (select invocation_id from briefing where {clauses['briefing']})")
+    clauses['provider_setting'] = f"workspace_id in (select workspace_id from project where id='{pid}')"
+    # Include even disconnected accounts referenced by historical snapshots.
+    clauses['provider_account'] = 'true'
+    fields = [f"'{t}',(select coalesce(json_object_agg(id,row_to_json(r)),'{{}}') from {t} r where {where})"
+              for t,where in clauses.items()]
+    data = sql(db, "select json_build_object("+','.join(fields)+")")
     units = data['work_unit']
     data['order'] = sorted(units,key=lambda k:(units[k]['queue_column'],units[k]['position'],k))
+    if len(units) != 42 or len(data['repository']) != 1 or len(data['engineer']) != 1:
+        sys.exit("Expected one repository, one Engineer and 42 Work Units")
     return data
 
-def compare(a,b):
-    diff=[]
-    for t in sorted(set(a)|set(b)):
-        if t not in a or t not in b or t=='order':
-            if a.get(t)!=b.get(t): diff.append([t])
-            continue
-        for k in sorted(set(a[t])|set(b[t])):
-            if k not in a[t] or k not in b[t]:
-                diff.append([t,k])
-                continue
-            x,y=a[t][k],b[t][k]
-            for f in sorted(set(x)|set(y)):
-                if f not in x or f not in y or x[f]!=y[f]: diff.append([t,k,f])
-    print(len(diff),'differences',sorted(set(d[0] for d in diff)))
-    if diff: sys.exit(1)
 
-def rehearse(folder):
-    dump, = folder.glob('*.dump')
-    run('shasum','-a','256','-c',dump.name+'.sha256',cwd=folder)
-    project=json.loads((folder/'instance.json').read_text())['project']
-    db='lockstep-evidence-'+uuid.uuid4().hex
-    cid=run('docker','run','--rm','-d','--network','none','--name',db,
-            '-e','POSTGRES_USER=lockstep','-e','POSTGRES_HOST_AUTH_METHOD=trust',
-            Path('scripts/lib/postgres-image').read_text().strip())
+def canonical(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def differences(a, b):
+    def change(path, left, right, key):
+        return dict(path=path, before=[left[key]] if key in left else [],
+                    after=[right[key]] if key in right else [])
+    for table in sorted(set(a) | set(b)):
+        if table not in a or table not in b or table == 'order':
+            if table not in a or table not in b or canonical(a[table]) != canonical(b[table]):
+                yield change([table], a, b, table)
+            continue
+        x, y = a[table], b[table]
+        for key in sorted(set(x) | set(y)):
+            if key not in x or key not in y:
+                yield change([table,key], x, y, key)
+                continue
+            for field in sorted(set(x[key]) | set(y[key])):
+                if field not in x[key] or field not in y[key] or canonical(x[key][field]) != canonical(y[key][field]):
+                    yield change([table,key,field], x[key], y[key], field)
+
+
+def compare(a, b, allowed=None, report=None):
+    changes = list(differences(a,b))
+    if report:
+        save(report, changes)
+    print(len(changes), 'differences', sorted({c['path'][0] for c in changes}))
+    # Equality is exact in both directions. Missing, null and empty differ.
+    if (not isinstance(allowed, (list,type(None))) or
+            sorted(map(canonical, changes)) != sorted(map(canonical, allowed or []))):
+        sys.exit(1)
+    for table in ['project','repository','engineer','work_unit']:
+        if set(a.get(table,{})) != set(b.get(table,{})):
+            sys.exit('Identity replacement is never permitted')
+    for change in changes:
+        path = change['path']
+        if len(path) < 2 or path[2:] in (['id'], ['project_id']):
+            sys.exit('Expected per-ID changes with immutable identities')
+    for data in (a,b):
+        for key,row in data['work_unit'].items():
+            if row.get('id',key) != key:
+                sys.exit('Inconsistent Work Unit identity')
+        sources = [(r['source_message_id'],r['source_proposal_index']) for r in data['work_unit'].values()
+                   if r.get('source_message_id') is not None and r.get('source_proposal_index') is not None]
+        if len(set(sources)) != len(sources):
+            sys.exit('Duplicate source')
+
+
+def start_copy():
+    name = 'lockstep-evidence-'+uuid.uuid4().hex
+    cid = run('docker','run','--rm','-d','--network','none','--name',name,
+              '--label','lockstep.evidence='+name,'--tmpfs','/var/lib/postgresql/data:rw,mode=0700',
+              '-e','POSTGRES_USER=lockstep','-e','POSTGRES_HOST_AUTH_METHOD=trust',
+              Path('scripts/lib/postgres-image').read_text().strip())
     try:
         for _ in range(60):
-            if not sp.call(['docker','exec',db,'pg_isready','-q','-h','127.0.0.1','-U','lockstep']): break
+            if not sp.call(['docker','exec',cid,'pg_isready','-q','-h','127.0.0.1','-U','lockstep']):
+                return dict(container=cid,name=name)
             time.sleep(1)
-        with dump.open('rb') as f:
-            run('docker','exec','-i',db,'pg_restore','-1','-U','lockstep','-d','lockstep',stdin=f)
-        if select(db,project[1])!=project: sys.exit('Project mismatch')
-        data=snapshot(db,project)
-        path=folder/'manifest.json'
-        if path.exists(): compare(json.loads(path.read_text()),data)
-        else: save(path,data)
-        print(len(data['order']),'units',len(data['work_unit_dependency']),'edges',len(data['engineering_run']),'runs')
-        if len(data['order'])!=42: sys.exit('Check identities before proceeding')
-    finally:
+        sys.exit('Disposable PostgreSQL unavailable')
+    except BaseException:
         run('docker','rm','-f',cid)
+        raise
 
-if __name__=='__main__':
+
+def verify(receipt):
+    cid, name = receipt['container'], receipt['name']
+    if not re.fullmatch('[0-9a-f]{64}',cid) or not re.fullmatch('lockstep-evidence-[0-9a-f]{32}',name):
+        sys.exit('Invalid disposable identity')
+    info, = json.loads(run('docker','inspect',cid))
+    host = info['HostConfig']
+    if (info['Id'] != cid or info['Name'] != '/'+name or
+            info['Config']['Labels'].get('lockstep.evidence') != name or
+            info['Config']['Image'] != Path('scripts/lib/postgres-image').read_text().strip() or
+            host['NetworkMode'] != 'none' or set(info['NetworkSettings']['Networks']) - {'none'} or
+            host.get('Binds') or host.get('PortBindings') or host.get('Privileged') or
+            '/var/lib/postgresql/data' not in (host.get('Tmpfs') or {}) or
+            any(m['Type']!='tmpfs' for m in info['Mounts'])):
+        sys.exit('Disposable isolation check failed')
+    return cid
+
+
+def restore(folder):
+    dump, = folder.glob('*.dump')
+    digest = (folder/(dump.name+'.sha256')).read_text().split()
+    if digest != [run('shasum','-a','256',str(dump)).split()[0],dump.name]:
+        sys.exit('Backup digest mismatch')
+    receipt = start_copy()
+    try:
+        cid = verify(receipt)
+        with dump.open('rb') as f:
+            run('docker','exec','-i',cid,'pg_restore','-1','-U','lockstep','-d','lockstep',stdin=f)
+        receipt['project'] = json.loads((folder/'instance.json').read_text())['project']
+        receipt['sha256'] = digest[0]
+        return receipt
+    except BaseException:
+        run('docker','rm','-f',receipt['container'])
+        raise
+
+
+def export(receipt):
+    cid = verify(receipt)
+    project = receipt['project']
+    if select(cid,project[1]) != project:
+        sys.exit('Project mismatch')
+    return snapshot(cid,project)
+
+
+def rehearse(folder):
+    receipt = restore(folder)
+    try:
+        data = export(receipt)
+        path = folder/'manifest.json'
+        if path.exists():
+            compare(json.loads(path.read_text()),data)
+        else:
+            save(path,data)
+        print(len(data['order']),'units',len(data['work_unit_dependency']),'edges',len(data['engineering_run']),'runs')
+    finally:
+        run('docker','rm','-f',receipt['container'])
+
+
+if __name__ == '__main__':
+    import argparse
     os.umask(0o077)
-    op,*args=sys.argv[1:]
-    if op=='capture': capture(args[0],args[1],Path(args[2]))
-    elif op=='rehearse': rehearse(Path(args[0]))
-    elif op=='compare': compare(*(json.loads(Path(p).read_text()) for p in args))
-    else: sys.exit('Expected capture, rehearse or compare')
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest='op', required=True)
+    cap = commands.add_parser('capture')
+    cap.add_argument('instance')
+    cap.add_argument('name')
+    cap.add_argument('folder', type=Path)
+    commands.add_parser('rehearse').add_argument('folder',type=Path)
+    copy = commands.add_parser('restore')
+    copy.add_argument('folder',type=Path)
+    copy.add_argument('receipt',type=Path)
+    out = commands.add_parser('export')
+    out.add_argument('receipt',type=Path)
+    out.add_argument('output',type=Path)
+    commands.add_parser('close').add_argument('receipt',type=Path)
+    diff = commands.add_parser('compare')
+    for arg in ['before','after','--report','--allow']:
+        diff.add_argument(arg,type=Path)
+    args = parser.parse_args()
+    if args.op == 'capture':
+        capture(args.instance,args.name,args.folder)
+    elif args.op == 'rehearse':
+        rehearse(args.folder)
+    elif args.op == 'restore':
+        receipt = restore(args.folder)
+        try:
+            save(args.receipt,receipt)
+        except BaseException:
+            run('docker','rm','-f',receipt['container'])
+            raise
+    elif args.op == 'export':
+        save(args.output,export(json.loads(args.receipt.read_text())))
+    elif args.op == 'close':
+        run('docker','rm','-f',verify(json.loads(args.receipt.read_text())))
+    else:
+        compare(json.loads(args.before.read_text()),json.loads(args.after.read_text()),
+                json.loads(args.allow.read_text()) if args.allow else None,args.report)
