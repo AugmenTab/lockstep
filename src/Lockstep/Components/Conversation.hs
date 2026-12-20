@@ -79,7 +79,7 @@ data Dock
 conversationDock :: Dock -> E.ChildHTML E.Division E.Body
 conversationDock dock =
   E.aside
-    [classes "conversation-dock", A.id (elementId 'c' "onversation-dock"), ariaLabel (T.pack "Conversation with your Engineer")]
+    [classes "conversation-dock", A.customData (T.pack "thread") (Common.linkText (dockLink dock)), A.id (elementId 'c' "onversation-dock"), ariaLabel (T.pack "Conversation with your Engineer")]
     [ E.div
         [classes "conversation-head"]
         [ E.div [] [E.span [classes "label"] [E.text (dockProjectName dock)], E.h2 [] [E.text (T.pack "Your Engineer")]]
@@ -95,9 +95,9 @@ conversationDock dock =
         , E.span [classes "small"] [E.text (T.pack "The Engineer reads the project as accepted last. What it proposes changes nothing until you add or approve it with the buttons under it.")]
         ]
     , transcript dock
-    , feedback "planning-status" (dockMessage dock)
+    , E.div [A.id (elementId 't' "alk-feedback")] [feedback "planning-status" (dockMessage dock)]
     , E.form
-        [hx "disabled-elt" (T.pack "find button[type=submit]"), classes "conversation-compose", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink (dockProject dock) SendAction)]
+        [hx "disabled-elt" (T.pack "find button[type=submit]"), classes "conversation-compose", hx "target" (T.pack "#conversation-transcript"), hx "select" (T.pack "#conversation-transcript"), hx "select-oob" (T.pack "#talk-feedback"), hx "swap" (T.pack "outerHTML show:none"), hx "sync" (T.pack "#conversation-dock:drop"), A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink (dockProject dock) SendAction)]
         ( threadFields (dockThread dock)
             <> [ hiddenField F.submissionField (dockSubmission dock)
                , E.label [classes "small", A.for (elementId 'c' "onversation-input")] [E.text (T.pack "Message your Engineer")]
@@ -137,6 +137,7 @@ transcript dock =
             , hx "select" (T.pack "#conversation-transcript")
             , hx "target" (T.pack "this")
             , hx "swap" (T.pack "outerHTML")
+            , hx "sync" (T.pack "#conversation-dock:abort")
             , hx "trigger" (T.pack "every 2s")
             ]
           else []
@@ -245,7 +246,7 @@ message dock lastKey entity =
   -- The preview and version token come from the same draft row.
   planActions draft =
     E.form
-      [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "conversation-plan", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.planningLink project ApprovePlanAction)]
+      [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "conversation-plan", hx "target" (T.pack "#content"), hx "select" (T.pack "#content"), hx "swap" (T.pack "outerHTML show:none"), A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.planningLink project ApprovePlanAction)]
       [ hiddenField F.confirmField (if dockPaused dock then T.pack "resume" else T.empty)
       , hiddenField F.revisionField (T.pack (show (dockIntentRevision dock)))
       , hiddenField F.queueRevisionField (T.pack (show (dockQueueRevision dock)))
@@ -337,7 +338,7 @@ message dock lastKey entity =
   reviewed = [hiddenField F.revisionField (T.pack (show (dockIntentRevision dock))), hiddenField F.queueRevisionField (T.pack (show (dockQueueRevision dock))), hiddenField F.confirmField (if dockPaused dock then T.pack "resume" else T.empty)]
   actionForm action extra label =
     E.form
-      [hx "disabled-elt" (T.pack "find button[type=submit]"), classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project action)]
+      ([hx "disabled-elt" (T.pack "find button[type=submit]"), classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project action)] <> if action `L.elem` [CancelReplyAction, SendAgainAction, AskPlanAction] then [hx "target" (T.pack "#conversation-transcript"), hx "select" (T.pack "#conversation-transcript"), hx "select-oob" (T.pack "#talk-feedback"), hx "sync" (T.pack "#conversation-dock:replace"), hx "swap" (T.pack "outerHTML show:none")] else [hx "target" (T.pack "#content"), hx "select" (T.pack "#content"), hx "swap" (T.pack "outerHTML show:none")])
       ( threadFields (dockThread dock)
           <> reviewed
           <> [hiddenField F.messageField (identityText key)]
@@ -350,7 +351,7 @@ message dock lastKey entity =
       [A.customAttribute (T.pack "data-work-editor") (identityText key <> maybe T.empty (T.cons '-' . number) index)]
       [ E.summary [] [E.text (T.pack summary)]
       , E.form
-          [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "plan-editor-fields", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project AddWorkAction)]
+          [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "plan-editor-fields", hx "target" (T.pack "#content"), hx "select" (T.pack "#content"), hx "swap" (T.pack "outerHTML show:none"), A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project AddWorkAction)]
           ( threadFields (dockThread dock)
               <> reviewed
               <> [hiddenField F.proposalField (number i) | i <- maybe [] pure index]

@@ -135,7 +135,7 @@ inline styles).
 htmxConfig :: T.Text
 htmxConfig =
   T.pack
-    "{\"includeIndicatorStyles\":false,\"responseHandling\":[{\"code\":\"204\",\"swap\":false},{\"code\":\"[23]..\",\"swap\":true},{\"code\":\"4..\",\"swap\":true,\"error\":false},{\"code\":\"...\",\"swap\":false,\"error\":true}]}"
+    "{\"historyCacheSize\":0,\"includeIndicatorStyles\":false,\"responseHandling\":[{\"code\":\"204\",\"swap\":false},{\"code\":\"[23]..\",\"swap\":true},{\"code\":\"4..\",\"swap\":true,\"error\":false},{\"code\":\"...\",\"swap\":false,\"error\":true}]}"
 
 sidebar :: Shell -> E.ChildHTML E.Division E.Body
 sidebar shell =
@@ -205,7 +205,7 @@ topbar shell =
             , A.customAttribute (T.pack "_") (T.pack "on click toggle .visible on #side")
             ]
             [E.text (T.pack "\9776")]
-            : crumbs (shellCrumbs shell)
+            : crumbs (shellActive shell) (shellCrumbs shell)
         )
     , E.div
         [classes "top-right"]
@@ -220,12 +220,19 @@ topbar shell =
         ]
     ]
 
-crumbs :: [T.Text] -> [E.ChildHTML E.Division E.Header]
-crumbs items =
+crumbs :: Active -> [T.Text] -> [E.ChildHTML E.Division E.Header]
+crumbs active items =
   case items of
     [] -> []
     [lastItem] -> [E.strong [] [E.text lastItem]]
-    item : rest -> E.span [] [E.text item] : icon Arrow : crumbs rest
+    item : rest ->
+      let
+        link = case active of
+          ActiveSettings -> Common.settingsLink
+          ActiveProject project | item /= T.pack "Projects" -> Common.projectLink project
+          _ -> Common.homeLink
+      in
+        E.a [A.href link] [E.text item] : icon Arrow : crumbs active rest
 
 drawerElements :: Drawer -> [E.ChildHTML E.Body E.Html]
 drawerElements drawer =
