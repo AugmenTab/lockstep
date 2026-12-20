@@ -63,7 +63,7 @@ module Lockstep.Engine
   , startEngineer
   , pauseEngineer
   , stopEngineer
-  , stopEngineerAt
+  , controlEngineer
   , pauseAll
   , resumeAll
   , movePriority
@@ -2471,6 +2471,7 @@ newRun human setting configured size project unit basis bound revalidates = do
       , E.runRoles = Just configured
       , E.runRevalidates = revalidates
       , E.runAllocation = Just size
+      , E.runAnswerRevision = Nothing
       , E.runBaseline = Nothing
       }
 
@@ -2788,10 +2789,12 @@ resumeWithEffect workspace key episode consent effect resume =
               Right resumed -> do
                 setting <- effectiveSetting workspace
                 now <- liftIO Time.getCurrentTime
+                engineer <- engineerOf (E.runProjectId run)
                 effect run
                 O.updateEntity DB.runTable key $
                   resumed
                     { E.runStage = Paused
+                    , E.runAnswerRevision = Engineer.engineerIntentRevision . DB.entity <$> engineer
                     , E.runStageSince = now
                     , E.runResumeStage = Just (E.runStage resumed)
                     , E.runAttempts = 0
@@ -2820,30 +2823,42 @@ startEngineer human project =
 on to its next safe boundary and waits there ('requestPause').
 -}
 pauseEngineer :: O.MonadOrville m => HumanId -> ProjectId -> m ()
-pauseEngineer human project = do
-  O.withTransaction (lockProjectRow project >> setIntent human project Schedule.Paused)
-  executing <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) activeStages))
-  for_ executing (requestPause human . DB.entityKey)
+pauseEngineer human project = void (controlEngineer human project Nothing Schedule.Paused)
 
--- | Withdraw dispatch and select only the current writer or paused continuation.
+-- | Stop withdraws all dispatch, cancelling only the writer or first continuation.
 stopEngineer :: O.MonadOrville m => HumanId -> ProjectId -> m ()
-stopEngineer human project = void (stopEngineerAt human project Nothing)
+stopEngineer human project = void (controlEngineer human project Nothing Schedule.Idle)
 
-stopEngineerAt :: O.MonadOrville m => HumanId -> ProjectId -> Maybe Int32 -> m (Either T.Text ())
-stopEngineerAt human project expected =
+{- | Claims and acceptance already serialize on the folder lock. Acquire the
+affected runs before the project, as continuation and settlement do. Recheck
+the displayed revision only after both locks. Internal callers without a
+browser form supply Nothing.
+-}
+controlEngineer :: O.MonadOrville m => HumanId -> ProjectId -> Maybe Int32 -> Schedule.Intent -> m (Either T.Text ())
+controlEngineer human project expected intent =
   O.withTransaction $ do
+    lockFolders
+    held <-
+      O.findEntitiesBy DB.runTable $
+        O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Paused])))
+          <> O.orderBy (O.orderByField DB.runStageSinceField O.ascendingOrder)
+          <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
     lockProjectRow project
     current <- engineerOf project
     case expected of
       Just revision
         | fmap (Engineer.engineerIntentRevision . DB.entity) current /= Just revision ->
-            pure (Left "The Engineer changed. Check its current activity before stopping.")
+            pure (Left "The Engineer changed. Review its current state and try again.")
       _ -> do
-        setIntent human project Schedule.Idle
-        held <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Paused]))) <> O.orderBy (O.orderByField DB.runStageSinceField O.ascendingOrder))
+        setIntent human project intent
         let
           active = L.find (stageActive . E.runStage . DB.entity) held
-        for_ (active <|> listToMaybe held) (requestStop . DB.entityKey)
+        case intent of
+          Schedule.Idle -> for_ (active <|> listToMaybe held) (requestStop . DB.entityKey)
+          Schedule.Paused -> for_ active $ \r ->
+            when (E.runStage (DB.entity r) /= Accepting) $
+              O.updateEntity DB.runTable (DB.entityKey r) (DB.entity r) {E.runPauseRequested = True}
+          Schedule.Running -> pure ()
         pure (Right ())
 
 {- | Pause all: nothing new is dispatched anywhere, and every executing run

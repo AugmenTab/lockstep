@@ -96,7 +96,7 @@ import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), vie
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
 import Lockstep.Effects.Provider (Ending (..), Stream (..), prepareLogout, runtimeRoot, streamFrom)
 import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
-import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer, stopEngineerAt)
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, controlEngineer, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
 import Lockstep.Engine.Machinery qualified as M
 import Lockstep.Events (currentBoundary, eventsBetween, recordEvent)
@@ -184,6 +184,7 @@ tests =
     , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it, which is then revalidated without a model call" decisions
     , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
     , testCase "B1: a claim proposed before a Pause or a Stop is refused once its folder answer comes: no run, no Git write, no model call" staleClaims
+    , testCase "Stop fences old controls and queued continuations through restart without taking waiting questions" stoppedContinuations
     , testCase "B1: a priority move half done when a Stop commits never undoes the Stop" priorityVersusStop
     , testCase "B1: a cancel made during the last allowed check stands when the check then fails" cancelThenLateFailure
     , testCase "B1: two claims race for the only place: the higher-priority Engineer's wins, whichever was proposed first" priorityClaims
@@ -382,9 +383,14 @@ engineersAtOnce setup n =
   orville setup (saveInstallationLimit (\l -> l {S.limitEngineers = n}))
 
 -- | The person starts the project's Engineer, from its page.
+controlFields :: Setup -> ProjectId -> IO [(String, String)]
+controlFields setup project = do
+  current <- orville setup (engineerOf project)
+  maybe (assertFailure "missing Engineer") (\e -> pure [("revision", show (Engineer.engineerIntentRevision (DB.entity e)))]) current
+
 startsEngineer :: Setup -> ProjectId -> Assertion
 startsEngineer setup project = do
-  begun <- post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/engineering/start") []
+  begun <- post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/engineering/start") =<< controlFields setup project
   assertEqual "Start is answered with the Overview" 303 (replyStatus begun)
 
 -- | The unit's runs, oldest first.
@@ -1352,7 +1358,7 @@ throughThePages =
     startsEngineer setup project
     assertEqual "still one run" 1 . L.length =<< runsOf setup unit
     -- Pause lets the invocation under way finish, and the run waits there.
-    paused <- post service cookie (page <> "/engineering/pause") []
+    paused <- post service cookie (page <> "/engineering/pause") =<< controlFields setup project
     assertEqual "Pause is answered with the Overview" 303 (replyStatus paused)
     pausing <- get service cookie page
     shows' pausing "Pausing once what it is doing now ends"
@@ -1363,7 +1369,7 @@ throughThePages =
     for_ ["Paused", "Continue"] (shows' waitingToGoOn)
     threadDelay 2500000
     assertEqual "it goes nowhere while it is paused" Paused . E.runStage =<< runOf setup key
-    continued <- post service cookie (page <> "/engineering/continue") []
+    continued <- post service cookie (page <> "/engineering/continue") =<< controlFields setup project
     assertEqual "Continue is answered with the Overview" 303 (replyStatus continued)
     unknown <- reaches setup key Attention
     assertBool ("its usage is unknown: " <> T.unpack (E.runMessage unknown)) (E.runUsageUnknown unknown)
@@ -2573,7 +2579,11 @@ staleClaims =
     script (setupFixture setup) [(Planner, waitingForCancel planning)]
     key <- startedWhenAdmitted setup project unit
     until' "the person's own Start to be planned" (readIORef planning)
-    stale <- orville setup (stopEngineerAt human project (Just (-1)))
+    prior <- orville setup (engineerOf project)
+    let
+      old = Engineer.engineerIntentRevision . DB.entity <$> prior
+    void (orville setup (controlEngineer human project old Schedule.Running))
+    stale <- orville setup (controlEngineer human project old Schedule.Idle)
     assertBool "an old Stop cannot cancel a later run" (isLeft stale)
     orville setup (stopEngineer human project)
     void (reaches setup key Stopped)
@@ -2585,6 +2595,63 @@ finishes, A stays stopped (the move wrote only priorities), and work added for
 A afterwards is never claimed: no run, no Git ref, no model call. (A claim
 proposed before a Stop is refused: 'staleClaims'.)
 -}
+stoppedContinuations :: Assertion
+stoppedContinuations =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Withdrawal"
+    first <- addUnit setup project "First"
+    second <- addUnit setup project "Second"
+    question <- addUnit setup project "Question"
+    writer <- addUnit setup project "Writer"
+    planning <- newIORef False
+    let
+      service = setupService setup
+      endpoint action fields = post service (Just (setupCookie setup)) (projectPath project <> "/engineering/" <> action) fields
+      onlyRun unit = do
+        rows <- runsOf setup unit
+        case rows of
+          [r] -> pure (DB.entityKey r)
+          _ -> assertFailure "expected one run"
+    script (setupFixture setup) (L.replicate 3 (Planner, providerFailure "Which words?") <> [(Planner, waitingForCancel planning)])
+    initial <- controlFields setup project
+    startsEngineer setup project
+    untilWithin 90 "the independent writer to start" (readIORef planning)
+    a <- onlyRun first
+    b <- onlyRun second
+    q <- onlyRun question
+    active <- onlyRun writer
+    resume setup a "Continue first"
+    resume setup b "Continue second"
+    old <- controlFields setup project
+    held <- newEmptyMVar
+    release <- newEmptyMVar
+    let
+      settlement = orville setup . O.withTransaction $ do
+        void . O.findFirstEntityBy DB.runTable $
+          O.where_ (O.fieldEquals DB.runUnitField writer)
+            <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+        liftIO (putMVar held () >> takeMVar release)
+        lockProjectRow project
+    withAsync settlement $ \holder -> do
+      takeMVar held
+      withAsync (endpoint "stop" old) $ \stop -> do
+        threadDelay 500000
+        putMVar release ()
+        wait holder
+        assertEqual "Stop commits despite concurrent settlement" 303 . replyStatus =<< wait stop
+    void (reaches setup active Stopped)
+    assertEqual "delayed Start is refused" 409 . replyStatus =<< endpoint "start" initial
+    for_ ["pause", "continue", "stop"] $ \action ->
+      assertEqual "old controls refused" 409 . replyStatus =<< endpoint action old
+    serviceRestart service
+    void (applyFolders service)
+    threadDelay 3000000
+    assertEqual "only the writer ended" [Paused, Paused, Attention, Stopped] . fmap E.runStage =<< traverse (runOf setup) [a, b, q, active]
+    fresh <- controlFields setup project
+    assertEqual "fresh Start" 303 . replyStatus =<< endpoint "start" fresh
+    assertEqual "old Stop cannot cancel new work" 409 . replyStatus =<< endpoint "stop" old
+    untilWithin 60 "a continuation admitted by fresh authority" ((/= Paused) . E.runStage <$> runOf setup a)
+
 priorityVersusStop :: Assertion
 priorityVersusStop =
   withEngine $ \setup -> do
@@ -4035,7 +4102,7 @@ addsAndStartsFromTheConversation =
     assertEqual "only the proposed Work Units, not the decision" 2 . L.length . queueUnits . viewQueue =<< loadView service project
     assertEqual "the Engineer is started" (Just Schedule.Running) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
     untilWithin 30 "the first proposed unit's run to start" (not . L.null <$> runsOf setup parse)
-    paused <- post service (Just (setupCookie setup)) (projectPath project <> "/engineering/pause") []
+    paused <- post service (Just (setupCookie setup)) (projectPath project <> "/engineering/pause") =<< controlFields setup project
     assertEqual "the Engineer is paused" 303 (replyStatus paused)
     again <- talkTo setup project "add-work" firstFields
     assertEqual "the edited Backlog form cannot repeat the same proposal" 409 (replyStatus again)

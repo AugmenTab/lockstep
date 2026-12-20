@@ -528,7 +528,14 @@ scheduleOf stateDirectory vm claimant = do
             p
       let
         claiming s = fmap fst claimant == Just (DB.entityKey (stateProject s))
-        paused s = listToMaybe [r | r <- stateRuns s, E.runStage (DB.entity r) == Paused]
+        paused s =
+          let
+            engineer = DB.entity (stateEngineer s)
+            -- Initial Idle allows one-off work. An explicit Stop withdraws
+            -- even old answers, but a new answer authorizes just its run.
+            allowed run = Engineer.engineerIntent engineer /= Schedule.Idle || isNothing (Engineer.engineerIntentBy engineer) || E.runAnswerRevision run == Just (Engineer.engineerIntentRevision engineer)
+          in
+            listToMaybe [r | r <- stateRuns s, E.runStage (DB.entity r) == Paused, allowed (DB.entity r)]
         candidate s =
           Candidate
             { candidateProject = DB.entityKey (stateProject s)

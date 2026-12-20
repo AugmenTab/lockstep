@@ -68,17 +68,15 @@ import Lockstep.Engine
   , approveRevision
   , attentionRunOf
   , cancelUnit
+  , controlEngineer
   , correctWork
   , effectiveSetting
   , movePriority
   , pauseAll
-  , pauseEngineer
   , requestStop
   , resumeAll
   , resumeRun
   , retryUnit
-  , startEngineer
-  , stopEngineerAt
   )
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
@@ -86,6 +84,7 @@ import Lockstep.Kernel.Engineering (Role (..))
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText)
 import Lockstep.Kernel.Identity (ProjectId, RunId, WorkUnitId (..))
 import Lockstep.Kernel.Schedule (Allocation (..))
+import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Projects (ProjectView (..), loadProject)
 import Lockstep.Review (loadResult, reviewable)
 import Lockstep.Routes.Common (EngineeringAction (..), EveryoneAction (..), PriorityMove (..), UnitAction (..), WorkDecision (..))
@@ -161,15 +160,16 @@ instance Orb.HasHandler EngineeringPost where
             maybe (pure (Left outdated)) (act . DB.entityKey) found
         withProject owner project $ \view -> do
           let
+            control intent = maybe (pure (Left outdated)) (\revision -> controlEngineer human project (Just revision) intent) (formIntentRevision body)
             start
-              | Repository.repositorySetup (DB.entity (viewRepository view)) == Repository.SetupReady = Right () <$ startEngineer human project
+              | Repository.repositorySetup (DB.entity (viewRepository view)) == Repository.SetupReady = control Schedule.Running
               | otherwise = pure (Left (T.pack "The repository must be ready before the Engineer can start."))
           outcome <-
             case engineeringAction route of
               StartAction -> start
               ContinueAction -> start
-              PauseAction -> Right () <$ pauseEngineer human project
-              StopAction -> maybe (pure (Left outdated)) (stopEngineerAt human project . Just) (formIntentRevision body)
+              PauseAction -> control Schedule.Paused
+              StopAction -> control Schedule.Idle
               StopRunAction -> waiting (fmap Right . requestStop)
               ResumeAction ->
                 case formEpisode body of
