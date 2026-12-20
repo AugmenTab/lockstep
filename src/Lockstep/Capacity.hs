@@ -56,6 +56,7 @@ module Lockstep.Capacity
   , holdingDevelopment
   , developmentReleased
   , developmentHeld
+  , effectiveSetting
   , effectiveRoles
   , roleOrigin
   , overridableRoles
@@ -102,8 +103,8 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Vm qualified as Vm
 import Lockstep.Events (ensureCounter)
-import Lockstep.Kernel.Engineering (Role (..), Stage (..), activityLabel, parseModel, usageTotal)
-import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId)
+import Lockstep.Kernel.Engineering (Policy (..), Role (..), Stage (..), activityLabel, defaultModel, defaultPolicy, parseModel, usageTotal)
+import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId, WorkspaceId)
 import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider (..), authSupported, defaultModelFor, effortProblem, mergeOptions, modelProblem, noOptions, optionsProblem, providerLabel, runtimeNameValid)
 import Lockstep.Kernel.Queue (Edge, skippedAhead)
 import Lockstep.Kernel.Schedule
@@ -448,6 +449,7 @@ data EngineerState
   , stateAllocation :: Allocation
   , stateHeld :: Allocation
   -- ^ what it holds now: its development VM until its stop is confirmed, and its working run's size
+  , stateIncident :: Maybe T.Text
   , stateDecision :: Decision
   }
 
@@ -492,6 +494,8 @@ scheduleOf stateDirectory vm claimant = do
       let
         writing = Map.keysSet writingSizes
       engineers <- engineersInOrder
+      accounts <- providerAccounts
+      main <- mainAccount
       now <- liftIO Time.getCurrentTime
       held <-
         O.findEntitiesBy DB.runTable $
@@ -502,8 +506,14 @@ scheduleOf stateDirectory vm claimant = do
           project = Engineer.engineerProjectId (DB.entity e)
         p <- O.findEntity DB.projectTable project
         queue <- loadQueue project
+        setting <- traverse (effectiveSetting . Project.projectWorkspaceId . DB.entity) p
         let
           runs = [r | r <- held, E.runProjectId (DB.entity r) == project]
+          configured = case (setting, main) of
+            (Just settings, Just primary) -> effectiveRoles settings accounts (Just (DB.entity e)) (DB.entityKey primary)
+            _ -> []
+          bound = listToMaybe [r | r <- runs, E.runStage (DB.entity r) == Paused] >>= E.runRoles . DB.entity
+          incident = listToMaybe [reason | config <- fromMaybe configured bound, S.configRole config `L.elem` [Planner, Implementer, Reviewer], a <- accounts, DB.entityKey a == S.configAccount config, Just reason <- [S.accountIncident (DB.entity a)]]
           next = nextEligible queue >>= \u -> L.find ((== u) . DB.entityKey) (queueUnits queue)
           skipped =
             [ (u, waits)
@@ -523,6 +533,7 @@ scheduleOf stateDirectory vm claimant = do
                   , stateSkipped = skipped
                   , stateAllocation = effectiveAllocation vm (DB.entity e)
                   , stateHeld = heldBy vm writingSizes (DB.entity e)
+                  , stateIncident = incident
                   , stateDecision = Wait Working
                   }
             )
@@ -541,6 +552,7 @@ scheduleOf stateDirectory vm claimant = do
             , candidateWork =
                 case paused s of
                   -- What was just refused is not proposed again at once, so it takes no capacity from others.
+                  _ | isJust (stateIncident s) -> Nothing
                   _ | isJust (refusedNow s) && not (claiming s) -> Nothing
                   Just r -> Just (ContinueRun (DB.entityKey r))
                   Nothing -> StartUnit . DB.entityKey <$> stateNext s
@@ -554,7 +566,7 @@ scheduleOf stateDirectory vm claimant = do
           let
             engineer = DB.entity (stateEngineer s)
           in
-            if maybe False (> now) (Engineer.engineerRefusedUntil engineer) then Just (Engineer.engineerRefusal engineer) else Nothing
+            stateIncident s <|> if maybe False (> now) (Engineer.engineerRefusedUntil engineer) then Just (Engineer.engineerRefusal engineer) else Nothing
         decided s =
           let
             decision = fromMaybe (stateDecision s) (L.lookup (DB.entityKey (stateProject s)) decisions)
@@ -959,7 +971,7 @@ again at once, its limits in a row counted afresh.
 -}
 releaseProviderHold :: O.MonadOrville m => m ()
 releaseProviderHold =
-  saveAccount (\a -> a {S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
+  saveAccount (\a -> a {S.accountIncident = Nothing, S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
 
 {- | An invocation on the account ended otherwise: the limits in a row start
 again (a hold stays until a person releases it).
@@ -1118,7 +1130,7 @@ saveAccountOf account change =
 -- | A person releases the account held after repeated limits ('releaseProviderHold', for any account).
 releaseHoldOf :: O.MonadOrville m => ProviderAccountId -> m ()
 releaseHoldOf account =
-  saveAccountOf account (\a -> a {S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
+  saveAccountOf account (\a -> a {S.accountIncident = Nothing, S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
 
 {- | A new account record: its runtime name (fixed: its credentials volume,
 runtime and exchange folder), its label, provider and how it pays. It is not
@@ -1194,6 +1206,24 @@ configureDefaults project defaults overrides size =
       O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerDefaults = defaults, Engineer.engineerOverrides = overrides, Engineer.engineerAllocation = size}
 
 -- Model configuration ---------------------------------------------------------------------
+
+-- | The workspace's provider setting, or the defaults until the owner saves one.
+effectiveSetting :: O.MonadOrville m => WorkspaceId -> m E.ProviderSetting
+effectiveSetting workspace = do
+  found <- O.findFirstEntityBy DB.providerSettingTable (O.where_ (O.fieldEquals DB.providerWorkspaceField workspace))
+  pure (maybe defaults DB.entity found)
+ where
+  defaults =
+    E.ProviderSetting
+      { E.settingWorkspaceId = workspace
+      , E.settingModel = defaultModel
+      , E.settingEffort = Nothing
+      , E.settingAttempts = fromIntegral (policyAttempts defaultPolicy)
+      , E.settingSupersessions = fromIntegral (policySupersessions defaultPolicy)
+      , E.settingUnreadable = fromIntegral (policyUnreadable defaultPolicy)
+      , E.settingTokens = fromIntegral (policyTokens defaultPolicy)
+      , E.settingRoles = Nothing
+      }
 
 {- | Each activity's account, model, effort and options for a run of the
 Engineer (or for the installation, with no Engineer): its own override, else

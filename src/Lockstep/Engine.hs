@@ -138,6 +138,7 @@ import Lockstep.Capacity
   , developmentReleased
   , effectiveAllocation
   , effectiveRoles
+  , effectiveSetting
   , engineerOf
   , engineersInOrder
   , holdingDevelopment
@@ -151,6 +152,7 @@ import Lockstep.Capacity
   , recordRefusal
   , recordSignInNeeded
   , releaseLease
+  , saveAccountOf
   , saveInstallationLimit
   , toVmAllocation
   )
@@ -211,7 +213,6 @@ import Lockstep.Kernel.Engineering
   , Model
   , Next (..)
   , Obligations (..)
-  , Policy (..)
   , ReviewVerdict (..)
   , Revision (..)
   , Role (..)
@@ -229,7 +230,6 @@ import Lockstep.Kernel.Engineering
   , contractRefusal
   , declaredOutputs
   , defaultModel
-  , defaultPolicy
   , failsAsStated
   , inScope
   , projectChecks
@@ -1944,6 +1944,10 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         , E.runUsageUnknown = E.runUsageUnknown current || not complete
         }
     -- The account's limits in a row: one more, or none once an invocation ends otherwise.
+    when (outcome == E.OutcomeFailed && T.isInfixOf "Codex integration failure:" detail) $
+      for_ account $ \a -> do
+        saveAccountOf a (\row -> row {S.accountIncident = Just "Codex tool integration failed. Check the runtime and bridge before releasing the hold in Settings.", S.accountHeldSince = Just now})
+        recordProviderWarning key "Codex tool integration failed. This account is held in Settings."
     when signedOut $
       for_ account recordSignInNeeded
     case account of
@@ -2326,24 +2330,6 @@ unitBrief engine run binding = do
 
 -- Settings -----------------------------------------------------------------------------
 
--- | The workspace's provider setting, or the defaults until the owner saves one.
-effectiveSetting :: O.MonadOrville m => WorkspaceId -> m E.ProviderSetting
-effectiveSetting workspace = do
-  found <- O.findFirstEntityBy DB.providerSettingTable (O.where_ (O.fieldEquals DB.providerWorkspaceField workspace))
-  pure (maybe defaults DB.entity found)
- where
-  defaults =
-    E.ProviderSetting
-      { E.settingWorkspaceId = workspace
-      , E.settingModel = defaultModel
-      , E.settingEffort = Nothing
-      , E.settingAttempts = fromIntegral (policyAttempts defaultPolicy)
-      , E.settingSupersessions = fromIntegral (policySupersessions defaultPolicy)
-      , E.settingUnreadable = fromIntegral (policyUnreadable defaultPolicy)
-      , E.settingTokens = fromIntegral (policyTokens defaultPolicy)
-      , E.settingRoles = Nothing
-      }
-
 saveSetting :: O.MonadOrville m => E.ProviderSetting -> m ()
 saveSetting setting = do
   found <- O.findFirstEntityBy DB.providerSettingTable (O.where_ (O.fieldEquals DB.providerWorkspaceField (E.settingWorkspaceId setting)))
@@ -2500,6 +2486,7 @@ configProblems :: [DB.Entity S.ProviderAccount] -> S.RoleConfig -> [T.Text]
 configProblems accounts config =
   case L.find ((== S.configAccount config) . DB.entityKey) accounts of
     Just a
+      | Just reason <- S.accountIncident (DB.entity a) -> [reason]
       | not (S.accountConnected (DB.entity a)) -> [activityLabel (S.configRole config) <> ": the account " <> S.accountLabel (DB.entity a) <> " is not connected."]
     _ -> configurationProblems accounts config
 
