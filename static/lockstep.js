@@ -190,6 +190,8 @@
     htmx.ajax('GET', location.href, {target: '#content', select: '#content', swap: 'outerHTML show:none'});
   }, true);
 
+  function xhrSucceeded(xhr) { return xhr.status >= 200 && xhr.status < 300; }
+
   var lastSent = {};
 
   function remember(root) {
@@ -214,18 +216,37 @@
         event.detail.swapOverride = 'outerHTML show:none';
       }
     }
+    // An Engineer POST redirects to Overview for plain browsers. Keep the
+    // active tab for boosted requests; its header carries the new revision.
+    if (target.id === 'content' && request.verb === 'post' &&
+        request.path.indexOf('/engineering/') !== -1 && event.detail.xhr.status === 200) {
+      var heading = target.querySelector('.head');
+      var overview = target.querySelector('.tabs a');
+      if (heading && overview && !overview.classList.contains('active')) {
+        event.detail.target = heading;
+        event.detail.selectOverride = '#content .head';
+        event.detail.swapOverride = 'outerHTML show:none';
+      }
+    }
     var transcript = target.id === 'conversation-transcript';
     if (transcript) {
       var incoming = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
       var dock = target.closest('#conversation-dock');
       var other = incoming.querySelector('#conversation-dock');
+      if (other && dock && other.dataset.thread !== dock.dataset.thread && request.verb === 'post' &&
+          request.path.endsWith('/ask-plan') && xhrSucceeded(event.detail.xhr)) {
+        event.detail.target = dock;
+        event.detail.selectOverride = '#conversation-dock';
+        event.detail.swapOverride = 'outerHTML show:none';
+        return;
+      }
       if (!other || !dock || other.dataset.thread !== dock.dataset.thread) {
         event.detail.shouldSwap = false;
         return;
       }
       var form = dock.querySelector('.conversation-compose');
       var xhr = event.detail.xhr;
-      if (xhr.status >= 200 && xhr.status < 300 && event.detail.requestConfig.verb === 'post') {
+      if (xhrSucceeded(xhr) && request.verb === 'post') {
         var token = incoming.querySelector('.conversation-compose [name=submission]');
         if (token) { form.querySelector('[name=submission]').value = token.value; }
         var input = form.querySelector('textarea');

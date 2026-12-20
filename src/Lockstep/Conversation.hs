@@ -225,7 +225,7 @@ sendMessage human project thread asked body submission
         requirements <- approvedRequirements project
         case already of
           Just m
-            | messageProjectId (DB.entity m) == project -> pure (Right (DB.entityKey m))
+            | messageProjectId (DB.entity m) == project && messageThread (DB.entity m) == thread -> pure (Right (DB.entityKey m))
             | otherwise -> pure (Left "The form is out of date. Reload the page and send it again.")
           Nothing
             | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
