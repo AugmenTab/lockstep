@@ -84,6 +84,13 @@ class Preservation(unittest.TestCase):
                       engineering_run={"run": dict(unit_id="0", stage="attention")})
         with contextlib.redirect_stdout(io.StringIO()):
             compare(before, copy.deepcopy(before))
+            reordered = copy.deepcopy(before)
+            reordered["order"][:2] = ["1","0"]
+            swaps = [dict(path=["order","0"],before=[0],after=[1]),
+                     dict(path=["order","1"],before=[1],after=[0])]
+            compare(before,reordered,swaps)
+            with self.assertRaises(SystemExit):
+                compare(before,reordered,swaps[:1])
             for change in [
                 lambda d: d["work_unit"].update(other=d["work_unit"].pop("1")),
                 lambda d: d["order"].reverse(),

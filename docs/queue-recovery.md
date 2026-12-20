@@ -25,3 +25,15 @@ Strict comparison exits nonzero on any change. The private report lists paths by
 The repository row retains the ID, folder grant, Git identity, physical key and development head. Run rows retain basis, candidate and accepted commits. For the original capture a separate all-refs bundle was verified and cloned bare. All 12 distinct bases and all 12 distinct accepted commits resolved in the clone. This does not back up uncommitted files or establish historical claim-time dependencies. Two later Codex Implementer failures named MCP server `codex` in the stored outcome. No event envelope was recovered.
 
 Run `python3 test/queue_evidence.py --database` for the disposable PostgreSQL fixture. It extends the repository's R4 service dump with synthetic conversation sources, repeated titles, mixed columns, human and technical edges and a briefing ledger case. It tests the evidence interface separately from application migration tests.
+
+An order change requires a separate exact index delta for every displaced ID in addition to the changed row fields. For example, the private report for one added nullable column contains entries like this redacted one.
+
+~~~json
+[{"path":["engineering_run","<run ID>","answer_revision"],"before":[],"after":[null]}]
+~~~
+
+Phase A adds this nullable integer through the existing schema migration. Existing rows have no answer revision. Rehearse on a disposable copy before any deployment. For rollback, keep dispatch stopped and restore the matching pre-upgrade database and Git refs together in isolation. Compare to the original manifest before switching back. Do not discard later owner changes.
+
+## Local Engineer controls
+
+The queue header uses the same engineerActions fragment as Engineers. Its forms carry the displayed intent revision and a local return address. The server chooses a known route, reads the current state again on refusal and returns normal HTML. HTMX selects the project-specific controls and related status elements only. The active card and activity panel submit the shared Stop form by ID. A poll yields to Stop. A conflict shows the refreshed controls and a retry message. Without JavaScript, the form still submits and a successful change returns to the originating tab. Keep editable fields and the conversation outside every target.

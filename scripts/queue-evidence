@@ -79,11 +79,17 @@ def differences(a, b):
         return dict(path=path, before=[left[key]] if key in left else [],
                     after=[right[key]] if key in right else [])
     for table in sorted(set(a) | set(b)):
-        if table not in a or table not in b or table == 'order':
-            if table not in a or table not in b or canonical(a[table]) != canonical(b[table]):
-                yield change([table], a, b, table)
+        if table not in a or table not in b:
+            yield change([table], a, b, table)
             continue
         x, y = a[table], b[table]
+        if table == 'order':
+            left = {key: n for n,key in enumerate(x)}
+            right = {key: n for n,key in enumerate(y)}
+            for key in sorted(set(left) | set(right)):
+                if left.get(key) != right.get(key):
+                    yield change([table,key], left, right, key)
+            continue
         for key in sorted(set(x) | set(y)):
             if key not in x or key not in y:
                 yield change([table,key], x, y, key)
@@ -110,6 +116,8 @@ def compare(a, b, allowed=None, report=None):
         if len(path) < 2 or path[2:] in (['id'], ['project_id']):
             sys.exit('Expected per-ID changes with immutable identities')
     for data in (a,b):
+        if len(data['work_unit']) != 42 or sorted(data['order']) != sorted(data['work_unit']):
+            sys.exit('Expected the 42 distinct original Work Units in the ordering')
         for key,row in data['work_unit'].items():
             if row.get('id',key) != key:
                 sys.exit('Inconsistent Work Unit identity')

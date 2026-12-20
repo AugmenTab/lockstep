@@ -2433,8 +2433,8 @@ recordClaim authority work queue key run = do
     cards = queueCards queue
     edges = queueEdges queue
     verdicts = prerequisiteVerdicts cards edges unit
-    unitRevision = [n | row <- queueUnits queue, DB.entityKey row == unit, let
-                                                                             WorkUnit.Revision n = WorkUnit.workUnitRevision (DB.entity row)]
+    revisionNumber (WorkUnit.Revision n) = n
+    unitRevision = revisionNumber . WorkUnit.workUnitRevision . DB.entity <$> L.find ((== unit) . DB.entityKey) (queueUnits queue)
     source = case authority of
       Scheduled n -> "Scheduled at intent revision " <> T.pack (show n)
       Manual -> "Manual at intent revision " <> maybe "unknown" (T.pack . show . Engineer.engineerIntentRevision . DB.entity) engineer
@@ -2443,7 +2443,7 @@ recordClaim authority work queue key run = do
         ". "
         [ source <> " dispatched " <> T.pack (show work)
         , "Run " <> identityText key <> " on unit " <> identityText unit
-        , "Unit revision " <> maybe "unknown" (T.pack . show) (listToMaybe unitRevision)
+        , "Unit revision " <> maybe "unknown" (T.pack . show) unitRevision
         , "Basis " <> commitIdText (E.runBasis run)
         , "Queue revision " <> T.pack (show revision)
         , if L.null verdicts then "No prerequisites recorded" else "Prerequisites " <> T.pack (show verdicts)
