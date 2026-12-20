@@ -104,6 +104,14 @@ tests =
         fmap fst (phasesOf [entry "b" 10 [1] [], entry "a" 9 [1] [], entry "c" 2 [1] []]) @?= [2, 9, 10]
     , testCase "a well-formed plan has no problems" $
         planProblems [entry "setup" 1 [1] [], entry "parse" 1 [2] ["setup"], entry "report" 2 [1] ["parse", "setup"]] @?= []
+    , testCase "validate complete plans at the supported boundaries" $ do
+        let
+          chain n = [entry (show i) 1 [i] [show (i - 1) | i > 1] | i <- [1 .. n]]
+          joined n = chain n <> [entry "join" 2 [1] (fmap show [1 .. n])]
+        fmap (planProblems . chain) [6, 42, 60] @?= [[], [], []]
+        assertBool "overflow" (not (L.null (planProblems (chain 61))))
+        planProblems (joined 20) @?= []
+        assertBool "fan-in" (not (L.null (planProblems (joined 21))))
     , testCase "an empty plan is refused" $
         assertBool "empty" (not (L.null (planProblems [])))
     , testCase "duplicate identifiers are refused" $

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Private queue evidence. Run from the checkout root."""
-import json, os, subprocess as sp, sys, uuid, time, re
+import json, os, subprocess as sp, sys, uuid, time, re, hashlib, copy, graphlib
 from pathlib import Path
 
 def run(*args, **kw):
@@ -187,9 +187,88 @@ def export(receipt):
     return snapshot(cid,project)
 
 
+def fingerprint(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+def preview(data, delta):
+    units = data['work_unit']
+    project, = data['project']
+    if delta['baseline'] != fingerprint(data) or delta['project'] != project or len(units)!=42:
+        raise ValueError("Stale or wrong project")
+    edges = {k:{} for k in units}
+    for edge in data['work_unit_dependency'].values():
+        edges[edge['unit_id']][edge['prerequisite_id']] = edge['kind']
+    before = copy.deepcopy(edges)
+    def eligible(k, graph):
+        return units[k]['queue_column']=='ready' and all(
+            units[v]['queue_column']=='done' or (kind=='technical' and units[v]['queue_column']=='in-review')
+            for v,kind in graph[k].items())
+    for change in delta['add']:
+        k,v,kind = (change[f] for f in ('unit','requires','kind'))
+        if not change['reason'].strip() or kind not in ('technical','human-approval'):
+            raise ValueError("Review unresolved evidence")
+        if v not in units or v in edges[k] or units[k]['revision']!=change['revision']:
+            raise ValueError("Invalid, duplicate or stale reference")
+        if units[k]['queue_column'] not in ('ready','backlog') or any(
+                r['unit_id']==k and r['stage']!='stopped' for r in data['engineering_run'].values()):
+            raise ValueError("Bound work requires a separate reviewed transition")
+        edges[k][v]=kind
+    list(graphlib.TopologicalSorter(edges).static_order())
+    return [dict(id=k, revision=units[k]['revision'], source=units[k]['source_message_id'],
+                 index=units[k]['source_proposal_index'], phase=None, state=units[k]['queue_column'],
+                 current=before[k], proposed=edges[k], eligible_before=eligible(k,before),
+                 eligible_after=eligible(k,edges), evidence=[c['reason'] for c in delta['add'] if c['unit']==k],
+                 history=[r['stage'] for r in data['engineering_run'].values() if r['unit_id']==k])
+            for k in data['order']]
+
+def exercise(db, project, data, delta, folder):
+    # Only called with the networkless, newly restored container owned by rehearse.
+    preview(data,delta)
+    if not delta['add'] or delta.get('reviewed') is not True:
+        sys.exit('No reviewed edge additions')
+    pid=str(uuid.UUID(project[0]))
+    expected=copy.deepcopy(data)
+    statements=[f"BEGIN; SELECT id FROM project WHERE id='{pid}' FOR UPDATE;"]
+    ids=[]
+    stamp=sql(db,"select to_json(now())")
+    for n,c in enumerate(delta['add']):
+        u,v=str(uuid.UUID(c['unit'])),str(uuid.UUID(c['requires']))
+        kind=c['kind']
+        key=str(uuid.uuid5(uuid.UUID(pid),fingerprint(delta)+str(n)))
+        ids.append(key)
+        expected['work_unit_dependency'][key]=dict(id=key,project_id=pid,unit_id=u,prerequisite_id=v,
+            kind=kind,inserted_at=stamp,updated_at=stamp)
+        expected['work_unit'][u]['revision']+=1
+        expected['project'][pid]['queue_revision']+=1
+        statements.append(f"""WITH added AS (
+          INSERT INTO work_unit_dependency(id,project_id,unit_id,prerequisite_id,kind,inserted_at,updated_at)
+          SELECT '{key}','{pid}','{u}','{v}','{kind}','{stamp}','{stamp}' FROM work_unit
+          WHERE id='{u}' AND project_id='{pid}' AND queue_column IN ('backlog','ready')
+          ON CONFLICT (id) DO NOTHING RETURNING unit_id
+        ), bumped AS (
+          UPDATE work_unit SET revision=revision+1 WHERE id IN (SELECT unit_id FROM added) RETURNING id
+        ) UPDATE project SET queue_revision=queue_revision+1 WHERE id='{pid}' AND EXISTS (SELECT FROM bumped);""")
+    def apply(end):
+        run('docker','exec','-i',db,'psql','-Xq','-U','lockstep','-v','ON_ERROR_STOP=1',
+            input=('\\n'.join(statements)+end).encode())
+    try:
+        apply('SELECT 1/0; COMMIT;')
+    except sp.CalledProcessError:
+        compare(data,snapshot(db,project))
+    else:
+        raise ValueError("Fault injection failed")
+    apply('COMMIT;')
+    compare(expected,snapshot(db,project))
+    apply('COMMIT;')
+    compare(expected,snapshot(db,project))
+    receipt=folder/('receipt-'+fingerprint(delta)+'.json')
+    if not receipt.exists():
+        save(receipt,dict(before=fingerprint(data),delta=fingerprint(delta),edges=ids,after=fingerprint(expected)))
+
 def rehearse(folder):
     receipt = restore(folder)
     try:
+        project = receipt['project']
         data = export(receipt)
         path = folder/'manifest.json'
         if path.exists():
@@ -197,6 +276,13 @@ def rehearse(folder):
         else:
             save(path,data)
         print(len(data['order']),'units',len(data['work_unit_dependency']),'edges',len(data['engineering_run']),'runs')
+        template = dict(project=project[0],baseline=fingerprint(data),add=[],reviewed=False)
+        if not (folder/'delta.json').exists(): save(folder/'delta.json',template)
+        delta=json.loads((folder/'delta.json').read_text())
+        report=folder/('preview-'+fingerprint(delta)+'.json')
+        rows=preview(data,delta)
+        if not report.exists(): save(report,rows)
+        if delta.get('reviewed') is True: exercise(verify(receipt),project,data,delta,folder)
     finally:
         run('docker','rm','-f',receipt['container'])
 
@@ -211,9 +297,9 @@ if __name__ == '__main__':
     cap.add_argument('name')
     cap.add_argument('folder', type=Path)
     commands.add_parser('rehearse').add_argument('folder',type=Path)
-    copy = commands.add_parser('restore')
-    copy.add_argument('folder',type=Path)
-    copy.add_argument('receipt',type=Path)
+    restore_parser = commands.add_parser('restore')
+    restore_parser.add_argument('folder',type=Path)
+    restore_parser.add_argument('receipt',type=Path)
     out = commands.add_parser('export')
     out.add_argument('receipt',type=Path)
     out.add_argument('output',type=Path)

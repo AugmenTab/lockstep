@@ -33,9 +33,11 @@ import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPageFrom)
 import Lockstep.Conversation (ThreadView (..), cancelReply, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
 import Lockstep.Data.Conversation (Asked (..), Author (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
 import Lockstep.Data.Planning (Plan (planNumber), Requirements (..))
+import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
@@ -175,6 +177,8 @@ talkPage status owner view thread message = do
               , basisPlan = planNumber . DB.entity =<< plan
               }
         , dockMessage = message
+        , dockIntentRevision = Engineer.engineerIntentRevision (DB.entity (viewEngineer view))
+        , dockQueueRevision = let Project.QueueRevision n = queueRevision (viewQueue view) in n
         , dockDraft = draft
         }
   status
@@ -285,7 +289,12 @@ instance Orb.HasHandler TalkPost where
                 SendAction ->
                   outcome back =<< sendMessage human project thread AskedDiscussion (formBody form) (formSubmission form)
                 AskPlanAction ->
-                  outcome (Common.projectTalkLink project) =<< sendMessage human project ProjectThread AskedPlan T.empty (formSubmission form)
+                  let
+                    ask guidance = outcome (Common.projectTalkLink project) =<< sendMessage human project ProjectThread AskedPlan guidance (formSubmission form)
+                  in
+                    case formMessage form of
+                      Nothing -> ask (formBody form)
+                      Just _ -> withMessage (\_ m -> ask (T.unlines (messageBody m : fmap proposalText (messageProposals m))))
                 CancelReplyAction ->
                   withMessage (\key _ -> outcome back =<< cancelReply project key)
                 SendAgainAction ->
@@ -306,6 +315,7 @@ instance Orb.HasHandler TalkPost where
                       _ -> refused (T.pack "That proposal is not a decision.")
                 AddWorkAction -> withMessage (addOne False)
                 AddStartWorkAction -> withMessage (addOne True)
+                AddAllWorkAction -> withMessage (\key m -> addUnits key False (proposedWork m))
                 AddAllStartWorkAction ->
                   withMessage $ \key m -> addUnits key True (proposedWork m)
 

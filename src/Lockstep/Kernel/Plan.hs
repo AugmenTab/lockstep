@@ -15,6 +15,7 @@ module Lockstep.Kernel.Plan
   , entryKeyFromText
   , entryKeyText
   , entryKeyFor
+  , existingUnit
   , PhaseCode (..)
   , parsePhaseCode
   , phaseCodeText
@@ -44,7 +45,7 @@ import Flipstone.Prelude
 import Text.Read (readMaybe)
 import Text.Show (Show, show)
 
-import Lockstep.Kernel.Identity (WorkUnitId)
+import Lockstep.Kernel.Identity (WorkUnitId (..), parseIdentity)
 import Lockstep.Kernel.Queue (Column (..), DependencyKind (..), columnLabel)
 
 {- | An entry's stable identity within its project's plans: lowercase letters,
@@ -67,6 +68,9 @@ entryKeyFromText raw =
         | not (Char.isAsciiLower first || Char.isDigit first) || not (T.all allowed key) ->
             Left (T.pack "A Work Unit's identifier uses lowercase letters, digits, '.', '_' and '-', starting with a letter or digit: " <> T.take 64 key)
         | otherwise -> Right (EntryKey key)
+
+existingUnit :: EntryKey -> Maybe WorkUnitId
+existingUnit key = T.stripPrefix (T.pack "existing-") (entryKeyText key) >>= parseIdentity
 
 entryKeyText :: EntryKey -> T.Text
 entryKeyText (EntryKey key) =
@@ -143,6 +147,7 @@ planProblems entries =
     [T.pack "The plan has no Work Units. Add at least one." | L.null entries]
       <> [T.pack ("A plan holds at most " <> show maxEntries <> " Work Units.") | L.length entries > maxEntries]
       <> [T.pack "Two Work Units share the identifier " <> entryKeyText k <> T.pack "; identifiers must be unique." | k <- duplicates (fmap entryKey entries)]
+      <> [T.pack "Use existing- only for references to queued units." | e <- entries, T.isPrefixOf (T.pack "existing-") (entryKeyText (entryKey e))]
       <> L.concatMap textProblems entries
       <> L.concatMap dependencyProblems entries
       <> [T.pack "The plan's prerequisites form a cycle: " <> T.intercalate (T.pack " → ") (fmap titleOf c) <> T.pack "." | Just c <- [cycleIn entries]]
@@ -172,6 +177,7 @@ planProblems entries =
     | dependsOn d == entryKey e = Just (named e <> T.pack " cannot depend on itself.")
     | otherwise =
         case Map.lookup (dependsOn d) byKey of
+          Nothing | Just _ <- existingUnit (dependsOn d) -> Nothing
           Nothing -> Just (named e <> T.pack " depends on " <> entryKeyText (dependsOn d) <> T.pack ", which is not in this plan.")
           Just p
             | phaseNumber (entryPhase p) > phaseNumber (entryPhase e) ->
