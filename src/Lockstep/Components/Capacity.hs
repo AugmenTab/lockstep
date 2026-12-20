@@ -118,6 +118,9 @@ engineerActions project engineer runs origin problem =
   related
     | Common.linkText origin == Common.linkText Common.engineersLink = "#work-" <> identityText project
     | otherwise = "#project-status,#queue-decision"
+  onSubmit
+    | Common.linkText origin == Common.linkText (Common.projectLink project) || Common.linkText origin == Common.linkText (Common.projectTalkLink project) = "#engineer-run," <> related
+    | otherwise = related
   polling
     | isJust problem = []
     | otherwise = [hx "get" (Common.linkText origin), hx "trigger" "every 3s", hx "select-oob" related, hx "sync" "this:abort"]
@@ -127,7 +130,7 @@ engineerActions project engineer runs origin problem =
       sync = if action == StopAction then ":replace" else ":queue all"
     in
       E.form
-        ( [classes "inline-form", A.customAttribute "method" "post", A.action url, hx "post" (Common.linkText url), hx "sync" (selector <> sync), hx "select-oob" ("#engineer-run," <> related)]
+        ( [classes "inline-form", A.customAttribute "method" "post", A.action url, hx "post" (Common.linkText url), hx "sync" (selector <> sync), hx "select-oob" onSubmit]
             <> [A.id (stopId project) | action == StopAction]
         )
         [hiddenField F.returnField (Common.linkText origin), hiddenField F.revisionField (number (Engineer.engineerIntentRevision engineer)), E.button [submitType, classes kind] [E.text label]]

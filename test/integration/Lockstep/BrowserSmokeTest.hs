@@ -328,6 +328,7 @@ capacityPages =
 controlPages :: Assertion
 controlPages =
   withAtlasUsing delayed $ \service project grant _ -> do
+    bravo <- unitNamed service project "Bravo"
     let
       path = "/projects/" <> T.unpack (identityText project)
       open url = step "open" [str "label" "open", str "url" ("http://127.0.0.1:" <> show (servicePort service) <> url)]
@@ -338,6 +339,7 @@ controlPages =
       present action = "!!document.querySelector(\"" <> control action <> "\")"
       preserve = "window.mainNode=document.querySelector('#content');window.selected=document.querySelector('.tabs .active');window.beforeURL=location.href;true"
       kept = "mainNode===document.querySelector('#content') && selected===document.querySelector('.tabs .active') && location.href===beforeURL"
+      makeDraft = "window.draftNode=document.querySelector('#conversation-input');draftNode.value='line\\n'.repeat(50)+'unfinished';draftNode.setSelectionRange(2,7);draftNode.scrollTop=80;window.savedTop=draftNode.scrollTop;window.oldRevision=document.querySelector('.engineer-controls input[name=revision]').value;true"
       draft = "draftNode===document.querySelector('#conversation-input') && draftNode.value.endsWith('unfinished') && draftNode.selectionStart===2 && draftNode.selectionEnd===7 && draftNode.scrollTop===savedTop && savedTop>0"
       cyclePage (label, url, field) =
         [ open url
@@ -349,14 +351,16 @@ controlPages =
         , check (label <> "_stopped") (present "start" <> " && " <> kept <> if L.null field then "" else " && editNode.isConnected && editNode.value==='73'")
         ]
       steps =
-        [ open ("/session/new#" <> T.unpack grant)
+        [ step "viewport" [num "width" 1440, num "height" 1000, Key.fromString "mobile" .= False]
+        , open ("/session/new#" <> T.unpack grant)
         , check "home" "location.pathname==='/' && document.body.innerText.includes('Atlas')"
         , open (path <> "/talk")
+        , check "compose" "!!document.querySelector('#conversation-input')"
         , step "type" [str "selector" "#conversation-input", str "text" "Please consider this question."]
         , click "form.conversation-compose button[type=submit]"
         , check "in_flight" "!!document.querySelector('#conversation-transcript[hx-trigger]')"
         , evaluate preserve
-        , evaluate "window.draftNode=document.querySelector('#conversation-input');draftNode.value='line\\n'.repeat(50)+'unfinished';draftNode.setSelectionRange(2,7);draftNode.scrollTop=80;window.savedTop=draftNode.scrollTop;window.oldRevision=document.querySelector('.engineer-controls input[name=revision]').value;true"
+        , evaluate makeDraft
         , click (control "start")
         , check "working" "!!document.querySelector('#engineer-run .stop-engineer')"
         , evaluate "document.querySelector('.engineer-controls form[action$=\"/stop\"] input[name=revision]').value=oldRevision"
@@ -368,10 +372,22 @@ controlPages =
         , check "reply_finished" ("!!document.querySelector('.conversation-failed') && " <> draft)
         , click (control "start")
         , check "running_again" "!!document.querySelector('#engineer-run .stop-engineer')"
-        , open (path <> "/queue")
+        , open ("/work/" <> T.unpack (identityText bravo) <> "/talk")
         , evaluate preserve
+        , evaluate makeDraft
         , click ".work-card .stop-engineer"
-        , check "card_stop" (present "start" <> " && " <> kept)
+        , check "card_stop" (present "start" <> " && " <> kept <> " && " <> draft)
+        , open (path <> "/talk")
+        , click (control "start")
+        , check "detail_running" "!!document.querySelector('#engineer-run .stop-engineer')"
+        , click "#engineer-run a.outline"
+        , check "evidence" "!!document.querySelector('#evidence a')"
+        , click "#evidence a"
+        , check "detail_chat" "!!document.querySelector('#conversation-input') && !!document.querySelector('#evidence + .panel .stop-engineer')"
+        , evaluate preserve
+        , evaluate makeDraft
+        , click "#evidence + .panel .stop-engineer"
+        , check "evidence_stop" (present "start" <> " && " <> kept <> " && " <> draft)
         , open "/"
         , click "form[action='/engineers/all/pause'] button"
         , check "paused" "document.body.innerText.includes('Resume all')"

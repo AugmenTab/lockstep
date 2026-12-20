@@ -96,7 +96,7 @@ import Lockstep.Runs (RunEvidence (..), RunSummary (..), artifactPath, projectRu
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
-import Lockstep.WorkQueue (findOwnedUnit)
+import Lockstep.WorkQueue (Queue (..), findOwnedUnit)
 
 -- Start, Stop, Pause, Resume ----------------------------------------------------
 
@@ -184,13 +184,13 @@ instance Orb.HasHandler EngineeringPost where
                   (Just _, Just shown, Just episode) -> waiting (\run -> approveRevision workspace human run episode shown consent)
                   _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
           case outcome of
-            Right () -> redirect (controlDestination project (formReturn body))
+            Right () -> redirect (controlDestination view (formReturn body))
             Left reason -> withProject owner project $ \fresh ->
-              controlRefusal (controlDestination project (formReturn body)) Orb.return409 owner fresh reason
+              controlRefusal (controlDestination view (formReturn body)) Orb.return409 owner fresh reason
 
 -- Never redirect to a submitted URL. Only select a known local destination.
-controlDestination :: ProjectId -> T.Text -> B.RelativeURL B.Get
-controlDestination project origin
+controlDestination :: ProjectView -> T.Text -> B.RelativeURL B.Get
+controlDestination view origin
   | origin == T.pack "inbox" = Common.inboxLink
   | otherwise =
       fromMaybe (Common.projectLink project) $
@@ -198,7 +198,12 @@ controlDestination project origin
           ((== origin) . Common.linkText)
           ( [Common.engineersLink, Common.projectQueueLink project, Common.projectReviewLink project, Common.projectSettingsLink project, Common.projectTalkLink project, Common.bardLink project]
               <> fmap (Common.documentsLink project) [minBound .. maxBound]
+              <> fmap (Common.unitTalkLink . DB.entityKey) (queueUnits (viewQueue view))
+              <> maybe [] (runLinks . DB.entityKey . summaryRun) (viewRun view)
           )
+ where
+  runLinks key = [Common.runLink project key, Common.reviewTalkLink project key]
+  project = DB.entityKey (viewProject view)
 
 overviewWith :: (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond
 overviewWith status owner view = controlRefusal (Common.projectLink (DB.entityKey (viewProject view))) status owner view

@@ -84,7 +84,7 @@ import Lockstep.ProviderAccount (Account)
 import Lockstep.Review (FileView, Result)
 import Lockstep.Routes.Common (DocSection (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Runs (RunEvidence, RunSummary (..))
+import Lockstep.Runs (RunEvidence (..), RunSummary (..))
 import Lockstep.Session (Owner (..))
 import Lockstep.Static qualified as Static
 import Lockstep.WorkQueue (Queue (..), nextEligible, unitsIn)
@@ -299,7 +299,7 @@ projectPage view tab =
     origin = case tab of
       QueueTab _ -> Common.projectQueueLink project
       DocumentsTab _ section _ -> Common.documentsLink project section
-      ReviewTab {} -> Common.projectReviewLink project
+      ReviewTab _ chosen _ -> maybe (Common.projectReviewLink project) (Common.runLink project . DB.entityKey . summaryRun . evidenceSummary) chosen
       FileTab {} -> Common.projectReviewLink project
       GroupTab _ -> Common.projectReviewLink project
       BardTab _ -> Common.bardLink project
