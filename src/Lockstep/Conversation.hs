@@ -196,7 +196,7 @@ loadThread project thread = do
     byId = Map.fromList [(DB.entityKey m, m) | m <- messages]
     order m =
       let
-        parent = fromMaybe m (messageReplyTo (DB.entity m) >>= (\k -> Map.lookup k byId))
+        parent = fromMaybe m (messageReplyTo (DB.entity m) >>= (`Map.lookup` byId))
       in
         (messageOrdinal (DB.entity m), DB.entityInsertedAt parent, DB.entityKey parent, DB.entityKey m /= DB.entityKey parent, DB.entityInsertedAt m, DB.entityKey m)
   pure (ThreadView (L.sortOn order messages))
