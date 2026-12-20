@@ -186,6 +186,15 @@ def rehearse(folder):
         rows=preview(data,delta)
         if not report.exists(): save(report,rows)
         if delta.get('reviewed') is True: exercise(db,project,data,delta,folder)
+        if (folder/'check-additions').exists() and not delta.get('reviewed'):
+            # SQL shape rehearsal only. The service and its migration runner
+            # must never start on this restored installation.
+            expected=copy.deepcopy(data)
+            for table,field,kind in [('engineer','defaults','jsonb'),('provider_account','incident','text'),('message','thread_ordinal','integer')]:
+                run('docker','exec',db,'psql','-Xq','-U','lockstep','-v','ON_ERROR_STOP=1',
+                    '-c',f'ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {field} {kind}')
+                for row in expected.get(table,{}).values(): row.setdefault(field,None)
+                compare(expected,snapshot(db,project))
     finally:
         run('docker','rm','-f',cid)
 

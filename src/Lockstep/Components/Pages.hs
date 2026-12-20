@@ -323,7 +323,7 @@ projectPage view tab message =
       OverviewTab found -> overview (engineerStateOf found (projectKey view)) view message
       QueueTab ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
-          <> board ReturnQueue (projectKey view) (viewQueue view) message
+          <> board ReturnQueue (projectKey view) (DB.entity (viewEngineer view)) (viewQueue view) message
       DocumentsTab docs section submission -> planningTab view docs section submission message
       ReviewTab runs chosen context -> feedback "feedback" message : reviewTab view runs chosen context
       FileTab result file -> filePage (projectKey view) result file message
@@ -359,7 +359,7 @@ overview state view message =
       , E.a [classes "small", A.href (Common.projectQueueLink (projectKey view))] [E.text (T.pack "Open full board "), icon Arrow]
       ]
   ]
-    <> board ReturnOverview (projectKey view) (viewQueue view) message
+    <> board ReturnOverview (projectKey view) (DB.entity (viewEngineer view)) (viewQueue view) message
 
 {- | The repository's setup state. While Lockstep waits for access, the panel
 asks the server again every two seconds and replaces itself.

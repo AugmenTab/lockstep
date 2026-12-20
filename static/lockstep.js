@@ -202,6 +202,18 @@
   document.addEventListener('htmx:beforeSwap', function (event) {
     var target = event.detail.target;
     if (!target || !target.isConnected) { event.detail.shouldSwap = false; return; }
+    var request = event.detail.requestConfig;
+    var currentDock = document.querySelector('#conversation-dock');
+    if (target === document.body && request.verb === 'post' && currentDock) {
+      var page = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
+      var active = document.querySelector('.tabs a');
+      var nextTab = page.querySelector('.tabs a');
+      if (active && nextTab && active.pathname === nextTab.pathname && !page.querySelector('.drawer')) {
+        event.detail.target = document.querySelector('#content');
+        event.detail.selectOverride = '#content';
+        event.detail.swapOverride = 'outerHTML show:none';
+      }
+    }
     var transcript = target.id === 'conversation-transcript';
     if (transcript) {
       var incoming = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');

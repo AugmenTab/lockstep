@@ -1,9 +1,8 @@
 {- | The application shell of prototype 07: navigation, the top bar with the
 breadcrumb and theme switch, the page's content and, when open, the drawer.
 
-Links and forms are ordinary HTML that work without JavaScript; htmx's boost
-swaps the body instead of reloading, and 4xx answers (a refused change, shown
-with its reason) are swapped too.
+Links and forms also work without JavaScript. Project tabs and controls select
+content inside the shell. Refusals use the same targets as successful changes.
 -}
 module Lockstep.Components.Page
   ( Shell (..)
