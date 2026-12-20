@@ -40,7 +40,8 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Vm qualified as Vm
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Engineering (Role (..), Stage (Implementing, Planning, Reviewing), activityLabel, effortText, modelText, stageLabel)
+import Lockstep.Kernel.Engineering (Role (..), Stage (Implementing, Planning, Reviewing), activityLabel, effortText, modelText, stageActive, stageLabel)
+import Lockstep.Kernel.Engineering qualified as Engineering
 import Lockstep.Kernel.Identity (ProjectId, identityText)
 import Lockstep.Kernel.Provider (AuthKind (..), Options (..), Provider (..), authKindLabel, authKindText, providerLabel, providerText, verbosityText)
 import Lockstep.Kernel.Queue (Edge (..))
@@ -78,11 +79,21 @@ engineerActions project engineer =
   act action kind label =
     E.form [classes "inline-form", A.customAttribute "method" "post", A.action (Common.engineeringLink project action), hx "target" "#content", hx "select" "#content", hx "swap" "outerHTML show:none", hx "sync" "#content:drop"] [hiddenField F.revisionField (number (Engineer.engineerIntentRevision engineer)), E.button [submitType, classes kind] [E.text label]]
 
-decisionText :: Decision -> T.Text
-decisionText decision =
-  case decision of
-    Dispatch _ -> "Starting its next work\8230"
-    Wait waiting -> waitingText waiting
+decisionText :: EngineerState -> T.Text
+decisionText state =
+  case stateDecision state of
+    Dispatch (Schedule.StartUnit unit) -> "Next claim · start " <> name unit
+    Dispatch (Schedule.ContinueRun key) -> "Next claim · continue " <> maybe (identityText key) describe (L.find ((== key) . DB.entityKey) runs)
+    Wait waiting ->
+      T.intercalate " · " $
+        [waitingText waiting]
+          <> ["Working on " <> describe r | r <- runs, stageActive (Eng.runStage (DB.entity r))]
+          <> ["Continuation waiting for " <> describe r | Just r <- [stateContinuation state]]
+          <> ["Held until authorized · " <> describe r | r <- runs, Eng.runStage (DB.entity r) == Engineering.Paused, Just (DB.entityKey r) /= fmap DB.entityKey (stateContinuation state)]
+ where
+  runs = stateRuns state
+  describe r = name (Eng.runUnitId (DB.entity r)) <> " (run " <> identityText (DB.entityKey r) <> ")"
+  name key = maybe "Missing Work Unit" (WorkUnit.workUnitTitleToText . WorkUnit.workUnitTitle . DB.entity) (L.find ((== key) . DB.entityKey) (queueUnits (stateQueue state))) <> " [" <> identityText key <> "]"
 
 -- | Ready work passed over because something it depends on is not finished.
 skippedText :: EngineerState -> [T.Text]
@@ -126,7 +137,7 @@ engineerRow setting installation place state =
           [ E.h2 [] [E.text (number place <> ". " <> name <> " Engineer")]
           , pill (if stateWriting state then "working" else "paused") (if stateWriting state then "Working" else intentLabel intent)
           ]
-      , summaryRow "Now" (decisionText (stateDecision state))
+      , summaryRow "Now" (decisionText state)
       , E.div [] (currentWork installation state)
       , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (skippedText state))
       , summaryRow "Development VM" (allocationLabel (stateAllocation state) <> maybe " (installation's size)" (const " (its own size)") (Engineer.engineerAllocation engineer))

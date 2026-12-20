@@ -145,8 +145,9 @@ talkPage status owner view thread message = do
       ProjectThread -> do
         found <- installation
         pure (OverviewTab found, T.pack "Project conversation", Common.projectLink project)
-      UnitThread u ->
-        pure (QueueTab, T.pack "Work Unit · " <> unitTitle u, Common.workUnitLink u)
+      UnitThread u -> do
+        found <- installation
+        pure (QueueTab found, T.pack "Work Unit · " <> unitTitle u, Common.workUnitLink u)
       ReviewThread u r -> do
         runs <- projectRuns project
         evidence <- runEvidence project r

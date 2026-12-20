@@ -440,6 +440,7 @@ data EngineerState
   -- ^ its runs executing, waiting for a person, or paused, oldest first
   , stateWriting :: Bool
   , stateQueue :: Queue
+  , stateContinuation :: Maybe (DB.Entity E.Run)
   , stateNext :: Maybe (DB.Entity WorkUnit.WorkUnit)
   -- ^ the Work Unit it takes next
   , stateSkipped :: [(DB.Entity WorkUnit.WorkUnit, [Edge])]
@@ -503,6 +504,9 @@ scheduleOf stateDirectory vm claimant = do
         queue <- loadQueue project
         let
           runs = [r | r <- held, E.runProjectId (DB.entity r) == project]
+          engineer = DB.entity e
+          -- Explicit Stop withdraws prior answers. A fresh answer grants one run.
+          allowed run = Engineer.engineerIntent engineer /= Schedule.Idle || isNothing (Engineer.engineerIntentBy engineer) || E.runAnswerRevision run == Just (Engineer.engineerIntentRevision engineer)
           next = nextEligible queue >>= \u -> L.find ((== u) . DB.entityKey) (queueUnits queue)
           skipped =
             [ (u, waits)
@@ -518,6 +522,7 @@ scheduleOf stateDirectory vm claimant = do
                   , stateRuns = runs
                   , stateWriting = Set.member project writing
                   , stateQueue = queue
+                  , stateContinuation = listToMaybe [r | r <- runs, E.runStage (DB.entity r) == Paused, allowed (DB.entity r)]
                   , stateNext = next
                   , stateSkipped = skipped
                   , stateAllocation = effectiveAllocation vm (DB.entity e)
@@ -528,14 +533,6 @@ scheduleOf stateDirectory vm claimant = do
             p
       let
         claiming s = fmap fst claimant == Just (DB.entityKey (stateProject s))
-        paused s =
-          let
-            engineer = DB.entity (stateEngineer s)
-            -- Initial Idle allows one-off work. An explicit Stop withdraws
-            -- even old answers, but a new answer authorizes just its run.
-            allowed run = Engineer.engineerIntent engineer /= Schedule.Idle || isNothing (Engineer.engineerIntentBy engineer) || E.runAnswerRevision run == Just (Engineer.engineerIntentRevision engineer)
-          in
-            listToMaybe [r | r <- stateRuns s, E.runStage (DB.entity r) == Paused, allowed (DB.entity r)]
         candidate s =
           Candidate
             { candidateProject = DB.entityKey (stateProject s)
@@ -545,13 +542,13 @@ scheduleOf stateDirectory vm claimant = do
                   _ -> Engineer.engineerIntent (DB.entity (stateEngineer s))
             , candidateWriting = stateWriting s
             , candidateWork =
-                case paused s of
+                case stateContinuation s of
                   -- What was just refused is not proposed again at once, so it takes no capacity from others.
                   _ | isJust (refusedNow s) && not (claiming s) -> Nothing
                   Just r -> Just (ContinueRun (DB.entityKey r))
                   Nothing -> StartUnit . DB.entityKey <$> stateNext s
             , -- A continuation (answered, paused, recovered) goes on at the size its run was claimed with.
-              candidateAllocation = maybe (stateAllocation s) (continuationSize vm (DB.entity (stateEngineer s)) . DB.entity) (paused s)
+              candidateAllocation = maybe (stateAllocation s) (continuationSize vm (DB.entity (stateEngineer s)) . DB.entity) (stateContinuation s)
             , candidateHeld = stateHeld s
             }
         candidates = fmap candidate states

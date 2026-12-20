@@ -151,7 +151,7 @@ recordStarted :: O.MonadOrville m => RunId -> E.Run -> T.Text -> m ()
 recordStarted key run evidence = do
   title <- unitTitle run
   record
-    (progress run NoticeProgress (T.pack "Started: " <> title) (if isJust (E.runRevalidates run) then T.pack "The Engineer revalidates its accepted result on the new head, with no model call." else T.pack "The Engineer started work on it. " <> evidence))
+    (progress run NoticeProgress (T.pack "Started: " <> title) (if isJust (E.runRevalidates run) then T.pack "The Engineer revalidates its accepted result on the new head, with no model call. " <> evidence else T.pack "The Engineer started work on it. " <> evidence))
       { noticeRun = Just key
       }
 

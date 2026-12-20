@@ -24,7 +24,9 @@ import Data.Text qualified as T
 import Flipstone.Prelude
 import Text.Show (show)
 
+import Lockstep.Capacity (EngineerState (..))
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, placeholderText, submitType, valueText)
+import Lockstep.Components.Capacity (decisionText)
 import Lockstep.Components.Common (Option (..), areaField, feedback, hiddenField, pill, selectField, textField)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.Dependency qualified as Dependency
@@ -37,12 +39,14 @@ import Lockstep.Kernel.Queue
   ( Column (..)
   , DependencyKind (..)
   , Edge (..)
+  , Verdict (..)
   , allColumns
   , columnLabel
   , columnText
   , dependencyKindLabel
   , dependencyKindText
   , moveRefusal
+  , prerequisiteVerdicts
   , unsatisfiedPrerequisites
   )
 import Lockstep.Routes.Common qualified as Common
@@ -91,9 +95,10 @@ returnToText r =
       ReturnEditor -> "editor"
 
 -- | The toolbar, the feedback line, the six columns and the move form.
-board :: ReturnTo -> ProjectId -> Queue -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Division grandparent]
-board returnTo project queue message =
+board :: ReturnTo -> Maybe EngineerState -> ProjectId -> Queue -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Division grandparent]
+board returnTo state project fallback message =
   let
+    queue = maybe fallback stateQueue state
     total = L.length (queueUnits queue)
     next = nextEligible queue
   in
@@ -114,6 +119,7 @@ board returnTo project queue message =
             , E.a [classes "outline", A.href (Common.newWorkLink project)] [icon Plus, E.text (T.pack "Add work")]
             ]
         ]
+    , maybe E.noElement (\s -> E.p [classes "small"] [E.text (decisionText s)]) state
     , feedback "board-feedback" (Just (fromMaybe (False, T.pack "Drag to reorder or request a status change. Open a card for its details and keyboard controls.") message))
     , E.div
         [classes "board", A.id (elementId 'b' "oard"), ariaLabel (T.pack "Work queue")]
@@ -157,23 +163,27 @@ card queue next unit =
     (kind, status) = cardStatus queue unit
     isNext = next == Just (DB.entityKey unit)
     source = WorkUnit.workUnitSource (DB.entity unit)
-    links = L.filter ((== DB.entityKey unit) . edgeUnit) (queueEdges queue)
-    describe e = dependencyKindLabel (edgeKind e) <> T.pack " · " <> maybe (T.pack "Missing prerequisite") (\u -> title u <> T.pack " · " <> columnLabel (columnOf u)) (L.find ((== edgePrerequisite e) . DB.entityKey) (queueUnits queue))
+    links = prerequisiteVerdicts (queueCards queue) (queueEdges queue) (DB.entityKey unit)
+    describe verdict =
+      let
+        edge = verdictEdge verdict
+        key = edgePrerequisite edge
+        label = dependencyKindLabel (edgeKind edge) <> T.pack " · " <> maybe (T.pack "Missing prerequisite") title (L.find ((== key) . DB.entityKey) (queueUnits queue)) <> maybe T.empty ((T.pack " · " <>) . columnLabel) (verdictColumn verdict) <> T.pack (if verdictSatisfied verdict then " · satisfied" else " · blocking")
+      in
+        E.a [classes "small", A.href (Common.workUnitLink key), noDrag] [E.text label]
+    noDrag = A.customAttribute (T.pack "draggable") (T.pack "false")
   in
-    E.a
+    E.div
       [ classes (if isNext then "work-card next-card" else "work-card")
-      , A.href (Common.workUnitLink (DB.entityKey unit))
-      , -- A link is natively draggable, which would cancel the board's pointer-based drag.
-        A.customAttribute (T.pack "draggable") (T.pack "false")
       , A.customData (T.pack "move-url") (Common.linkText (Common.workMoveLink (DB.entityKey unit)))
       , A.customData (T.pack "revision") (revisionText (WorkUnit.workUnitRevision (DB.entity unit)))
       , A.customData (T.pack "title") (T.toLower (title unit))
       , A.customData (T.pack "source") (WorkUnit.workSourceLabel source)
       , A.title (title unit)
       ]
-      [ E.strong [] [E.text (title unit)]
+      [ E.a [A.href (Common.workUnitLink (DB.entityKey unit)), noDrag] [E.strong [] [E.text (title unit)]]
       , pill kind status
-      , E.span [classes "small"] [E.text (if L.null links then T.pack "No prerequisites recorded" else T.intercalate (T.pack ", ") (fmap describe links))]
+      , if L.null links then E.span [classes "small"] [E.text (T.pack "No prerequisites recorded")] else E.div [] (fmap describe links)
       , if isNext then E.span [classes "next-tag"] [E.text (T.pack "Next eligible")] else E.noElement
       , E.span [classes "source"] [E.text (WorkUnit.workSourceLabel source)]
       ]

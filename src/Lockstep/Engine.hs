@@ -248,7 +248,7 @@ import Lockstep.Kernel.Engineering
 import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode (..), commitIdFromText, commitIdText, developmentBranch, treeModeText)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), mainRuntime, modelProblem, noOptions)
-import Lockstep.Kernel.Queue (Column (..), Edge (..), unsatisfiedPrerequisites)
+import Lockstep.Kernel.Queue (Column (..), prerequisiteVerdicts, skippedAhead, unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
@@ -2417,11 +2417,35 @@ startRun stateDirectory vm authority human workspace project unit = do
             size <- runSize vm project
             run <- O.insertAndReturnEntity DB.runTable =<< newRun human setting configured size project unit (admittedHead a) bound (listToMaybe revalidates)
             engineeringMove unit InProgress
-            let
-              Project.QueueRevision revision = queueRevision queue
-              links = L.filter ((== unit) . edgeUnit) (queueEdges queue)
-            recordStarted (DB.entityKey run) (DB.entity run) ("Queue revision " <> T.pack (show revision) <> ". Satisfied prerequisites " <> T.pack (show links))
+            recordClaim authority (StartUnit unit) queue (DB.entityKey run) (DB.entity run)
             pure (Right (DB.entityKey run))
+
+{- | Record the committed choice against the locked, pre-move queue.
+The run retains the full binding. A restarted continuation has two IDs.
+-}
+recordClaim :: O.MonadOrville m => Authority -> Work -> Queue -> RunId -> E.Run -> m ()
+recordClaim authority work queue key run = do
+  engineer <- engineerOf (E.runProjectId run)
+  let
+    unit = E.runUnitId run
+    Project.QueueRevision revision = queueRevision queue
+    cards = queueCards queue
+    edges = queueEdges queue
+    verdicts = prerequisiteVerdicts cards edges unit
+    source = case authority of
+      Scheduled n -> "Scheduled at intent revision " <> T.pack (show n)
+      Manual -> "Manual at intent revision " <> maybe "unknown" (T.pack . show . Engineer.engineerIntentRevision . DB.entity) engineer
+    evidence =
+      T.intercalate
+        ". "
+        [ source <> " dispatched " <> T.pack (show work)
+        , "Run " <> identityText key <> " on unit " <> identityText unit
+        , "Basis " <> commitIdText (E.runBasis run)
+        , "Queue revision " <> T.pack (show revision)
+        , if L.null verdicts then "No prerequisites recorded" else "Prerequisites " <> T.pack (show verdicts)
+        , "Blocked before first eligible " <> T.pack (show [(blocked, prerequisiteVerdicts cards edges blocked) | (blocked, _) <- skippedAhead cards edges])
+        ]
+  recordStarted key run evidence
 
 {- | The size the project's run is given now and keeps ('E.runAllocation'):
 its Engineer's own, if it has one, else the installation's.
@@ -2530,6 +2554,7 @@ continueRun stateDirectory vm authority key = do
           project = E.runProjectId run
         lockProjectRow project
         refusal <- claimRefusal stateDirectory vm project authority (ContinueRun key)
+        queue <- loadQueue project
         problem <- runBindingProblem run
         admitted <- admit stateDirectory project
         now <- liftIO Time.getCurrentTime
@@ -2541,7 +2566,10 @@ continueRun stateDirectory vm authority key = do
           (_, Left reason) -> pure (Left reason)
           (Nothing, Right a)
             | resumeAt == Accepting || (not moved && isNothing problem) -> do
-                O.updateEntity DB.runTable key run {E.runStage = resumeAt, E.runStageSince = now, E.runResumeStage = Nothing, E.runWaiting = ""}
+                let
+                  resumed = run {E.runStage = resumeAt, E.runStageSince = now, E.runResumeStage = Nothing, E.runWaiting = ""}
+                O.updateEntity DB.runTable key resumed
+                recordClaim authority (ContinueRun key) queue key resumed
                 engineeringMove (E.runUnitId run) InProgress
                 pure (Right key)
             | otherwise -> do
@@ -2585,6 +2613,7 @@ continueRun stateDirectory vm authority key = do
                           }
                     O.updateEntity DB.runTable key run {E.runStage = Stopped, E.runStageSince = now, E.runFinishedAt = Just now, E.runWaiting = "", E.runMessage = "Continued in a fresh run on the current development head (" <> identityText (DB.entityKey created) <> "), since " <> why <> "."}
                     engineeringMove (E.runUnitId run) InProgress
+                    recordClaim authority (ContinueRun key) queue (DB.entityKey created) (DB.entity created)
                     pure (Right (DB.entityKey created))
                   _ -> do
                     O.updateEntity DB.runTable key run {E.runStage = Stopped, E.runStageSince = now, E.runFinishedAt = Just now, E.runWaiting = "", E.runMessage = "It cannot go on: " <> why <> ", and the Work Unit cannot be engineered as it stands now. It waits in Ready until it can."}

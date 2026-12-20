@@ -19,6 +19,8 @@ module Lockstep.Kernel.Queue
   , Card (..)
   , Edge (..)
   , prerequisiteSatisfied
+  , Verdict (..)
+  , prerequisiteVerdicts
   , unsatisfiedPrerequisites
   , firstEligible
   , skippedAhead
@@ -122,16 +124,26 @@ prerequisiteSatisfied kind column =
     Technical -> column == InReview || column == Done
     HumanApproval -> column == Done
 
--- | The unit's prerequisites that are not satisfied; a missing prerequisite never is.
+-- | One evaluation shared by eligibility, the board and claim evidence.
+data Verdict = Verdict
+  { verdictEdge :: Edge
+  , verdictColumn :: Maybe Column
+  , verdictSatisfied :: Bool
+  }
+  deriving (Eq, Show)
+
+prerequisiteVerdicts :: [Card] -> [Edge] -> WorkUnitId -> [Verdict]
+prerequisiteVerdicts cards edges unit =
+  [ Verdict edge column (maybe False (prerequisiteSatisfied (edgeKind edge)) column)
+  | edge <- edges
+  , edgeUnit edge == unit
+  , let
+      column = cardColumn <$> L.find ((== edgePrerequisite edge) . cardId) cards
+  ]
+
 unsatisfiedPrerequisites :: [Card] -> [Edge] -> WorkUnitId -> [Edge]
 unsatisfiedPrerequisites cards edges unit =
-  let
-    satisfied edge =
-      case L.find ((== edgePrerequisite edge) . cardId) cards of
-        Just card -> prerequisiteSatisfied (edgeKind edge) (cardColumn card)
-        Nothing -> False
-  in
-    L.filter (\edge -> edgeUnit edge == unit && not (satisfied edge)) edges
+  [verdictEdge v | v <- prerequisiteVerdicts cards edges unit, not (verdictSatisfied v)]
 
 {- | The first Ready card, in the given (full) order, with every prerequisite
 satisfied. Blocked cards ahead of it are skipped, not removed.

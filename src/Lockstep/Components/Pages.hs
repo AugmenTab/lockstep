@@ -231,7 +231,7 @@ projectCard state (summary, queue) =
       case summarySetup summary of
         Repository.SetupReady -> state
         _ -> Nothing
-    engineerLine = fmap (decisionText . stateDecision) engineer
+    engineerLine = fmap decisionText engineer
     cardState =
       case engineer of
         Just s
@@ -277,7 +277,7 @@ repositoryLine setup =
 -- | The project's tabs; Review & delivery with its runs and the evidence shown.
 data ProjectTab
   = OverviewTab (Maybe Installation)
-  | QueueTab
+  | QueueTab (Maybe Installation)
   | -- | the documents, the section shown, and a one-time key for asking the Engineer for a plan
     DocumentsTab Documents DocSection T.Text
   | ReviewTab [RunSummary] (Maybe RunEvidence) ReviewContext
@@ -321,9 +321,9 @@ projectPage view tab message =
   ]
     <> case tab of
       OverviewTab found -> overview (engineerStateOf found (projectKey view)) view message
-      QueueTab ->
+      QueueTab found ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
-          <> board ReturnQueue (projectKey view) (viewQueue view) message
+          <> board ReturnQueue (engineerStateOf found (projectKey view)) (projectKey view) (viewQueue view) message
       DocumentsTab docs section submission -> planningTab view docs section submission message
       ReviewTab runs chosen context -> feedback "feedback" message : reviewTab view runs chosen context
       FileTab result file -> filePage (projectKey view) result file message
@@ -333,7 +333,7 @@ projectPage view tab message =
       SettingsTab inherited -> projectSettings inherited view message
  where
   isOverview = case tab of OverviewTab _ -> True; _ -> False
-  isQueue = case tab of QueueTab -> True; _ -> False
+  isQueue = case tab of QueueTab _ -> True; _ -> False
   isDocuments = case tab of DocumentsTab {} -> True; _ -> False
   isReview = case tab of ReviewTab {} -> True; FileTab _ _ -> True; GroupTab _ -> True; _ -> False
   isBard = case tab of BardTab _ -> True; BriefingTab {} -> True; _ -> False
@@ -359,7 +359,7 @@ overview state view message =
       , E.a [classes "small", A.href (Common.projectQueueLink (projectKey view))] [E.text (T.pack "Open full board "), icon Arrow]
       ]
   ]
-    <> board ReturnOverview (projectKey view) (viewQueue view) message
+    <> board ReturnOverview state (projectKey view) (viewQueue view) message
 
 {- | The repository's setup state. While Lockstep waits for access, the panel
 asks the server again every two seconds and replaces itself.

@@ -230,7 +230,7 @@ instance Orb.HasHandler ProjectQueue where
 
   routeHandler =
     ownerHandler "Projects.Queue" $ \req owner ->
-      projectTab owner (queueProject (Orb.reqRoute req)) QueueTab
+      projectTab owner (queueProject (Orb.reqRoute req)) . QueueTab =<< installation
 
 newtype ProjectSettings
   = ProjectSettings {settingsProject :: ProjectId}

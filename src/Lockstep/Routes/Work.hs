@@ -367,7 +367,7 @@ afterChange owner unit returnTo outcome =
                   (viewName view)
                   [T.pack "Projects", viewName view]
                   Nothing
-                  (projectPage view (if returnTo == ReturnOverview then OverviewTab found else QueueTab) (Just (True, reason)))
+                  (projectPage view (if returnTo == ReturnOverview then OverviewTab found else QueueTab found) (Just (True, reason)))
 
 -- | Only units of the owner's workspace can be changed; others are not found.
 ifOwned :: Owner -> WorkUnitId -> Respond -> Respond
@@ -376,7 +376,8 @@ ifOwned owner unit continue = do
   maybe (notFound owner) (const continue) owned
 
 queuePage :: (E.HTML -> Respond) -> Owner -> ProjectView -> Maybe (Bool, T.Text) -> Maybe Drawer -> Respond
-queuePage status owner view message drawer =
+queuePage status owner view message drawer = do
+  found <- installation
   status
     =<< ownerPage
       owner
@@ -384,4 +385,4 @@ queuePage status owner view message drawer =
       (viewName view)
       [T.pack "Projects", viewName view, T.pack "Work queue"]
       drawer
-      (projectPage view QueueTab message)
+      (projectPage view (QueueTab found) message)

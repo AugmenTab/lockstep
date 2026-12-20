@@ -148,7 +148,7 @@ runPanel state view =
     , if stage == Just Accepting
         then E.p [classes "small"] [E.text "Acceptance finishes recording this result. Stop prevents the next claim."]
         else E.noElement
-    , maybe E.noElement (summaryRow "Now" . decisionText . stateDecision) state
+    , maybe E.noElement (summaryRow "Now" . decisionText) state
     , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (maybe [] skippedText state))
     , if intent == Schedule.Idle && not (ready view)
         then E.p [classes "small"] [E.text "The repository must be ready before the Engineer can start."]

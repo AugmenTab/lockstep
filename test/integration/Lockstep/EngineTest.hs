@@ -145,7 +145,7 @@ import Lockstep.Support.Engine
   , workspace
   , writing
   )
-import Lockstep.Support.Project (addDependency, createProject, describeSetup, loadView, projectPath, setupForm, setupState, unitNamed, waitForSetup)
+import Lockstep.Support.Project (addDependency, createProject, describeSetup, eligible, loadView, projectPath, revisionOf, setupForm, setupState, unitNamed, waitForSetup)
 import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, desiredFolders, get, git, header, measureHost, openSession, post, runLauncher, withService, withServiceUsing)
 import Lockstep.WorkQueue (Outcome (..), Queue (..), UnitEdit (..), moveUnit, saveUnit)
 
@@ -1475,12 +1475,20 @@ decisions =
     newHead <- acceptedOf =<< reaches setup baseAgain Accepted
     upperAgain <- started setup project upper
     revalidated <- reaches setup upperAgain Accepted
+    claimIncludes setup upperAgain ["revalidates", "StartUnit", "Technical", "InReview", "verdictSatisfied = True"]
     assertEqual "it revalidates the accepted run" (Just upperRun) (E.runRevalidates revalidated)
     assertEqual "nothing changed: the head is its result" (Just newHead) (E.runAccepted revalidated)
     invocations <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (DB.invocationOfRun upperAgain)))
     assertEqual "no role was invoked" 0 (L.length invocations)
     assertBool "its checks ran again" . L.any (\c -> E.checkName c == "upper" && E.checkOutcome c == E.CheckPassed) =<< checksOf setup upperAgain
     assertEqual "it waits for the person again" InReview =<< columnOf setup upper
+
+claimIncludes :: Setup -> RunId -> [T.Text] -> Assertion
+claimIncludes setup key expected = do
+  notices <- orville setup (O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticeRunField (Just key))))
+  let
+    bodies = fmap (noticeBody . DB.entity) notices
+  assertBool ("expected one claim containing " <> show expected <> " in " <> show bodies) (L.any (\body -> L.all (`T.isInfixOf` body) expected) bodies)
 
 {- | Two Engineers, started once, work at the same time and go on by
 themselves: each role waits until the other project's is working too, so the
@@ -1548,8 +1556,16 @@ questionsAside :: Assertion
 questionsAside =
   withEngine $ \setup -> do
     (project, path) <- readyProject setup "Questions"
+    dependent <- addUnit setup project "Dependent"
     asking <- addUnit setup project "Asking"
     going <- addUnit setup project "Going"
+    let
+      service = setupService setup
+    assertEqual "preview before the dependency" (Just dependent) =<< eligible service project
+    revision <- revisionOf service dependent
+    linked <- post service (Just (setupCookie setup)) ("/work/" <> T.unpack (identityText dependent) <> "/dependencies") [("revision", revision), ("prerequisite", T.unpack (identityText asking)), ("dependency_kind", "human-approval")]
+    assertEqual "link saved" 303 (replyStatus linked)
+    assertEqual "preview now skips the dependent" (Just asking) =<< eligible service project
     let
       work name =
         [ (Planner, simpleContract name ("test -f " <> name <> ".txt") ("tests/" <> name <> ".sh") [name <> ".txt"])
@@ -1560,6 +1576,9 @@ questionsAside =
     startsEngineer setup project
     untilWithin 60 "the next work to be accepted meanwhile" ((== InReview) <$> columnOf setup going)
     assertEqual "the question still waits" NeedsAttention =<< columnOf setup asking
+    assertEqual "dependent stays in Ready" Ready =<< columnOf setup dependent
+    independent <- runsOf setup going
+    for_ independent $ \r -> claimIncludes setup (DB.entityKey r) ["Scheduled at intent revision", "StartUnit", identityText going, identityText dependent, identityText asking, "HumanApproval", "No prerequisites recorded"]
     asked <- runsOf setup asking
     key <- case asked of
       [r] -> pure (DB.entityKey r)
@@ -1569,6 +1588,8 @@ questionsAside =
     untilWithin 60 "the answered work to be accepted" ((== InReview) <$> columnOf setup asking)
     runs <- runsOf setup asking
     assertEqual "a fresh run continues the one that asked" [(Stopped, Nothing), (Accepted, Just key)] (fmap ((\r -> (E.runStage r, E.runContinues r)) . DB.entity) runs)
+    for_ (L.drop 1 runs) $ \r -> claimIncludes setup (DB.entityKey r) ["ContinueRun", identityText key, identityText asking, commitIdText (E.runBasis (DB.entity r))]
+    assertEqual "human approval still needed" [] . fmap DB.entityKey =<< runsOf setup dependent
     assertBool "its Planner is told the answer" . L.any ("Use plain words." `T.isInfixOf`) =<< promptsTo (setupFixture setup) Planner
     tree <- git path ["ls-tree", "-r", "--name-only", "refs/heads/lockstep/development"]
     assertBool "both results are there" (L.all (`T.isInfixOf` tree) ["going.txt", "asking.txt"])
@@ -2588,13 +2609,6 @@ staleClaims =
     orville setup (stopEngineer human project)
     void (reaches setup key Stopped)
 
-{- | B1: A is running (with no work yet, so nothing is claimed). B's row is
-held by another transaction while B is moved above A, so the move waits half
-done, having read A as running; A is stopped meanwhile. Once the move
-finishes, A stays stopped (the move wrote only priorities), and work added for
-A afterwards is never claimed: no run, no Git ref, no model call. (A claim
-proposed before a Stop is refused: 'staleClaims'.)
--}
 stoppedContinuations :: Assertion
 stoppedContinuations =
   withEngine $ \setup -> do
@@ -2606,7 +2620,7 @@ stoppedContinuations =
     planning <- newIORef False
     let
       service = setupService setup
-      endpoint action fields = post service (Just (setupCookie setup)) (projectPath project <> "/engineering/" <> action) fields
+      endpoint action = post service (Just (setupCookie setup)) (projectPath project <> "/engineering/" <> action)
       onlyRun unit = do
         rows <- runsOf setup unit
         case rows of
@@ -2652,6 +2666,13 @@ stoppedContinuations =
     assertEqual "old Stop cannot cancel new work" 409 . replyStatus =<< endpoint "stop" old
     untilWithin 60 "a continuation admitted by fresh authority" ((/= Paused) . E.runStage <$> runOf setup a)
 
+{- | B1: A is running (with no work yet, so nothing is claimed). B's row is
+held by another transaction while B is moved above A, so the move waits half
+done, having read A as running; A is stopped meanwhile. Once the move
+finishes, A stays stopped (the move wrote only priorities), and work added for
+A afterwards is never claimed: no run, no Git ref, no model call. (A claim
+proposed before a Stop is refused: 'staleClaims'.)
+-}
 priorityVersusStop :: Assertion
 priorityVersusStop =
   withEngine $ \setup -> do
