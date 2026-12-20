@@ -73,6 +73,7 @@ messageTable =
       <*> O.marshallField C.messageSubmission messageSubmissionField
       <*> O.marshallField C.messageCancelRequested (O.booleanField "cancel_requested")
       <*> O.marshallField C.messageFinishedAt (O.nullableField (O.utcTimestampField "finished_at"))
+      <*> O.marshallField C.messageOrdinal (O.nullableField (O.integerField "thread_ordinal"))
       <*> O.marshallField C.messagePlan (O.nullableField (identityField "plan_id"))
 
 messageIdField :: O.FieldDefinition O.NotNull MessageId

@@ -25,9 +25,11 @@ import Flipstone.Prelude
 import Text.Show (show)
 
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, placeholderText, submitType, valueText)
+import Lockstep.Components.Capacity (engineerActions)
 import Lockstep.Components.Common (Option (..), areaField, feedback, hiddenField, pill, selectField, textField)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.Dependency qualified as Dependency
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
@@ -91,8 +93,8 @@ returnToText r =
       ReturnEditor -> "editor"
 
 -- | The toolbar, the feedback line, the six columns and the move form.
-board :: ReturnTo -> ProjectId -> Queue -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Division grandparent]
-board returnTo project queue message =
+board :: ReturnTo -> ProjectId -> Engineer.Engineer -> Queue -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Division grandparent]
+board returnTo project engineer queue message =
   let
     total = L.length (queueUnits queue)
     next = nextEligible queue
@@ -117,7 +119,7 @@ board returnTo project queue message =
     , feedback "board-feedback" (Just (fromMaybe (False, T.pack "Drag to reorder or request a status change. Open a card for its details and keyboard controls.") message))
     , E.div
         [classes "board", A.id (elementId 'b' "oard"), ariaLabel (T.pack "Work queue")]
-        (fmap (columnSection queue next) allColumns)
+        (fmap (columnSection project engineer queue next) allColumns)
     , E.form
         [A.id (elementId 'm' "ove-form"), A.customAttribute (T.pack "method") (T.pack "post"), A.hidden]
         [ hiddenField F.columnField T.empty
@@ -136,8 +138,8 @@ queueRevisionText queue =
   in
     T.pack (show n)
 
-columnSection :: Queue -> Maybe WorkUnitId -> Column -> E.ChildHTML E.Division E.Division
-columnSection queue next column =
+columnSection :: ProjectId -> Engineer.Engineer -> Queue -> Maybe WorkUnitId -> Column -> E.ChildHTML E.Division E.Division
+columnSection project engineer queue next column =
   let
     units = unitsIn column queue
     count = T.pack (show (L.length units))
@@ -148,6 +150,7 @@ columnSection queue next column =
       , E.div
           [classes "column-cards", A.customData (T.pack "column") (columnText column)]
           (fmap (card queue next) units)
+      , if column == InProgress && not (L.null units) then E.div [classes "actions"] (engineerActions project engineer) else E.noElement
       , if L.null units then E.div [classes "empty"] [E.text (T.pack "No work")] else E.noElement
       ]
 

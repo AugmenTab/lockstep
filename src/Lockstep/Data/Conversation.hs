@@ -301,6 +301,7 @@ data Message
   -- ^ the one-time key of the form a person sent it with: sending it again is not a second message
   , messageCancelRequested :: Bool
   , messageFinishedAt :: Maybe Time.UTCTime
+  , messageOrdinal :: Maybe Int32
   , messagePlan :: Maybe PlanId
   -- ^ a plan reply: the draft plan it made
   }

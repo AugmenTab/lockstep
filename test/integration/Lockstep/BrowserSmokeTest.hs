@@ -182,7 +182,15 @@ conversationPages =
         , step "type" [str "selector" "#conversation-input", str "text" "How should the parser be structured?"]
         , press "form.conversation-compose button[type=submit]"
         , waitFor "message_kept" (shows' "How should the parser be structured?")
-        , waitFor "reply_settled" (reloading (shows' "Send again"))
+        , waitFor "reply_settled" (shows' "Send again")
+        , step "eval" [str "label" "remember_dock", str "expression" "window.keptDock=document.querySelector('#conversation-dock'); window.keptInput=document.querySelector('#conversation-input'); keptInput.value='next draft'; keptInput.setSelectionRange(2,5); true"]
+        , press ".tabs a:nth-child(2)"
+        , waitFor "same_dock" "location.pathname.endsWith('/queue') && keptDock===document.querySelector('#conversation-dock') && keptInput===document.querySelector('#conversation-input') && keptInput.value==='next draft' && keptInput.selectionStart===2 && keptInput.selectionEnd===5"
+        , step "eval" [str "label" "recall", str "expression" "keptInput.value=''; keptInput.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true})); String(keptInput.value==='How should the parser be structured?')"]
+        , viewport 390 844 True
+        , step "eval" [str "label" "back", str "expression" "history.back()"]
+        , waitFor "history_dock" "location.pathname.endsWith('/talk') && keptDock===document.querySelector('#conversation-dock') && keptInput.value==='How should the parser be structured?'"
+        , viewport 1440 1000 False
         , waitFor "failure_shown" "document.querySelector('.conversation-failed') !== null"
         , shot "talk"
         , open "requirements" (projectPath <> "/documents/requirements")
@@ -213,7 +221,7 @@ conversationPages =
     observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
     [ key
       | key <-
-          ["home", "talk_ready", "message_kept", "reply_settled", "failure_shown", "requirements_ready", "plan_ready", "inbox_ready", "review_shown", "started", "fits_talk", "fits_inbox", "fits_plan"]
+          ["home", "talk_ready", "message_kept", "reply_settled", "same_dock", "recall", "history_dock", "failure_shown", "requirements_ready", "plan_ready", "inbox_ready", "review_shown", "started", "fits_talk", "fits_inbox", "fits_plan"]
       , L.lookup key observed /= Just "true"
       ]
       @?= []

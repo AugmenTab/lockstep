@@ -66,7 +66,7 @@
     // htmx fixes a boosted form's address when it first sees the form, so the
     // card's own address is given to it here; without htmx the form posts normally.
     if (window.htmx) {
-      htmx.ajax('POST', card.dataset.moveUrl, { source: form, target: 'body', swap: 'innerHTML' });
+      htmx.ajax('POST', card.dataset.moveUrl, { source: form, target: '#content', select: '#content', swap: 'outerHTML show:none' });
     } else {
       form.submit();
     }
@@ -151,6 +151,47 @@
     });
   });
 
+  // Text and selections belong to the mounted form, never shared storage.
+  var sending = new WeakMap();
+  document.addEventListener('keydown', function (event) {
+    var input = event.target;
+    if (input.id !== 'conversation-input' || event.isComposing || event.keyCode === 229) { return; }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat && !sending.has(input.form)) {
+        input.form.requestSubmit(input.form.querySelector('button[type=submit]'));
+      }
+    } else if (event.key === 'ArrowUp' && !input.value) {
+      var previous = input.closest('#conversation-dock').querySelectorAll('.mine > p');
+      if (previous.length) {
+        event.preventDefault();
+        input.value = previous[previous.length - 1].textContent;
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    }
+  });
+
+  document.addEventListener('htmx:beforeRequest', function (event) {
+    var form = event.detail.elt;
+    if (!form.matches('.conversation-compose')) { return; }
+    if (sending.has(form)) { event.preventDefault(); return; }
+    sending.set(form, form.querySelector('textarea').value);
+    event.detail.xhr.addEventListener('loadend', function () { sending.delete(form); });
+  });
+
+  // HTMX's history cache would replace the shell and serialize private forms.
+  // Re-request only the project content when traversing this dock's tabs.
+  window.addEventListener('popstate', function (event) {
+    var dock = document.querySelector('#conversation-dock');
+    if (!dock || !window.htmx) { return; }
+    var tabs = Array.from(document.querySelectorAll('.tabs a'));
+    if (location.pathname !== dock.dataset.thread && !tabs.some(function (a) { return a.pathname === location.pathname; })) { return; }
+    event.stopImmediatePropagation();
+    htmx.ajax('GET', location.href, {target: '#content', select: '#content', swap: 'outerHTML show:none'});
+  }, true);
+
+  function xhrSucceeded(xhr) { return xhr.status >= 200 && xhr.status < 300; }
+
   var lastSent = {};
 
   function remember(root) {
@@ -162,6 +203,59 @@
 
   document.addEventListener('htmx:beforeSwap', function (event) {
     var target = event.detail.target;
+    if (!target || !target.isConnected) { event.detail.shouldSwap = false; return; }
+    var request = event.detail.requestConfig;
+    var currentDock = document.querySelector('#conversation-dock');
+    if (target === document.body && request.verb === 'post' && currentDock) {
+      var page = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
+      var active = document.querySelector('.tabs a');
+      var nextTab = page.querySelector('.tabs a');
+      if (active && nextTab && active.pathname === nextTab.pathname && !page.querySelector('.drawer')) {
+        event.detail.target = document.querySelector('#content');
+        event.detail.selectOverride = '#content';
+        event.detail.swapOverride = 'outerHTML show:none';
+      }
+    }
+    // An Engineer POST redirects to Overview for plain browsers. Keep the
+    // active tab for boosted requests; its header carries the new revision.
+    if (target.id === 'content' && request.verb === 'post' &&
+        request.path.indexOf('/engineering/') !== -1 && event.detail.xhr.status === 200) {
+      var heading = target.querySelector('.head');
+      var overview = target.querySelector('.tabs a');
+      if (heading && overview && !overview.classList.contains('active')) {
+        event.detail.target = heading;
+        event.detail.selectOverride = '#content .head';
+        event.detail.swapOverride = 'outerHTML show:none';
+      }
+    }
+    var transcript = target.id === 'conversation-transcript';
+    if (transcript) {
+      var incoming = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
+      var dock = target.closest('#conversation-dock');
+      var other = incoming.querySelector('#conversation-dock');
+      if (other && dock && other.dataset.thread !== dock.dataset.thread && request.verb === 'post' &&
+          request.path.endsWith('/ask-plan') && xhrSucceeded(event.detail.xhr)) {
+        event.detail.target = dock;
+        event.detail.selectOverride = '#conversation-dock';
+        event.detail.swapOverride = 'outerHTML show:none';
+        return;
+      }
+      if (!other || !dock || other.dataset.thread !== dock.dataset.thread) {
+        event.detail.shouldSwap = false;
+        return;
+      }
+      var form = dock.querySelector('.conversation-compose');
+      var xhr = event.detail.xhr;
+      if (xhrSucceeded(xhr) && request.verb === 'post') {
+        var token = incoming.querySelector('.conversation-compose [name=submission]');
+        if (token) { form.querySelector('[name=submission]').value = token.value; }
+        var input = form.querySelector('textarea');
+        if (sending.get(form) === input.value) { input.value = ''; }
+      }
+      keptEditors = captureEditors(target);
+      keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
+      return;
+    }
     var trigger = target && target.getAttribute && target.getAttribute('hx-trigger');
     if (!trigger || trigger.indexOf('every') !== 0 || !target.id) { return; }
     var page = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
@@ -172,10 +266,6 @@
     }
     // What the server sent, not the page's copy: htmx marks the page's copy while it works.
     if (next) { lastSent[target.id] = next.outerHTML; }
-    if (target.id === 'conversation-transcript') {
-      keptEditors = captureEditors(target);
-      keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
-    }
   });
 
   // The conversation keeps its newest message in view, unless the person
