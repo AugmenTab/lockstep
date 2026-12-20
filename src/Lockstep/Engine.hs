@@ -71,6 +71,7 @@ module Lockstep.Engine
   , retryUnit
   , setIntent
   , requestStop
+  , stopQuestion
   , requestPause
   , resumeRun
   , approveRevision
@@ -2634,6 +2635,17 @@ lockProjectRow project =
   void . O.findFirstEntityBy DB.projectTable $
     O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) project)
       <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+{- | A question's Stop applies only to that displayed episode. Recheck
+under the same lock as Answer so a delayed Stop cannot take its successor.
+-}
+stopQuestion :: O.MonadOrville m => ProjectId -> RunId -> Time.UTCTime -> m (Either T.Text ())
+stopQuestion project key episode =
+  O.withTransaction $ do
+    found <- lockRun key
+    case DB.entity <$> found of
+      Just run | E.runProjectId run == project && E.runStage run == Attention && E.runStageSince run == episode -> Right <$> requestStop key
+      _ -> pure (Left "That question has changed. Review the run and try again.")
 
 {- | Stop: an active run stops at its next step (an invocation is cancelled
 at once); a run waiting for a person, or paused, stops now. Either way

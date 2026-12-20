@@ -73,10 +73,10 @@ import Lockstep.Engine
   , effectiveSetting
   , movePriority
   , pauseAll
-  , requestStop
   , resumeAll
   , resumeRun
   , retryUnit
+  , stopQuestion
   )
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession, mkOwnerSession)
@@ -170,7 +170,10 @@ instance Orb.HasHandler EngineeringPost where
               ContinueAction -> start
               PauseAction -> control Schedule.Paused
               StopAction -> control Schedule.Idle
-              StopRunAction -> waiting (fmap Right . requestStop)
+              StopRunAction ->
+                case (formShownRun body, formEpisode body) of
+                  (Just key, Just episode) -> stopQuestion project key episode
+                  _ -> pure (Left outdated)
               ResumeAction ->
                 case formEpisode body of
                   Just episode -> waiting (\run -> resumeRun workspace human run episode (formAnswer body) consent)

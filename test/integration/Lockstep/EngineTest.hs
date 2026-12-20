@@ -2634,7 +2634,9 @@ stoppedContinuations =
     b <- onlyRun second
     q <- onlyRun question
     active <- onlyRun writer
+    episode <- episodeText . E.runStageSince <$> runOf setup a
     resume setup a "Continue first"
+    assertEqual "a delayed question Stop cannot take a continuation" 409 . replyStatus =<< endpoint "stop-run" [("run", T.unpack (identityText a)), ("episode", T.unpack episode)]
     resume setup b "Continue second"
     old <- controlFields setup project
     held <- newEmptyMVar
@@ -2804,8 +2806,9 @@ cancelVersusAcceptance =
     secondKey <- started setup project second
     untilWithin 60 "the acceptance to be under way" (readIORef (fixtureHeld fixture))
     assertEqual "it is accepting" Accepting . E.runStage =<< runOf setup secondKey
-    (refused, ()) <-
-      concurrently (orville setup (cancelUnit second)) $ do
+    human <- DB.entityKey . ownerHuman <$> owner setup
+    ((refused, ()), ()) <-
+      concurrently (concurrently (orville setup (cancelUnit second)) (orville setup (stopEngineer human project))) $ do
         threadDelay 500000
         serviceRestart service
         void (applyFolders service)

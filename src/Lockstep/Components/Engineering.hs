@@ -293,7 +293,7 @@ waitingBody view r =
         )
     , E.div
         [classes "actions"]
-        [ postForm (Common.engineeringLink (projectKey view) StopRunAction) [hiddenField F.runField (identityText (DB.entityKey r)), E.button [submitType, classes "outline"] [E.text "Stop this run"]]
+        [ postForm (Common.engineeringLink (projectKey view) StopRunAction) [hiddenField F.episodeField (episodeText (Eng.runStageSince run)), hiddenField F.runField (identityText (DB.entityKey r)), E.button [submitType, classes "outline"] [E.text "Stop this run"]]
         , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "See the evidence"]
         ]
     ]
