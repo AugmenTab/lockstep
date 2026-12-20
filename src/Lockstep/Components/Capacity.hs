@@ -85,7 +85,7 @@ a losing revision gets the current forms back with an explicit refusal.
 engineerActions :: ProjectId -> Engineer.Engineer -> [DB.Entity Eng.Run] -> B.RelativeURL B.Get -> Maybe T.Text -> [Child grandparent]
 engineerActions project engineer runs origin problem =
   [ E.div
-      ([classes "actions engineer-controls", A.id key, A.customAttribute "aria-live" "polite"] <> swap <> polling)
+      ([classes "actions engineer-controls", A.id key, A.customAttribute "aria-live" "polite"] <> swapAttributes <> polling)
       ( [pill (if working then "working" else "paused") status]
           <> [E.p [classes "setup-error", A.customAttribute "role" "alert"] [E.text reason] | Just reason <- [problem]]
           <> [E.span [classes "control-failure", A.hidden, A.customAttribute "role" "alert"] [E.text "No confirmation received. Refresh the controls and try again."]]
@@ -114,7 +114,7 @@ engineerActions project engineer runs origin problem =
         Running -> [act PauseAction "outline" "Pause", stop]
         Paused -> [act ContinueAction "primary" "Continue", stop]
   stop = act StopAction "outline" "Stop Engineer"
-  swap = [hx "target" selector, hx "select" selector, hx "swap" "outerHTML show:none"]
+  swapAttributes = [hx "target" selector, hx "select" selector, hx "swap" "outerHTML show:none"]
   related
     | Common.linkText origin == Common.linkText Common.engineersLink = "#work-" <> identityText project
     | otherwise = "#project-status,#queue-decision"
