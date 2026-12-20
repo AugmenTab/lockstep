@@ -446,7 +446,11 @@ when saved, each saying why.
 -}
 roleFields :: [DB.Entity S.ProviderAccount] -> Maybe [S.RoleOverride] -> (Role -> T.Text) -> [Child grandparent]
 roleFields accounts overrides inherited =
-  fmap fields overridableRoles
+  activityFields False accounts overrides inherited
+
+activityFields :: Bool -> [DB.Entity S.ProviderAccount] -> Maybe [S.RoleOverride] -> (Role -> T.Text) -> [Child grandparent]
+activityFields defaults accounts overrides inherited =
+  fmap fields (if defaults then [Planner] else overridableRoles)
  where
   accountOptions =
     [ Option (identityText (DB.entityKey a)) (S.accountLabel (DB.entity a) <> " (" <> providerLabel (S.accountProvider (DB.entity a)) <> (if S.accountConnected (DB.entity a) then ")" else ", not connected)")) True
@@ -461,17 +465,18 @@ roleFields accounts overrides inherited =
     let
       own = overrideFor role overrides
       options = own >>= S.overrideOptions
-      label part = activityLabel role <> " " <> part
+      heading = if defaults then "Engineer default" else activityLabel role
+      label part = heading <> " " <> part
     in
       E.div
         [classes "activity-config"]
-        [ E.h3 [] [E.text (activityLabel role)]
+        [ E.h3 [] [E.text heading]
         , E.div
             [classes "setting-fields"]
-            [ selectField (F.roleAccountField role) (label "account") (maybe "" identityText (own >>= S.overrideAccount)) (Option "" "Inherited" True : accountOptions) "Blank: inherited (the installation's, else the main account)." []
-            , textField (F.roleModelField role) (label "model") (maybe "" modelText (own >>= S.overrideModel)) ("Blank: " <> inherited role <> ". Claude Code takes an alias or model name; Codex one of its models, such as gpt-6.3-astra.") "" []
+            [ selectField (if defaults then F.defaultField "account" else F.roleAccountField role) (label "account") (maybe "" identityText (own >>= S.overrideAccount)) (Option "" "Inherited" True : accountOptions) "Blank: inherited (the installation's, else the main account)." []
+            , textField (if defaults then F.defaultField "model" else F.roleModelField role) (label "model") (maybe "" modelText (own >>= S.overrideModel)) ("Blank: " <> inherited role <> ". Claude Code takes an alias or model name; Codex one of its models, such as gpt-6.3-astra.") "" []
             , selectField
-                (F.roleEffortField role)
+                (if defaults then F.defaultField "effort" else F.roleEffortField role)
                 (label "effort")
                 (maybe "" effortText (own >>= S.overrideEffort))
                 (Option "" "Inherited" True : fmap (\e -> Option (effortText e) (effortText e) True) [minBound .. maxBound])
@@ -483,24 +488,24 @@ roleFields accounts overrides inherited =
             [ E.summary [] [E.text "Advanced options"]
             , E.div
                 [classes "setting-fields"]
-                [ textField (F.roleContextField role) (label "context window (tokens)") (whole (options >>= optionContextTokens)) "Blank: inherited, else the model's own. Claude Code 50,000 to 1,000,000; Codex 50,000 up to the model's largest." "" []
-                , textField (F.roleCompactField role) (label "compact at (tokens)") (whole (options >>= optionCompactTokens)) "When the CLI summarizes earlier context. Claude Code 100,000 to 1,000,000; Codex 20,000 up to the context window." "" []
-                , textField (F.roleOutputField role) (label "output limit (tokens)") (whole (options >>= optionOutputTokens)) "Per response. Claude Code only: 4,000 to 128,000." "" []
+                [ textField (if defaults then F.defaultField "context" else F.roleContextField role) (label "context window (tokens)") (whole (options >>= optionContextTokens)) "Blank: inherited, else the model's own. Claude Code 50,000 to 1,000,000; Codex 50,000 up to the model's largest." "" []
+                , textField (if defaults then F.defaultField "compact" else F.roleCompactField role) (label "compact at (tokens)") (whole (options >>= optionCompactTokens)) "When the CLI summarizes earlier context. Claude Code 100,000 to 1,000,000; Codex 20,000 up to the context window." "" []
+                , textField (if defaults then F.defaultField "output" else F.roleOutputField role) (label "output limit (tokens)") (whole (options >>= optionOutputTokens)) "Per response. Claude Code only: 4,000 to 128,000." "" []
                 , selectField
-                    (F.roleVerbosityField role)
+                    (if defaults then F.defaultField "verbosity" else F.roleVerbosityField role)
                     (label "verbosity")
                     (maybe "" verbosityText (options >>= optionVerbosity))
                     (Option "" "Inherited" True : fmap (\v -> Option (verbosityText v) (verbosityText v) True) [minBound .. maxBound])
                     "Codex only."
                     []
                 , selectField
-                    (F.roleFallbackField role)
+                    (if defaults then F.defaultField "fallback" else F.roleFallbackField role)
                     (label "fallback account")
                     (maybe "" fallbackValue (own >>= S.overrideFallback))
                     (Option "" "Inherited" True : Option "off" "Off (none, whatever is inherited)" True : accountOptions)
                     "Used only while the activity's own account cannot take work (disconnected, signed out, held or resting). It must be a subscription account of the same provider offering the same model: another is refused when saved. Blank: inherited (none unless the installation chose one)."
                     []
-                , areaField (F.roleGuidanceField role) (label "guidance") (maybe "" optionGuidance options) "Added below the activity's fixed instructions, which it cannot change; at most 4,000 characters. Blank: inherited." "" []
+                , areaField (if defaults then F.defaultField "guidance" else F.roleGuidanceField role) (label "guidance") (maybe "" optionGuidance options) "Added below the activity's fixed instructions, which it cannot change; at most 4,000 characters. Blank: inherited." "" []
                 ]
             ]
         ]
@@ -530,6 +535,8 @@ engineerConfiguration inherited project engineer =
     E.form
       [classes "panel", A.customAttribute "method" "post", A.action (Common.engineerConfigurationLink project)]
       [ E.p [classes "small"] [E.text "A project has one Engineer: these are its settings, for this project only. Anything left blank is the installation's. A run keeps what it started with; changes apply to the next one, and to the project's conversation, plans and briefings from their next model call."]
+      , E.div [] (activityFields True (inheritedAccounts inherited) (Engineer.engineerDefaults engineer) (const "installation activity"))
+      , E.p [classes "small"] [E.text "Activity choices below override the Engineer default. Clear a choice to inherit it."]
       , E.div [] (roleFields (inheritedAccounts inherited) (Engineer.engineerOverrides engineer) installationModel)
       , E.div
           [classes "setting-fields"]

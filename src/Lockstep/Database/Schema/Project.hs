@@ -61,6 +61,7 @@ engineerTable =
       <*> O.marshallField Engineer.engineerIntentBy engineerIntentByField
       <*> O.marshallField Engineer.engineerPriority engineerPriorityField
       <*> O.marshallField Engineer.engineerAllocation allocationField
+      <*> O.marshallField Engineer.engineerDefaults (roleOverridesField "defaults")
       <*> O.marshallField Engineer.engineerOverrides (roleOverridesField "overrides")
       <*> O.marshallField Engineer.engineerRefusal engineerRefusalField
       <*> O.marshallField Engineer.engineerRefusedUntil (O.nullableField (O.utcTimestampField "refused_until"))

@@ -113,6 +113,13 @@ tests =
           fmap S.configOptions configs @?= fmap (const Nothing) configs
           fmap S.configFallback configs @?= fmap (const Nothing) configs
           fmap S.configOrigin configs @?= fmap (const (Just (T.pack "Installation default"))) configs
+    , testCase "one Engineer account overrides installation activities while deliberate activity choices win" $
+        withFixture $ \f -> do
+          let
+            route role account = (override role) {S.overrideAccount = Just account}
+            own = (Engineer.newEngineer (project f) 0) {Engineer.engineerDefaults = Just [route Planner (codexId f)], Engineer.engineerOverrides = Just [route Reviewer (secondId f)]}
+            configs = effectiveRoles (installation f [route Implementer (mainId f)]) (accounts f) (Just own) (mainId f)
+          for_ configs $ \c -> S.configAccount c @?= (if S.configRole c == Reviewer then secondId f else codexId f)
     , testCase "planning routed to a Codex account is given Codex's own default model and says why; the other activities stay" $
         withFixture $ \f -> do
           let

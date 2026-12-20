@@ -50,7 +50,7 @@ import Flipstone.Prelude
 import Orb qualified
 import Orville.PostgreSQL qualified as O
 
-import Lockstep.Capacity (configurationProblems, configureEngineer, effectiveRoles, mainAccount, providerAccounts)
+import Lockstep.Capacity (configurationProblems, configureDefaults, effectiveRoles, mainAccount, providerAccounts)
 import Lockstep.Components.Attributes (classes)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
@@ -90,7 +90,7 @@ import Lockstep.Projects (ProjectView (..), loadProject)
 import Lockstep.Review (loadResult, reviewable)
 import Lockstep.Routes.Common (EngineeringAction (..), EveryoneAction (..), PriorityMove (..), UnitAction (..), WorkDecision (..))
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, wholeNumber)
+import Lockstep.Routes.Overrides (RoleFields, defaultValidator, roleFieldsValidator, roleOverrides, wholeNumber)
 import Lockstep.Routes.Respond (PageResponses, Respond, engineerSettings, formHandler, installation, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), artifactPath, projectRuns, runArtifactOf, runEvidence, sha256Hex)
 import Lockstep.Session (Owner (..))
@@ -255,7 +255,8 @@ engineerConfigurationPost =
 -- | Each activity's model, and the development VM's size, as typed.
 data EngineerForm
   = EngineerForm
-  { engineerRoles :: RoleFields
+  { engineerDefault :: RoleFields
+  , engineerRoles :: RoleFields
   , engineerCpus :: T.Text
   , engineerMemory :: T.Text
   , engineerDisk :: T.Text
@@ -271,7 +272,8 @@ instance Orb.HasHandler EngineerConfigurationPost where
     formHandler
       "Engineering.Configuration"
       ( EngineerForm
-          <$> roleFieldsValidator
+          <$> defaultValidator
+          <*> roleFieldsValidator
           <*> V.optionalText F.cpusField
           <*> V.optionalText F.memoryField
           <*> V.optionalText F.diskField
@@ -287,14 +289,15 @@ instance Orb.HasHandler EngineerConfigurationPost where
           let
             engineer = DB.entity (viewEngineer view)
             checked = do
+              defaults <- roleOverrides (fmap DB.entityKey accounts) (engineerDefault form)
               (overrides, size) <- (,) <$> roleOverrides (fmap DB.entityKey accounts) (engineerRoles form) <*> ownSize form
               -- Each activity as this Engineer's next run would get it: its provider must offer what it asks for.
-              case L.concatMap (configurationProblems accounts) (maybe [] (effectiveRoles setting accounts (Just engineer {Engineer.engineerOverrides = overrides}) . DB.entityKey) main) of
-                [] -> Right (overrides, size)
+              case L.concatMap (configurationProblems accounts) (maybe [] (effectiveRoles setting accounts (Just engineer {Engineer.engineerDefaults = defaults, Engineer.engineerOverrides = overrides}) . DB.entityKey) main) of
+                [] -> Right (defaults, overrides, size)
                 problems -> Left (T.unwords problems)
           case checked of
-            Right (overrides, size) -> do
-              configureEngineer project overrides size
+            Right (defaults, overrides, size) -> do
+              configureDefaults project defaults overrides size
               redirect (Common.projectSettingsLink project)
             Left reason -> do
               inherited <- engineerSettings owner
