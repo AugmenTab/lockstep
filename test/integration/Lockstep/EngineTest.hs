@@ -2081,9 +2081,9 @@ authChangeIdentity =
       lastChange = (>>= S.accountAuthChange . DB.entity) <$> orville setup (accountOf account)
       says = BS.writeFile statusSaid
       hold file = BS.writeFile file ""
-      statusAsked = do
-        names <- L.filter ("status-" `L.isPrefixOf`) <$> listDirectory exchangeRoot
-        or <$> traverse (\n -> (&&) <$> doesFileExist (exchangeRoot <> "/" <> n <> "/started.json") <*> (not <$> doesFileExist (exchangeRoot <> "/" <> n <> "/exit.json"))) names
+      -- The invoker publishes started.json before the CLI reads its answer.
+      -- Wait for that read, otherwise changing the answer races the first CLI.
+      statusAsked = doesFileExist statusRead
     says signedIn'
     first <- act "status" []
     assertEqual "a check with nothing changing is answered" 303 (replyStatus first)
@@ -2092,6 +2092,7 @@ authChangeIdentity =
     second, told it is signed in, is answered and lifts the gate. Let go, the
     first reads its own answer, not the second's, and holds the account. -}
     says signedOut'
+    removePathForcibly statusRead
     BS.writeFile holdStatus signedOut'
     withAsync (act "status" []) $ \outCheck -> do
       until' "the first check's status to run" statusAsked
@@ -2106,6 +2107,7 @@ authChangeIdentity =
     assertEqual "checked again" 303 (replyStatus again)
     assertBool "the sign-in is confirmed again" . isNothing =<< gate
     -- A check held with the old credentials' answer, while a sign-out begins.
+    removePathForcibly statusRead
     BS.writeFile holdStatus signedIn'
     withAsync (act "status" []) $ \oldCheck -> do
       until' "the old check's status to run" statusAsked
@@ -2161,11 +2163,12 @@ authChangeIdentity =
         void (reaches setup r Stopped)
 
 -- The stand-in CLI's controls, for the sign-in tests: what its status says, and what holds it.
-holdStatus, holdLogin, holdLogout, statusSaid, codeGiven :: FilePath
+holdStatus, holdLogin, holdLogout, statusSaid, statusRead, codeGiven :: FilePath
 holdStatus = "/tmp/lockstep-hold-status"
 holdLogin = "/tmp/lockstep-hold-login"
 holdLogout = "/tmp/lockstep-hold-logout"
 statusSaid = "/tmp/lockstep-status"
+statusRead = "/tmp/lockstep-status-read"
 codeGiven = "/tmp/lockstep-login-code"
 
 signedIn', signedOut' :: BS.ByteString
@@ -2183,6 +2186,7 @@ authStandIn =
   \  case \"$2\" in\n\
   \    status)\n\
   \      said=$(cat /tmp/lockstep-status)\n\
+  \      touch /tmp/lockstep-status-read\n\
   \      while [ \"$(cat /tmp/lockstep-hold-status 2>/dev/null)\" = \"$said\" ]; do sleep 0.1; done\n\
   \      echo \"$said\"; exit 0 ;;\n\
   \    login)\n\

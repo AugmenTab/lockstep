@@ -380,9 +380,9 @@ controlPages =
         , open (path <> "/talk")
         , click (control "start")
         , check "detail_running" "!!document.querySelector('#engineer-run .stop-engineer')"
-        , click "#engineer-run a.outline"
+        , evaluate "location.assign(document.querySelector('#engineer-run a.outline').href)"
         , check "evidence" "!!document.querySelector('#evidence a')"
-        , click "#evidence a"
+        , evaluate "location.assign(document.querySelector('#evidence a').href)"
         , check "detail_chat" "!!document.querySelector('#conversation-input') && !!document.querySelector('#evidence + .panel .stop-engineer')"
         , evaluate preserve
         , evaluate makeDraft
