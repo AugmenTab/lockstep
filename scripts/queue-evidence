@@ -440,6 +440,15 @@ def rehearse(folder):
             raise ValueError("Existing review differs. Use a fresh private folder.")
         print(sum(len(r['candidates']) for r in rows),'candidate links, subject to review')
         if delta.get('reviewed') is True: exercise(verify(receipt),project,data,delta,folder)
+        if (folder/'check-additions').exists() and not delta.get('reviewed'):
+            # SQL shape rehearsal only. The service and its migration runner
+            # must never start on this restored installation.
+            expected=copy.deepcopy(data)
+            for table,field,kind in [('engineer','defaults','jsonb'),('provider_account','incident','text'),('message','thread_ordinal','integer')]:
+                run('docker','exec',verify(receipt),'psql','-Xq','-U','lockstep','-v','ON_ERROR_STOP=1',
+                    '-c',f'ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {field} {kind}')
+                for row in expected.get(table,{}).values(): row.setdefault(field,None)
+                compare(expected,export(receipt))
     finally:
         run('docker','rm','-f',receipt['container'])
 
