@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Private queue evidence. Run from the checkout root."""
+import json, os, subprocess as sp, sys, uuid, time, re
+from pathlib import Path
+
+def run(*args, **kw):
+    return sp.check_output(args, **kw).decode().strip()
+
+def save(path, value):
+    with path.open('x') as f:
+        json.dump(value, f, sort_keys=True, indent=2)
+
+def sql(db, query):
+    return json.loads(run('docker','exec',db,'psql','-XAtq','-U','lockstep','-v','ON_ERROR_STOP=1',
+                          '-c','BEGIN READ ONLY; '+query+'; COMMIT'))
+
+def select(db, name):
+    rows = sql(db, """select json_agg(json_build_array(p.id,p.name,r.path))
+        from project p join engineer e on e.project_id=p.id join repository r on r.engineer_id=e.id""")
+    matches = [r for r in rows or [] if r[1].casefold()==name.casefold()]
+    if len(matches)!=1:
+        sys.exit(f'Expected a unique project and repository, found {len(matches)}')
+    return matches[0]
+
+def capture(instance, name, folder):
+    prefix = 'lockstep-'+instance
+    db = prefix+'-postgres'
+    volume = prefix+'-pgdata'
+    def mounts(container):
+        return json.loads(run('docker','inspect','-f','{{json .Mounts}}',container))
+    config, = [m['Source'] for m in mounts(prefix+'-app') if m['Destination']=='/config/config.json']
+    settings = json.loads(Path(config).read_text())['database']
+    if [settings[k] for k in ['host','name','username','port']] != [db,'lockstep','lockstep',5432]:
+        sys.exit('Unexpected launcher target')
+    if [m.get('Name') for m in mounts(db) if m['Destination']=='/var/lib/postgresql/data'] != [volume]:
+        sys.exit('Unexpected database volume')
+    project = select(db,name)
+    folder.mkdir(mode=0o700)
+    save(folder/'instance.json',dict(container=db,volume=volume,project=project))
+    run('scripts/db','backup',env=dict(os.environ, LOCKSTEP_DB_CONTAINER=db,
+        LOCKSTEP_DB_VOLUME=volume,LOCKSTEP_DB_USER='lockstep',LOCKSTEP_DB_NAME='lockstep',
+        LOCKSTEP_BACKUP_DIR=str(folder.resolve())))
+    rehearse(folder)
+
+def snapshot(db, project):
+    pid = str(uuid.UUID(project[0]))
+    clauses = dict(project=f"id='{pid}'",repository=f"engineer_id in (select id from engineer where project_id='{pid}')")
+    for table in 'engineer work_unit work_unit_dependency engineering_run message plan_revision requirements_revision decision review_mark review_comment notice project_event delivery briefing briefing_cover checkpoint'.split():
+        clauses[table]=f"project_id='{pid}'"
+    for table in 'contract invocation artifact check_result'.split():
+        clauses[table]=f"engineering_run_id in (select id from engineering_run where project_id='{pid}')"
+    clauses['invocation']+=f" or message_id in (select id from message where project_id='{pid}')"
+    fields = [f"'{t}',(select coalesce(json_object_agg(id,row_to_json(r)),'{{}}') from {t} r where {where})" for t,where in clauses.items()]
+    data = sql(db,"select json_build_object("+','.join(fields)+")")
+    units = data['work_unit']
+    data['order'] = sorted(units,key=lambda k:(units[k]['queue_column'],units[k]['position'],k))
+    return data
+
+def compare(a,b):
+    diff=[]
+    for t in sorted(set(a)|set(b)):
+        if t not in a or t not in b or t=='order':
+            if a.get(t)!=b.get(t): diff.append([t])
+            continue
+        for k in sorted(set(a[t])|set(b[t])):
+            if k not in a[t] or k not in b[t]:
+                diff.append([t,k])
+                continue
+            x,y=a[t][k],b[t][k]
+            for f in sorted(set(x)|set(y)):
+                if f not in x or f not in y or x[f]!=y[f]: diff.append([t,k,f])
+    print(len(diff),'differences',sorted(set(d[0] for d in diff)))
+    if diff: sys.exit(1)
+
+def rehearse(folder):
+    dump, = folder.glob('*.dump')
+    run('shasum','-a','256','-c',dump.name+'.sha256',cwd=folder)
+    project=json.loads((folder/'instance.json').read_text())['project']
+    db='lockstep-evidence-'+uuid.uuid4().hex
+    cid=run('docker','run','--rm','-d','--network','none','--name',db,
+            '-e','POSTGRES_USER=lockstep','-e','POSTGRES_HOST_AUTH_METHOD=trust',
+            Path('scripts/lib/postgres-image').read_text().strip())
+    try:
+        for _ in range(60):
+            if not sp.call(['docker','exec',db,'pg_isready','-q','-h','127.0.0.1','-U','lockstep']): break
+            time.sleep(1)
+        with dump.open('rb') as f:
+            run('docker','exec','-i',db,'pg_restore','-1','-U','lockstep','-d','lockstep',stdin=f)
+        if select(db,project[1])!=project: sys.exit('Project mismatch')
+        data=snapshot(db,project)
+        path=folder/'manifest.json'
+        if path.exists(): compare(json.loads(path.read_text()),data)
+        else: save(path,data)
+        print(len(data['order']),'units',len(data['work_unit_dependency']),'edges',len(data['engineering_run']),'runs')
+        if len(data['order'])!=42: sys.exit('Check identities before proceeding')
+    finally:
+        run('docker','rm','-f',cid)
+
+if __name__=='__main__':
+    os.umask(0o077)
+    op,*args=sys.argv[1:]
+    if op=='capture': capture(args[0],args[1],Path(args[2]))
+    elif op=='rehearse': rehearse(Path(args[0]))
+    elif op=='compare': compare(*(json.loads(Path(p).read_text()) for p in args))
+    else: sys.exit('Expected capture, rehearse or compare')
