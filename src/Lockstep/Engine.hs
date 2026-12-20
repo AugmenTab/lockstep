@@ -2433,6 +2433,8 @@ recordClaim authority work queue key run = do
     cards = queueCards queue
     edges = queueEdges queue
     verdicts = prerequisiteVerdicts cards edges unit
+    unitRevision = [n | row <- queueUnits queue, DB.entityKey row == unit, let
+                                                                             WorkUnit.Revision n = WorkUnit.workUnitRevision (DB.entity row)]
     source = case authority of
       Scheduled n -> "Scheduled at intent revision " <> T.pack (show n)
       Manual -> "Manual at intent revision " <> maybe "unknown" (T.pack . show . Engineer.engineerIntentRevision . DB.entity) engineer
@@ -2441,6 +2443,7 @@ recordClaim authority work queue key run = do
         ". "
         [ source <> " dispatched " <> T.pack (show work)
         , "Run " <> identityText key <> " on unit " <> identityText unit
+        , "Unit revision " <> maybe "unknown" (T.pack . show) (listToMaybe unitRevision)
         , "Basis " <> commitIdText (E.runBasis run)
         , "Queue revision " <> T.pack (show revision)
         , if L.null verdicts then "No prerequisites recorded" else "Prerequisites " <> T.pack (show verdicts)
@@ -2691,22 +2694,28 @@ folder's answer, or a lock), so a Pause or Stop is never outlived by it.
 -}
 setIntent :: O.MonadOrville m => HumanId -> ProjectId -> Schedule.Intent -> m ()
 setIntent human project intent = do
+  found <- lockEngineer project
+  for_ found (writeIntent human intent)
+
+lockEngineer :: O.MonadOrville m => ProjectId -> m (Maybe (DB.Entity Engineer.Engineer))
+lockEngineer project =
   -- Read under its lock, as every writer of the row does, so nothing changed meanwhile (its reservation, its priority) is written back over.
-  found <-
-    O.findFirstEntityBy DB.engineerTable $
-      O.where_ (O.fieldEquals DB.engineerProjectField project)
-        <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
-  for_ found $ \e ->
-    O.updateEntity
-      DB.engineerTable
-      (DB.entityKey e)
-      (DB.entity e)
-        { Engineer.engineerIntent = intent
-        , Engineer.engineerIntentBy = Just human
-        , Engineer.engineerIntentRevision = Engineer.engineerIntentRevision (DB.entity e) + 1
-        , Engineer.engineerRefusal = ""
-        , Engineer.engineerRefusedUntil = Nothing
-        }
+  O.findFirstEntityBy DB.engineerTable $
+    O.where_ (O.fieldEquals DB.engineerProjectField project)
+      <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+writeIntent :: O.MonadOrville m => HumanId -> Schedule.Intent -> DB.Entity Engineer.Engineer -> m ()
+writeIntent human intent e =
+  O.updateEntity
+    DB.engineerTable
+    (DB.entityKey e)
+    (DB.entity e)
+      { Engineer.engineerIntent = intent
+      , Engineer.engineerIntentBy = Just human
+      , Engineer.engineerIntentRevision = Engineer.engineerIntentRevision (DB.entity e) + 1
+      , Engineer.engineerRefusal = ""
+      , Engineer.engineerRefusedUntil = Nothing
+      }
 
 {- | Resume a run waiting for a person, with their answer: it is Paused,
 to go on from where it stopped with a fresh allowance of attempts, unreadable
@@ -2885,13 +2894,13 @@ controlEngineer human project expected intent =
           <> O.orderBy (O.orderByField DB.runStageSinceField O.ascendingOrder)
           <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
     lockProjectRow project
-    current <- engineerOf project
+    current <- lockEngineer project
     case expected of
       Just revision
         | fmap (Engineer.engineerIntentRevision . DB.entity) current /= Just revision ->
             pure (Left "The Engineer changed. Review its current state and try again.")
       _ -> do
-        setIntent human project intent
+        for_ current (writeIntent human intent)
         let
           active = L.find (stageActive . E.runStage . DB.entity) held
         case intent of

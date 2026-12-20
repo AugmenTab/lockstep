@@ -442,7 +442,7 @@ data EngineerState
   , stateQueue :: Queue
   , stateContinuation :: Maybe (DB.Entity E.Run)
   , stateNext :: Maybe (DB.Entity WorkUnit.WorkUnit)
-  -- ^ the Work Unit it takes next
+  -- ^ first eligible Ready unit, even when dispatch is held or a continuation takes precedence
   , stateSkipped :: [(DB.Entity WorkUnit.WorkUnit, [Edge])]
   -- ^ Ready work ahead of it, skipped because a prerequisite is not satisfied
   , stateAllocation :: Allocation

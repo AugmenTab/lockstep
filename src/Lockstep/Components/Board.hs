@@ -193,7 +193,7 @@ card project active queue next unit =
       ]
       [ E.a [A.href (Common.workUnitLink (DB.entityKey unit)), noDrag] [E.strong [] [E.text (title unit)]]
       , pill kind status
-      , if L.elem (DB.entityKey unit) active then stopButton project else E.noElement
+      , if DB.entityKey unit `L.elem` active then stopButton project else E.noElement
       , if L.null links then E.span [classes "small"] [E.text (T.pack "No prerequisites recorded")] else E.div [] (fmap describe links)
       , if isNext then E.span [classes "next-tag"] [E.text (T.pack "Next eligible")] else E.noElement
       , E.span [classes "source"] [E.text (WorkUnit.workSourceLabel source)]

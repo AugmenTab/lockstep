@@ -104,6 +104,7 @@ engineerActions project engineer runs origin problem =
     | pending = "Stop requested. Waiting for termination."
     | accepting && intent == Idle = "Dispatch stopped. Acceptance is finishing."
     | working = intentLabel intent <> " · " <> maybe "" (stageLabel . Eng.runStage . DB.entity) active
+    | intent == Idle && isJust (Engineer.engineerIntentBy engineer) = "Stopped"
     | otherwise = intentLabel intent
   actions
     | pending || (accepting && intent == Idle) = []
@@ -141,7 +142,8 @@ decisionText state =
         [waitingText waiting]
           <> ["Working on " <> describe r | r <- runs, stageActive (Eng.runStage (DB.entity r))]
           <> ["Continuation waiting for " <> describe r | Just r <- [stateContinuation state]]
-          <> ["Held until authorized · " <> describe r | r <- runs, Eng.runStage (DB.entity r) == Engineering.Paused, Just (DB.entityKey r) /= fmap DB.entityKey (stateContinuation state)]
+          <> ["Other paused run · " <> describe r | r <- runs, Eng.runStage (DB.entity r) == Engineering.Paused, Just (DB.entityKey r) /= fmap DB.entityKey (stateContinuation state)]
+          <> ["First eligible in Ready · " <> name (DB.entityKey unit) | Just unit <- [stateNext state]]
  where
   runs = stateRuns state
   describe r = name (Eng.runUnitId (DB.entity r)) <> " (run " <> identityText (DB.entityKey r) <> ")"
@@ -206,7 +208,7 @@ its attempts and tokens so far (and whether some usage is unknown), the
 account and model its step's activity was fixed with when the run started
 (not today's settings), and what it waits for.
 -}
-currentWork :: Installation -> EngineerState -> [Child E.Division]
+currentWork :: Installation -> EngineerState -> [Child E.Section]
 currentWork installation state =
   [summaryRow (titleOf (DB.entity r)) (detail (DB.entity r)) | r <- stateRuns state]
  where
