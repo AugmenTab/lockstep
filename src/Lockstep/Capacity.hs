@@ -70,6 +70,7 @@ module Lockstep.Capacity
   , accountOf
   , accountNeedsPerson
   , configureEngineer
+  , configureDefaults
   ) where
 
 import Control.Applicative ((<|>))
@@ -1186,11 +1187,14 @@ developmentHeld project =
 
 -- | One Engineer's own models and development VM size, its row locked; its next run uses them.
 configureEngineer :: O.MonadOrville m => ProjectId -> Maybe [S.RoleOverride] -> Maybe Allocation -> m ()
-configureEngineer project overrides size =
+configureEngineer project = configureDefaults project Nothing
+
+configureDefaults :: O.MonadOrville m => ProjectId -> Maybe [S.RoleOverride] -> Maybe [S.RoleOverride] -> Maybe Allocation -> m ()
+configureDefaults project defaults overrides size =
   O.withTransaction $ do
     found <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project) <> rowLock)
     for_ found $ \e ->
-      O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerOverrides = overrides, Engineer.engineerAllocation = size}
+      O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerDefaults = defaults, Engineer.engineerOverrides = overrides, Engineer.engineerAllocation = size}
 
 -- Model configuration ---------------------------------------------------------------------
 
@@ -1220,9 +1224,10 @@ effectiveRoles setting accounts engineer main =
     let
       own = engineer >>= overrideFor role . Engineer.engineerOverrides
       installation = overrideFor role (E.settingRoles setting)
-      -- The level a part was chosen at: 2 the Engineer's, 1 the installation's for the activity, 0 its default.
+      defaults = engineer >>= Engineer.engineerDefaults >>= listToMaybe
+      -- The level a part was chosen at: 3 the Engineer's, 1 the installation's for the activity, 0 its default.
       levelOf :: (S.RoleOverride -> Maybe a) -> Maybe (Int, a)
-      levelOf part = ((,) 2 <$> (own >>= part)) <|> ((,) 1 <$> (installation >>= part))
+      levelOf part = ((,) 3 <$> (own >>= part)) <|> ((,) 2 <$> (defaults >>= part)) <|> ((,) 1 <$> (installation >>= part))
       accountLevel = maybe 0 fst (levelOf S.overrideAccount)
       account = maybe main snd (levelOf S.overrideAccount)
       provider = maybe ClaudeCode (S.accountProvider . DB.entity) (L.find ((== account) . DB.entityKey) accounts)
@@ -1237,7 +1242,7 @@ effectiveRoles setting accounts engineer main =
         case wanted of
           Just e | isJust (effortProblem provider e) && effortLevel < accountLevel -> (Nothing, True)
           _ -> (wanted, False)
-      options = mergeOptions (fromMaybe noOptions (own >>= S.overrideOptions)) (fromMaybe noOptions (installation >>= S.overrideOptions))
+      options = mergeOptions (fromMaybe noOptions (own >>= S.overrideOptions)) (mergeOptions (fromMaybe noOptions (defaults >>= S.overrideOptions)) (fromMaybe noOptions (installation >>= S.overrideOptions)))
       fallback =
         case snd <$> levelOf S.overrideFallback of
           Just (S.FallbackTo other) -> Just other
@@ -1314,5 +1319,6 @@ roleOrigin :: E.ProviderSetting -> Maybe Engineer.Engineer -> Role -> T.Text
 roleOrigin setting engineer role
   -- A project has one Engineer: its override is set on the project's Settings.
   | isJust (engineer >>= overrideFor role . Engineer.engineerOverrides) = T.pack "This project's setting (its Engineer's)"
+  | isJust (engineer >>= Engineer.engineerDefaults) = T.pack "Inherited from this Engineer"
   | isJust (overrideFor role (E.settingRoles setting)) = T.pack "Installation default for " <> T.toLower (activityLabel role)
   | otherwise = T.pack "Installation default"
