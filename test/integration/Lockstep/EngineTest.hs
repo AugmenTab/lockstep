@@ -209,6 +209,7 @@ tests =
     , testCase "B5: an allowance set while an uncapped call runs: no other call is admitted until that call's usage is counted" capSetWhileRunning
     , testCase "B5: while an invocation's end is not confirmed, other active runs still verify but send nothing" uncertaintyGate
     , testCase "R4: the Engineer answers a conversation from the project's commit, read-only, with no run; its proposals are recorded only by the person; a reply is cancelled and sent again" talksAndRecords
+    , testCase "42 linked units stage together from one guided plan" completePlan
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
     , testCase "R4: a remote repository is cloned only from a public HTTPS address; a clone that fails leaves its folder empty and says why" cloneIntake
@@ -4271,6 +4272,33 @@ talksAndRecords =
     assertBool "beside the queue" ("conversation-input" `T.isInfixOf` replyBody page)
     after <- checkout path
     assertEqual "the owner's checkout is untouched" before after
+
+completePlan :: Assertion
+completePlan =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Complete"
+    approvesRequirements setup project "Build and verify the five phases."
+    let
+      key n = T.pack ("entry-" <> show (n :: Int))
+      unit n = planUnitJson (key n) (T.pack (show n)) "Repeatable outcome" [(key (n - 1), "technical") | n > 1]
+      fixture = setupFixture setup
+    script fixture [(Conversation, answering (Aeson.object ["summary" Aeson..= ("A chain" :: T.Text), "units" Aeson..= fmap unit [1 .. 42]]))]
+    asked <- talkTo setup project "ask-plan" [("submission", "chain"), ("body", "Separate toolchain and first build")]
+    assertEqual "request accepted" 303 (replyStatus asked)
+    void (replied setup project ProjectThread)
+    assertBool "owner guidance" . L.any (T.isInfixOf "Separate toolchain and first build") =<< promptsTo fixture Conversation
+    draft <- maybe (assertFailure "missing chain") pure . documentsPlanDraft =<< documentsOf setup project
+    let
+      fields = [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (planEdits (DB.entity draft)))]
+    assertEqual "stage once" 303 . replyStatus =<< planningDo setup project "approve-plan" fields
+    queue <- viewQueue <$> loadView (setupService setup) project
+    let
+      ids = fmap DB.entityKey (queueUnits queue)
+      pairs = [(Dependency.dependencyUnitId d, Dependency.dependencyPrerequisiteId d) | d <- fmap DB.entity (queueDependencies queue)]
+    assertEqual "42 IDs" 42 (L.length (L.nub ids))
+    assertEqual "all edges by ID" (L.sort (L.zip (L.drop 1 ids) ids)) (L.sort pairs)
+    assertEqual "staged only" (L.replicate 42 Backlog) =<< traverse (columnOf setup) ids
+    assertEqual "approval cannot replay" 409 . replyStatus =<< planningDo setup project "approve-plan" fields
 
 plansIntoTheQueue :: Assertion
 plansIntoTheQueue =

@@ -111,7 +111,7 @@ import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToFilePath)
 import Lockstep.Data.JsonSchema (jsonSchema)
-import Lockstep.Data.Planning (Decision (..), DependencyDoc (..), DocState (..), Plan (..), PlanDocument (..), PlanUnitDoc (..), Requirements (..), planDocumentSchema)
+import Lockstep.Data.Planning (Decision (..), DependencyDoc (..), DocState (..), Plan (..), PlanDocument (..), PlanUnitDoc (..), Requirements (..), planDocumentSchema, planEntries)
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
@@ -129,6 +129,7 @@ import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conv
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText, commitIdText)
 import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId (..), identityText)
+import Lockstep.Kernel.Plan (planProblems)
 import Lockstep.Kernel.Provider (Provider (..), noOptions)
 import Lockstep.Kernel.Queue (Edge (..), columnLabel, dependencyKindText)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
@@ -784,6 +785,7 @@ publishPlan ::
 publishPlan asker project key basis value finish failed =
   case FA.decode planDocumentSchema (Aeson.encode value) of
     Left problem -> failed ("The plan does not have the required shape: " <> T.pack problem)
+    Right document | problems@(_ : _) <- either id planProblems (planEntries document) -> failed ("Plan validation failed. " <> T.unwords problems)
     Right document -> do
       let
         units = documentUnits document
