@@ -587,7 +587,7 @@ providerSettingsWithMessage message entity account =
   line is refreshed, and for Codex, which takes nothing here, one line saying
   whether its sign-in is still waiting.
   -}
-  deviceCode check = L.find (\word -> T.length word == 9 && T.take 1 (T.drop 4 word) == "-" && T.all isAlphaNum (T.filter (/= '-') word) && T.count "-" word == 1) (T.words (checkOutput check))
+  deviceCode check = L.find (\word -> T.length word `L.elem` [9, 10] && T.take 1 (T.drop 4 word) == "-" && T.all isAlphaNum (T.filter (/= '-') word) && T.count "-" word == 1) (T.words (checkOutput check))
   standingStill = maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check)) && (provider /= Codex || isJust (deviceCode check))) (accountSignIn account)
   progressId = panelId "signin-progress"
   polling target refreshing =
