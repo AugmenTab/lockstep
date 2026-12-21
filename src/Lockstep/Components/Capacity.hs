@@ -120,7 +120,7 @@ engineerActions project engineer writer runs origin problem =
   swapAttributes = [hx "target" selector, hx "select" selector, hx "swap" "outerHTML show:none"]
   related
     | Common.linkText origin == Common.linkText Common.engineersLink = "#work-" <> identityText project
-    | otherwise = "#project-status,#queue-decision"
+    | otherwise = "#project-status,#queue-state"
   onSubmit
     | Common.linkText origin == Common.linkText (Common.projectLink project) || Common.linkText origin == Common.linkText (Common.projectTalkLink project) = "#engineer-run," <> related
     | otherwise = related

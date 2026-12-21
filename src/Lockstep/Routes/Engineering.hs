@@ -211,6 +211,9 @@ overviewWith status owner view = controlRefusal (Common.projectLink (DB.entityKe
 controlRefusal :: B.RelativeURL B.Get -> (E.HTML -> Respond) -> Owner -> ProjectView -> T.Text -> Respond
 controlRefusal origin status owner view reason = do
   found <- installation
+  let
+    queueOrigins = Common.projectQueueLink (DB.entityKey (viewProject view)) : fmap (Common.unitTalkLink . DB.entityKey) (queueUnits (viewQueue view))
+    tab = if L.any ((== Common.linkText origin) . Common.linkText) queueOrigins then QueueTab found else OverviewTab found
   status
     =<< ownerPage
       owner
@@ -218,7 +221,7 @@ controlRefusal origin status owner view reason = do
       (viewName view)
       [T.pack "Projects", viewName view]
       Nothing
-      (projectPageFrom origin (Just reason) view (OverviewTab found) (Just (True, reason)))
+      (projectPageFrom origin (Just reason) view tab (Just (True, reason)))
 
 -- Every Engineer ------------------------------------------------------------------
 

@@ -370,13 +370,20 @@ controlPages =
         , check "pending" ("document.querySelector('.engineer-controls').innerText.includes('Stop requested') && !!document.querySelector('#conversation-transcript[hx-trigger]') && " <> kept <> " && " <> draft)
         , check "settled" (present "start" <> " && " <> kept <> " && " <> draft)
         , check "reply_finished" ("!!document.querySelector('.conversation-failed') && " <> draft)
-        , click (control "start")
-        , check "running_again" "!!document.querySelector('#engineer-run .stop-engineer')"
         , open ("/work/" <> T.unpack (identityText bravo) <> "/talk")
         , evaluate preserve
         , evaluate makeDraft
+        , check "ready_before_start" "!!document.querySelector('#board [data-column=ready] .next-card') && !document.querySelector('#board .stop-engineer')"
+        , evaluate "window.filterNode=document.querySelector('#queue-search');filterNode.value='a';filterNode.dispatchEvent(new Event('input',{bubbles:true}));window.controls=document.querySelector('.engineer-controls');window.board=document.querySelector('#board');board.scrollLeft=50;window.offset=board.scrollLeft;true"
+        , -- Another tab changes the queue without changing the idle controls.
+          evaluate ("fetch('" <> path <> "/work',{method:'POST',body:new URLSearchParams({title:'Remote edit',column:'backlog'})}).then(r=>r.status)")
+        , check "related_only" "controls===document.querySelector('.engineer-controls') && document.querySelector('.work-card[title=\"Remote edit\"]').hidden && document.querySelector('#board').scrollLeft===offset"
+        , evaluate "window.initialRevision=document.querySelector('#move-form [name=queue_revision]').value;true"
+        , click (control "start")
+        , check "running_again" "document.querySelector('#board [data-column=in-progress] .stop-engineer')?.form?.action.endsWith('/engineering/stop') && document.querySelector('#move-form [name=queue_revision]').value!==initialRevision"
+        , evaluate "window.runningCard=document.querySelector('#board .stop-engineer').closest('.work-card').title;true"
         , click ".work-card .stop-engineer"
-        , check "card_stop" (present "start" <> " && " <> kept <> " && " <> draft)
+        , check "card_stop" (present "start" <> " && " <> kept <> " && " <> draft <> " && filterNode===document.querySelector('#queue-search') && filterNode.value==='a' && !document.querySelector('#board .stop-engineer') && Array.from(document.querySelectorAll('#board [data-column=ready] .work-card')).some(c=>c.title===runningCard)")
         , open (path <> "/talk")
         , click (control "start")
         , check "detail_running" "!!document.querySelector('#engineer-run .stop-engineer')"

@@ -30,12 +30,13 @@ import Lockstep.Components.Capacity (decisionText, stopButton)
 import Lockstep.Components.Common (Option (..), areaField, feedback, hiddenField, pill, selectField, textField)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.Dependency qualified as Dependency
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Engineering (stageActive)
+import Lockstep.Kernel.Engineering (Stage (Accepting), stageActive)
 import Lockstep.Kernel.Identity (ProjectId, WorkUnitId, identityText)
 import Lockstep.Kernel.Queue
   ( Column (..)
@@ -51,6 +52,7 @@ import Lockstep.Kernel.Queue
   , prerequisiteVerdicts
   , unsatisfiedPrerequisites
   )
+import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.WorkQueue (Queue (..), nextEligible, queueCards, queueEdges, unitsIn)
 
@@ -110,6 +112,8 @@ board returnTo state project fallback message =
       , let
           run = DB.entity row
       , stageActive (Eng.runStage run)
+      , not (Eng.runStopRequested run)
+      , Eng.runStage run /= Accepting || Engineer.engineerIntent (DB.entity (stateEngineer s)) /= Schedule.Idle
       ]
   in
     [ E.div
@@ -129,18 +133,21 @@ board returnTo state project fallback message =
             , E.a [classes "outline", A.href (Common.newWorkLink project)] [icon Plus, E.text (T.pack "Add work")]
             ]
         ]
-    , maybe E.noElement (\s -> E.p [classes "small", A.id (elementId 'q' "ueue-decision")] [E.text (decisionText s)]) state
     , feedback "board-feedback" (Just (fromMaybe (False, T.pack "Drag to reorder or request a status change. Open a card for its details and keyboard controls.") message))
     , E.div
-        [classes "board", A.id (elementId 'b' "oard"), ariaLabel (T.pack "Work queue")]
-        (fmap (columnSection project active queue next) allColumns)
-    , E.form
-        [A.id (elementId 'm' "ove-form"), A.customAttribute (T.pack "method") (T.pack "post"), A.hidden]
-        [ hiddenField F.columnField T.empty
-        , hiddenField F.positionField T.empty
-        , hiddenField F.revisionField T.empty
-        , hiddenField F.queueRevisionField (queueRevisionText queue)
-        , hiddenField F.returnField (returnToText returnTo)
+        [A.id (elementId 'q' "ueue-state")]
+        [ maybe E.noElement (\s -> E.p [classes "small", A.id (elementId 'q' "ueue-decision")] [E.text (decisionText s)]) state
+        , E.div
+            [classes "board", A.id (elementId 'b' "oard"), ariaLabel (T.pack "Work queue")]
+            (fmap (columnSection project active queue next) allColumns)
+        , E.form
+            [A.id (elementId 'm' "ove-form"), A.customAttribute (T.pack "method") (T.pack "post"), A.hidden]
+            [ hiddenField F.columnField T.empty
+            , hiddenField F.positionField T.empty
+            , hiddenField F.revisionField T.empty
+            , hiddenField F.queueRevisionField (queueRevisionText queue)
+            , hiddenField F.returnField (returnToText returnTo)
+            ]
         ]
     ]
 
