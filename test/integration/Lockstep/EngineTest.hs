@@ -184,6 +184,7 @@ tests =
     , testCase "a decision about a result that is no longer current is refused; correcting a prerequisite reopens what was accepted on top of it, which is then revalidated without a model call" decisions
     , testCase "an adopted repository is only read until its owner allows writes; then only Lockstep's branch changes, and revoking stops the Engineer again" adoptedWrites
     , testCase "B1: a claim proposed before a Pause or a Stop is refused once its folder answer comes: no run, no Git write, no model call" staleClaims
+    , testCase "Cancel waiting for a writer and concurrent Stop both commit before another claim" cancelAndStop
     , testCase "Stop fences old controls and queued continuations through restart without taking waiting questions" stoppedContinuations
     , testCase "B1: a priority move half done when a Stop commits never undoes the Stop" priorityVersusStop
     , testCase "B1: a cancel made during the last allowed check stands when the check then fails" cancelThenLateFailure
@@ -2612,6 +2613,38 @@ staleClaims =
     assertBool "an old Stop cannot cancel a later run" (isLeft stale)
     orville setup (stopEngineer human project)
     void (reaches setup key Stopped)
+
+cancelAndStop :: Assertion
+cancelAndStop =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Withdrawal order"
+    writer <- addUnit setup project "Writer"
+    later <- addUnit setup project "Later"
+    planning <- newIORef False
+    script (setupFixture setup) [(Planner, waitingForCancel planning)]
+    startsEngineer setup project
+    until' "the writer" (readIORef planning)
+    human <- DB.entityKey . ownerHuman <$> owner setup
+    let
+      holdWriter =
+        void . O.findFirstEntityBy DB.runTable $
+          O.where_ (O.fieldEquals DB.runUnitField writer)
+            <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+    holdingLock setup holdWriter $ \release ->
+      withAsync (orville setup (cancelUnit writer)) $ \cancel -> do
+        until' "Cancel waiting for the run" ((> 0) <$> lockWaiters setup)
+        -- The project must remain free to a settling writer.
+        orville setup . O.withTransaction $ do
+          O.executeVoid O.SelectQuery (RawSql.fromString "SET LOCAL lock_timeout = '3s'")
+          lockProjectRow project
+        withAsync (orville setup (stopEngineer human project)) $ \stop -> do
+          until' "Stop and Cancel both waiting" ((>= 2) <$> lockWaiters setup)
+          release
+          assertEqual "Cancel commits" (Right ()) =<< wait cancel
+          wait stop
+    until' "withdrawn unit" ((== Backlog) <$> columnOf setup writer)
+    assertEqual "dispatch withdrawn" (Just Schedule.Idle) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
+    assertEqual "no further claim" [] . fmap DB.entityKey =<< runsOf setup later
 
 stoppedContinuations :: Assertion
 stoppedContinuations =

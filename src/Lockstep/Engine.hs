@@ -2976,8 +2976,11 @@ Accepted work is corrected instead.
 cancelUnit :: O.MonadOrville m => WorkUnitId -> m (Either T.Text ())
 cancelUnit unit =
   O.withTransaction $ do
-    found <- lockedUnit unit
+    -- Exclude new claims and acceptance while locking the existing runs.
+    -- Settlement needs the project after its run, so take it last.
+    lockFolders
     held <- unitRunsHeld unit
+    found <- lockedUnit unit
     case fmap (WorkUnit.workUnitColumn . DB.entity) found of
       Just column
         | L.any ((== Accepting) . E.runStage . DB.entity) held ->
@@ -3124,7 +3127,7 @@ correctWork human unit decided correction
   | T.null (T.strip correction) = pure (Left "Say what must change.")
   | otherwise =
       O.withTransaction $ do
-        found <- lockedUnit unit
+        found <- lockCorrection unit
         case found of
           Just u
             | WorkUnit.workUnitColumn (DB.entity u) `L.elem` [InReview, Done] -> do
@@ -3162,6 +3165,30 @@ correctWork human unit decided correction
                     invalidateDependents dependents
                     pure (Right ())
           _ -> pure (Left "Only accepted work can be corrected.")
+
+{- | The graph can change until the project is locked. Lock its unfinished
+runs first, including questions that can be answered during correction.
+Claims cannot introduce a new run under the folder lock. Only then read
+the current graph and result and select the affected subset.
+-}
+lockCorrection :: O.MonadOrville m => WorkUnitId -> m (Maybe (DB.Entity WorkUnit.WorkUnit))
+lockCorrection unit = do
+  lockFolders
+  before <- O.findEntity DB.workUnitTable unit
+  case before of
+    Nothing -> pure Nothing
+    Just row -> do
+      let
+        project = WorkUnit.workUnitProjectId (DB.entity row)
+      void . O.findEntitiesBy DB.runTable $
+        O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused])))
+          <> O.orderBy (O.orderByField DB.runStageSinceField O.ascendingOrder)
+          <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+      lockProjectRow project
+      current <- O.findEntity DB.workUnitTable unit
+      pure $ case current of
+        Just u | WorkUnit.workUnitProjectId (DB.entity u) == project -> Just u
+        _ -> Nothing
 
 {- | Work that depends on a result no longer valid (corrected, or reopened to
 be revalidated): each accepted one goes back to Ready, unchanged, and cannot
