@@ -3858,7 +3858,12 @@ holdAfterLimits =
     assertBool "Settings says it is held, and offers to release it" ("Release the hold" `T.isInfixOf` replyBody page)
     script fixture [(Planner, providerFailure "after the release"), (Planner, providerFailure "after the release")]
     held <- theAccount setup
-    released <- post (setupService setup) (Just (setupCookie setup)) ("/settings/accounts/" <> T.unpack (identityText (DB.entityKey held)) <> "/release-hold") []
+    let
+      release = post (setupService setup) (Just (setupCookie setup)) ("/settings/accounts/" <> T.unpack (identityText (DB.entityKey held)) <> "/release-hold")
+    assertEqual "a release with no displayed episode cannot clear the hold" 409 . replyStatus =<< release []
+    stamp <- maybe (assertFailure "missing episode") (pure . episodeText) (S.accountHeldSince (DB.entity held))
+    assertBool "the form carries this episode" (stamp `T.isInfixOf` replyBody page)
+    released <- release [("episode", T.unpack stamp), ("sign_in", maybe "" T.unpack (S.accountAuthChange (DB.entity held)))]
     assertEqual "the person releases it" 303 (replyStatus released)
     for_ keys $ \k -> do
       after <- reaches setup k Attention
