@@ -386,8 +386,13 @@ engineersAtOnce setup n =
 -- | The person starts the project's Engineer, from its page.
 controlFields :: Setup -> ProjectId -> IO [(String, String)]
 controlFields setup project = do
+  revision <- intentOf setup project
+  pure [("revision", show revision)]
+
+intentOf :: Setup -> ProjectId -> IO Int32
+intentOf setup project = do
   current <- orville setup (engineerOf project)
-  maybe (assertFailure "missing Engineer") (\e -> pure [("revision", show (Engineer.engineerIntentRevision (DB.entity e)))]) current
+  maybe (assertFailure "missing Engineer") (pure . Engineer.engineerIntentRevision . DB.entity) current
 
 startsEngineer :: Setup -> ProjectId -> Assertion
 startsEngineer setup project = do
@@ -422,7 +427,9 @@ resumeConsenting setup key answer consent = do
   found <- orville setup (O.findEntity DB.runTable key)
   case found of
     Nothing -> pure (Left "no such run")
-    Just r -> orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)) key (E.runStageSince (DB.entity r)) answer consent)
+    Just r -> do
+      revision <- intentOf setup (E.runProjectId (DB.entity r))
+      orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)) key revision (E.runStageSince (DB.entity r)) answer consent)
 
 {- | Resumes the run, trying again for up to 10 s while the folder's answer is
 still coming (as a person told to wait a moment would).
@@ -744,6 +751,7 @@ revisionApproval =
       , (Reviewer, accept)
       ]
     -- An approval that does not name the revision waiting now (a stale page) approves nothing.
+    displayed <- controlFields setup project
     let
       approve = post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/engineering/approve")
       thisRun = ("run", T.unpack (identityText key))
@@ -751,11 +759,18 @@ revisionApproval =
       -- The same run and revision, but a question asked at another moment (R4): it answers nothing.
       otherEpisode = ("episode", T.unpack (episodeText (Time.addUTCTime 1 (E.runStageSince waiting))))
     for_ [[], [thisRun], [thisRun, thisEpisode, ("contract_revision", "1")], [("run", T.unpack (identityText unit)), thisEpisode, ("contract_revision", "2")], [thisRun, ("contract_revision", "2")], [thisRun, otherEpisode, ("contract_revision", "2")]] $ \fields -> do
-      stale <- approve fields
+      stale <- approve (displayed <> fields)
       assertEqual ("a stale approval is refused: " <> show fields) 409 (replyStatus stale)
       still <- runOf setup key
       assertEqual "the revision still waits" (Just 2) (E.runPendingRevision still)
-    approved <- approve [thisRun, thisEpisode, ("contract_revision", "2")]
+    person <- DB.entityKey . ownerHuman <$> owner setup
+    orville setup (stopEngineer person project)
+    let
+      valid = [thisRun, thisEpisode, ("contract_revision", "2")]
+    assertEqual "an old approval grants no execution" 409 . replyStatus =<< approve (displayed <> valid)
+    assertEqual "the same Contract still waits" (Just 2) . E.runPendingRevision =<< runOf setup key
+    current <- controlFields setup project
+    approved <- approve (current <> valid)
     assertEqual "approving answers with the Overview" 303 (replyStatus approved)
     _ <- reaches setup key Accepted
     contracts <- contractsOf setup key
@@ -1384,7 +1399,8 @@ throughThePages =
       [ (Implementer, candidate [("hello.txt", "packaged"), (".gitignore", "build/\n")])
       , (Reviewer, accept)
       ]
-    resumed <- post service cookie (page <> "/engineering/resume") [("run", T.unpack (identityText key)), ("episode", T.unpack (episodeText (E.runStageSince unknown))), ("answer", "Package hello.txt as hello.out"), ("renew_usage", "on")]
+    displayed <- controlFields setup project
+    resumed <- post service cookie (page <> "/engineering/resume") (displayed <> [("run", T.unpack (identityText key)), ("episode", T.unpack (episodeText (E.runStageSince unknown))), ("answer", "Package hello.txt as hello.out"), ("renew_usage", "on")])
     assertEqual "Resume is answered with the Overview" 303 (replyStatus resumed)
     accepted <- reaches setup key Accepted
     result <- acceptedOf accepted
@@ -2624,24 +2640,25 @@ cancelAndStop =
     script (setupFixture setup) [(Planner, waitingForCancel planning)]
     startsEngineer setup project
     until' "the writer" (readIORef planning)
-    human <- DB.entityKey . ownerHuman <$> owner setup
+    fields <- controlFields setup project
     let
+      submit = post (setupService setup) (Just (setupCookie setup))
       holdWriter =
         void . O.findFirstEntityBy DB.runTable $
           O.where_ (O.fieldEquals DB.runUnitField writer)
             <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
     holdingLock setup holdWriter $ \release ->
-      withAsync (orville setup (cancelUnit writer)) $ \cancel -> do
+      withAsync (submit ("/work/" <> T.unpack (identityText writer) <> "/engineering/cancel") []) $ \cancel -> do
         until' "Cancel waiting for the run" ((> 0) <$> lockWaiters setup)
         -- The project must remain free to a settling writer.
         orville setup . O.withTransaction $ do
           O.executeVoid O.SelectQuery (RawSql.fromString "SET LOCAL lock_timeout = '3s'")
           lockProjectRow project
-        withAsync (orville setup (stopEngineer human project)) $ \stop -> do
+        withAsync (submit (projectPath project <> "/engineering/stop") fields) $ \stop -> do
           until' "Stop and Cancel both waiting" ((>= 2) <$> lockWaiters setup)
           release
-          assertEqual "Cancel commits" (Right ()) =<< wait cancel
-          wait stop
+          assertEqual "Cancel commits" 303 . replyStatus =<< wait cancel
+          assertEqual "Stop commits" 303 . replyStatus =<< wait stop
     until' "withdrawn unit" ((== Backlog) <$> columnOf setup writer)
     assertEqual "dispatch withdrawn" (Just Schedule.Idle) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
     assertEqual "no further claim" [] . fmap DB.entityKey =<< runsOf setup later
@@ -4241,10 +4258,23 @@ inboxAnswers =
     assertEqual "it is unread again, and still needs a response" [(False, True)] . fmap (\e -> (entryRead e, entryOpen e)) . L.filter ((== DB.entityKey (entryNotice question)) . DB.entityKey . entryNotice) =<< inboxNow
     let
       answer episode = [("run", T.unpack (identityText key)), ("episode", T.unpack (episodeText episode)), ("answer", "Sign in again, then go on."), ("return", "inbox")]
-    stale' <- post service cookie (projectPath project <> "/engineering/resume") (answer (Time.addUTCTime 1 (E.runStageSince waiting)))
+    displayed <- controlFields setup project
+    stale' <- post service cookie (projectPath project <> "/engineering/resume") (displayed <> answer (Time.addUTCTime 1 (E.runStageSince waiting)))
     assertEqual "an answer to another moment is refused" 409 (replyStatus stale')
     script (setupFixture setup) [(Planner, providerFailure "Still not signed in.")]
-    answered <- post service cookie (projectPath project <> "/engineering/resume") (answer (E.runStageSince waiting))
+    let
+      respond fields = post service cookie (projectPath project <> "/engineering/resume") (fields <> answer (E.runStageSince waiting))
+    assertEqual "a missing grant fails closed" 409 . replyStatus =<< respond []
+    held <- holdingLock setup (stopEngineer (DB.entityKey (ownerHuman o)) project) $ \release ->
+      withAsync (respond displayed) $ \delayed -> do
+        until' "the old answer waiting for Stop to commit" ((> 0) <$> lockWaiters setup)
+        release
+        wait delayed
+    assertEqual "a delayed answer cannot acquire post-Stop authority" 409 (replyStatus held)
+    assertEqual "the same question stays open" Attention . E.runStage =<< runOf setup key
+    assertEqual "no invocation after Stop" 1 . L.length =<< promptsTo (setupFixture setup) Planner
+    current <- controlFields setup project
+    answered <- respond current
     assertEqual "the answer is taken, back to the Inbox" (303, Just "/inbox") (replyStatus answered, header "Location" answered)
     resolved <- L.filter ((== DB.entityKey (entryNotice question)) . DB.entityKey . entryNotice) <$> inboxNow
     assertEqual
@@ -4992,7 +5022,8 @@ questionReceipts =
     before <- byMoment <$> questions
     assertEqual "one entry for this moment, open; the earlier one closed" [(Just earlier, (False, "")), (Just since, (True, ""))] (L.sortOn fst before)
     o <- owner setup
-    wrong <- orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)) key (Time.addUTCTime 1 since) "Wrong moment." KeepUsageGate)
+    revision <- intentOf setup project
+    wrong <- orville setup (resumeRun (DB.entityKey (ownerWorkspace o)) (DB.entityKey (ownerHuman o)) key revision (Time.addUTCTime 1 since) "Wrong moment." KeepUsageGate)
     assertBool "an answer to another moment is refused" (either (const True) (const False) wrong)
     script fixture [(Planner, answeringUnmetered (contractJson (contract [("ok", "test -f ok.txt")] [] ["ok.txt"])))]
     resume setup key "Go on."

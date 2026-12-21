@@ -176,12 +176,12 @@ instance Orb.HasHandler EngineeringPost where
                   (Just key, Just episode) -> stopQuestion project key episode
                   _ -> pure (Left outdated)
               ResumeAction ->
-                case formEpisode body of
-                  Just episode -> waiting (\run -> resumeRun workspace human run episode (formAnswer body) consent)
-                  Nothing -> pure (Left outdated)
+                case (formShownRun body, formIntentRevision body, formEpisode body) of
+                  (Just _, Just revision, Just episode) -> waiting (\run -> resumeRun workspace human run revision episode (formAnswer body) consent)
+                  _ -> pure (Left outdated)
               ApproveAction ->
-                case (formShownRun body, formShownRevision body, formEpisode body) of
-                  (Just _, Just shown, Just episode) -> waiting (\run -> approveRevision workspace human run episode shown consent)
+                case (formShownRun body, formShownRevision body, formIntentRevision body, formEpisode body) of
+                  (Just _, Just shown, Just revision, Just episode) -> waiting (\run -> approveRevision workspace human run revision episode shown consent)
                   _ -> pure (Left (T.pack "The revision you approved is not the one waiting now (the page was out of date). Look at the run again, then decide."))
           case outcome of
             Right () -> redirect (controlDestination view (formReturn body))

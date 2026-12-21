@@ -250,6 +250,7 @@ waitingBody view r =
   let
     run = DB.entity r
     -- Unknown usage stays unknown: only the person's explicit authorization lets the run spend again (R2-B6).
+    intentRevision = number (Engineer.engineerIntentRevision (DB.entity (viewEngineer view)))
     renewal =
       [ E.div
           []
@@ -279,6 +280,7 @@ waitingBody view r =
             -- The exact run and revision shown: a stale page approves nothing (R2-B8).
             ( [ hiddenField F.runField (identityText (DB.entityKey r))
               , hiddenField F.episodeField (episodeText (Eng.runStageSince run))
+              , hiddenField F.revisionField intentRevision
               , hiddenField F.contractRevisionField (number revision)
               , E.p [classes "small"] [E.text ("Contract revision " <> number revision <> " changes what was agreed (see the evidence). Approve it to let it bind, or answer below to have it revised again.")]
               ]
@@ -287,7 +289,7 @@ waitingBody view r =
             )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        ( [hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
+        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
             <> renewal
             <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
         )

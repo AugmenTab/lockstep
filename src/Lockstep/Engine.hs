@@ -2730,9 +2730,9 @@ The answer is to one question: the run must still wait since the moment the
 person's page (the project's or the Inbox) showed (@episode@, its stage's
 start); a later question of the same run is not answered by it (R4).
 -}
-resumeRun :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> T.Text -> UsageConsent -> m (Either T.Text ())
-resumeRun workspace human key episode answer consent =
-  resumeWithEffect workspace key episode consent (\run -> resolveRun (receiptOf key run) human (answeredText <> consentText consent run)) $ \run ->
+resumeRun :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Int32 -> Time.UTCTime -> T.Text -> UsageConsent -> m (Either T.Text ())
+resumeRun workspace human key intentRevision episode answer consent =
+  resumeWithEffect workspace key intentRevision episode consent (\run -> resolveRun (receiptOf key run) human (answeredText <> consentText consent run)) $ \run ->
     let
       said = T.strip answer
     in
@@ -2777,9 +2777,9 @@ revision of that number, still the one waiting (a stale page is refused). It
 binds, recorded with who approved it, and the Implementer starts on it.
 Otherwise as 'resumeRun'.
 -}
-approveRevision :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> Int32 -> UsageConsent -> m (Either T.Text ())
-approveRevision workspace human key episode shown consent =
-  resumeWithEffect workspace key episode consent (\run -> record run >> resolveRun (receiptOf key run) human ("Approved Contract revision " <> T.pack (show shown) <> "." <> consentText consent run)) approve
+approveRevision :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Int32 -> Time.UTCTime -> Int32 -> UsageConsent -> m (Either T.Text ())
+approveRevision workspace human key intentRevision episode shown consent =
+  resumeWithEffect workspace key intentRevision episode consent (\run -> record run >> resolveRun (receiptOf key run) human ("Approved Contract revision " <> T.pack (show shown) <> "." <> consentText consent run)) approve
  where
   approve run =
     case E.runPendingRevision run of
@@ -2819,8 +2819,8 @@ resumption chose ('continueRun' checks the binding, the basis and capacity
 when it does). A run some of whose usage is unknown resumes only with the
 person's explicit authorization.
 -}
-resumeWithEffect :: O.MonadOrville m => WorkspaceId -> RunId -> Time.UTCTime -> UsageConsent -> (E.Run -> m ()) -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
-resumeWithEffect workspace key episode consent effect resume =
+resumeWithEffect :: O.MonadOrville m => WorkspaceId -> RunId -> Int32 -> Time.UTCTime -> UsageConsent -> (E.Run -> m ()) -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
+resumeWithEffect workspace key intentRevision episode consent effect resume =
   O.withTransaction $ do
     found <- lockRun key
     case found of
@@ -2831,20 +2831,22 @@ resumeWithEffect workspace key episode consent effect resume =
             let
               run = DB.entity r
             lockProjectRow (E.runProjectId run)
+            engineer <- lockEngineer (E.runProjectId run)
             case resume run of
               _
+                | fmap (Engineer.engineerIntentRevision . DB.entity) engineer /= Just intentRevision ->
+                    pure (Left "The Engineer changed since this question was displayed. Review its state and submit again to authorize this run.")
                 | E.runUsageUnknown run && consent /= AuthorizeDespiteUnknown ->
                     pure (Left "Some of this run's usage is unknown: an invocation ended without the provider reporting all it used, so what remains of the allowance cannot be established. To continue anyway, tick \"Authorize a new allowance although some usage is unknown\".")
               Left reason -> pure (Left reason)
               Right resumed -> do
                 setting <- effectiveSetting workspace
                 now <- liftIO Time.getCurrentTime
-                engineer <- engineerOf (E.runProjectId run)
                 effect run
                 O.updateEntity DB.runTable key $
                   resumed
                     { E.runStage = Paused
-                    , E.runAnswerRevision = Engineer.engineerIntentRevision . DB.entity <$> engineer
+                    , E.runAnswerRevision = Just intentRevision
                     , E.runStageSince = now
                     , E.runResumeStage = Just (E.runStage resumed)
                     , E.runAttempts = 0
