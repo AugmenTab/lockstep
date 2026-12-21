@@ -994,7 +994,7 @@ bridgeAuthority =
     denied <- addUnit setup project "Foreign operation"
     refused <- started setup project denied
     _ <- reaches setup refused Attention
-    assertEqual "foreign call settled once" [E.InvocationSettled] . fmap E.invocationState =<< invocationsIn setup refused
+    assertBool "foreign call settled once" . (== [E.InvocationSettled]) . fmap E.invocationState =<< invocationsIn setup refused
     incident <- orville setup (accountOf codex)
     assertBool "trusted receipt reached the account" (maybe False (T.isInfixOf "unauthorized MCP server codex") (incident >>= S.accountIncident . DB.entity))
 

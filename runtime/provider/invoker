@@ -12,7 +12,7 @@
 # /exchange/invocations/<id>/ the service prepares:
 #
 #   request.json   what to run (written last, by rename):
-#                  {"v":1,"kind":"run"|"status"|"login"|"logout","provider":..., ...}
+#                  {"v":1,"kind":"run"|"status"|"login"|"logout"|"bridge-check","provider":..., ...}
 #                  A run names how the account is authorized to pay ("auth": "subscription" or
 #                  "metered"); before it starts, the CLI's own status must say it is signed in with
 #                  that method (method_matches), or it is refused, never run.
@@ -29,6 +29,7 @@
 #   exit.json      how it ended, written only once every process it started is confirmed gone
 #                  ("settled": true): {"outcome":"exited","code":N} | {"outcome":"cancelled"} |
 #                  {"outcome":"timed-out"} | {"outcome":"lost"} | {"outcome":"refused","detail":...}
+#                  | {"outcome":"integration-failed","detail":...}
 #                  An invocation whose processes do not end has no exit.json: the service keeps
 #                  it quarantined.
 #
@@ -44,8 +45,8 @@
 # Neither CLI gets a tool of its own: Claude Code reads no settings file (--restricted) and has no
 # built-in tool (--tools ""); Codex reads no config.toml or rules (--ignore-user-config,
 # --ignore-rules), is given a model catalog without its shell, patch, agent and JavaScript tools,
-# and has every other native feature turned off. The tool bridge (Lockstep's tools, answered by the
-# service) is the only tool either has. A Codex run whose stream shows anything else in use
+# and has native execution disabled. Codex can still advertise resource helpers. Only operations
+# on the Lockstep bridge are authorized. A Codex run whose stream shows anything else in use
 # (a command, a file change, a web search, another agent, a question for a person) is stopped at
 # once and refused (CODEX_ALLOWED).
 import json
@@ -71,7 +72,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VERBOSITIES = ("low", "medium", "high")
 BUDGET = re.compile(r"[0-9]{1,6}\.[0-9]{6}")
 STDERR_LIMIT = 1024 * 1024
-# Codex's native features, every one off: only the tool bridge's tools remain.
+# Disable native features independently of the stream and service authority checks.
 CODEX_DISABLED = ("mcp_lazy_stdio_startup", "shell_tool", "unified_exec", "view_image", "image_generation", "apps", "plugins", "hooks",
                   "browser_use", "browser_use_external", "computer_use", "in_app_browser", "multi_agent",
                   "multi_agent_v2", "goals", "memories", "tool_suggest", "code_mode_host", "sleep_tool",
@@ -481,7 +482,7 @@ def forbidden_item(running, final=False):
         with open(path, "rb") as f:
             f.seek(running.read)
             chunk = f.read()
-            if f.tell() < running.read or os.fstat(f.fileno()).st_size < running.read:
+            if os.fstat(f.fileno()).st_size < running.read:
                 return "truncated stream"
     except OSError:
         return "unreadable stream"
