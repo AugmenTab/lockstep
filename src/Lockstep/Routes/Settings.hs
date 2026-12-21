@@ -24,6 +24,7 @@ import Brigid.HTML.Elements qualified as E
 import Data.Char (isDigit)
 import Data.Foldable (for_)
 import Data.List qualified as L
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Time qualified as Time
 import Flipstone.Prelude
@@ -31,7 +32,7 @@ import Orb qualified
 import Text.Read (readMaybe)
 import Text.Show (show)
 
-import Lockstep.Capacity (Installation (..), accountOf, addAccount, beginAuthChange, closeAuthChange, configurationProblems, disconnectAccount, effectiveRoles, mainAccount, providerAccounts, publishAuthChange, reconnectAccount, releaseHoldOf, saveAccountOf, saveLimits, settleSignIn)
+import Lockstep.Capacity (Installation (..), accountOf, addAccount, beginAuthChange, closeAuthChange, closeExpectedAuthChange, configurationProblems, disconnectAccount, effectiveRoles, mainAccount, providerAccounts, publishAuthChange, reconnectAccount, recoverHold, saveAccountOf, saveLimits, settleSignIn)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (settingsPage)
 import Lockstep.Data.Engineering qualified as Eng
@@ -49,7 +50,7 @@ import Lockstep.Kernel.Enum (parseEnumText)
 import Lockstep.Kernel.Identity (ProviderAccountId)
 import Lockstep.Kernel.Provider (AuthKind (..), authKindText, providerText)
 import Lockstep.Kernel.Schedule (HostSize (..))
-import Lockstep.ProviderAccount (AuthOperation (..), authName, authProgress, awaitAuth, checkSignIn, endAuth, launchAuth, readAccount, runtimeOf, sendSignInCode)
+import Lockstep.ProviderAccount (AuthOperation (..), authName, authProgress, awaitAuth, checkBridge, checkSignIn, endAuth, launchAuth, readAccount, runtimeOf, sendSignInCode)
 import Lockstep.Routes.Common (ProviderAction (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Overrides (RoleFields, roleFieldsValidator, roleOverrides, typedEffort, wholeNumber)
@@ -319,7 +320,10 @@ dollarsTyped label low high typed =
   centsText c = show (c `div` 100) <> "." <> (if c `mod` 100 < 10 then "0" else "") <> show (c `mod` 100)
 
 settingsResponse :: (E.HTML -> Respond) -> Owner -> SettingsSection -> Maybe (Bool, T.Text) -> Respond
-settingsResponse status owner section message = do
+settingsResponse = accountResponse Nothing
+
+accountResponse :: Maybe ProviderAccountId -> (E.HTML -> Respond) -> Owner -> SettingsSection -> Maybe (Bool, T.Text) -> Respond
+accountResponse target status owner section message = do
   directory <- stateDirectory
   accounts <- providerAccounts
   signIns <- liftIO (traverse (\a -> (,) (DB.entityKey a) <$> readAccount directory (runtimeOf a)) accounts)
@@ -333,7 +337,7 @@ settingsResponse status owner section message = do
       (T.pack "Settings")
       [T.pack "Settings", settingsSectionLabel section]
       Nothing
-      (settingsPage owner signIns skills setting found section message)
+      (settingsPage owner signIns skills setting found section target message)
 
 -- | The model and limits as typed; every one is checked before anything is saved.
 modelSetting :: Owner -> [ProviderAccountId] -> SettingsForm -> Either T.Text Eng.ProviderSetting
@@ -373,6 +377,7 @@ providerActionPost =
 data ProviderForm
   = ProviderForm
   { providerFormCode :: T.Text
+  , providerFormEpisode :: T.Text
   , providerFormSignIn :: T.Text
   -- ^ the sign-in the code is for, as the page showed it
   , providerFormLabel :: T.Text
@@ -394,6 +399,7 @@ instance Orb.HasHandler ProviderActionPost where
       "Settings.Provider"
       ( ProviderForm
           <$> V.optionalText F.codeField
+          <*> V.optionalText F.episodeField
           <*> V.optionalText F.signInField
           <*> V.optionalText F.accountLabelField
           <*> V.optionalText F.concurrencyField
@@ -423,14 +429,18 @@ instance Orb.HasHandler ProviderActionPost where
               published), and what it said is applied with the account's row
               locked: only a confirmed sign-in of its method, with that one
               still the last, lifts its gate ('settleSignIn'). -}
-              checked = do
-                (after, closed) <- closing
-                if not closed
-                  then pure (Left (T.pack "A sign-in or sign-out of this account is still running; finish it, or wait for it to end, then press Check again."))
-                  else do
-                    said <- liftIO (checkSignIn directory runtime kind)
-                    for_ said (settleSignIn key after)
-                    pure (void said)
+              expected = if T.null (providerFormSignIn form) then Nothing else Just (providerFormSignIn form)
+              checked wanted = do
+                (after, closed) <- closeExpectedAuthChange key wanted (authProgress runtime)
+                if isJust wanted && wanted /= after
+                  then pure (Left (T.pack "This sign-in was replaced."))
+                  else
+                    if not closed
+                      then pure (Left (T.pack "A sign-in or sign-out of this account is still running; finish it, or wait for it to end, then press Check again."))
+                      else do
+                        said <- liftIO (checkSignIn directory runtime kind)
+                        for_ said (settleSignIn key after)
+                        pure (void said)
               {- Its credentials change only while nothing runs on it, and once
               the last sign-in or sign-out is closed (one still running is
               cancelled first, and closed once its end is confirmed). The new
@@ -447,20 +457,18 @@ instance Orb.HasHandler ProviderActionPost where
                   Right () -> (name <$) <$> publishAuthChange key name (launchAuth directory runtime kind operation)
             done <-
               case action of
-                CheckStatusAction
-                  | not (T.null (providerFormSignIn form)) && Just (providerFormSignIn form) /= S.accountAuthChange stored -> pure (Left (T.pack "This sign-in was replaced."))
-                  | otherwise -> checked
+                CheckStatusAction -> checked expected
                 SignInAction -> void <$> changing SigningIn
                 {- The code goes only to the sign-in the page showed it from,
                 while that is still the account's last, published and not
                 closed (an abandoned one is closed here, never sent to). -}
                 SendCodeAction -> do
-                  (current, closed) <- closing
+                  (current, closed) <- closeExpectedAuthChange key expected (authProgress runtime)
                   if closed
                     then pure (Left (T.pack "That sign-in has ended. Start signing in again."))
                     else do
                       sent <- liftIO (sendSignInCode runtime current (providerFormSignIn form) (providerFormCode form))
-                      either (pure . Left) (const checked) sent
+                      either (pure . Left) (const (checked expected)) sent
                 -- Then whether it is signed in is checked, once the sign-out has ended.
                 SignOutAction -> do
                   begun <- changing SigningOut
@@ -468,15 +476,8 @@ instance Orb.HasHandler ProviderActionPost where
                     Left problem -> pure (Left problem)
                     Right name -> do
                       ended <- liftIO (awaitAuth runtime name)
-                      if ended then checked else pure (Right ())
-                ReleaseHoldAction ->
-                  case S.accountIncident stored of
-                    Nothing -> Right () <$ releaseHoldOf key
-                    Just _ -> do
-                      said <- liftIO (checkSignIn directory runtime kind)
-                      case said of
-                        Right True -> Right () <$ releaseHoldOf key
-                        _ -> pure (Left (T.pack "Confirm sign-in before releasing the integration hold."))
+                      if ended then checked (Just name) else pure (Right ())
+                ReleaseHoldAction -> recoverHold key (providerFormEpisode form) (providerFormSignIn form) (checkSignIn directory runtime kind) (checkBridge runtime)
                 DisconnectAction -> Right () <$ disconnectAccount key
                 ReconnectAction -> Right () <$ reconnectAccount key
                 SaveAccountAction ->
@@ -487,4 +488,4 @@ instance Orb.HasHandler ProviderActionPost where
                       Right () <$ saveAccountOf key (change now)
             case done of
               Right () -> redirect (Common.settingsSectionLink Providers)
-              Left problem -> settingsResponse Orb.return409 owner Providers (Just (True, problem))
+              Left problem -> accountResponse (Just key) Orb.return409 owner Providers (Just (True, problem))

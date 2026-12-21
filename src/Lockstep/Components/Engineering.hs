@@ -15,6 +15,7 @@ module Lockstep.Components.Engineering
   , questionPanels
   , reviewTab
   , providerSettings
+  , providerSettingsWithMessage
   , modelSettings
   , roleModelRows
   ) where
@@ -34,7 +35,7 @@ import Text.Show (show)
 import Lockstep.Capacity (EngineerState (..))
 import Lockstep.Components.Attributes (buttonType, classes, elementId, hx, idSelector, submitType)
 import Lockstep.Components.Capacity (decisionText, roleFields, skippedText, stopButton)
-import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField)
+import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, feedback, hiddenField, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Components.Review (ReviewContext, reviewSections)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
@@ -525,19 +526,23 @@ invocationRow invocation =
 in or out with the CLI's own flow, in the account's own runtime.
 -}
 providerSettings :: DB.Entity S.ProviderAccount -> Account -> [Child grandparent]
-providerSettings entity account =
+providerSettings = providerSettingsWithMessage Nothing
+
+providerSettingsWithMessage :: Maybe (Bool, T.Text) -> DB.Entity S.ProviderAccount -> Account -> [Child grandparent]
+providerSettingsWithMessage message entity account =
   [ E.div
-      ([classes "panel", A.id (panelId "account"), hx "history" "false", hx "sync" "this:replace"] <> if anyRunning && not standingStill then polling (panelId "account") True else [hx "target" (idSelector (panelId "account")), hx "select" ("div" <> idSelector (panelId "account")), hx "swap" "outerHTML show:none"])
+      ([classes "panel", A.id (panelId "account"), hx "history" "false", hx "select-oob" ("#provider-gate-" <> S.accountName stored), hx "sync" "this:replace"] <> if anyRunning && not standingStill then polling (panelId "account") True else [hx "target" (idSelector (panelId "account")), hx "select" ("div" <> idSelector (panelId "account")), hx "swap" "outerHTML show:none"])
       ( [ E.div
             [classes "run-top"]
             [ E.h2 [] [E.text (S.accountLabel stored)]
             , pill (if S.accountConnected stored then "working" else "paused") (if S.accountConnected stored then "Connected" else "Not connected")
             ]
+        , feedback "setting-result" message
         , summaryRow "Provider" (providerLabel provider <> " \183 " <> authKindLabel (S.accountAuth stored) <> " \183 short name " <> S.accountName stored)
         , E.p [classes "settings-intro"] [E.text intro]
         , E.div
             ([A.id (panelId "status")] <> polling (panelId "status") (running (accountStatus account) && standingStill))
-            [ summaryRow "Signed in" (signedInText (accountSignedIn account) (accountStatus account))
+            [ summaryRow "Last sign-in check" (signedInText (accountSignedIn account) (accountStatus account))
             , postForm (action CheckStatusAction) [E.button [submitType, classes "outline"] [E.text "Check again"]]
             ]
         ]
@@ -582,7 +587,8 @@ providerSettings entity account =
   line is refreshed, and for Codex, which takes nothing here, one line saying
   whether its sign-in is still waiting.
   -}
-  standingStill = maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check))) (accountSignIn account)
+  deviceCode check = L.find (\word -> T.length word == 9 && T.take 1 (T.drop 4 word) == "-" && T.all isAlphaNum (T.filter (/= '-') word) && T.count "-" word == 1) (T.words (checkOutput check))
+  standingStill = maybe False (\check -> running (Just check) && isJust (signInAddress (checkOutput check)) && (provider /= Codex || isJust (deviceCode check))) (accountSignIn account)
   progressId = panelId "signin-progress"
   polling target refreshing =
     if refreshing
@@ -617,11 +623,11 @@ providerSettings entity account =
                   ]
               ]
             Codex ->
-              [ case L.find (\word -> T.length word == 9 && T.take 1 (T.drop 4 word) == "-" && T.all isAlphaNum (T.filter (/= '-') word) && T.count "-" word == 1) (T.words (checkOutput check)) of
-                  Nothing -> E.pre [classes "signin-output"] [E.text (checkOutput check)]
-                  Just code -> E.div [classes "device-code"] [E.pre [classes "signin-output"] [E.text code], E.button [buttonType, classes "copy-device"] [E.text "Copy code"], E.span [classes "copy-result"] []]
+              [ case deviceCode check of
+                  Nothing -> E.pre [classes "signin-output"] [E.text "Waiting for the device code…"]
+                  Just code -> E.div [classes "device-code", A.customAttribute "data-attempt" (checkName check)] [E.pre [classes "signin-output"] [E.text code], E.button [buttonType, classes "copy-device"] [E.text "Copy code"], E.span [classes "copy-result"] []]
               , E.p
-                  ([classes "small", A.id progressId] <> polling progressId True)
+                  ([classes "small", A.id progressId] <> polling progressId standingStill)
                   [E.text "Waiting for you to finish on OpenAI's page. This line updates by itself; the code above stays as it is."]
               ]
 
