@@ -150,6 +150,8 @@ data Run
   {- ^ its development VM's size, fixed when it was claimed (a change of its
   Engineer's size applies to its next run); none: a run made before R3-B3
   -}
+  , runAnswerRevision :: Maybe Int32
+  -- ^ Intent revision under which a person authorized this continuation.
   , runBaseline :: Maybe RunId
   {- ^ a revalidation planned afresh (its obligations changed): the unit's
   accepted run, whose bound Contract its new one is a revision of, so dropping

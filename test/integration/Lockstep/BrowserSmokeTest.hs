@@ -38,11 +38,12 @@ import UnliftIO.Exception (tryAny)
 import Lockstep.Data.Repository qualified as Repository
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
+import Lockstep.Engine.Machinery (Machinery (..))
 import Lockstep.Kernel.Identity (ProjectId (..), WorkUnitId (..), identityText, parseIdentity)
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Session (findOwner, mintLaunchGrant)
 import Lockstep.Support.Project (waitForSetup)
-import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, header, measureHost, openSession, post, withService)
+import Lockstep.Support.Service (Reply (..), Service (..), applyFolders, header, inertMachinery, measureHost, openSession, post, withServiceUsing)
 import System.IO (writeFile)
 
 tests :: TestTree
@@ -50,6 +51,7 @@ tests =
   testGroup
     "R1 browser smoke (headless Chromium, no npm)"
     [ testCase "open, drag, refuse, keyboard controls, themes and a narrow window" smoke
+    , testCase "Engineer controls preserve an open conversation, pending reply, tab and edits across refusal and retry" controlPages
     , testCase "continuous engineering: Pause all, Engineers, limits, providers, models, and a question answered beside the live panel" capacityPages
     , testCase "R4: Talk to Engineer, Requirements & plan, the Inbox, and a folder without Git reviewed and started" conversationPages
     , testCase "R5: notification preferences, integrations, Skills, an Engineer's current work, progress in the Inbox and Catch me up" r5Pages
@@ -322,10 +324,99 @@ capacityPages =
       @?= []
     [v | ("page_error", v) <- observed] @?= []
 
+-- | Keep a scripted reply open and give Stop a visible settlement window.
+controlPages :: Assertion
+controlPages =
+  withAtlasUsing delayed $ \service project grant _ -> do
+    bravo <- unitNamed service project "Bravo"
+    let
+      path = "/projects/" <> T.unpack (identityText project)
+      open url = step "open" [str "label" "open", str "url" ("http://127.0.0.1:" <> show (servicePort service) <> url)]
+      check label expression = step "wait_for" [str "label" ("check_" <> label), str "expression" expression, num "timeout" 25]
+      evaluate expression = step "eval" [str "label" "setup", str "expression" expression]
+      click selector = step "press" [str "selector" selector]
+      control action = ".engineer-controls form[action$='/engineering/" <> action <> "'] button"
+      present action = "!!document.querySelector(\"" <> control action <> "\")"
+      preserve = "window.mainNode=document.querySelector('#content');window.selected=document.querySelector('.tabs .active');window.beforeURL=location.href;true"
+      kept = "mainNode===document.querySelector('#content') && selected===document.querySelector('.tabs .active') && location.href===beforeURL"
+      makeDraft = "window.draftNode=document.querySelector('#conversation-input');draftNode.value='line\\n'.repeat(50)+'unfinished';draftNode.setSelectionRange(2,7);draftNode.scrollTop=80;window.savedTop=draftNode.scrollTop;window.oldRevision=document.querySelector('.engineer-controls input[name=revision]').value;true"
+      draft = "draftNode===document.querySelector('#conversation-input') && draftNode.value.endsWith('unfinished') && draftNode.selectionStart===2 && draftNode.selectionEnd===7 && draftNode.scrollTop===savedTop && savedTop>0"
+      cyclePage (label, url, field) =
+        [ open url
+        , evaluate preserve
+        , evaluate (if L.null field then "true" else "window.editNode=document.querySelector('" <> field <> "');editNode.value='73';true")
+        , click (control "start")
+        , check (label <> "_started") (present "stop")
+        , click (control "stop")
+        , check (label <> "_stopped") (present "start" <> " && " <> kept <> if L.null field then "" else " && editNode.isConnected && editNode.value==='73'")
+        ]
+      steps =
+        [ step "viewport" [num "width" 1440, num "height" 1000, Key.fromString "mobile" .= False]
+        , open ("/session/new#" <> T.unpack grant)
+        , check "home" "location.pathname==='/' && document.body.innerText.includes('Atlas')"
+        , open (path <> "/talk")
+        , check "compose" "!!document.querySelector('#conversation-input')"
+        , step "type" [str "selector" "#conversation-input", str "text" "Please consider this question."]
+        , click "form.conversation-compose button[type=submit]"
+        , check "in_flight" "!!document.querySelector('#conversation-transcript[hx-trigger]')"
+        , evaluate preserve
+        , evaluate makeDraft
+        , click (control "start")
+        , check "working" "!!document.querySelector('#engineer-run .stop-engineer')"
+        , evaluate "document.querySelector('.engineer-controls form[action$=\"/stop\"] input[name=revision]').value=oldRevision"
+        , click (control "stop")
+        , check "refusal" "document.querySelector('.engineer-controls').innerText.includes('try again')"
+        , click "#engineer-run .stop-engineer"
+        , check "pending" ("document.querySelector('.engineer-controls').innerText.includes('Stop requested') && !!document.querySelector('#conversation-transcript[hx-trigger]') && " <> kept <> " && " <> draft)
+        , check "settled" (present "start" <> " && " <> kept <> " && " <> draft)
+        , check "reply_finished" ("!!document.querySelector('.conversation-failed') && " <> draft)
+        , open ("/work/" <> T.unpack (identityText bravo) <> "/talk")
+        , evaluate preserve
+        , evaluate makeDraft
+        , check "ready_before_start" "!!document.querySelector('#board [data-column=ready] .next-card') && !document.querySelector('#board .stop-engineer')"
+        , evaluate "window.filterNode=document.querySelector('#queue-search');filterNode.value='a';filterNode.dispatchEvent(new Event('input',{bubbles:true}));window.controls=document.querySelector('.engineer-controls');window.board=document.querySelector('#board');board.scrollLeft=50;window.offset=board.scrollLeft;true"
+        , -- Another tab changes the queue without changing the idle controls.
+          evaluate ("fetch('" <> path <> "/work',{method:'POST',body:new URLSearchParams({title:'Remote edit',column:'backlog'})}).then(r=>r.status)")
+        , check "related_only" "controls===document.querySelector('.engineer-controls') && document.querySelector('.work-card[title=\"Remote edit\"]').hidden && document.querySelector('#board').scrollLeft===offset"
+        , evaluate "window.initialRevision=document.querySelector('#move-form [name=queue_revision]').value;true"
+        , click (control "start")
+        , check "running_again" "document.querySelector('#board [data-column=in-progress] .stop-engineer')?.form?.action.endsWith('/engineering/stop') && document.querySelector('#move-form [name=queue_revision]').value!==initialRevision"
+        , evaluate "window.runningCard=document.querySelector('#board .stop-engineer').closest('.work-card').title;true"
+        , click ".work-card .stop-engineer"
+        , check "card_stop" (present "start" <> " && " <> kept <> " && " <> draft <> " && filterNode===document.querySelector('#queue-search') && filterNode.value==='a' && !document.querySelector('#board .stop-engineer') && Array.from(document.querySelectorAll('#board [data-column=ready] .work-card')).some(c=>c.title===runningCard)")
+        , open (path <> "/talk")
+        , click (control "start")
+        , check "detail_running" "!!document.querySelector('#engineer-run .stop-engineer')"
+        , evaluate "location.assign(document.querySelector('#engineer-run a.outline').href)"
+        , check "evidence" "!!document.querySelector('#evidence a')"
+        , evaluate "location.assign(document.querySelector('#evidence a').href)"
+        , check "detail_chat" "!!document.querySelector('#conversation-input') && !!document.querySelector('#evidence + .panel .stop-engineer')"
+        , evaluate preserve
+        , evaluate makeDraft
+        , click "#evidence + .panel .stop-engineer"
+        , check "evidence_stop" (present "start" <> " && " <> kept <> " && " <> draft)
+        , open "/"
+        , click "form[action='/engineers/all/pause'] button"
+        , check "paused" "document.body.innerText.includes('Resume all')"
+        ]
+          <> L.concatMap cyclePage [("engineers", "/engineers", ""), ("queue", path <> "/queue", "#queue-search"), ("settings", path <> "/settings", "input[name=cpus]"), ("review", path <> "/review", "")]
+          <> [step "errors" [str "label" "page_error"]]
+    observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
+    [(k, v) | (k, v) <- observed, (L.isPrefixOf "check_" k && v /= "true") || k == "page_error"] @?= []
+ where
+  delayed =
+    inertMachinery
+      { converse = \view request cancel -> threadDelay 16000000 >> converse inertMachinery view request cancel
+      , holdDevelopment = \project size -> threadDelay 8000000 >> holdDevelopment inertMachinery project size
+      }
+
 -- | A service with the project Atlas (Alpha in Backlog, Bravo and Charlie Ready), its repository ready, and a grant to sign in with.
 withAtlas :: (Service -> ProjectId -> T.Text -> String -> IO a) -> IO a
-withAtlas action =
-  withService $ \service -> do
+withAtlas = withAtlasUsing inertMachinery
+
+withAtlasUsing :: Machinery -> (Service -> ProjectId -> T.Text -> String -> IO a) -> IO a
+withAtlasUsing machinery action =
+  withServiceUsing (const (pure machinery)) $ \service -> do
     shots <- fromMaybe ".local/reset/screenshots" <$> lookupEnv "LOCKSTEP_SCREENSHOT_DIR"
     createDirectoryIfMissing True shots
     cookie <- openSession service

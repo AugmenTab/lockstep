@@ -73,3 +73,6 @@ label.setup-field{align-content:start;margin:0}label.setup-field>:is(input,selec
 @media(max-width:600px){.dl{grid-template-columns:34px 34px minmax(0,1fr)}.hunk .listrow{margin-left:12px}}
 /* The conversation: the Engineer at work, a reply that ended without an answer, a form on its way. */
 .conversation-working{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:13px}.conversation-working .working-clock{color:var(--muted);font-variant-numeric:tabular-nums}.working-dot{width:9px;height:9px;border-radius:50%;background:var(--accent);flex:none;animation:working-pulse 1.2s ease-in-out infinite}@keyframes working-pulse{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:scale(1.1)}}@media(prefers-reduced-motion:reduce){.working-dot{animation:none}}.conversation-message p.conversation-failed{color:var(--warn);font-weight:600;font-size:13px}.conversation-plan{display:grid;gap:6px;margin-top:8px}.conversation-dock .htmx-request button:disabled{opacity:.6;cursor:progress}
+
+/* Secondary Stop buttons submit the shared form only while it is available. */
+body:not(:has(.engineer-controls form[id^="stop-engineer-"])) .stop-engineer { display: none; }

@@ -10,6 +10,7 @@ module Lockstep.Components.Pages
   ( homePage
   , ProjectTab (..)
   , projectPage
+  , projectPageFrom
   , repositoryPanel
   , settingsPage
   , engineersPage
@@ -31,7 +32,7 @@ import Lockstep.Capacity (AccountUse (..), EngineerState (..), Installation (..)
 import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, submitType, valueText)
 import Lockstep.Components.Bard (bardTab, briefingPage)
 import Lockstep.Components.Board (ReturnTo (..), board)
-import Lockstep.Components.Capacity (Inherited (..), accountSettings, decisionText, engineerConfiguration, engineerRow, pauseAllControl, resourceSettings)
+import Lockstep.Components.Capacity (Inherited (..), accountSettings, decisionText, engineerActions, engineerConfiguration, engineerRow, pauseAllControl, resourceSettings)
 import Lockstep.Components.Common
   ( Option (..)
   , ProjectState (..)
@@ -83,7 +84,7 @@ import Lockstep.ProviderAccount (Account)
 import Lockstep.Review (FileView, Result)
 import Lockstep.Routes.Common (DocSection (..), SettingsSection (..), settingsSectionLabel)
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Runs (RunEvidence, RunSummary)
+import Lockstep.Runs (RunEvidence (..), RunSummary (..))
 import Lockstep.Session (Owner (..))
 import Lockstep.Static qualified as Static
 import Lockstep.WorkQueue (Queue (..), nextEligible, unitsIn)
@@ -231,7 +232,7 @@ projectCard state (summary, queue) =
       case summarySetup summary of
         Repository.SetupReady -> state
         _ -> Nothing
-    engineerLine = fmap (decisionText . stateDecision) engineer
+    engineerLine = fmap decisionText engineer
     cardState =
       case engineer of
         Just s
@@ -277,7 +278,7 @@ repositoryLine setup =
 -- | The project's tabs; Review & delivery with its runs and the evidence shown.
 data ProjectTab
   = OverviewTab (Maybe Installation)
-  | QueueTab
+  | QueueTab (Maybe Installation)
   | -- | the documents, the section shown, and a one-time key for asking the Engineer for a plan
     DocumentsTab Documents DocSection T.Text
   | ReviewTab [RunSummary] (Maybe RunEvidence) ReviewContext
@@ -292,7 +293,24 @@ data ProjectTab
   | SettingsTab Inherited
 
 projectPage :: ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
-projectPage view tab message =
+projectPage view tab =
+  let
+    project = projectKey view
+    origin = case tab of
+      QueueTab _ -> Common.projectQueueLink project
+      DocumentsTab _ section _ -> Common.documentsLink project section
+      ReviewTab _ chosen _ -> maybe (Common.projectReviewLink project) (Common.runLink project . DB.entityKey . summaryRun . evidenceSummary) chosen
+      FileTab {} -> Common.projectReviewLink project
+      GroupTab _ -> Common.projectReviewLink project
+      BardTab _ -> Common.bardLink project
+      BriefingTab {} -> Common.bardLink project
+      SettingsTab _ -> Common.projectSettingsLink project
+      OverviewTab _ -> Common.projectLink project
+  in
+    projectPageFrom origin Nothing view tab
+
+projectPageFrom :: B.RelativeURL B.Get -> Maybe T.Text -> ProjectView -> ProjectTab -> Maybe (Bool, T.Text) -> Content
+projectPageFrom origin problem view tab message =
   [ E.div
       [classes "head"]
       [ E.div
@@ -303,9 +321,11 @@ projectPage view tab message =
           ]
       , E.div
           [classes "actions"]
-          [ statusBadge (projectState view)
-          , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
-          ]
+          ( engineerActions (projectKey view) (DB.entity (viewEngineer view)) (viewInvocationOpen view) (maybe [] (pure . summaryRun) (viewRun view)) origin problem
+              <> [ E.div [A.id (elementId 'p' "roject-status")] [statusBadge (projectState view)]
+                 , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
+                 ]
+          )
       ]
   , E.nav
       [classes "tabs", ariaLabel (T.pack "Project navigation")]
@@ -319,9 +339,9 @@ projectPage view tab message =
   ]
     <> case tab of
       OverviewTab found -> overview (engineerStateOf found (projectKey view)) view message
-      QueueTab ->
+      QueueTab found ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
-          <> board ReturnQueue (projectKey view) (viewQueue view) message
+          <> board ReturnQueue (engineerStateOf found (projectKey view)) (projectKey view) (viewQueue view) message
       DocumentsTab docs section submission -> planningTab view docs section submission message
       ReviewTab runs chosen context -> feedback "feedback" message : reviewTab view runs chosen context
       FileTab result file -> filePage (projectKey view) result file message
@@ -331,7 +351,7 @@ projectPage view tab message =
       SettingsTab inherited -> projectSettings inherited view message
  where
   isOverview = case tab of OverviewTab _ -> True; _ -> False
-  isQueue = case tab of QueueTab -> True; _ -> False
+  isQueue = case tab of QueueTab _ -> True; _ -> False
   isDocuments = case tab of DocumentsTab {} -> True; _ -> False
   isReview = case tab of ReviewTab {} -> True; FileTab _ _ -> True; GroupTab _ -> True; _ -> False
   isBard = case tab of BardTab _ -> True; BriefingTab {} -> True; _ -> False
@@ -357,7 +377,7 @@ overview state view message =
       , E.a [classes "small", A.href (Common.projectQueueLink (projectKey view))] [E.text (T.pack "Open full board "), icon Arrow]
       ]
   ]
-    <> board ReturnOverview (projectKey view) (viewQueue view) message
+    <> board ReturnOverview state (projectKey view) (viewQueue view) message
 
 {- | The repository's setup state. While Lockstep waits for access, the panel
 asks the server again every two seconds and replaces itself.

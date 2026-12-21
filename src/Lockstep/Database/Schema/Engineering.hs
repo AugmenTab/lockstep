@@ -102,6 +102,7 @@ runTable =
       <*> O.marshallField Engineering.runRoles roleConfigsField
       <*> O.marshallField Engineering.runRevalidates (O.nullableField (identityField "revalidates_run_id"))
       <*> O.marshallField Engineering.runAllocation (allocationFieldNamed "allocation")
+      <*> O.marshallField Engineering.runAnswerRevision (O.nullableField (O.integerField "answer_revision"))
       <*> O.marshallField Engineering.runBaseline (O.nullableField (identityField "baseline_run_id"))
 
 runWaitingField :: O.FieldDefinition O.NotNull T.Text

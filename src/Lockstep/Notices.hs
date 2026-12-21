@@ -47,6 +47,7 @@ import Orville.PostgreSQL qualified as O
 import Text.Show (show)
 
 import Lockstep.Data.Bard (EventKind (..))
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.Human (ProgressNotices (..))
 import Lockstep.Data.Human qualified as Human
@@ -147,11 +148,11 @@ recordProviderWarning key reason = O.withTransaction $ do
 {- | An Engineer started a run on a Work Unit (or revalidates its accepted
 result): routine progress. In the caller's transaction.
 -}
-recordStarted :: O.MonadOrville m => RunId -> E.Run -> m ()
-recordStarted key run = do
+recordStarted :: O.MonadOrville m => RunId -> E.Run -> T.Text -> m ()
+recordStarted key run evidence = do
   title <- unitTitle run
   record
-    (progress run NoticeProgress (T.pack "Started: " <> title) (if isJust (E.runRevalidates run) then T.pack "The Engineer revalidates its accepted result on the new head, with no model call." else T.pack "The Engineer started work on it."))
+    (progress run NoticeProgress (T.pack "Started: " <> title) (if isJust (E.runRevalidates run) then T.pack "The Engineer revalidates its accepted result on the new head, with no model call. " <> evidence else T.pack "The Engineer started work on it. " <> evidence))
       { noticeRun = Just key
       }
 
@@ -308,6 +309,7 @@ data InboxEntry
   = InboxEntry
   { entryNotice :: DB.Entity Notice
   , entryProject :: T.Text
+  , entryIntentRevision :: Maybe Int32
   , entryOpen :: Bool
   -- ^ it still needs a response
   , entryRead :: Bool
@@ -319,6 +321,11 @@ loadInbox workspace human = do
   projects <- O.findEntitiesBy DB.projectTable (O.where_ (O.fieldEquals DB.workspaceIdField workspace))
   let
     names = Map.fromList [(DB.entityKey p, Project.projectNameToText (Project.projectName (DB.entity p))) | p <- projects]
+  engineers <- case fmap DB.entityKey projects of
+    [] -> pure []
+    first : rest -> O.findEntitiesBy DB.engineerTable (O.where_ (O.fieldIn DB.engineerProjectField (first :| rest)))
+  let
+    revisions = Map.fromList [(Engineer.engineerProjectId e, Engineer.engineerIntentRevision e) | e <- fmap DB.entity engineers]
   notices <-
     case fmap DB.entityKey projects of
       [] -> pure []
@@ -339,6 +346,7 @@ loadInbox workspace human = do
       InboxEntry
         { entryNotice = n
         , entryProject = Map.findWithDefault T.empty (noticeProjectId (DB.entity n)) names
+        , entryIntentRevision = Map.lookup (noticeProjectId (DB.entity n)) revisions
         , entryOpen = open
         , entryRead = Set.member (DB.entityKey n) seen
         }

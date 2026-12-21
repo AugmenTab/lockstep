@@ -238,34 +238,38 @@ detail v e =
   respond
     | entryOpen e =
         case (noticeKind n, noticeRun n, noticeEpisode n) of
-          (NoticeQuestion, Just r, Just episode) ->
-            [ E.form
-                [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.engineeringLink project ResumeAction)]
-                [ hiddenField F.runField (identityText r)
-                , hiddenField F.episodeField (episodeText episode)
-                , hiddenField F.returnField (T.pack "inbox")
-                , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Your response")], E.textarea [A.name F.answerField, A.required, A.rows 4] T.empty]
-                , E.div [classes "actions"] [E.button [submitType, classes "primary"] [E.text (T.pack "Send response")]]
-                , E.p [classes "comm-inline-note"] [E.text (T.pack "This answers this question and resumes its run. It does not start a paused Engineer.")]
+          (NoticeQuestion, Just r, Just episode)
+            | Just revision <- entryIntentRevision e ->
+                [ E.form
+                    [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.engineeringLink project ResumeAction)]
+                    [ hiddenField F.runField (identityText r)
+                    , hiddenField F.revisionField (T.pack (show revision))
+                    , hiddenField F.episodeField (episodeText episode)
+                    , hiddenField F.returnField (T.pack "inbox")
+                    , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Your response")], E.textarea [A.name F.answerField, A.required, A.rows 4] T.empty]
+                    , E.div [classes "actions"] [E.button [submitType, classes "primary"] [E.text (T.pack "Send response")]]
+                    , E.p [classes "comm-inline-note"] [E.text (T.pack "This answers this question and resumes its run. It does not start a paused Engineer.")]
+                    ]
                 ]
-            ]
-          (NoticeApproval, Just r, Just episode) ->
-            [ E.form
-                [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.engineeringLink project ApproveAction)]
-                ( [ hiddenField F.runField (identityText r)
-                  , hiddenField F.episodeField (episodeText episode)
-                  , hiddenField F.returnField (T.pack "inbox")
-                  ]
-                    <> maybe [] (\rev -> [hiddenField F.contractRevisionField (T.pack (show rev))]) (noticeRevision n)
-                    <> [ E.div
-                           [classes "actions"]
-                           [ E.button [submitType, classes "primary"] [E.text (T.pack "Approve this revision")]
-                           , E.a [classes "outline", A.href (Common.projectLink project)] [E.text (T.pack "Read it on the Overview")]
+          (NoticeApproval, Just r, Just episode)
+            | Just revision <- entryIntentRevision e ->
+                [ E.form
+                    [A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.engineeringLink project ApproveAction)]
+                    ( [ hiddenField F.runField (identityText r)
+                      , hiddenField F.revisionField (T.pack (show revision))
+                      , hiddenField F.episodeField (episodeText episode)
+                      , hiddenField F.returnField (T.pack "inbox")
+                      ]
+                        <> maybe [] (\rev -> [hiddenField F.contractRevisionField (T.pack (show rev))]) (noticeRevision n)
+                        <> [ E.div
+                               [classes "actions"]
+                               [ E.button [submitType, classes "primary"] [E.text (T.pack "Approve this revision")]
+                               , E.a [classes "outline", A.href (Common.projectLink project)] [E.text (T.pack "Read it on the Overview")]
+                               ]
+                           , E.p [classes "comm-inline-note"] [E.text (T.pack "Approving binds this Contract revision for the run, which then goes on.")]
                            ]
-                       , E.p [classes "comm-inline-note"] [E.text (T.pack "Approving binds this Contract revision for the run, which then goes on.")]
-                       ]
-                )
-            ]
+                    )
+                ]
           (NoticeReview, Just r, _) ->
             [E.div [classes "actions"] [E.a [classes "primary", A.href (Common.runLink project r)] [E.text (T.pack "Review the result "), icon Arrow]]]
           (NoticePlan, _, _) ->

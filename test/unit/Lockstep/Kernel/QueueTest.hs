@@ -64,7 +64,13 @@ tests :: TestTree
 tests =
   testGroup
     "Lockstep.Kernel.Queue"
-    [ testCase "the first eligible card skips blocked Ready cards but keeps their place" $ do
+    [ testCase "a waiting foundation blocks its fan-out, chain and join but leaves an independent root" $ do
+        let
+          cards = Card (unit 1) NeedsAttention : fmap (\n -> Card (unit n) Ready) [2 .. 5]
+          link u v = Edge (unit u) (unit v) Technical
+        firstEligible cards [link 2 1, link 3 1, link 4 1] @?= Just (unit 5)
+        firstEligible cards [link 2 1, link 3 2, link 4 2, link 4 3] @?= Just (unit 5)
+    , testCase "the first eligible card skips blocked Ready cards but keeps their place" $ do
         let
           cards = [Card (unit 1) Backlog, Card (unit 2) Ready, Card (unit 3) Ready, Card (unit 4) Backlog]
           edges = [Edge (unit 2) (unit 4) Technical]

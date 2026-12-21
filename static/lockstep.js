@@ -72,6 +72,9 @@
     }
   }
 
+  var draggingCard = false;
+  var queueScroll = null;
+
   function initBoard(root) {
     if (typeof Sortable === 'undefined') { return; }
     root.querySelectorAll('.column-cards[data-column]').forEach(function (list) {
@@ -85,13 +88,25 @@
         forceFallback: true,
         delayOnTouchOnly: true,
         delay: 120,
+        onChoose: function () { draggingCard = true; },
+        onUnchoose: function () { draggingCard = false; },
         onEnd: function (evt) {
+          draggingCard = false;
           if (evt.from === evt.to && evt.oldIndex === evt.newIndex) { return; }
           requestMove(evt.item, evt.to.dataset.column, evt.newIndex);
         }
       });
     });
     applyFilter();
+    if (root.id === 'queue-state' && queueScroll) {
+      root.querySelectorAll('#board, .column, .column-cards').forEach(function (node, i) {
+        if (queueScroll[i]) {
+          node.scrollLeft = queueScroll[i].left;
+          node.scrollTop = queueScroll[i].top;
+        }
+      });
+      queueScroll = null;
+    }
   }
 
   // Importing a document reads the chosen file into the form's text box, where
@@ -139,8 +154,37 @@
     var parts = [];
     if (root.matches && root.matches('[hx-trigger^="every"][id]')) { parts.push(root); }
     if (root.querySelectorAll) { root.querySelectorAll('[hx-trigger^="every"][id]').forEach(function (p) { parts.push(p); }); }
+    var queue = root.querySelector('#queue-state');
+    if (queue) { parts.push(queue); }
     parts.forEach(function (p) { lastSent[p.id] = p.outerHTML; });
   }
+
+  // Compare server markup, never Sortable's attributes or filtered columns.
+  // The next poll retries a deferred update after the drag has ended.
+  document.addEventListener('htmx:oobBeforeSwap', function (event) {
+    var target = event.detail.target;
+    var next = event.detail.fragment.firstElementChild;
+    if (!target || !next || !target.id) { return; }
+    if (target.id === 'queue-state') {
+      if (draggingCard || lastSent[target.id] === next.outerHTML) {
+        event.detail.shouldSwap = false;
+        return;
+      }
+      queueScroll = Array.from(target.querySelectorAll('#board, .column, .column-cards'),
+        function (node) { return { left: node.scrollLeft, top: node.scrollTop }; });
+    }
+    lastSent[target.id] = next.outerHTML;
+  });
+
+  document.addEventListener('htmx:beforeCleanupElement', function (event) {
+    var element = event.detail.elt;
+    if (element.id === 'queue-state' && typeof Sortable !== 'undefined') {
+      element.querySelectorAll('.column-cards').forEach(function (list) {
+        var sortable = Sortable.get(list);
+        if (sortable) { sortable.destroy(); }
+      });
+    }
+  });
 
   document.addEventListener('htmx:beforeSwap', function (event) {
     var target = event.detail.target;
@@ -148,8 +192,14 @@
     if (!trigger || trigger.indexOf('every') !== 0 || !target.id) { return; }
     var page = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
     var next = page.getElementById(target.id);
-    if (next && lastSent[target.id] === next.outerHTML) {
-      event.detail.shouldSwap = false;
+    if (event.detail.requestConfig.verb === 'get' && next && lastSent[target.id] === next.outerHTML) {
+      // An unchanged control can still carry changed cards, verdicts or
+      // activity. HTMX processes related swaps even with a primary swap of none.
+      if (target.hasAttribute('hx-select-oob')) {
+        event.detail.swapOverride = 'none';
+      } else {
+        event.detail.shouldSwap = false;
+      }
       return;
     }
     // What the server sent, not the page's copy: htmx marks the page's copy while it works.
@@ -157,6 +207,16 @@
     if (target.id === 'conversation-transcript') {
       keptEditors = captureEditors(target);
       keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
+    }
+  });
+
+  // A failed request has no server fragment to convey its outcome.
+  document.addEventListener('htmx:afterRequest', function (event) {
+    var target = event.detail.target;
+    if (!target || !target.matches('.engineer-controls')) { return; }
+    if (event.detail.failed || (event.detail.requestConfig.verb === 'post' &&
+        !(event.detail.xhr.responseText || '').includes(target.id))) {
+      target.querySelector('.control-failure').hidden = false;
     }
   });
 

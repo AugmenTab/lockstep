@@ -54,6 +54,7 @@ module Lockstep.Projects
   , reconcile
   , sameRepository
   , activeRunExists
+  , openRunOwners
   , folderChangeWaiting
   , engineeringEngaged
   , setRepositoryWrite
@@ -124,6 +125,7 @@ data ProjectView
   , viewEngineer :: DB.Entity Engineer.Engineer
   , viewRepository :: DB.Entity Repository.Repository
   , viewQueue :: Queue
+  , viewInvocationOpen :: Bool
   , viewRun :: Maybe RunSummary
   -- ^ the run waiting for a person or working, else the most recent one
   }
@@ -141,7 +143,8 @@ loadProject workspace project = do
           mbRepository <- O.findFirstEntityBy DB.repositoryTable (O.where_ (O.fieldEquals DB.repositoryEngineerField (DB.entityKey engineer)))
           queue <- loadQueue project
           run <- latestRun project
-          pure (fmap (\repository -> ProjectView p engineer repository queue run) mbRepository)
+          pending <- L.any ((== project) . E.runProjectId . DB.entity) <$> openRunOwners
+          pure (fmap (\repository -> ProjectView p engineer repository queue pending run) mbRepository)
     _ -> pure Nothing
 
 -- | What navigation needs of a project: the project, its repository's setup and what its Engineer does.
@@ -636,6 +639,14 @@ activeRunExists = do
   run <- O.findFirstEntityBy DB.runTable (O.where_ (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting])))
   invocation <- O.findFirstEntityBy DB.invocationTable (O.where_ openInvocation)
   pure (isJust run || isJust invocation)
+
+{- | Writer ownership outlives a stopped run until process termination is
+confirmed. Conversation invocations have no run and do not own the writer.
+-}
+openRunOwners :: O.MonadOrville m => m [DB.Entity E.Run]
+openRunOwners = do
+  open <- O.findEntitiesBy DB.invocationTable (O.where_ openInvocation)
+  catMaybes <$> traverse (O.findEntity DB.runTable) (mapMaybe (E.invocationRunId . DB.entity) open)
 
 openInvocation :: Expr.BooleanExpr
 openInvocation =

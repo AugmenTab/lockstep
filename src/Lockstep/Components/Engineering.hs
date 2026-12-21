@@ -32,7 +32,7 @@ import Text.Show (show)
 
 import Lockstep.Capacity (EngineerState (..))
 import Lockstep.Components.Attributes (classes, elementId, hx, idSelector, submitType)
-import Lockstep.Components.Capacity (decisionText, engineerActions, roleFields, skippedText)
+import Lockstep.Components.Capacity (decisionText, roleFields, skippedText, stopButton)
 import Lockstep.Components.Common (Choice (..), Option (..), areaField, checkList, hiddenField, pill, postForm, selectField, summaryRow, textField)
 import Lockstep.Components.Review (ReviewContext, reviewSections)
 import Lockstep.Data.Engineer qualified as Engineer
@@ -145,11 +145,14 @@ runPanel state view =
         ]
   controls =
     [ summaryRow "Engineer" (Schedule.intentLabel intent)
-    , maybe E.noElement (summaryRow "Now" . decisionText . stateDecision) state
+    , if stage == Just Accepting
+        then E.p [classes "small"] [E.text "Acceptance finishes recording this result. Stop prevents the next claim."]
+        else E.noElement
+    , maybe E.noElement (summaryRow "Now" . decisionText) state
     , E.div [] (fmap (\t -> E.p [classes "small"] [E.text t]) (maybe [] skippedText state))
     , if intent == Schedule.Idle && not (ready view)
         then E.p [classes "small"] [E.text "The repository must be ready before the Engineer can start."]
-        else E.div [classes "actions"] (engineerActions (projectKey view) intent)
+        else if working then stopButton (projectKey view) else E.noElement
     ]
   polling =
     if working || intent == Schedule.Running
@@ -209,7 +212,7 @@ workingBody view summary =
     , if T.null (Eng.runWaiting run) then E.noElement else summaryRow "Waiting" (Eng.runWaiting run)
     , activityList (summaryActivity summary)
     , if Eng.runStopRequested run || Eng.runPauseRequested run
-        then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stopping\8230" else "Pausing once what it is doing now ends\8230")]
+        then E.p [classes "small"] [E.text (if Eng.runStopRequested run then "Stop requested. Waiting for termination." else "Pausing once what it is doing now ends\8230")]
         else E.noElement
     , E.div [classes "actions"] [E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "Evidence so far"]]
     ]
@@ -247,6 +250,7 @@ waitingBody view r =
   let
     run = DB.entity r
     -- Unknown usage stays unknown: only the person's explicit authorization lets the run spend again (R2-B6).
+    intentRevision = number (Engineer.engineerIntentRevision (DB.entity (viewEngineer view)))
     renewal =
       [ E.div
           []
@@ -276,6 +280,7 @@ waitingBody view r =
             -- The exact run and revision shown: a stale page approves nothing (R2-B8).
             ( [ hiddenField F.runField (identityText (DB.entityKey r))
               , hiddenField F.episodeField (episodeText (Eng.runStageSince run))
+              , hiddenField F.revisionField intentRevision
               , hiddenField F.contractRevisionField (number revision)
               , E.p [classes "small"] [E.text ("Contract revision " <> number revision <> " changes what was agreed (see the evidence). Approve it to let it bind, or answer below to have it revised again.")]
               ]
@@ -284,13 +289,13 @@ waitingBody view r =
             )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        ( [hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
+        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
             <> renewal
             <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
         )
     , E.div
         [classes "actions"]
-        [ postForm (Common.engineeringLink (projectKey view) StopRunAction) [hiddenField F.runField (identityText (DB.entityKey r)), E.button [submitType, classes "outline"] [E.text "Stop this run"]]
+        [ postForm (Common.engineeringLink (projectKey view) StopRunAction) [hiddenField F.episodeField (episodeText (Eng.runStageSince run)), hiddenField F.runField (identityText (DB.entityKey r)), E.button [submitType, classes "outline"] [E.text "Stop this run"]]
         , E.a [classes "outline", A.href (Common.runLink (projectKey view) (DB.entityKey r))] [E.text "See the evidence"]
         ]
     ]
@@ -372,6 +377,7 @@ evidence view context found =
     , E.div
         [classes "panel"]
         [ summaryRow "Stage" (stageLabel (Eng.runStage run))
+        , if stageActive (Eng.runStage run) then stopButton (projectKey view) else E.noElement
         , summaryRow "Message" (Eng.runMessage run)
         , summaryRow "Basis" (T.take 12 (commitIdText (Eng.runBasis run)))
         , summaryRow "Candidate" (maybe "None yet" (T.take 12 . commitIdText) (Eng.runCandidate run))

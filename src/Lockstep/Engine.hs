@@ -63,6 +63,7 @@ module Lockstep.Engine
   , startEngineer
   , pauseEngineer
   , stopEngineer
+  , controlEngineer
   , pauseAll
   , resumeAll
   , movePriority
@@ -70,6 +71,7 @@ module Lockstep.Engine
   , retryUnit
   , setIntent
   , requestStop
+  , stopQuestion
   , requestPause
   , resumeRun
   , approveRevision
@@ -247,7 +249,7 @@ import Lockstep.Kernel.Engineering
 import Lockstep.Kernel.GitBasis (Change (..), CommitId, TreeEntry (..), TreeMode (..), commitIdFromText, commitIdText, developmentBranch, treeModeText)
 import Lockstep.Kernel.Identity (HumanId, ProjectId, ProviderAccountId, RunId, WorkUnitId, WorkspaceId, identityText)
 import Lockstep.Kernel.Provider (AuthKind (..), Provider (..), mainRuntime, modelProblem, noOptions)
-import Lockstep.Kernel.Queue (Column (..), unsatisfiedPrerequisites)
+import Lockstep.Kernel.Queue (Column (..), prerequisiteVerdicts, skippedAhead, unsatisfiedPrerequisites)
 import Lockstep.Kernel.Runner (RunOutcome (..))
 import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecutiveFailuresBeforePerson, rateLimited, signInRequired)
 import Lockstep.Kernel.Schedule qualified as Schedule
@@ -2416,8 +2418,38 @@ startRun stateDirectory vm authority human workspace project unit = do
             size <- runSize vm project
             run <- O.insertAndReturnEntity DB.runTable =<< newRun human setting configured size project unit (admittedHead a) bound (listToMaybe revalidates)
             engineeringMove unit InProgress
-            recordStarted (DB.entityKey run) (DB.entity run)
+            recordClaim authority (StartUnit unit) queue (DB.entityKey run) (DB.entity run)
             pure (Right (DB.entityKey run))
+
+{- | Record the committed choice against the locked, pre-move queue.
+The run retains the full binding. A restarted continuation has two IDs.
+-}
+recordClaim :: O.MonadOrville m => Authority -> Work -> Queue -> RunId -> E.Run -> m ()
+recordClaim authority work queue key run = do
+  engineer <- engineerOf (E.runProjectId run)
+  let
+    unit = E.runUnitId run
+    Project.QueueRevision revision = queueRevision queue
+    cards = queueCards queue
+    edges = queueEdges queue
+    verdicts = prerequisiteVerdicts cards edges unit
+    revisionNumber (WorkUnit.Revision n) = n
+    unitRevision = revisionNumber . WorkUnit.workUnitRevision . DB.entity <$> L.find ((== unit) . DB.entityKey) (queueUnits queue)
+    source = case authority of
+      Scheduled n -> "Scheduled at intent revision " <> T.pack (show n)
+      Manual -> "Manual at intent revision " <> maybe "unknown" (T.pack . show . Engineer.engineerIntentRevision . DB.entity) engineer
+    evidence =
+      T.intercalate
+        ". "
+        [ source <> " dispatched " <> T.pack (show work)
+        , "Run " <> identityText key <> " on unit " <> identityText unit
+        , "Unit revision " <> maybe "unknown" (T.pack . show) unitRevision
+        , "Basis " <> commitIdText (E.runBasis run)
+        , "Queue revision " <> T.pack (show revision)
+        , if L.null verdicts then "No prerequisites recorded" else "Prerequisites " <> T.pack (show verdicts)
+        , "Blocked before first eligible " <> T.pack (show [(blocked, prerequisiteVerdicts cards edges blocked) | (blocked, _) <- skippedAhead cards edges])
+        ]
+  recordStarted key run evidence
 
 {- | The size the project's run is given now and keeps ('E.runAllocation'):
 its Engineer's own, if it has one, else the installation's.
@@ -2467,6 +2499,7 @@ newRun human setting configured size project unit basis bound revalidates = do
       , E.runRoles = Just configured
       , E.runRevalidates = revalidates
       , E.runAllocation = Just size
+      , E.runAnswerRevision = Nothing
       , E.runBaseline = Nothing
       }
 
@@ -2525,6 +2558,7 @@ continueRun stateDirectory vm authority key = do
           project = E.runProjectId run
         lockProjectRow project
         refusal <- claimRefusal stateDirectory vm project authority (ContinueRun key)
+        queue <- loadQueue project
         problem <- runBindingProblem run
         admitted <- admit stateDirectory project
         now <- liftIO Time.getCurrentTime
@@ -2536,7 +2570,10 @@ continueRun stateDirectory vm authority key = do
           (_, Left reason) -> pure (Left reason)
           (Nothing, Right a)
             | resumeAt == Accepting || (not moved && isNothing problem) -> do
-                O.updateEntity DB.runTable key run {E.runStage = resumeAt, E.runStageSince = now, E.runResumeStage = Nothing, E.runWaiting = ""}
+                let
+                  resumed = run {E.runStage = resumeAt, E.runStageSince = now, E.runResumeStage = Nothing, E.runWaiting = ""}
+                O.updateEntity DB.runTable key resumed
+                recordClaim authority (ContinueRun key) queue key resumed
                 engineeringMove (E.runUnitId run) InProgress
                 pure (Right key)
             | otherwise -> do
@@ -2580,6 +2617,7 @@ continueRun stateDirectory vm authority key = do
                           }
                     O.updateEntity DB.runTable key run {E.runStage = Stopped, E.runStageSince = now, E.runFinishedAt = Just now, E.runWaiting = "", E.runMessage = "Continued in a fresh run on the current development head (" <> identityText (DB.entityKey created) <> "), since " <> why <> "."}
                     engineeringMove (E.runUnitId run) InProgress
+                    recordClaim authority (ContinueRun key) queue (DB.entityKey created) (DB.entity created)
                     pure (Right (DB.entityKey created))
                   _ -> do
                     O.updateEntity DB.runTable key run {E.runStage = Stopped, E.runStageSince = now, E.runFinishedAt = Just now, E.runWaiting = "", E.runMessage = "It cannot go on: " <> why <> ", and the Work Unit cannot be engineered as it stands now. It waits in Ready until it can."}
@@ -2600,6 +2638,17 @@ lockProjectRow project =
   void . O.findFirstEntityBy DB.projectTable $
     O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) project)
       <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+{- | A question's Stop applies only to that displayed episode. Recheck
+under the same lock as Answer so a delayed Stop cannot take its successor.
+-}
+stopQuestion :: O.MonadOrville m => ProjectId -> RunId -> Time.UTCTime -> m (Either T.Text ())
+stopQuestion project key episode =
+  O.withTransaction $ do
+    found <- lockRun key
+    case DB.entity <$> found of
+      Just run | E.runProjectId run == project && E.runStage run == Attention && E.runStageSince run == episode -> Right <$> requestStop key
+      _ -> pure (Left "That question has changed. Review the run and try again.")
 
 {- | Stop: an active run stops at its next step (an invocation is cancelled
 at once); a run waiting for a person, or paused, stops now. Either way
@@ -2645,22 +2694,28 @@ folder's answer, or a lock), so a Pause or Stop is never outlived by it.
 -}
 setIntent :: O.MonadOrville m => HumanId -> ProjectId -> Schedule.Intent -> m ()
 setIntent human project intent = do
+  found <- lockEngineer project
+  for_ found (writeIntent human intent)
+
+lockEngineer :: O.MonadOrville m => ProjectId -> m (Maybe (DB.Entity Engineer.Engineer))
+lockEngineer project =
   -- Read under its lock, as every writer of the row does, so nothing changed meanwhile (its reservation, its priority) is written back over.
-  found <-
-    O.findFirstEntityBy DB.engineerTable $
-      O.where_ (O.fieldEquals DB.engineerProjectField project)
-        <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
-  for_ found $ \e ->
-    O.updateEntity
-      DB.engineerTable
-      (DB.entityKey e)
-      (DB.entity e)
-        { Engineer.engineerIntent = intent
-        , Engineer.engineerIntentBy = Just human
-        , Engineer.engineerIntentRevision = Engineer.engineerIntentRevision (DB.entity e) + 1
-        , Engineer.engineerRefusal = ""
-        , Engineer.engineerRefusedUntil = Nothing
-        }
+  O.findFirstEntityBy DB.engineerTable $
+    O.where_ (O.fieldEquals DB.engineerProjectField project)
+      <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+
+writeIntent :: O.MonadOrville m => HumanId -> Schedule.Intent -> DB.Entity Engineer.Engineer -> m ()
+writeIntent human intent e =
+  O.updateEntity
+    DB.engineerTable
+    (DB.entityKey e)
+    (DB.entity e)
+      { Engineer.engineerIntent = intent
+      , Engineer.engineerIntentBy = Just human
+      , Engineer.engineerIntentRevision = Engineer.engineerIntentRevision (DB.entity e) + 1
+      , Engineer.engineerRefusal = ""
+      , Engineer.engineerRefusedUntil = Nothing
+      }
 
 {- | Resume a run waiting for a person, with their answer: it is Paused,
 to go on from where it stopped with a fresh allowance of attempts, unreadable
@@ -2675,9 +2730,9 @@ The answer is to one question: the run must still wait since the moment the
 person's page (the project's or the Inbox) showed (@episode@, its stage's
 start); a later question of the same run is not answered by it (R4).
 -}
-resumeRun :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> T.Text -> UsageConsent -> m (Either T.Text ())
-resumeRun workspace human key episode answer consent =
-  resumeWithEffect workspace key episode consent (\run -> resolveRun (receiptOf key run) human (answeredText <> consentText consent run)) $ \run ->
+resumeRun :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Int32 -> Time.UTCTime -> T.Text -> UsageConsent -> m (Either T.Text ())
+resumeRun workspace human key intentRevision episode answer consent =
+  resumeWithEffect workspace key intentRevision episode consent (\run -> resolveRun (receiptOf key run) human (answeredText <> consentText consent run)) $ \run ->
     let
       said = T.strip answer
     in
@@ -2722,9 +2777,9 @@ revision of that number, still the one waiting (a stale page is refused). It
 binds, recorded with who approved it, and the Implementer starts on it.
 Otherwise as 'resumeRun'.
 -}
-approveRevision :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Time.UTCTime -> Int32 -> UsageConsent -> m (Either T.Text ())
-approveRevision workspace human key episode shown consent =
-  resumeWithEffect workspace key episode consent (\run -> record run >> resolveRun (receiptOf key run) human ("Approved Contract revision " <> T.pack (show shown) <> "." <> consentText consent run)) approve
+approveRevision :: O.MonadOrville m => WorkspaceId -> HumanId -> RunId -> Int32 -> Time.UTCTime -> Int32 -> UsageConsent -> m (Either T.Text ())
+approveRevision workspace human key intentRevision episode shown consent =
+  resumeWithEffect workspace key intentRevision episode consent (\run -> record run >> resolveRun (receiptOf key run) human ("Approved Contract revision " <> T.pack (show shown) <> "." <> consentText consent run)) approve
  where
   approve run =
     case E.runPendingRevision run of
@@ -2764,8 +2819,8 @@ resumption chose ('continueRun' checks the binding, the basis and capacity
 when it does). A run some of whose usage is unknown resumes only with the
 person's explicit authorization.
 -}
-resumeWithEffect :: O.MonadOrville m => WorkspaceId -> RunId -> Time.UTCTime -> UsageConsent -> (E.Run -> m ()) -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
-resumeWithEffect workspace key episode consent effect resume =
+resumeWithEffect :: O.MonadOrville m => WorkspaceId -> RunId -> Int32 -> Time.UTCTime -> UsageConsent -> (E.Run -> m ()) -> (E.Run -> Either T.Text E.Run) -> m (Either T.Text ())
+resumeWithEffect workspace key intentRevision episode consent effect resume =
   O.withTransaction $ do
     found <- lockRun key
     case found of
@@ -2776,8 +2831,11 @@ resumeWithEffect workspace key episode consent effect resume =
             let
               run = DB.entity r
             lockProjectRow (E.runProjectId run)
+            engineer <- lockEngineer (E.runProjectId run)
             case resume run of
               _
+                | fmap (Engineer.engineerIntentRevision . DB.entity) engineer /= Just intentRevision ->
+                    pure (Left "The Engineer changed since this question was displayed. Review its state and submit again to authorize this run.")
                 | E.runUsageUnknown run && consent /= AuthorizeDespiteUnknown ->
                     pure (Left "Some of this run's usage is unknown: an invocation ended without the provider reporting all it used, so what remains of the allowance cannot be established. To continue anyway, tick \"Authorize a new allowance although some usage is unknown\".")
               Left reason -> pure (Left reason)
@@ -2788,6 +2846,7 @@ resumeWithEffect workspace key episode consent effect resume =
                 O.updateEntity DB.runTable key $
                   resumed
                     { E.runStage = Paused
+                    , E.runAnswerRevision = Just intentRevision
                     , E.runStageSince = now
                     , E.runResumeStage = Just (E.runStage resumed)
                     , E.runAttempts = 0
@@ -2816,20 +2875,43 @@ startEngineer human project =
 on to its next safe boundary and waits there ('requestPause').
 -}
 pauseEngineer :: O.MonadOrville m => HumanId -> ProjectId -> m ()
-pauseEngineer human project = do
-  O.withTransaction (lockProjectRow project >> setIntent human project Schedule.Paused)
-  executing <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) activeStages))
-  for_ executing (requestPause human . DB.entityKey)
+pauseEngineer human project = void (controlEngineer human project Nothing Schedule.Paused)
 
-{- | Stop: the Engineer takes no more work, and its run (executing, waiting
-for a person or paused) is stopped ('requestStop'): nothing of it is
-accepted, its evidence is kept.
--}
+-- | Stop withdraws all dispatch, cancelling only the writer or first continuation.
 stopEngineer :: O.MonadOrville m => HumanId -> ProjectId -> m ()
-stopEngineer human project = do
-  O.withTransaction (lockProjectRow project >> setIntent human project Schedule.Idle)
-  held <- O.findEntitiesBy DB.runTable (O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused]))))
-  for_ held (requestStop . DB.entityKey)
+stopEngineer human project = void (controlEngineer human project Nothing Schedule.Idle)
+
+{- | Claims and acceptance already serialize on the folder lock. Acquire the
+affected runs before the project, as continuation and settlement do. Recheck
+the displayed revision only after both locks. Internal callers without a
+browser form supply Nothing.
+-}
+controlEngineer :: O.MonadOrville m => HumanId -> ProjectId -> Maybe Int32 -> Schedule.Intent -> m (Either T.Text ())
+controlEngineer human project expected intent =
+  O.withTransaction $ do
+    lockFolders
+    held <-
+      O.findEntitiesBy DB.runTable $
+        O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Paused])))
+          <> O.orderBy (O.orderByField DB.runStageSinceField O.ascendingOrder)
+          <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+    lockProjectRow project
+    current <- lockEngineer project
+    case expected of
+      Just revision
+        | fmap (Engineer.engineerIntentRevision . DB.entity) current /= Just revision ->
+            pure (Left "The Engineer changed. Review its current state and try again.")
+      _ -> do
+        for_ current (writeIntent human intent)
+        let
+          active = L.find (stageActive . E.runStage . DB.entity) held
+        case intent of
+          Schedule.Idle -> for_ (active <|> listToMaybe held) (requestStop . DB.entityKey)
+          Schedule.Paused -> for_ active $ \r ->
+            when (E.runStage (DB.entity r) /= Accepting) $
+              O.updateEntity DB.runTable (DB.entityKey r) (DB.entity r) {E.runPauseRequested = True}
+          Schedule.Running -> pure ()
+        pure (Right ())
 
 {- | Pause all: nothing new is dispatched anywhere, and every executing run
 reaches its next safe boundary and waits there; every Engineer keeps its own
@@ -2896,8 +2978,11 @@ Accepted work is corrected instead.
 cancelUnit :: O.MonadOrville m => WorkUnitId -> m (Either T.Text ())
 cancelUnit unit =
   O.withTransaction $ do
-    found <- lockedUnit unit
+    -- Exclude new claims and acceptance while locking the existing runs.
+    -- Settlement needs the project after its run, so take it last.
+    lockFolders
     held <- unitRunsHeld unit
+    found <- lockedUnit unit
     case fmap (WorkUnit.workUnitColumn . DB.entity) found of
       Just column
         | L.any ((== Accepting) . E.runStage . DB.entity) held ->
@@ -3044,7 +3129,7 @@ correctWork human unit decided correction
   | T.null (T.strip correction) = pure (Left "Say what must change.")
   | otherwise =
       O.withTransaction $ do
-        found <- lockedUnit unit
+        found <- lockCorrection unit
         case found of
           Just u
             | WorkUnit.workUnitColumn (DB.entity u) `L.elem` [InReview, Done] -> do
@@ -3082,6 +3167,30 @@ correctWork human unit decided correction
                     invalidateDependents dependents
                     pure (Right ())
           _ -> pure (Left "Only accepted work can be corrected.")
+
+{- | The graph can change until the project is locked. Lock its unfinished
+runs first, including questions that can be answered during correction.
+Claims cannot introduce a new run under the folder lock. Only then read
+the current graph and result and select the affected subset.
+-}
+lockCorrection :: O.MonadOrville m => WorkUnitId -> m (Maybe (DB.Entity WorkUnit.WorkUnit))
+lockCorrection unit = do
+  lockFolders
+  before <- O.findEntity DB.workUnitTable unit
+  case before of
+    Nothing -> pure Nothing
+    Just row -> do
+      let
+        project = WorkUnit.workUnitProjectId (DB.entity row)
+      void . O.findEntitiesBy DB.runTable $
+        O.where_ (O.andExpr (O.fieldEquals DB.runProjectField project) (O.fieldIn DB.runStageField (Planning :| [Implementing, Verifying, Reviewing, Accepting, Attention, Paused])))
+          <> O.orderBy (O.orderByField DB.runStageSinceField O.ascendingOrder)
+          <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+      lockProjectRow project
+      current <- O.findEntity DB.workUnitTable unit
+      pure $ case current of
+        Just u | WorkUnit.workUnitProjectId (DB.entity u) == project -> Just u
+        _ -> Nothing
 
 {- | Work that depends on a result no longer valid (corrected, or reopened to
 be revalidated): each accepted one goes back to Ready, unchanged, and cannot
