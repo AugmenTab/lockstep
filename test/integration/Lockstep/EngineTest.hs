@@ -166,6 +166,7 @@ tests =
     , testCase "an expired sign-in holds every Engineer, spending no Work Unit, until a person has signed in again" signInExpires
     , testCase "only the project's first eligible Ready Work Unit starts, one run at a time in a project, and no more projects than Engineers allowed at once" startRules
     , testCase "a provider failure, the token allowance and an answer without usage ask a person" attention
+    , testCase "Stopped dispatch still reports unconfirmed process termination until the writer settles" stoppedUnconfirmed
     , testCase "an invocation whose end cannot be confirmed blocks every dispatch until it is" quarantine
     , testCase "a run whose Work Unit changes while it works ends without writing" bindingChanges
     , testCase "a repository replaced by a clone sharing its commits, before the write or before acceptance, is never written to" replacedRepository
@@ -962,6 +963,33 @@ attention =
     _ <- reaches setup again Stopped
     after <- L.length <$> promptsTo (setupFixture setup) Planner
     assertEqual "no invocation after the allowance" before after
+
+stoppedUnconfirmed :: Assertion
+stoppedUnconfirmed =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Held writer"
+    unit <- addUnit setup project "Unsettled"
+    working <- newIORef False
+    release <- newIORef False
+    let
+      fixture = setupFixture setup
+      confirming yes = atomicModifyIORef' (fixtureConfirms fixture) (const (yes, ()))
+      page = get (setupService setup) (Just (setupCookie setup))
+      pending = "Dispatch stopped. Process termination unconfirmed."
+    confirming False
+    script fixture [(Planner, heldUntil working release unsettledEnd)]
+    key <- started setup project unit
+    until' "Planner to start" (readIORef working)
+    human <- DB.entityKey . ownerHuman <$> owner setup
+    orville setup (stopEngineer human project)
+    atomicModifyIORef' release (const (True, ()))
+    void (reaches setup key Stopped)
+    for_ [projectPath project, "/engineers"] $ \path -> do
+      response <- page path
+      assertBool "the run stopped but its process has no receipt" (T.isInfixOf pending (replyBody response))
+      assertBool "no Start while the writer is held" (not (T.isInfixOf "Start the Engineer" (replyBody response)))
+    confirming True
+    untilWithin 45 "Start after settlement" (T.isInfixOf "Start the Engineer" . replyBody <$> page (projectPath project))
 
 quarantine :: Assertion
 quarantine =

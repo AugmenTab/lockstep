@@ -81,7 +81,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -134,7 +134,7 @@ import Lockstep.Kernel.Schedule
   , waitingText
   )
 import Lockstep.Kernel.Schedule qualified as Schedule
-import Lockstep.Projects (folderChangeWaiting)
+import Lockstep.Projects (folderChangeWaiting, openRunOwners)
 import Lockstep.Skills (seedSkills)
 import Lockstep.WorkQueue (Queue (..), loadQueue, nextEligible, queueCards, queueEdges)
 
@@ -314,9 +314,8 @@ were fixed, Nothing).
 writingRuns :: O.MonadOrville m => m (Map.Map ProjectId (Maybe Allocation))
 writingRuns = do
   active <- O.findEntitiesBy DB.runTable (O.where_ activeStages)
-  open <- O.findEntitiesBy DB.invocationTable (O.where_ openInvocations)
-  owners <- traverse (O.findEntity DB.runTable) (mapMaybe (E.invocationRunId . DB.entity) open)
-  pure (Map.fromListWith largerOf [(E.runProjectId r, E.runAllocation r) | r <- fmap DB.entity (active <> catMaybes owners)])
+  owners <- openRunOwners
+  pure (Map.fromListWith largerOf [(E.runProjectId r, E.runAllocation r) | r <- fmap DB.entity (active <> owners)])
  where
   largerOf a b = (largerAllocation <$> a <*> b) <|> a <|> b
 

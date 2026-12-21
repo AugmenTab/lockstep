@@ -82,8 +82,8 @@ stopId project = elementId 's' ("top-engineer-" <> T.unpack (identityText projec
 Polling yields to a submission. Stop supersedes an in-flight request and
 a losing revision gets the current forms back with an explicit refusal.
 -}
-engineerActions :: ProjectId -> Engineer.Engineer -> [DB.Entity Eng.Run] -> B.RelativeURL B.Get -> Maybe T.Text -> [Child grandparent]
-engineerActions project engineer runs origin problem =
+engineerActions :: ProjectId -> Engineer.Engineer -> Bool -> [DB.Entity Eng.Run] -> B.RelativeURL B.Get -> Maybe T.Text -> [Child grandparent]
+engineerActions project engineer writer runs origin problem =
   [ E.div
       ([classes "actions engineer-controls", A.id key, A.customAttribute "aria-live" "polite"] <> swapAttributes <> polling)
       ( [pill (if working then "working" else "paused") status]
@@ -98,16 +98,19 @@ engineerActions project engineer runs origin problem =
   intent = Engineer.engineerIntent engineer
   active = L.find (stageActive . Eng.runStage . DB.entity) runs
   working = isJust active
+  unconfirmed = writer && not working
   pending = maybe False (Eng.runStopRequested . DB.entity) active
   accepting = fmap (Eng.runStage . DB.entity) active == Just Engineering.Accepting
   status
+    | unconfirmed && intent == Idle = "Dispatch stopped. Process termination unconfirmed."
+    | unconfirmed = "Dispatch held. Process termination unconfirmed."
     | pending = "Stop requested. Waiting for termination."
     | accepting && intent == Idle = "Dispatch stopped. Acceptance is finishing."
     | working = intentLabel intent <> " · " <> maybe "" (stageLabel . Eng.runStage . DB.entity) active
     | intent == Idle && isJust (Engineer.engineerIntentBy engineer) = "Stopped"
     | otherwise = intentLabel intent
   actions
-    | pending || (accepting && intent == Idle) = []
+    | pending || ((unconfirmed || accepting) && intent == Idle) = []
     | otherwise = case intent of
         Idle | working -> [stop]
         Idle -> [act StartAction "primary" "Start the Engineer"]
@@ -198,7 +201,7 @@ engineerRow setting installation place state =
       , E.div [] (fmap (uncurry summaryRow) (roleRows setting installation engineer))
       , E.div
           [classes "actions"]
-          ( engineerActions project engineer (stateRuns state) Common.engineersLink Nothing
+          ( engineerActions project engineer (stateWriting state) (stateRuns state) Common.engineersLink Nothing
               <> [ move PriorityUp "Raise the priority of " "\8593"
                  , move PriorityDown "Lower the priority of " "\8595"
                  , E.a [classes "outline", A.href (Common.projectLink project)] [E.text "Open project"]

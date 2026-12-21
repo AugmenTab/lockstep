@@ -321,7 +321,7 @@ projectPageFrom origin problem view tab message =
           ]
       , E.div
           [classes "actions"]
-          ( engineerActions (projectKey view) (DB.entity (viewEngineer view)) (maybe [] (pure . summaryRun) (viewRun view)) origin problem
+          ( engineerActions (projectKey view) (DB.entity (viewEngineer view)) (viewInvocationOpen view) (maybe [] (pure . summaryRun) (viewRun view)) origin problem
               <> [ E.div [A.id (elementId 'p' "roject-status")] [statusBadge (projectState view)]
                  , E.a [classes "outline", A.href (Common.projectTalkLink (projectKey view))] [icon Chat, E.text (T.pack " Talk to Engineer")]
                  ]
