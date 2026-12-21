@@ -28,6 +28,18 @@ class Provider(unittest.TestCase):
                         self.assertIsNone(check(run))
                     self.assertEqual(check(run, final=True), reason)
 
+    def test_final_read_and_transport(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = runtime['Running'](folder, None, 0, tools=['list'])
+            check = runtime['forbidden_item']
+            self.assertEqual(check(run, final=True), 'unreadable stream')
+            path = Path(folder)/'events.jsonl'
+            failed = dict(type='mcp_tool_call', server='lockstep', tool='list', status='failed')
+            path.write_text(json.dumps(dict(type='item.completed', item=failed)))
+            self.assertEqual(check(run, final=True), 'MCP transport failure')
+            path.write_bytes(b'')
+            self.assertEqual(check(run, final=True), 'truncated stream')
+
     def test_bridge_with_controlled_responder(self):
         with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(1) as pool:
             root = Path(folder)

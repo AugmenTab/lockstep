@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+image=$(docker image inspect --format '{{.Id}}' lockstep-provider:r5)
+echo "Networkless Codex 0.177.4 fixture on $image with working-tree invoker and bridge"
+docker run \
+  --rm \
+  --network none \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,mode=1777 \
+  --tmpfs /auth:rw,mode=1777 \
+  --user 10001:10001 \
+  --workdir /tmp \
+  --env LOCKSTEP_PROVIDER=codex \
+  --volume "$PWD/runtime/provider/invoker:/opt/lockstep/invoker:ro" \
+  --volume "$PWD/runtime/provider/tool-bridge:/opt/lockstep/tool-bridge:ro" \
+  --volume "$PWD/test/codex_offline.py:/probe.py:ro" \
+  --entrypoint python3 "$image" /probe.py

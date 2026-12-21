@@ -39,7 +39,7 @@ statuses = do
     positive = "{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}"
     said ending = fmap (\s -> (signedIn s, signedInMethod s)) (signedInOf (Check "status-x" positive (Just ending)))
   assertEqual "a successful status is read" (Just (True, "claude.ai")) (said (EndedExited 0))
-  for_ [EndedExited 1, EndedExited 2, EndedCancelled, EndedTimedOut, EndedLost, EndedUnknown, EndedRefused "status"] $ \ending ->
+  for_ [EndedExited 1, EndedExited 2, EndedCancelled, EndedTimedOut, EndedLost, EndedUnknown, EndedIntegration "bridge", EndedRefused "status"] $ \ending ->
     assertBool "any other ending says nothing, however positive what it printed" (isNothing (said ending))
   assertBool "nor does one still running" (isNothing (signedInOf (Check "status-x" positive Nothing)))
   assertEqual

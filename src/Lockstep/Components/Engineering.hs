@@ -657,6 +657,7 @@ endingText ending =
     EndedCancelled -> "it was cancelled"
     EndedTimedOut -> "it took too long"
     EndedLost -> "the provider stopped while it ran"
+    EndedIntegration why -> why
     EndedRefused why -> "the provider refused it: " <> why
     EndedUnknown -> "its ending could not be read"
 
