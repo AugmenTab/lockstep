@@ -15,6 +15,8 @@ module Lockstep.Engine.Machinery
   , liveMachinery
   , Deadlines (..)
   , liveDeadlines
+  , invokeWith
+  , ToolPlace (..)
   , invokeLive
   , converseLive
   , CommitView (..)

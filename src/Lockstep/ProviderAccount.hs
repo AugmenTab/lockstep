@@ -23,6 +23,7 @@ module Lockstep.ProviderAccount
   , signedInOf
   , withoutEscapes
   , checkSignIn
+  , checkBridge
   , statusConfirms
   , signInConfirmed
   , AuthOperation (..)
@@ -54,7 +55,7 @@ import System.IO (FilePath)
 
 import Lockstep.Data.Schedule (ProviderAccount, accountRuntime)
 import Lockstep.Database qualified as DB
-import Lockstep.Effects.Provider (Ending (..), Exchange (..), Login (..), cancelInvocation, endingConfirmed, exchangeDirectory, invocationEnding, prepareLogin, prepareLogout, prepareStatus, rawOutput, removeInvocation, sendLoginCode)
+import Lockstep.Effects.Provider (Ending (..), Exchange (..), Login (..), cancelInvocation, endingConfirmed, exchangeDirectory, invocationEnding, prepareBridgeCheck, prepareLogin, prepareLogout, prepareStatus, rawOutput, removeInvocation, sendLoginCode)
 import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider, Runtime (..), mainRuntime, signInMatches)
 
 runtimeOf :: DB.Entity ProviderAccount -> Runtime
@@ -190,6 +191,23 @@ checkSignIn stateDirectory runtime kind = do
           check <- Check name . withoutEscapes <$> rawOutput exchange <*> invocationEnding exchange
           pure (Right (statusConfirms (runtimeProvider runtime) kind (signedInOf check)))
         else pure (Right False)
+
+checkBridge :: Runtime -> IO Bool
+checkBridge runtime = do
+  name <- freshName "bridge-"
+  let
+    exchange = exchangeOf runtime name
+  prepared <- prepareBridgeCheck exchange
+  case prepared of
+    Left _ -> pure False
+    Right () -> do
+      ended <- awaitEnding (50 :: Int) exchange
+      if ended
+        then do
+          outcome <- invocationEnding exchange
+          removeInvocation exchange
+          pure (outcome == Just (EndedExited 0))
+        else cancelInvocation exchange >> pure False
 
 {- | Whether a status says the CLI is signed in with the method the account
 is authorized for ('signInMatches'): a subscription account signed in to the

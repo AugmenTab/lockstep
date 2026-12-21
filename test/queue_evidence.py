@@ -59,6 +59,18 @@ class Preservation(unittest.TestCase):
                 self.assertEqual(json.loads(expected.read_text()),[dict(path=['engineering_run',key,'answer_revision'],
                     before=[],after=[None]) for key in before['engineering_run']])
                 command('compare',first,upgraded,'--allow',expected)
+                # Phase B changes only these two nullable fields on populated tables.
+                change("ALTER TABLE engineer ADD COLUMN defaults jsonb; "
+                       "ALTER TABLE provider_account ADD COLUMN incident text")
+                migrated = folder/'phase-b'
+                command('export',receipt,migrated)
+                delta = folder/'phase-b-delta'
+                api['save'](delta, [dict(path=[table,key,column], before=[], after=[None])
+                                   for table,column in [('engineer','defaults'),('provider_account','incident')]
+                                   for key in before[table]])
+                command('compare',upgraded,migrated,'--allow',delta)
+                compare(json.loads(upgraded.read_text()), json.loads(migrated.read_text()),
+                        json.loads(delta.read_text()))
                 for n,statement in enumerate([
                         "UPDATE work_unit SET acceptance='' WHERE queue_column='backlog'",
                         "DELETE FROM work_unit_dependency",
@@ -67,7 +79,7 @@ class Preservation(unittest.TestCase):
                     after = folder/str(n)
                     command('export',receipt,after)
                     with self.assertRaises(subprocess.CalledProcessError):
-                        command('compare',first,after,'--allow',expected)
+                        command('compare',upgraded,after,'--allow',delta)
                 replaced = json.loads(after.read_text())
                 with self.assertRaises(SystemExit):
                     compare(before,replaced,list(api['differences'](before,replaced)))

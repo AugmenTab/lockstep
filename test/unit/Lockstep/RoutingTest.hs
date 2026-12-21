@@ -113,7 +113,7 @@ tests =
           fmap S.configEffort configs @?= fmap (const (Just EffortHigh)) configs
           fmap S.configOptions configs @?= fmap (const Nothing) configs
           fmap S.configFallback configs @?= fmap (const Nothing) configs
-          fmap S.configOrigin configs @?= fmap (const (Just (T.pack "Installation default"))) configs
+          for_ configs $ \c -> assertBool "installation account" (contains "Account from Installation default" (S.configOrigin c))
     , testCase "one Engineer account overrides installation activities while deliberate activity choices win" $
         withFixture $ \f -> do
           let
@@ -166,9 +166,22 @@ tests =
           fmap S.configOptions implementation
             @?= Just (Just (Options (Just 400000) (Just 150000) Nothing Nothing (T.pack "Keep changes small.")))
           fmap S.configFallback implementation @?= Just (Just (mainId f))
-          fmap S.configOrigin implementation @?= Just (Just (T.pack "This project's setting (its Engineer's)"))
+          for_ ["Account from Installation default for", "Model from This project's setting", "Context from This project's setting", "Compaction from Installation default for", "Fallback from Installation default for"] $ \part -> assertBool part (contains part (implementation >>= S.configOrigin))
           fmap S.configAccount review @?= Just (mainId f)
-          fmap S.configOrigin review @?= Just (Just (T.pack "Installation default"))
+          assertBool "installation model" (contains "Model from Installation default" (review >>= S.configOrigin))
+    , testCase "effort alone leaves model and account origins intact and incompatible inherited output is explained" $
+        withFixture $ \f -> do
+          let
+            effortOnly = (override Planner) {S.overrideEffort = Just EffortHigh}
+            origin = configFor f [] (Just [effortOnly]) Planner >>= S.configOrigin
+            output = (override Planner) {S.overrideOptions = Just noOptions {optionOutputTokens = Just 8000}}
+            routed = (override Planner) {S.overrideAccount = Just (codexId f)}
+            inherited = configFor f [output] (Just [routed]) Planner
+          for_ ["Account from Installation default", "Model from Installation default", "Effort from This project's setting"] $ \part -> assertBool part (contains part origin)
+          fmap S.configOptions inherited @?= Just Nothing
+          assertBool "the omission is visible" (contains "output limit omitted" (inherited >>= S.configOrigin))
+          for_ (configFor f [] (Just [output {S.overrideAccount = Just (codexId f)}]) Planner) $ \c ->
+            assertBool "explicit unsupported output rejected" (not (L.null (configurationProblems (accounts f) c)))
     , testCase "a configuration whose account is gone, or whose provider lacks its model or option, is a problem before it is sent" $
         withFixture $ \f -> do
           let

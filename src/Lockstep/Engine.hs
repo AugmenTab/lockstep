@@ -141,6 +141,7 @@ import Lockstep.Capacity
   , effectiveRoles
   , effectiveSetting
   , engineerOf
+  , engineeringRoles
   , engineersInOrder
   , holdingDevelopment
   , leases
@@ -149,11 +150,11 @@ import Lockstep.Capacity
   , mainAccount
   , openInvocations
   , providerAccounts
+  , recordIntegrationIncident
   , recordProviderLimit
   , recordRefusal
   , recordSignInNeeded
   , releaseLease
-  , saveAccountOf
   , saveInstallationLimit
   , toVmAllocation
   )
@@ -192,7 +193,7 @@ import Lockstep.Effects.GitSupervisor
   , writeSnapshot
   )
 import Lockstep.Effects.Process (RunResult (..))
-import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
+import Lockstep.Effects.Provider (Ending (..), RoleRequest (..), instructionsAdded, invocationEnding)
 import Lockstep.Engine.Binding (currentBinding, runBindingProblem)
 import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..))
 import Lockstep.Engine.Prompts
@@ -490,6 +491,7 @@ settleOpen engine i = do
     (Just _, Nothing) -> pure False
     _ -> do
       ended <- confirmEnded (engineMachinery engine) (maybe SettleProvider (\r -> settleOf (E.runProjectId (DB.entity r)) invocation) owner) (E.invocationExchangeOf invocation)
+      receipt <- invocationEnding (E.invocationExchangeOf invocation)
       now <- Time.getCurrentTime
       let
         recorded = E.invocationUsage invocation
@@ -535,6 +537,13 @@ settleOpen engine i = do
                 , E.invocationCostMicros = endedCostMicros ended <|> E.invocationCostMicros current
                 }
             for_ owner (\r -> withRun (DB.entityKey r) counted)
+            -- The service may have stopped after the invoker settled and
+            -- before normal role settlement published the incident.
+            case receipt of
+              Just (EndedIntegration reason)
+                | E.invocationState invocation == E.InvocationRunning ->
+                    recordIntegrationIncident (E.invocationAccount invocation) (RoleIntegration reason Nothing)
+              _ -> pure ()
           pure True
         else do
           db engine . O.withTransaction $ do
@@ -1815,6 +1824,7 @@ chooseAccount engine primary fallback model = do
   case found of
     -- Admission says it no longer exists.
     Nothing -> pure (Right (primary, ""))
+    Just p | Just reason <- S.accountIncident (DB.entity p) -> pure (Left reason)
     Just p -> do
       ready <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entityKey p) (DB.entity p))
       let
@@ -1894,6 +1904,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         _ -> Nothing
     (outcome, detail) =
       case (roleEnding result, decoded) of
+        (RoleIntegration _ (Just d), _) -> (E.OutcomeUnsettled, d)
         (RoleUnsettled d, _) -> (E.OutcomeUnsettled, d)
         (_, _) | Just d <- overSpent -> (E.OutcomeOverLimit, d)
         (_, _) | overLimit -> (E.OutcomeOverLimit, "The run's token allowance was reached.")
@@ -1914,6 +1925,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         (RoleCancelled, _) -> (E.OutcomeCancelled, "")
         (RoleTimedOut, _) -> (E.OutcomeTimedOut, "The role did not finish within " <> T.pack (show (timeout `div` 60)) <> " minutes.")
         (RoleUncertain d, _) -> (E.OutcomeUncertain, d)
+        (RoleIntegration d Nothing, _) -> (E.OutcomeFailed, d)
         (RoleFailed d, _) -> (E.OutcomeFailed, d)
     answerText =
       case roleEnding result of
@@ -1945,10 +1957,10 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         , E.runUsageUnknown = E.runUsageUnknown current || not complete
         }
     -- The account's limits in a row: one more, or none once an invocation ends otherwise.
-    when (outcome == E.OutcomeFailed && T.isInfixOf "Codex integration failure:" detail) $
-      for_ account $ \a -> do
-        saveAccountOf a (\row -> row {S.accountIncident = Just "Codex tool integration failed. Check the runtime and bridge before releasing the hold in Settings.", S.accountHeldSince = Just now})
-        recordProviderWarning key "Codex tool integration failed. This account is held in Settings."
+    recordIntegrationIncident account (roleEnding result)
+    case roleEnding result of
+      RoleIntegration diagnostic _ -> recordProviderWarning key diagnostic
+      _ -> pure ()
     when signedOut $
       for_ account recordSignInNeeded
     case account of
@@ -2505,7 +2517,7 @@ rolesFor workspace project = do
     (Just e, Just m) -> do
       -- Each activity's Skills as they are now, fixed with the run.
       configured <- withSkills project (effectiveRoles setting accounts (Just (DB.entity e)) (DB.entityKey m))
-      pure $ case L.concatMap (configProblems accounts) configured of
+      pure $ case L.concatMap (configProblems accounts) (engineeringRoles configured) of
         [] -> Right configured
         problems -> Left (T.unwords problems <> " Change it in Settings → Model configuration, or connect the account.")
     _ -> pure (Left "The installation's provider account is not set up yet; try again in a moment.")

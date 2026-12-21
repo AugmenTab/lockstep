@@ -85,9 +85,9 @@ import Lockstep.Capacity
   , lockAccount
   , mainAccount
   , providerAccounts
+  , recordIntegrationIncident
   , recordProviderLimit
   , recordSignInNeeded
-  , saveAccountOf
   )
 import Lockstep.Data.BranchName (branchNameToText)
 import Lockstep.Data.Conversation
@@ -628,7 +628,7 @@ prepareChecked engine key reply = do
               chosen <- chooseAccount engine accountKey (config >>= S.configFallback) model
               case chosen of
                 Left reason -> pure (Waits reason)
-                Right (sendOn, note) -> db engine (admitReply (engineState engine) key (preparedBasis p) sendOn record {E.invocationAccount = Just sendOn, E.invocationDetail = note})
+                Right (sendOn, note) -> db engine (admitReply (engineState engine) key (preparedBasis p) sendOn record {E.invocationDetail = if activity == Planner then T.strip (note <> "\nPlan proposal using Planner routing and read-only conversation tools.") else note})
           case admitted of
             Waits reason -> waitingBecause engine key reason
             NotResent reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
@@ -674,6 +674,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
         _ -> Nothing
     (outcome, detail) =
       case roleEnding result of
+        RoleIntegration _ (Just d) -> (E.OutcomeUnsettled, d)
         RoleUnsettled d -> (E.OutcomeUnsettled, d)
         _ | Just d <- costOverrun (DB.entity invocation) (roleCostMicros result) -> (E.OutcomeOverLimit, d)
         _ | over usage -> (E.OutcomeOverLimit, "It used more than the " <> T.pack (show allowance) <> " tokens left of the reply's allowance, so it was cancelled.")
@@ -683,6 +684,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
         RoleCancelled -> (E.OutcomeCancelled, "Cancelled.")
         RoleTimedOut -> (E.OutcomeTimedOut, "The Engineer did not answer within " <> T.pack (show (timeout `div` 60)) <> " minutes.")
         RoleUncertain d -> (E.OutcomeUncertain, d)
+        RoleIntegration d Nothing -> (E.OutcomeFailed, d)
         RoleFailed d -> (E.OutcomeFailed, d)
     limited = outcome == E.OutcomeFailed && rateLimited detail
     signedOut = outcome == E.OutcomeFailed && signInRequired detail
@@ -700,9 +702,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
         , E.invocationReported = Just (E.usageReportOf (roleUsage result))
         , E.invocationCostMicros = roleCostMicros result
         }
-    when (outcome == E.OutcomeFailed && T.isInfixOf "Codex integration failure:" detail) $
-      for_ account $
-        \a -> saveAccountOf a (\row -> row {S.accountIncident = Just "Codex tool integration failed. Check the runtime and bridge before releasing the hold in Settings.", S.accountHeldSince = Just now})
+    recordIntegrationIncident account (roleEnding result)
     when signedOut (for_ account recordSignInNeeded)
     case account of
       Just _ | signedOut -> pure ()
