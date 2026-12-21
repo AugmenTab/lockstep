@@ -948,12 +948,12 @@ signInBrowser =
         , evaluate "stale_completion" "let form=q('#provider-status-codex form');let i=document.createElement('input');i.type='hidden';i.name='sign_in';i.value=old;form.append(i);form.requestSubmit()"
         , check "local_refusal" "q('#provider-account-codex .setting-result').textContent.includes('replaced') && copies===3 && q('#provider-gate-codex').textContent.includes('Sign-in not confirmed')"
         , check "auto_completed" "q('#provider-status-codex').textContent.includes('Yes') && !q('#provider-gate-codex').textContent.includes('Sign-in not confirmed') && !q('.device-code')"
-        , check "local_swap" "neighbor.isConnected && neighbor.value==='unsaved' && scrollY===offset && !!q('[hx-history=false]')"
+        , check "local_swap" "!q('.htmx-settling,.htmx-swapping,.htmx-request') && neighbor.isConnected && neighbor.value==='unsaved' && scrollY===offset && !!q('[hx-history=false]')"
         , begin "expires"
         , check "waiting" "copies===4"
         , check "expired" "!q('.device-code') && q('#provider-gate-codex').textContent.includes('Sign-in not confirmed') && q('#provider-status-codex button').textContent.includes('Check again')"
         , evaluate "claude" "q('#provider-account form[action$=\"/sign-in\"] button').click()"
-        , check "manual" "!!q('#provider-account input[name=code]')"
+        , check "manual" "!q('.htmx-settling,.htmx-swapping,.htmx-request') && !!q('#provider-account input[name=code]')"
         , evaluate "submit" "let field=q('#provider-account input[name=code]');field.value='fixture';field.form.requestSubmit()"
         , check "sent" "!q('#provider-account input[name=code]') && !!q('#provider-account-codex') && neighbor.isConnected"
         ]
@@ -1087,9 +1087,9 @@ incidentQueue =
     script fixture [(Planner, providerFailure "Which words? Codex integration failure: example")]
     independent <- started setup other question
     _ <- reaches setup independent Attention
-    decision <- addUnit setup other "Real question"
+    decisionUnit <- addUnit setup other "Real question"
     script fixture [(Planner, simpleContract "done" "test -f done.txt" "tests/done.sh" ["done.txt"]), (Implementer, answering (implementerJson "decision-needed" "Should this be translated?"))]
-    decisionRun <- started setup other decision
+    decisionRun <- started setup other decisionUnit
     _ <- reaches setup decisionRun Attention
     more <- addUnit setup other "Unrelated work"
     script fixture [(Planner, simpleContract "more" "test -f more.txt" "tests/more.sh" ["more.txt"]), (Implementer, candidate [("more.txt", "more")]), (Reviewer, accept)]

@@ -23,7 +23,7 @@ if sys.argv[1] == 'login':
         sys.exit(0)
     if number == 3:
         (root/'signed').unlink(missing_ok=True)
-        time.sleep(4)
+        time.sleep(6)
         sys.exit(1)
     for _ in range(600):
         if (root/'finish').exists():
