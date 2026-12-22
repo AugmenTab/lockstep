@@ -956,8 +956,17 @@ signInBrowser =
         , check "manual" "!q('.htmx-settling,.htmx-swapping,.htmx-request') && !!q('#provider-account input[name=code]')"
         , evaluate "submit" "let field=q('#provider-account input[name=code]');field.value='fixture';field.form.requestSubmit()"
         , check "sent" "!q('#provider-account input[name=code]') && !!q('#provider-account-codex') && neighbor.isConnected"
+        , browser "errors" [str "label" "page_error"]
         ]
-    void (Browser.drive steps)
+    observed <- Browser.drive steps
+    assertEqual "no page errors" [] [problem | ("page_error", problem) <- observed]
+    for_ steps $ \step ->
+      case step of
+        Aeson.Object fields | parseMaybe (.: "op") fields == Just ("wait_for" :: T.Text) ->
+          case parseMaybe (.: "label") fields of
+            Nothing -> assertFailure "unlabelled sign-in condition"
+            Just label -> assertEqual label ["true"] [value | (name, value) <- observed, name == label]
+        _ -> pure ()
     assertEqual "manual code reached only Claude" "fixture" =<< BS.readFile codeGiven
     assertBool "expired login leaves the gate closed" . isJust . (>>= S.accountSignInNeeded . DB.entity) =<< orville setup (accountOf account)
 
