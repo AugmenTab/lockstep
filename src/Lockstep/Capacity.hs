@@ -40,6 +40,7 @@ module Lockstep.Capacity
   , admitGated
   , lockAccount
   , recordIntegrationIncident
+  , storedOutcome
   , engineeringRoles
   , AccountUse (..)
   , accountUse
@@ -964,6 +965,13 @@ lockRoute selected invocation = do
 
 engineeringRoles :: [S.RoleConfig] -> [S.RoleConfig]
 engineeringRoles = L.filter (\c -> S.configRole c `L.elem` [Planner, Implementer, Reviewer])
+
+-- If the guest has not settled yet, recovery will see this invocation
+-- again. Persist publication in the same transaction, even if the person
+-- releases the account before the guest can be confirmed stopped.
+storedOutcome :: RoleEnding -> E.InvocationOutcome -> E.InvocationOutcome
+storedOutcome (RoleIntegration _ _) E.OutcomeUnsettled = E.OutcomeIntegration
+storedOutcome _ outcome = outcome
 
 -- Called inside settlement with the account already locked. Publication
 -- shares the installation lock taken before the claim's schedule snapshot.

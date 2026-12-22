@@ -28,7 +28,7 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
-import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
+import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory, renameFile)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
@@ -240,6 +240,8 @@ tests =
     , testCase "R5 review B2: the Bard's admission waits for a folder publication, its admitted call is never settled by the idle loop, and it keeps to what it reserved" bardShared
     , testCase "Phase B review: account-local device login, clipboard, replacement, expiry and Claude code in Chromium" signInBrowser
     , testCase "Phase B review: stdio service and guest executor authority" bridgeAuthority
+    , testCase "Phase B review: interrupted integration receipt is published once before guest settlement" (interruptedIncident False)
+    , testCase "Phase B review: late interrupted integration receipt is consumed despite an earlier unsettled transition" (interruptedIncident True)
     , testCase "Phase B review: account incident holds 41 Ready units across restart, recovery and Stop" incidentQueue
     , testCase "Phase B review: saved Engineer defaults, explicit review and read-only Planner proposal" savedRouting
     , testCase "R5 review B2: Codex usage is final only when every turn reported it validly; otherwise the answer is unused and the account waits, while another account's work goes on" codexUsageHonest
@@ -1060,6 +1062,78 @@ savedRouting =
     accepted <- reaches setup key Accepted
     assertEqual "bindings preserved" (fmap (fmap S.configAccount) (E.runRoles frozen)) (fmap (fmap S.configAccount) (E.runRoles accepted))
     assertEqual "saved accounts at dispatch" (fmap Just [codex, codex, codex, review]) . fmap E.invocationAccount =<< invocationsIn setup key
+
+-- Interrupt the service with the Planner still in flight. Its invoker can
+-- have settled before the guest, or supply the receipt on a later pass.
+interruptedIncident :: Bool -> Assertion
+interruptedIncident late =
+  withExchangeOf root . withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Interrupted bridge"
+    first <- addUnit setup project "Interrupted"
+    next <- addUnit setup project "Still ready"
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn codex Nothing True)
+    orville setup (configureEngineer project (Just [S.RoleOverride Planner Nothing Nothing (Just codex) Nothing Nothing]) Nothing)
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      restart = serviceRestart service >> void (applyFolders service)
+      confirming yes = atomicModifyIORef' (fixtureConfirms fixture) (const (yes, ()))
+      account = orville setup (accountOf codex) >>= maybe (assertFailure "missing account") (pure . DB.entity)
+    confirming False
+    planning <- newIORef False
+    script fixture [(Planner, waitingForCancel planning)]
+    key <- started setup project first
+    until' "Planner dispatched" (readIORef planning)
+    let
+      onlyCall = do
+        calls <- invocationsIn setup key
+        case calls of
+          [call] -> pure call
+          _ -> assertFailure "expected one invocation"
+    initial <- onlyCall
+    let
+      directory = root <> "/" <> T.unpack (E.invocationExchange initial)
+      publish = do
+        BS.writeFile (directory <> "/receipt") "{\"outcome\":\"integration-failed\",\"detail\":\"fixture bridge diagnostic\",\"settled\":true}"
+        renameFile (directory <> "/receipt") (directory <> "/exit.json")
+      checkCall state = do
+        call <- onlyCall
+        assertEqual "same invocation" (E.invocationExchange initial) (E.invocationExchange call)
+        assertBool "guest state independent of incident" (E.invocationState call == state)
+        assertEqual "durable publication" E.OutcomeIntegration (E.invocationOutcome call)
+        assertEqual "diagnostic recorded once" 1 (T.count "fixture bridge diagnostic" (E.invocationDetail call))
+        assertEqual "no invented usage" (Just E.UsageNone) (E.invocationReported call)
+        assertBool "run usage remains unknown" . E.runUsageUnknown =<< runOf setup key
+    createDirectoryIfMissing True directory
+    unless late publish
+    restart
+    when late $ do
+      assertEqual "initial recovery has no receipt" E.OutcomeUnsettled . E.invocationOutcome =<< onlyCall
+      assertEqual "no speculative hold" Nothing . S.accountIncident =<< account
+      publish
+      restart
+    checkCall E.InvocationUnsettled
+    held <- account
+    stamp <- maybe (assertFailure "receipt was lost") (pure . episodeText) (S.accountHeldSince held)
+    assertBool "account explains the failure" (maybe False (T.isInfixOf "fixture bridge diagnostic") (S.accountIncident held))
+    restart
+    assertEqual "another recovery preserves the hold generation" (S.accountHeldSince held) . S.accountHeldSince =<< account
+    when late $
+      assertEqual "acknowledge while guest remains unconfirmed" (Right ()) =<< orville setup (recoverHold codex stamp "" (pure (Right True)) (pure True))
+    confirming True
+    restart
+    checkCall E.InvocationSettled
+    if late
+      then assertEqual "acknowledged receipt stays consumed" Nothing . S.accountIncident =<< account
+      else do
+        assertEqual "unchanged hold after confirmation" (S.accountHeldSince held) . S.accountHeldSince =<< account
+        refused <- start setup project next
+        assertEqual "account still blocks dispatch after the global gate opens" (S.accountIncident held) (either Just (const Nothing) refused)
+    assertEqual "next unit untouched" Ready =<< columnOf setup next
+    assertBool "no other claim" . L.null =<< runsOf setup next
+ where
+  root = runtimeRoot "codex"
 
 incidentQueue :: Assertion
 incidentQueue =

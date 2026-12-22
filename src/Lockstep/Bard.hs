@@ -72,7 +72,7 @@ import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import Text.Show (show)
 import UnliftIO.Async qualified as Async
 
-import Lockstep.Capacity (admitGated, clearProviderLimit, configurationProblems, costOverrun, effectiveRoles, engineerOf, gateNow, installationLimit, lockAccount, mainAccount, providerAccounts, recordIntegrationIncident, recordProviderLimit, recordSignInNeeded)
+import Lockstep.Capacity (admitGated, clearProviderLimit, configurationProblems, costOverrun, effectiveRoles, engineerOf, gateNow, installationLimit, lockAccount, mainAccount, providerAccounts, recordIntegrationIncident, recordProviderLimit, recordSignInNeeded, storedOutcome)
 import Lockstep.Conversation (newSubmissionKey)
 import Lockstep.Data.Bard
   ( BardAnswer
@@ -842,7 +842,7 @@ write engine key briefing view (model, effort, skills) invocation = do
         _ -> Nothing
     (outcome, detail) =
       case roleEnding result of
-        RoleIntegration _ (Just d) -> (E.OutcomeUnsettled, d)
+        RoleIntegration diagnostic (Just d) -> (E.OutcomeUnsettled, diagnostic <> "\n" <> d)
         RoleUnsettled d -> (E.OutcomeUnsettled, d)
         _ | Just d <- costOverrun (DB.entity invocation) (roleCostMicros result) -> (E.OutcomeOverLimit, d)
         _
@@ -870,7 +870,7 @@ write engine key briefing view (model, effort, skills) invocation = do
     O.updateEntity DB.invocationTable (DB.entityKey invocation) $
       (withUsage usage (DB.entity invocation))
         { E.invocationState = if outcome == E.OutcomeUnsettled then E.InvocationUnsettled else E.InvocationSettled
-        , E.invocationOutcome = outcome
+        , E.invocationOutcome = storedOutcome (roleEnding result) outcome
         , -- What admission noted (a fallback, and why) is kept first.
           E.invocationDetail = T.unlines (L.filter (not . T.null) [E.invocationDetail (DB.entity invocation)] <> (detail : "" : "Activity:" : roleActivity result))
         , E.invocationAnswer = TE.decodeUtf8With lenientDecode . LBS.toStrict . Aeson.encode <$> raw

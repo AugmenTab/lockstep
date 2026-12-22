@@ -238,6 +238,10 @@ data InvocationOutcome
   | OutcomeUncertain
   | OutcomeFailed
   | OutcomeUnsettled
+  | {- | The trusted bridge receipt was published under the account lock.
+    The separate invocation state still tracks confirmation of termination.
+    -}
+    OutcomeIntegration
   | OutcomeInterrupted
   | OutcomeOverLimit
   | OutcomeUsageUnknown
@@ -255,6 +259,7 @@ invocationOutcomeText outcome =
       OutcomeUncertain -> "uncertain"
       OutcomeFailed -> "failed"
       OutcomeUnsettled -> "unsettled"
+      OutcomeIntegration -> "integration-failed"
       OutcomeInterrupted -> "interrupted"
       OutcomeOverLimit -> "over-limit"
       OutcomeUsageUnknown -> "usage-unknown"
