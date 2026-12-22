@@ -127,12 +127,15 @@ def compare(a, b, allowed=None, report=None):
             sys.exit('Duplicate source')
 
 
-def start_copy():
+def start_copy(rehearsal=False):
+    # The data directory lives on tmpfs. Keep the container alive across
+    # one clean PostgreSQL shutdown so the replay tests the same data.
+    command = ['sh', '-ec', 'docker-entrypoint.sh postgres; exec docker-entrypoint.sh postgres'] if rehearsal else []
     name = 'lockstep-evidence-'+uuid.uuid4().hex
     cid = run('docker','run','--rm','-d','--network','none','--name',name,
               '--label','lockstep.evidence='+name,'--tmpfs','/var/lib/postgresql/data:rw,mode=0700',
               '-e','POSTGRES_USER=lockstep','-e','POSTGRES_HOST_AUTH_METHOD=trust',
-              Path('scripts/lib/postgres-image').read_text().strip())
+              Path('scripts/lib/postgres-image').read_text().strip(), *command)
     try:
         for _ in range(60):
             if not sp.call(['docker','exec',cid,'pg_isready','-q','-h','127.0.0.1','-U','lockstep']):
@@ -161,12 +164,12 @@ def verify(receipt):
     return cid
 
 
-def restore(folder):
+def restore(folder, rehearsal=False):
     dump, = folder.glob('*.dump')
     digest = (folder/(dump.name+'.sha256')).read_text().split()
     if digest != [run('shasum','-a','256',str(dump)).split()[0],dump.name]:
         sys.exit('Backup digest mismatch')
-    receipt = start_copy()
+    receipt = start_copy(rehearsal)
     try:
         cid = verify(receipt)
         with dump.open('rb') as f:
@@ -262,10 +265,17 @@ def exercise(db, project, data, delta, folder):
     expected['project'][pid]['updated_at']=updated
     for c in delta['add']: expected['work_unit'][c['unit']]['updated_at']=updated
     compare(expected,snapshot(db,project))
-    run('docker','restart',db)
+    started = sql(db, 'select to_json(pg_postmaster_start_time())')
+    run('docker','exec','--user','postgres',db,'pg_ctl','-m','fast','-W','stop')
     for _ in range(60):
-        if not sp.call(['docker','exec',db,'pg_isready','-q','-U','lockstep']): break
         time.sleep(1)
+        try:
+            if sql(db, 'select to_json(pg_postmaster_start_time())') != started:
+                break
+        except sp.CalledProcessError:
+            continue
+    else:
+        sys.exit('Disposable PostgreSQL did not restart')
     compare(expected,snapshot(db,project))
     apply('COMMIT;')
     compare(expected,snapshot(db,project))
@@ -274,7 +284,7 @@ def exercise(db, project, data, delta, folder):
         save(receipt,dict(before=fingerprint(data),delta=fingerprint(delta),edges=ids,after=fingerprint(expected)))
 
 def rehearse(folder):
-    receipt = restore(folder)
+    receipt = restore(folder, rehearsal=True)
     try:
         project = receipt['project']
         data = export(receipt)

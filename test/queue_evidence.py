@@ -42,6 +42,18 @@ class Preservation(unittest.TestCase):
             receipt = folder/'receipt'
             def command(*args):
                 return api['run']('scripts/queue-evidence',*map(str,args))
+            # Rehearse a new transitive prerequisite on a disposable restore.
+            command('rehearse', folder)
+            delta = json.loads((folder/'delta.json').read_text())
+            units = before['work_unit']
+            backlog = sorted([k for k,v in units.items() if v['queue_column']=='backlog'],key=lambda k:units[k]['position'])
+            u,v = backlog[-1],backlog[0]
+            delta.update(reviewed=True,add=[dict(unit=u,requires=v,kind='technical',revision=units[u]['revision'],reason='synthetic test')])
+            (folder/'delta.json').write_text(json.dumps(delta))
+            command('rehearse',folder)
+            self.assertEqual(len(list(folder.glob('receipt-*.json'))),1)
+            command('rehearse',folder)
+            self.assertEqual(len(list(folder.glob('receipt-*.json'))),1)
             command('restore',folder,receipt)
             try:
                 cid = api['verify'](json.loads(receipt.read_text()))
