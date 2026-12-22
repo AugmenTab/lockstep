@@ -34,6 +34,7 @@ import Brigid.Types qualified as B
 import Data.Bifunctor (first)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Time qualified as Time
 import Data.Type.Equality (type (~))
 import Flipstone.Prelude
 import Network.HTTP.Types qualified as HTTP
@@ -217,7 +218,7 @@ engineerSettings :: Owner -> Lockstep Inherited
 engineerSettings owner = do
   setting <- effectiveSetting (DB.entityKey (ownerWorkspace owner))
   vm <- getConfig (Config.vmAllocation . Config.serverConfig)
-  Inherited setting (fromVmAllocation vm) <$> providerAccounts <*> allSkills <*> allSkillsOff
+  Inherited setting (fromVmAllocation vm) <$> providerAccounts <*> allSkills <*> allSkillsOff <*> liftIO Time.getCurrentTime
 
 -- | The owner's home directory on the host, for paths written with @~@.
 hostHome :: Lockstep (Maybe T.Text)

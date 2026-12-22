@@ -142,6 +142,7 @@ data ProviderAccount
   {- ^ when the provider refused its sign-in: nothing is sent until a person
   has signed in again (and says so: Settings' Check again)
   -}
+  , accountIncident :: Maybe T.Text
   , accountHeldSince :: Maybe Time.UTCTime
   {- ^ when the provider had said it reached a limit
   'Lockstep.Kernel.Schedule.strikesBeforePerson' times in a row: nothing is
@@ -215,6 +216,7 @@ accountUnavailable now account
   | isJust (accountDisconnectedAt account) = Just (T.pack "the account " <> accountLabel account <> T.pack " was disconnected")
   | Left reason <- authSupported (accountProvider account) (accountAuth account) = Just reason
   | isJust (accountSignInNeeded account) = Just (T.pack "the account " <> accountLabel account <> T.pack " needs to be signed in again")
+  | Just incident <- accountIncident account = Just incident
   | isJust (accountHeldSince account) = Just (T.pack "the account " <> accountLabel account <> T.pack " is held after repeated limits")
   | Just until' <- accountCooldownUntil account, until' > now = Just (T.pack "the account " <> accountLabel account <> T.pack " is resting after a limit")
   | otherwise = Nothing
@@ -232,6 +234,7 @@ newAccount name label provider auth now =
     , accountAllowance = Nothing
     , accountAllowanceSince = now
     , accountSignInNeeded = Nothing
+    , accountIncident = Nothing
     , accountHeldSince = Nothing
     , accountProvider = provider
     , accountAuth = auth

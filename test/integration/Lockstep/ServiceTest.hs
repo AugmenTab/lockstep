@@ -14,6 +14,7 @@ import Data.List qualified as L
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Traversable (for)
 import Flipstone.Prelude
 import Network.HTTP.Types qualified as HTTP
 import Orville.PostgreSQL qualified as O
@@ -86,6 +87,7 @@ tests =
     , testCase "the previous Lockstep's database is refused and left untouched" legacyDatabase
     , testCase "a migration that would drop or retype stored data is refused" destructiveMigration
     , testCase "an R3 database is upgraded keeping its runs, their usage and the Work Queue" r3Upgrade
+    , testCase "Phase B review: migrate 42 fixture units with only the two nullable additions" providerUpgrade
     , testCase "an R4 database is upgraded keeping its conversation, plan, Inbox, runs and usage, with R5's additions at their defaults" r4Upgrade
     ]
 
@@ -440,6 +442,40 @@ destructiveMigration = do
           (RawSql.fromString "SELECT data_type::text AS kind FROM information_schema.columns WHERE table_name = 'human' AND column_name = 'display_name'")
           (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.unboundedTextField "kind")))
     kept @?= [T.pack "text"]
+
+-- Run the production migrator on the 42-unit data. The exporter fixture's
+-- minimal post-R4 table stubs are replaced here by real Orville relations.
+providerUpgrade :: Assertion
+providerUpgrade = do
+  admin <- requireAdmin
+  withFreshDatabase admin $ \database -> do
+    pool <- adminPool admin database
+    original <- dumpStatements "test/fixtures/r4-database.sql"
+    fixture <- TE.decodeUtf8 <$> BS.readFile "test/fixtures/queue-evidence.sql"
+    loadStatements pool (original <> sqlStatements (T.unpack (fst (T.breakOn (T.pack "-- Supply the post-R4") fixture))))
+    upgraded <- O.runOrville pool migrate
+    assertBool "real tables on the R4 data" (upgraded == Right ())
+    -- Reconstruct the pre-B schema on this throwaway database only.
+    adminExecute admin database "ALTER TABLE engineer DROP COLUMN defaults"
+    adminExecute admin database "ALTER TABLE provider_account DROP COLUMN incident"
+    tables <- tableNames pool
+    let
+      snapshot = for tables $ \table ->
+        rowsOf pool ("SELECT to_jsonb(t)::text AS row FROM " <> T.unpack table <> " t ORDER BY 1")
+    rowsOf pool "SELECT count(*)::text AS row FROM work_unit" >>= (@?= [T.pack "42"])
+    before <- snapshot
+    applied <- O.runOrville pool migrate
+    assertBool "upgrade succeeds" (applied == Right ())
+    tableNames pool >>= (@?= tables)
+    for_ (L.zip tables before) $ \(table, old) -> do
+      let
+        column = L.lookup (T.unpack table) [("engineer", "defaults"), ("provider_account", "incident")]
+        relation = T.unpack table
+        omit = maybe "" (\field -> " - '" <> field <> "'") column
+      for_ column $ \field ->
+        rowsOf pool ("SELECT count(*)::text AS row FROM " <> relation <> " WHERE " <> field <> " IS NOT NULL") >>= (@?= [T.pack "0"])
+      after <- rowsOf pool ("SELECT (to_jsonb(t)" <> omit <> ")::text AS row FROM " <> relation <> " t ORDER BY 1")
+      assertBool ("all prior values preserved in " <> relation) (old == after)
 
 {- | A database R3 left (test/fixtures/r3-database.sql: R3's own test of two
 Work Units engineered in turn, dumped with @pg_dump --inserts@) is migrated

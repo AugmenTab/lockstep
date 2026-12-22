@@ -95,6 +95,7 @@ tests =
           let
             html = render account Nothing (Just (signIn plain Nothing))
           assertBool "the address is a link" (T.pack "href=\"https://auth.openai.com/codex/device\"" `T.isInfixOf` html)
+          occurrences "class=\"copy-device\"" html @?= 1
           assertBool "the code is shown" (T.pack "1RS1-KHEB2" `T.isInfixOf` html)
     , testCase "a sign-in that has not printed its address yet: the panel refreshes and shows what was printed" $
         panel Nothing (Just (signIn (T.pack "Opening browser to sign in\8230") Nothing)) $ \html -> do

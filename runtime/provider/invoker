@@ -12,7 +12,7 @@
 # /exchange/invocations/<id>/ the service prepares:
 #
 #   request.json   what to run (written last, by rename):
-#                  {"v":1,"kind":"run"|"status"|"login"|"logout","provider":..., ...}
+#                  {"v":1,"kind":"run"|"status"|"login"|"logout"|"bridge-check","provider":..., ...}
 #                  A run names how the account is authorized to pay ("auth": "subscription" or
 #                  "metered"); before it starts, the CLI's own status must say it is signed in with
 #                  that method (method_matches), or it is refused, never run.
@@ -29,6 +29,7 @@
 #   exit.json      how it ended, written only once every process it started is confirmed gone
 #                  ("settled": true): {"outcome":"exited","code":N} | {"outcome":"cancelled"} |
 #                  {"outcome":"timed-out"} | {"outcome":"lost"} | {"outcome":"refused","detail":...}
+#                  | {"outcome":"integration-failed","detail":...}
 #                  An invocation whose processes do not end has no exit.json: the service keeps
 #                  it quarantined.
 #
@@ -44,8 +45,8 @@
 # Neither CLI gets a tool of its own: Claude Code reads no settings file (--restricted) and has no
 # built-in tool (--tools ""); Codex reads no config.toml or rules (--ignore-user-config,
 # --ignore-rules), is given a model catalog without its shell, patch, agent and JavaScript tools,
-# and has every other native feature turned off. The tool bridge (Lockstep's tools, answered by the
-# service) is the only tool either has. A Codex run whose stream shows anything else in use
+# and has native execution disabled. Codex can still advertise resource helpers. Only operations
+# on the Lockstep bridge are authorized. A Codex run whose stream shows anything else in use
 # (a command, a file change, a web search, another agent, a question for a person) is stopped at
 # once and refused (CODEX_ALLOWED).
 import json
@@ -55,6 +56,7 @@ import signal
 import subprocess
 import sys
 import time
+import tempfile
 
 ROOT = os.environ.get("LOCKSTEP_EXCHANGE_ROOT", "/exchange/invocations")
 PROVIDER = os.environ.get("LOCKSTEP_PROVIDER", "claude-code")
@@ -70,8 +72,8 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VERBOSITIES = ("low", "medium", "high")
 BUDGET = re.compile(r"[0-9]{1,6}\.[0-9]{6}")
 STDERR_LIMIT = 1024 * 1024
-# Codex's native features, every one off: only the tool bridge's tools remain.
-CODEX_DISABLED = ("shell_tool", "unified_exec", "view_image", "image_generation", "apps", "plugins", "hooks",
+# Disable native features independently of the stream and service authority checks.
+CODEX_DISABLED = ("mcp_lazy_stdio_startup", "shell_tool", "unified_exec", "view_image", "image_generation", "apps", "plugins", "hooks",
                   "browser_use", "browser_use_external", "computer_use", "in_app_browser", "multi_agent",
                   "multi_agent_v2", "goals", "memories", "tool_suggest", "code_mode_host", "sleep_tool",
                   "skill_mcp_dependency_install", "remote_plugin", "shell_snapshot", "workspace_dependencies",
@@ -246,11 +248,18 @@ def codex_argv(directory, request):
         channel = os.path.join(directory, "channel")
         config += [
             ("mcp_servers.lockstep.command", toml(BRIDGE)),
+            ("mcp_servers.lockstep.required", "true"),
+            ("mcp_servers.lockstep.enabled_tools", toml(tools)),
             ("mcp_servers.lockstep.args", toml(["--channel", channel, "--tools", ",".join(tools)])),
             ("mcp_servers.lockstep.default_tools_approval_mode", toml("approve")),
             ("mcp_servers.lockstep.startup_timeout_sec", "30"),
             ("mcp_servers.lockstep.tool_timeout_sec", "1800"),
         ]
+    # The CLI also advertises its own MCP resource helpers under server "codex".
+    # They are not Lockstep operations. Name the actual namespace explicitly.
+    policy = ("Call only these tools directly: " + ", ".join("mcp__lockstep." + t for t in tools)
+              if tools else "Do not call any tools")
+    system += "\n" + policy + ". Never use native tools or MCP resource discovery (list_mcp_resources, list_mcp_resource_templates, read_mcp_resource)."
     config.append(("developer_instructions", toml(system)))
     if effort is not None:
         config.append(("model_reasoning_effort", toml(effort)))
@@ -380,7 +389,7 @@ def sign_in_problem(auth, name):
 
 
 class Running:
-    def __init__(self, directory, process, deadline, stdin=None, watch=False):
+    def __init__(self, directory, process, deadline, stdin=None, watch=False, tools=()):
         self.directory = directory
         self.process = process
         self.deadline = deadline
@@ -389,6 +398,7 @@ class Running:
         self.detail = None
         # A Codex run's stream is read as it grows (watch): a native tool in use stops it.
         self.watch = watch
+        self.tools = tuple(tools)
         self.read = 0
         self.partial = b""
 
@@ -437,6 +447,8 @@ def start(directory):
                 argv, problem = None, "sign-in: " + unsigned
         if argv is not None:
             stdin = open(os.path.join(directory, "prompt.txt"), "rb")
+    elif kind == "bridge-check" and PROVIDER == "codex":
+        argv, problem = [sys.executable, os.path.abspath(__file__), "bridge-check"], None
     elif kind in ("status", "login", "logout"):
         argv, problem = auth_argv(kind, request)
         if kind == "login" and PROVIDER != "codex":
@@ -460,31 +472,52 @@ def start(directory):
     write_json(directory, "started.json", {"pid": process.pid})
     return Running(directory, process, time.monotonic() + timeout,
                    process.stdin if stdin == subprocess.PIPE else None,
-                   watch=(kind == "run" and PROVIDER == "codex"))
+                   watch=(kind == "run" and PROVIDER == "codex"), tools=request.get("tools", []) if kind == "run" else ())
 
 
-def forbidden_item(running):
-    """The native tool a Codex run's stream shows in use since the last look, or None."""
+def forbidden_item(running, final=False):
+    """Return a redacted refusal for unauthorized or unrecognized activity."""
     path = os.path.join(running.directory, "events.jsonl")
     try:
         with open(path, "rb") as f:
             f.seek(running.read)
             chunk = f.read()
+            if os.fstat(f.fileno()).st_size < running.read:
+                return "truncated stream"
     except OSError:
-        return None
+        return "unreadable stream"
     running.read += len(chunk)
     lines = (running.partial + chunk).split(b"\n")
     running.partial = lines.pop()
+    if final and running.partial:
+        lines.append(running.partial)
+        running.partial = b""
     for line in lines:
         try:
             event = json.loads(line)
         except ValueError:
-            continue
-        item = event.get("item") if isinstance(event, dict) else None
-        if isinstance(item, dict) and item.get("type") not in CODEX_ALLOWED:
-            return str(item.get("type"))[:64]
-        if isinstance(item, dict) and item.get("type") == "mcp_tool_call" and item.get("server") not in (None, "lockstep"):
-            return "mcp_tool_call of " + str(item.get("server"))[:64]
+            return "malformed stream"
+        if not isinstance(event, dict):
+            return "unknown envelope"
+        if event.get("type") not in ("item.started", "item.updated", "item.completed"):
+            if event.get("type") in ("thread.started", "turn.started", "turn.completed", "turn.failed", "error") and "item" not in event:
+                continue
+            return "unknown envelope"
+        item = event.get("item")
+        kind = item.get("type") if isinstance(item, dict) else None
+        if kind in ("command_execution", "file_change", "web_search"):
+            return "prohibited native tool " + kind
+        if kind not in CODEX_ALLOWED:
+            return "unknown stream item"
+        if kind == "mcp_tool_call":
+            if item.get("server") != "lockstep":
+                return "unauthorized MCP server " + ("codex" if item.get("server") == "codex" else "(unknown)")
+            if item.get("tool") not in running.tools:
+                return "unauthorized MCP tool"
+            # MCP isError is an ordinary operation result. A transport failure
+            # has no result. Never classify by matching the returned tool text.
+            if item.get("status") == "failed" and not isinstance(item.get("result"), dict):
+                return "MCP transport failure"
     return None
 
 
@@ -608,8 +641,8 @@ def tend(running, own_groups, others):
     if running.process.poll() is None:
         native = forbidden_item(running) if running.watch and running.outcome is None else None
         if native is not None:
-            running.outcome = "refused"
-            running.detail = "Codex used a native tool (" + native + "), which Lockstep does not allow; the run was stopped."
+            running.outcome = "integration-failed"
+            running.detail = "Codex integration failure: " + native
         elif os.path.exists(os.path.join(directory, "cancel")):
             running.outcome = "cancelled"
         elif time.monotonic() > running.deadline:
@@ -620,10 +653,10 @@ def tend(running, own_groups, others):
             return False
     elif running.watch and running.outcome is None:
         # It ended by itself: what it did before it ended is judged all the same.
-        native = forbidden_item(running)
+        native = forbidden_item(running, final=True)
         if native is not None:
-            running.outcome = "refused"
-            running.detail = "Codex used a native tool (" + native + "), which Lockstep does not allow; nothing it said is used."
+            running.outcome = "integration-failed"
+            running.detail = "Codex integration failure: " + native
     try:
         # The whole process group, including any tool bridge left behind.
         os.killpg(running.process.pid, signal.SIGKILL)
@@ -633,6 +666,11 @@ def tend(running, own_groups, others):
         # Not yet confirmed: no receipt, so the service keeps it quarantined; looked at again.
         return False
     path = os.path.join(directory, "stderr.txt")
+    if running.watch and running.outcome is None and running.process.returncode and not running.read:
+        with open(path, "rb") as stderr:
+            if b"required MCP servers failed to initialize: lockstep:" in stderr.read(STDERR_LIMIT):
+                running.outcome = "integration-failed"
+                running.detail = "Codex integration failure: required Lockstep bridge did not initialize"
     if os.path.getsize(path) > STDERR_LIMIT:
         os.truncate(path, STDERR_LIMIT)
     if running.outcome is None:
@@ -661,7 +699,39 @@ def relay(previous):
     return subprocess.Popen([EGRESS, "relay", "--listen", RELAY, "--to", socket_path])
 
 
+def bridge_check():
+    """Verify the generated CLI configuration and stdio discovery without a model or credentials."""
+    with tempfile.TemporaryDirectory() as root:
+        for sub in ("requests", "results"):
+            os.makedirs(os.path.join(root, "channel", sub))
+        env = dict(HOME=root, CODEX_HOME=root, PATH="/usr/local/bin:/usr/bin:/bin", LANG="C.UTF-8")
+        for tools in (list(TOOLS[:3]), list(TOOLS)):
+            argv, _, problem = codex_argv(root, dict(model="gpt-6.3-astra", tools=tools,
+                                                     system="Check", schema={"type": "object"}))
+            if problem:
+                return 1
+            def run(command, data=""):
+                return subprocess.run(command, input=data, text=True, capture_output=True, env=env,
+                                      cwd=root, timeout=8, check=True).stdout
+            servers = json.loads(run([CODEX, "mcp", "list", "--json"] + argv[argv.index("-c"):-1]))
+            if len(servers) != 1 or servers[0]["name"] != "lockstep" or not servers[0]["enabled"]:
+                return 1
+            transport = servers[0]["transport"]
+            if transport["command"] != BRIDGE or transport["args"] != [
+                    "--channel", os.path.join(root, "channel"), "--tools", ",".join(tools)]:
+                return 1
+            messages = [dict(jsonrpc="2.0", id=i, method=m, params={})
+                        for i, m in enumerate(("initialize", "tools/list"))]
+            replies = run([BRIDGE] + transport["args"], "".join(json.dumps(m)+"\n" for m in messages))
+            hello, listed = [json.loads(line)["result"] for line in replies.splitlines()]
+            if hello["serverInfo"]["name"] != "lockstep" or [t["name"] for t in listed["tools"]] != tools:
+                return 1
+    return 0
+
+
 def main():
+    if sys.argv[1:] == ["bridge-check"]:
+        return bridge_check()
     if sys.argv[1:] == ["codex-status"]:
         return codex_status()
     if PROVIDER not in ("claude-code", "codex"):

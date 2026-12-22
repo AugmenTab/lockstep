@@ -15,6 +15,7 @@ import Data.Aeson ((.:))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List qualified as L
@@ -27,7 +28,7 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
-import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory)
+import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory, renameFile)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
@@ -45,6 +46,7 @@ import Lockstep.BrowserSmokeTest qualified as Browser
 import Lockstep.Capacity
   ( AccountUse (..)
   , Authority (..)
+  , EngineerState (..)
   , ScheduleView (..)
   , Spend (..)
   , accountNeedsPerson
@@ -52,6 +54,7 @@ import Lockstep.Capacity
   , accountSpend
   , accountUse
   , addAccount
+  , admitInvocation
   , beginAuthChange
   , claimLease
   , configureEngineer
@@ -65,6 +68,7 @@ import Lockstep.Capacity
   , lockAccount
   , mainAccount
   , publishAuthChange
+  , recoverHold
   , releaseLease
   , releaseProviderHold
   , saveAccount
@@ -234,6 +238,12 @@ tests =
     , testCase "R5: metered spending needs a daily limit, carries its bound, counts what it cost, and stops at an unknown cost until authorized again" meteredAuthority
     , testCase "R5 review B1: a new account sends nothing until its method is confirmed; another method is held for a person; credentials change only while nothing runs on it" signInAuthority
     , testCase "R5 review B2: the Bard's admission waits for a folder publication, its admitted call is never settled by the idle loop, and it keeps to what it reserved" bardShared
+    , testCase "Phase B review: account-local device login, clipboard, replacement, expiry and Claude code in Chromium" signInBrowser
+    , testCase "Phase B review: stdio service and guest executor authority" bridgeAuthority
+    , testCase "Phase B review: interrupted integration receipt is published once before guest settlement" (interruptedIncident False)
+    , testCase "Phase B review: late interrupted integration receipt is consumed despite an earlier unsettled transition" (interruptedIncident True)
+    , testCase "Phase B review: account incident holds 41 Ready units across restart, recovery and Stop" incidentQueue
+    , testCase "Phase B review: saved Engineer defaults, explicit review and read-only Planner proposal" savedRouting
     , testCase "R5 review B2: Codex usage is final only when every turn reported it validly; otherwise the answer is unused and the account waits, while another account's work goes on" codexUsageHonest
     , testCase "R5 review B3: a reply, a plan and a briefing follow the same fallback policy as a run; explicit Off, an invalid fallback or an explicit incompatible model makes it wait, saying why" fallbackEverywhere
     , testCase "R5 review B5: a briefing gives whole events that fit and covers only those, says what it left out, never covers a late commit; first check-ins at once, failed and cancelled briefings, and all projects with per-project checkpoints and sources; a briefing saved before covers were kept is readable but never checked in" bardBoundaries
@@ -908,6 +918,299 @@ startRules =
     for_ [key, otherKey] $ \k -> do
       orville setup (requestStop k)
       reaches setup k Stopped
+
+signInBrowser :: Assertion
+signInBrowser =
+  withEngine $ \setup -> withInvoker authStandIn $ withCodex $ do
+    for_ [holdStatus, holdLogin, holdLogout, statusSaid, codeGiven] removePathForcibly
+    BS.writeFile statusSaid signedIn'
+    account <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    o <- owner setup
+    grant <- orville setup (mintLaunchGrant o)
+    let
+      browser = Browser.step
+      str = Browser.str
+      check label expression = browser "wait_for" [str "label" label, str "expression" expression]
+      evaluate label expression = browser "eval" [str "label" label, str "expression" (expression <> ";true")]
+      open label path = browser "open" [str "label" label, str "url" ("http://127.0.0.1:" <> show (servicePort (setupService setup)) <> path)]
+      begin label = evaluate label "q('#provider-account-codex form[action$=\"/sign-in\"] button').click()"
+      steps =
+        [ open "session" ("/session/new#" <> T.unpack grant)
+        , check "session_ready" "location.hash === ''"
+        , open "providers" "/settings/providers"
+        , evaluate "clipboard" "window.q=s=>document.querySelector(s);window.copies=0;Object.defineProperty(navigator,'clipboard',{value:{writeText:t=>{if(t!==q('.device-code pre').textContent)throw Error('wrong selection');copies++;return copies===1?Promise.reject(Error()):new Promise(r=>window.confirmCopy=r)}}});window.neighbor=q('input[name=account_label]');neighbor.value='unsaved';window.scrollTo(0,180);window.offset=scrollY"
+        , begin "device"
+        , check "denied_selectable" "copies===1 && q('.copy-result').textContent.includes('manually') && getComputedStyle(q('.device-code pre')).userSelect!=='none'"
+        , evaluate "same_attempt" "window.old=q('.device-code').dataset.attempt;htmx.trigger(q('.device-code'),'htmx:load',{elt:q('.device-code')});q('.copy-device').click()"
+        , check "unconfirmed" "copies===2 && !q('.copy-result').textContent.includes('Copied')"
+        , evaluate "confirm" "confirmCopy()"
+        , check "confirmed" "q('.copy-result').textContent==='Copied'"
+        , begin "replacement"
+        , check "another_attempt" "copies===3 && q('.device-code').dataset.attempt!==old"
+        , evaluate "stale_completion" "let form=q('#provider-status-codex form');let i=document.createElement('input');i.type='hidden';i.name='sign_in';i.value=old;form.append(i);form.requestSubmit()"
+        , check "local_refusal" "q('#provider-account-codex .setting-result').textContent.includes('replaced') && copies===3 && q('#provider-gate-codex').textContent.includes('Sign-in not confirmed')"
+        , check "auto_completed" "q('#provider-status-codex').textContent.includes('Yes') && !q('#provider-gate-codex').textContent.includes('Sign-in not confirmed') && !q('.device-code')"
+        , check "local_swap" "!q('.htmx-settling,.htmx-swapping,.htmx-request') && neighbor.isConnected && neighbor.value==='unsaved' && scrollY===offset && !!q('[hx-history=false]')"
+        , begin "expires"
+        , check "waiting" "copies===4"
+        , check "expired" "!q('.device-code') && q('#provider-gate-codex').textContent.includes('Sign-in not confirmed') && q('#provider-status-codex button').textContent.includes('Check again')"
+        , evaluate "claude" "q('#provider-account form[action$=\"/sign-in\"] button').click()"
+        , check "manual" "!q('.htmx-settling,.htmx-swapping,.htmx-request') && !!q('#provider-account input[name=code]')"
+        , evaluate "submit" "let field=q('#provider-account input[name=code]');field.value='fixture';field.form.requestSubmit()"
+        , check "sent" "!q('#provider-account input[name=code]') && !!q('#provider-account-codex') && neighbor.isConnected"
+        , browser "errors" [str "label" "page_error"]
+        ]
+    observed <- Browser.drive steps
+    assertEqual "no page errors" [] [problem | ("page_error", problem) <- observed]
+    for_ steps $ \step ->
+      case step of
+        Aeson.Object fields | parseMaybe (.: "op") fields == Just ("wait_for" :: T.Text) ->
+          case parseMaybe (.: "label") fields of
+            Nothing -> assertFailure "unlabelled sign-in condition"
+            Just label -> assertEqual label ["true"] [value | (name, value) <- observed, name == label]
+        _ -> pure ()
+    assertEqual "manual code reached only Claude" "fixture" =<< BS.readFile codeGiven
+    assertBool "expired login leaves the gate closed" . isJust . (>>= S.accountSignInNeeded . DB.entity) =<< orville setup (accountOf account)
+
+bridgeAuthority :: Assertion
+bridgeAuthority =
+  withEngine $ \setup -> withCodex $ do
+    (project, _) <- readyProject setup "Bridge"
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn codex Nothing True)
+    orville setup (configureEngineer project (Just [S.RoleOverride role Nothing Nothing (Just codex) Nothing Nothing | role <- [Conversation, Planner, Implementer, Reviewer]]) Nothing)
+    let
+      responses :: [(T.Text, Aeson.Value)]
+      responses =
+        [ ("empty", engineerAnswer "Empty." [])
+        , ("plan", contractJson (contract [("done", "grep -q fixture-marker done.txt")] [("tests/done.sh", "# protected\n")] ["done.txt"]))
+        , ("implement", implementerJson "candidate" "")
+        , ("review", reviewJson "accept" [])
+        , ("accepted", engineerAnswer "Done." [])
+        ]
+      converse submission = do
+        _ <- talkTo setup project "send" [("body", "Inspect this commit"), ("submission", submission)]
+        reply <- lastReply =<< replied setup project ProjectThread
+        assertEqual (T.unpack (messageDetail (DB.entity reply))) (replyText ReplyAnswered) (stateIn reply)
+    BS.writeFile (codexTest <> "/signed") ""
+    BS.writeFile (codexTest <> "/answers") (BS.intercalate "\n" (fmap (LBS.toStrict . Aeson.encode) responses))
+    throughExchange (setupFixture setup)
+    converse "empty"
+    unit <- addUnit setup project "Guest operations"
+    key <- started setup project unit
+    _ <- reaches setup key Accepted
+    assertEqual "one settled invocation per role" [Planner, Implementer, Reviewer] . fmap E.invocationRole =<< invocationsIn setup key
+    converse "accepted"
+    BS.writeFile (codexTest <> "/foreign") ""
+    denied <- addUnit setup project "Foreign operation"
+    refused <- started setup project denied
+    _ <- reaches setup refused Attention
+    assertBool "foreign call settled once" . (== [E.InvocationSettled]) . fmap E.invocationState =<< invocationsIn setup refused
+    incident <- orville setup (accountOf codex)
+    assertBool "trusted receipt reached the account" (maybe False (T.isInfixOf "unauthorized MCP server codex") (incident >>= S.accountIncident . DB.entity))
+
+savedRouting :: Assertion
+savedRouting =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Saved routing"
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    review <- orville setup (addAccount "review" "Review" ClaudeCode Subscription) >>= either (assertFailure . T.unpack) pure
+    for_ [codex, review] $ \a -> orville setup (settleSignIn a Nothing True)
+    orville setup (saveAccount (\a -> a {S.accountSignInNeeded = Just (S.accountAllowanceSince a)}))
+    let
+      fixture = setupFixture setup
+      save = post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/engineer")
+      fields = [("default_account", T.unpack (identityText codex)), ("account_reviewer", T.unpack (identityText review)), ("account_conversation", T.unpack (identityText review))]
+    assertEqual "saved" 303 . replyStatus =<< save fields
+    preview <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/settings")
+    for_ ["Account from Engineer default", "Account from This project", "Work Codex", "Review", "gpt-6.3-astra"] $ \part ->
+      assertBool "saved routing shown" (part `T.isInfixOf` replyBody preview)
+    missing <- save [("default_account", "00000000-0000-0000-0000-000000000000")]
+    assertBool "missing account refused" (replyStatus missing >= 400)
+    approvesRequirements setup project "# Routing\n\nPrint a greeting."
+    script fixture [(Conversation, answering (Aeson.object ["summary" Aeson..= ("One unit." :: T.Text), "units" Aeson..= [planUnitJson "one" "1" "Print it" []]]))]
+    _ <- talkTo setup project "ask-plan" [("submission", "route-plan")]
+    plan <- lastReply =<< replied setup project ProjectThread
+    calls <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just (DB.entityKey plan)))))
+    assertEqual "Planner account even though the conversation uses Review" [Just codex] (fmap (E.invocationAccount . DB.entity) calls)
+    assertEqual "plan tools" [["read", "list", "search"]] . fmap snd =<< readIORef (fixtureTools fixture)
+    assertBool "plan diagnostic" (L.all (T.isInfixOf "Planner routing" . E.invocationDetail . DB.entity) calls)
+    script fixture [(Conversation, answering (engineerAnswer "Ready." []))]
+    _ <- talkTo setup project "send" [("body", "Ready?"), ("submission", "route-reply")]
+    ordinary <- lastReply =<< replied setup project ProjectThread
+    chat <- orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just (DB.entityKey ordinary)))))
+    assertEqual "conversation override" [Just review] (fmap (E.invocationAccount . DB.entity) chat)
+    unit <- addUnit setup project "Go"
+    script fixture [(Planner, providerFailure "Which greeting?")]
+    key <- started setup project unit
+    frozen <- reaches setup key Attention
+    assertEqual "clear overrides" 303 . replyStatus =<< save []
+    script fixture [(Planner, simpleContract "done" "test -f done.txt" "tests/done.sh" ["done.txt"]), (Implementer, candidate [("done.txt", "done")]), (Reviewer, accept)]
+    now <- Time.getCurrentTime
+    orville setup (saveAccountOf codex (\a -> a {S.accountIncident = Just "Frozen route held", S.accountHeldSince = Just now}))
+    resume setup key "Use hello"
+    _ <- reaches setup key Paused
+    let
+      previewHold = do
+        scheduled <- orville setup (loadSchedule (serviceState (setupService setup)) (fromVmAllocation defaultAllocation))
+        pure [stateIncident s | v <- maybeToList scheduled, s <- viewEngineers v, DB.entityKey (stateProject s) == project]
+    assertEqual "paused binding gates dispatch despite cleared overrides" [Just "Frozen route held"] =<< previewHold
+    assertEqual "held continuation did not call" 1 . L.length =<< invocationsIn setup key
+    current <- orville setup (accountOf codex) >>= maybe (assertFailure "missing account") (pure . DB.entity)
+    for_ (S.accountHeldSince current) $ \stamp ->
+      assertEqual "release exactly this hold" (Right ()) =<< orville setup (recoverHold codex (episodeText stamp) "" (pure (Right True)) (pure True))
+    accepted <- reaches setup key Accepted
+    assertEqual "bindings preserved" (fmap (fmap S.configAccount) (E.runRoles frozen)) (fmap (fmap S.configAccount) (E.runRoles accepted))
+    assertEqual "saved accounts at dispatch" (fmap Just [codex, codex, codex, review]) . fmap E.invocationAccount =<< invocationsIn setup key
+
+-- Interrupt the service with the Planner still in flight. Its invoker can
+-- have settled before the guest, or supply the receipt on a later pass.
+interruptedIncident :: Bool -> Assertion
+interruptedIncident late =
+  withExchangeOf root . withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Interrupted bridge"
+    first <- addUnit setup project "Interrupted"
+    next <- addUnit setup project "Still ready"
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn codex Nothing True)
+    orville setup (configureEngineer project (Just [S.RoleOverride Planner Nothing Nothing (Just codex) Nothing Nothing]) Nothing)
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      restart = serviceRestart service >> void (applyFolders service)
+      confirming yes = atomicModifyIORef' (fixtureConfirms fixture) (const (yes, ()))
+      account = orville setup (accountOf codex) >>= maybe (assertFailure "missing account") (pure . DB.entity)
+    confirming False
+    planning <- newIORef False
+    script fixture [(Planner, waitingForCancel planning)]
+    key <- started setup project first
+    until' "Planner dispatched" (readIORef planning)
+    let
+      onlyCall = do
+        calls <- invocationsIn setup key
+        case calls of
+          [call] -> pure call
+          _ -> assertFailure "expected one invocation"
+    initial <- onlyCall
+    let
+      directory = root <> "/" <> T.unpack (E.invocationExchange initial)
+      publish = do
+        BS.writeFile (directory <> "/receipt") "{\"outcome\":\"integration-failed\",\"detail\":\"fixture bridge diagnostic\",\"settled\":true}"
+        renameFile (directory <> "/receipt") (directory <> "/exit.json")
+      checkCall state = do
+        call <- onlyCall
+        assertEqual "same invocation" (E.invocationExchange initial) (E.invocationExchange call)
+        assertBool "guest state independent of incident" (E.invocationState call == state)
+        assertEqual "durable publication" E.OutcomeIntegration (E.invocationOutcome call)
+        assertEqual "diagnostic recorded once" 1 (T.count "fixture bridge diagnostic" (E.invocationDetail call))
+        assertEqual "no invented usage" (Just E.UsageNone) (E.invocationReported call)
+        assertBool "run usage remains unknown" . E.runUsageUnknown =<< runOf setup key
+    createDirectoryIfMissing True directory
+    unless late publish
+    restart
+    when late $ do
+      assertEqual "initial recovery has no receipt" E.OutcomeUnsettled . E.invocationOutcome =<< onlyCall
+      assertEqual "no speculative hold" Nothing . S.accountIncident =<< account
+      publish
+      restart
+    checkCall E.InvocationUnsettled
+    held <- account
+    stamp <- maybe (assertFailure "receipt was lost") (pure . episodeText) (S.accountHeldSince held)
+    assertBool "account explains the failure" (maybe False (T.isInfixOf "fixture bridge diagnostic") (S.accountIncident held))
+    restart
+    assertEqual "another recovery preserves the hold generation" (S.accountHeldSince held) . S.accountHeldSince =<< account
+    when late $
+      assertEqual "acknowledge while guest remains unconfirmed" (Right ()) =<< orville setup (recoverHold codex stamp "" (pure (Right True)) (pure True))
+    confirming True
+    restart
+    checkCall E.InvocationSettled
+    if late
+      then assertEqual "acknowledged receipt stays consumed" Nothing . S.accountIncident =<< account
+      else do
+        assertEqual "unchanged hold after confirmation" (S.accountHeldSince held) . S.accountHeldSince =<< account
+        refused <- start setup project next
+        assertEqual "account still blocks dispatch after the global gate opens" (S.accountIncident held) (either Just (const Nothing) refused)
+    assertEqual "next unit untouched" Ready =<< columnOf setup next
+    assertBool "no other claim" . L.null =<< runsOf setup next
+ where
+  root = runtimeRoot "codex"
+
+incidentQueue :: Assertion
+incidentQueue =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Incident"
+    (other, _) <- readyProject setup "Independent"
+    question <- addUnit setup other "Question"
+    first <- addUnit setup project "First"
+    rest <- for [2 .. 42 :: Int] $ \n -> addUnit setup project ("Ready " <> show n)
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn codex Nothing True)
+    o <- owner setup
+    let
+      fixture = setupFixture setup
+      service = setupService setup
+      route role = S.RoleOverride role Nothing Nothing (Just codex) Nothing Nothing
+      status = orville setup (accountOf codex) >>= maybe (assertFailure "missing Codex") (pure . DB.entity)
+      untouched = for_ rest $ \u -> do
+        assertEqual "Ready" Ready =<< columnOf setup u
+        assertBool "never claimed" . L.null =<< runsOf setup u
+      release stamp check = orville setup (recoverHold codex stamp "" (pure (Right True)) check)
+      stampOf a = maybe (assertFailure "missing hold") (pure . episodeText) (S.accountHeldSince a)
+    orville setup (configureEngineer project (Just (fmap route [Planner, Implementer, Reviewer])) Nothing)
+    orville setup (configureEngineer other (Just (fmap route [Bard, Conversation])) Nothing)
+    script fixture [(Planner, \_ _ -> pure (M.RoleResult (M.RoleIntegration "Codex bridge startup failed" Nothing) ReportedNone [] Nothing))]
+    startsEngineer setup project
+    untilWithin 60 "incident" (isJust . S.accountIncident <$> status)
+    rows <- runsOf setup first
+    key <- maybe (assertFailure "missing first run") (pure . DB.entityKey) (listToMaybe rows)
+    _ <- reaches setup key Attention
+    held <- status
+    stamp <- stampOf held
+    untouched
+    script fixture [(Planner, providerFailure "Which words? Codex integration failure: example")]
+    independent <- started setup other question
+    _ <- reaches setup independent Attention
+    decisionUnit <- addUnit setup other "Real question"
+    script fixture [(Planner, simpleContract "done" "test -f done.txt" "tests/done.sh" ["done.txt"]), (Implementer, answering (implementerJson "decision-needed" "Should this be translated?"))]
+    decisionRun <- started setup other decisionUnit
+    _ <- reaches setup decisionRun Attention
+    more <- addUnit setup other "Unrelated work"
+    script fixture [(Planner, simpleContract "more" "test -f more.txt" "tests/more.sh" ["more.txt"]), (Implementer, candidate [("more.txt", "more")]), (Reviewer, accept)]
+    nextRun <- started setup other more
+    _ <- reaches setup nextRun Accepted
+    assertEqual "prose is not an incident" Nothing . S.accountIncident . DB.entity =<< theAccount setup
+    serviceRestart service
+    void (applyFolders service)
+    view <- orville setup (loadSchedule (serviceState service) (fromVmAllocation defaultAllocation)) >>= maybe (assertFailure "no schedule") pure
+    assertEqual "preview" [S.accountIncident held] [stateIncident s | s <- viewEngineers view, DB.entityKey (stateProject s) == project]
+    for_ (L.take 1 rest) $ \unit -> do
+      refused <- start setup project unit
+      assertEqual "manual claim" (S.accountIncident held) (either Just (const Nothing) refused)
+    prior <- invocationsIn setup key
+    assertEqual "one call" 1 (L.length prior)
+    for_ prior $ \call -> do
+      refused <- orville setup (admitInvocation codex 10000 call)
+      assertEqual "queued invocation" (S.accountIncident held) (either Just (const Nothing) refused)
+    assertBool "broken bridge" . either (const True) (const False) =<< release stamp (pure False)
+    entered <- newEmptyMVar
+    done <- newEmptyMVar
+    withAsync (release stamp (putMVar entered () >> takeMVar done)) $ \pending -> do
+      takeMVar entered
+      assertBool "duplicate rejected" . either (const True) (const False) =<< release stamp (assertFailure "duplicate probe")
+      orville setup (stopEngineer (DB.entityKey (ownerHuman o)) project)
+      now <- Time.getCurrentTime
+      orville setup (saveAccountOf codex (\a -> a {S.accountIncident = Just "Replacement", S.accountHeldSince = Just now}))
+      putMVar done True
+      assertBool "replaced while checking" . either (const True) (const False) =<< wait pending
+    newer <- status
+    assertEqual "replacement kept" (Just "Replacement") (S.accountIncident newer)
+    fresh <- stampOf newer
+    assertEqual "recover current generation" (Right ()) =<< release fresh (pure True)
+    assertEqual "Stop stands" (Just Schedule.Idle) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
+    assertEqual "no renewal" (S.accountAllowanceSince held) . S.accountAllowanceSince =<< status
+    assertBool "unknown usage retained" . E.runUsageUnknown =<< runOf setup key
+    assertEqual "nothing resent" 1 . L.length =<< invocationsIn setup key
+    untouched
 
 attention :: Assertion
 attention =
@@ -2579,16 +2882,33 @@ the CLI's path (this test's own container has no real CLI; the test refuses
 to replace one).
 -}
 withInvoker :: BS.ByteString -> IO a -> IO a
-withInvoker cliScript action = do
-  let
-    cli = "/usr/local/bin/claude"
+withInvoker = withRuntime "claude-code" exchangeRoot "/usr/local/bin/claude"
+
+codexTest :: FilePath
+codexTest = "/tmp/lockstep-codex-test"
+
+withCodex :: IO a -> IO a
+withCodex action = do
+  driver <- makeAbsolute "test/fixtures/codex.py"
+  removePathForcibly codexTest
+  createDirectoryIfMissing True codexTest
+  withRuntime
+    "codex"
+    (runtimeRoot "codex")
+    "/usr/local/bin/codex"
+    (TE.encodeUtf8 ("#!/bin/sh\nexec python3 '" <> T.pack driver <> "' \"$@\"\n"))
+    action
+    `finally` removePathForcibly codexTest
+
+withRuntime :: T.Text -> FilePath -> FilePath -> BS.ByteString -> IO a -> IO a
+withRuntime provider root cli cliScript action = do
   present <- doesFileExist cli
   standIn <- if present then BS.isPrefixOf "#!/bin/sh\n" <$> BS.readFile cli else pure True
   unless standIn (assertFailure "this container has a real CLI at the invoker's path; the test will not replace it")
   BS.writeFile cli cliScript
   setFileMode cli 0o755
-  removePathForcibly exchangeRoot
-  createDirectoryIfMissing True exchangeRoot
+  removePathForcibly root
+  createDirectoryIfMissing True root
   invoker <- makeAbsolute "runtime/provider/invoker"
   cancel <- newCancel
   let
@@ -2597,11 +2917,11 @@ withInvoker cliScript action = do
         { runArgv = ["python3", T.pack invoker]
         , runDirectory = "/"
         , -- It serves the main account's folder, as the main account's runtime does.
-          runEnvironment = runnerEnvironment "/root" <> [("LOCKSTEP_EXCHANGE_ROOT", T.pack exchangeRoot)]
+          runEnvironment = runnerEnvironment "/root" <> [("LOCKSTEP_PROVIDER", provider), ("LOCKSTEP_EXCHANGE_ROOT", T.pack root)]
         , runLimits = Limits {limitWallMillis = 600000, limitStdoutBytes = 1048576, limitStderrBytes = 1048576}
         }
   withAsync (runDirect cancel spec) $ \_ ->
-    action `finally` (cancelRun cancel >> removeFile cli >> removePathForcibly exchangeRoot)
+    action `finally` (cancelRun cancel >> removeFile cli >> removePathForcibly root)
 
 -- R3 review regressions --------------------------------------------------------------------
 
@@ -3621,7 +3941,12 @@ holdAfterLimits =
     assertBool "Settings says it is held, and offers to release it" ("Release the hold" `T.isInfixOf` replyBody page)
     script fixture [(Planner, providerFailure "after the release"), (Planner, providerFailure "after the release")]
     held <- theAccount setup
-    released <- post (setupService setup) (Just (setupCookie setup)) ("/settings/accounts/" <> T.unpack (identityText (DB.entityKey held)) <> "/release-hold") []
+    let
+      release = post (setupService setup) (Just (setupCookie setup)) ("/settings/accounts/" <> T.unpack (identityText (DB.entityKey held)) <> "/release-hold")
+    assertEqual "a release with no displayed episode cannot clear the hold" 409 . replyStatus =<< release []
+    stamp <- maybe (assertFailure "missing episode") (pure . episodeText) (S.accountHeldSince (DB.entity held))
+    assertBool "the form carries this episode" (stamp `T.isInfixOf` replyBody page)
+    released <- release [("episode", T.unpack stamp), ("sign_in", maybe "" T.unpack (S.accountAuthChange (DB.entity held)))]
     assertEqual "the person releases it" 303 (replyStatus released)
     for_ keys $ \k -> do
       after <- reaches setup k Attention

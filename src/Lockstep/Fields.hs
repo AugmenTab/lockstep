@@ -92,6 +92,7 @@ module Lockstep.Fields
   , authKindField
   , spendLimitField
   , invocationCapField
+  , defaultField
   , roleAccountField
   , roleFallbackField
   , roleContextField
@@ -404,6 +405,9 @@ invocationCapField :: B.Name
 invocationCapField = name 'i' "nvocation_cap"
 
 -- | One activity's own account (blank: inherited).
+defaultField :: String -> B.Name
+defaultField part = name 'd' ("efault_" <> part)
+
 roleAccountField :: Role -> B.Name
 roleAccountField role = name 'a' ("ccount_" <> T.unpack (roleText role))
 

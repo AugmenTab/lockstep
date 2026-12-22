@@ -29,6 +29,7 @@ data Engineer
   , engineerPriority :: Int32
   -- ^ lower first; ties go to the Engineer made first
   , engineerAllocation :: Maybe Allocation
+  , engineerDefaults :: Maybe [RoleOverride]
   , engineerOverrides :: Maybe [RoleOverride]
   , engineerRefusal :: T.Text
   -- ^ why its last claim was refused
@@ -55,6 +56,7 @@ newEngineer project priority =
     , engineerIntentBy = Nothing
     , engineerPriority = priority
     , engineerAllocation = Nothing
+    , engineerDefaults = Nothing
     , engineerOverrides = Nothing
     , engineerRefusal = T.empty
     , engineerRefusedUntil = Nothing

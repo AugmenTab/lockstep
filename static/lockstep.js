@@ -148,6 +148,33 @@
   // A part of a page that asks the server again every few seconds is replaced
   // only when the server's answer for it differs from what it last sent: an
   // unchanged answer leaves the part, its scroll place and its focus alone.
+  function copyDevice(panel) {
+    var result = panel.querySelector('.copy-result');
+    var failed = function () { result.textContent = 'Select the code and copy it manually.'; };
+    result.textContent = '';
+    if (!navigator.clipboard || !navigator.clipboard.writeText) { failed(); return; }
+    navigator.clipboard.writeText(panel.querySelector('pre').textContent).then(function () {
+      result.textContent = 'Copied';
+    }, failed);
+  }
+  var attempted = new Set();
+  document.addEventListener('click', function (event) {
+    if (event.target.matches('.clear-activity')) {
+      event.target.closest('.activity-config').querySelectorAll('input,select,textarea').forEach(function (field) {
+        field.value = '';
+      });
+    }
+    if (event.target.matches('.copy-device')) { copyDevice(event.target.closest('.device-code')); }
+  });
+  document.addEventListener('htmx:load', function (event) {
+    var root = event.detail.elt || event.target;
+    var panels = root.matches && root.matches('.device-code') ? [root] : root.querySelectorAll('.device-code');
+    panels.forEach(function (panel) {
+      var attempt = panel.dataset.attempt;
+      if (attempt && !attempted.has(attempt)) { attempted.add(attempt); copyDevice(panel); }
+    });
+  });
+
   var lastSent = {};
 
   function remember(root) {

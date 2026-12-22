@@ -47,7 +47,7 @@ import Lockstep.Components.Common
   , summaryRow
   , textField
   )
-import Lockstep.Components.Engineering (modelSettings, providerSettings, questionPanels, reviewTab, runPanel)
+import Lockstep.Components.Engineering (modelSettings, providerSettingsWithMessage, questionPanels, reviewTab, runPanel)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Components.Inventory (inventoryReview)
 import Lockstep.Components.Planning (planningTab)
@@ -540,8 +540,8 @@ repositoryAccess view =
             ]
         ]
 
-settingsPage :: Owner -> [(ProviderAccountId, Account)] -> [DB.Entity Skill] -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> Maybe (Bool, T.Text) -> Content
-settingsPage owner signIns skills setting found section message =
+settingsPage :: Owner -> [(ProviderAccountId, Account)] -> [DB.Entity Skill] -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> Maybe ProviderAccountId -> Maybe (Bool, T.Text) -> Content
+settingsPage owner signIns skills setting found section target message =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Settings")], E.p [] [E.text (T.pack "Manage your Lockstep installation and engineering defaults.")]]
@@ -556,7 +556,7 @@ settingsPage owner signIns skills setting found section message =
           )
       , E.div
           [classes "settings-main"]
-          (feedback "setting-result" message : settingsBody owner signIns skills setting found section)
+          (feedback "setting-result" (maybe message (const Nothing) target) : settingsBody owner signIns skills setting found section target message)
       ]
   ]
 
@@ -587,8 +587,8 @@ sectionAvailable :: SettingsSection -> Bool
 sectionAvailable s =
   s `L.elem` [General, Providers, Models, Resources, Engineering, Notifications, People]
 
-settingsBody :: Owner -> [(ProviderAccountId, Account)] -> [DB.Entity Skill] -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> [E.ChildHTML E.Division E.Division]
-settingsBody owner signIns skills setting found section =
+settingsBody :: Owner -> [(ProviderAccountId, Account)] -> [DB.Entity Skill] -> Eng.ProviderSetting -> Maybe Installation -> SettingsSection -> Maybe ProviderAccountId -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Division E.Division]
+settingsBody owner signIns skills setting found section target message =
   let
     workspace = DB.entity (ownerWorkspace owner)
     human = DB.entity (ownerHuman owner)
@@ -699,7 +699,7 @@ settingsBody owner signIns skills setting found section =
                 [E.button [submitType, classes "outline"] [E.text (T.pack "Sign out everywhere")]]
             ]
         ]
-      Providers -> accountSettings found (\entity -> maybe [] (providerSettings entity) (L.lookup (DB.entityKey entity) signIns))
+      Providers -> accountSettings found (\entity -> maybe [] (providerSettingsWithMessage (if target == Just (DB.entityKey entity) then message else Nothing) entity) (L.lookup (DB.entityKey entity) signIns))
       Models -> modelSettings (maybe [] (fmap fst . installationAccounts) found) setting
       Resources -> resourceSettings found
       Engineering -> installationSkills skills

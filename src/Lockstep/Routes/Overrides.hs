@@ -6,6 +6,7 @@ module Lockstep.Routes.Overrides
   ( RoleFields
   , RoleTyped (..)
   , roleFieldsValidator
+  , defaultValidator
   , roleOverrides
   , typedEffort
   , wholeNumber
@@ -22,7 +23,7 @@ import Text.Show (show)
 import Lockstep.Capacity (overridableRoles)
 import Lockstep.Data.Schedule qualified as S
 import Lockstep.Fields qualified as F
-import Lockstep.Kernel.Engineering (Effort, Role, activityLabel, effortText, parseModel)
+import Lockstep.Kernel.Engineering (Effort, Role (Planner), activityLabel, effortText, parseModel)
 import Lockstep.Kernel.Enum (parseEnumText)
 import Lockstep.Kernel.Identity (ProviderAccountId, parseIdentity)
 import Lockstep.Kernel.Provider (Options (..), guidanceLimit, noOptions, verbosityText)
@@ -44,6 +45,22 @@ data RoleTyped
 
 -- | Each activity with its fields, as typed.
 type RoleFields = [(Role, RoleTyped)]
+
+-- The singleton uses the existing override codec. Its role tag is ignored by the resolver.
+defaultValidator :: V.Validator Orb.Form RoleFields
+defaultValidator =
+  (\typed -> [(Planner, typed)])
+    <$> ( RoleTyped
+            <$> V.optionalText (F.defaultField "account")
+            <*> V.optionalText (F.defaultField "model")
+            <*> V.optionalText (F.defaultField "effort")
+            <*> V.optionalText (F.defaultField "context")
+            <*> V.optionalText (F.defaultField "compact")
+            <*> V.optionalText (F.defaultField "output")
+            <*> V.optionalText (F.defaultField "verbosity")
+            <*> V.optionalText (F.defaultField "fallback")
+            <*> V.optionalText (F.defaultField "guidance")
+        )
 
 roleFieldsValidator :: V.Validator Orb.Form RoleFields
 roleFieldsValidator =

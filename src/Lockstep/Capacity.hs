@@ -39,6 +39,9 @@ module Lockstep.Capacity
   , admitInvocation
   , admitGated
   , lockAccount
+  , recordIntegrationIncident
+  , storedOutcome
+  , engineeringRoles
   , AccountUse (..)
   , accountUse
   , Spend (..)
@@ -56,23 +59,26 @@ module Lockstep.Capacity
   , holdingDevelopment
   , developmentReleased
   , developmentHeld
+  , effectiveSetting
   , effectiveRoles
-  , roleOrigin
   , overridableRoles
   , overrideFor
   , saveAccount
   , saveAccountOf
   , configurationProblems
-  , releaseHoldOf
+  , recoverHold
+  , closeExpectedAuthChange
   , addAccount
   , disconnectAccount
   , reconnectAccount
   , accountOf
   , accountNeedsPerson
   , configureEngineer
+  , configureDefaults
   ) where
 
 import Control.Applicative ((<|>))
+import Control.Monad ((>=>))
 import Crypto.Random (getRandomBytes)
 import Data.Bifunctor (second)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
@@ -90,20 +96,23 @@ import Data.Traversable (for)
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
+import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import System.IO (FilePath)
 import Text.Show (show)
 
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
+import Lockstep.Data.Notice (episodeText)
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.Schedule qualified as S
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Effects.Vm qualified as Vm
+import Lockstep.Engine.Machinery (RoleEnding (..))
 import Lockstep.Events (ensureCounter)
-import Lockstep.Kernel.Engineering (Role (..), Stage (..), activityLabel, parseModel, usageTotal)
-import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId)
-import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider (..), authSupported, defaultModelFor, effortProblem, mergeOptions, modelProblem, noOptions, optionsProblem, providerLabel, runtimeNameValid)
+import Lockstep.Kernel.Engineering (Policy (..), Role (..), Stage (..), activityLabel, defaultModel, defaultPolicy, parseModel, usageTotal)
+import Lockstep.Kernel.Identity (ProjectId, ProviderAccountId, RunId, WorkspaceId, identityText)
+import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Options (..), Provider (..), authSupported, defaultModelFor, effortProblem, mergeOptions, modelProblem, noOptions, optionsProblem, providerLabel, runtimeNameValid)
 import Lockstep.Kernel.Queue (Edge, skippedAhead)
 import Lockstep.Kernel.Schedule
   ( Allocation (..)
@@ -407,6 +416,8 @@ claimRefusal stateDirectory vm project authority work = do
           pure $ case (hostRefusal measured now size (S.limitsOf vm (DB.entity row)), view) of
             (Just reason, _) -> Just reason
             (_, Nothing) -> Just (T.pack "The installation's limits are not set up yet; try again in a moment.")
+            (Nothing, Just v)
+              | Just reason <- L.find ((== project) . DB.entityKey . stateProject) (viewEngineers v) >>= stateIncident -> Just reason
             (Nothing, Just v) -> claimText <$> claimAdmits (viewLimits v) (viewGate v) (viewCandidates v) project work
  where
   claimText waiting =
@@ -447,6 +458,7 @@ data EngineerState
   , stateAllocation :: Allocation
   , stateHeld :: Allocation
   -- ^ what it holds now: its development VM until its stop is confirmed, and its working run's size
+  , stateIncident :: Maybe T.Text
   , stateDecision :: Decision
   }
 
@@ -491,6 +503,8 @@ scheduleOf stateDirectory vm claimant = do
       let
         writing = Map.keysSet writingSizes
       engineers <- engineersInOrder
+      accounts <- providerAccounts
+      main <- mainAccount
       now <- liftIO Time.getCurrentTime
       held <-
         O.findEntitiesBy DB.runTable $
@@ -501,11 +515,18 @@ scheduleOf stateDirectory vm claimant = do
           project = Engineer.engineerProjectId (DB.entity e)
         p <- O.findEntity DB.projectTable project
         queue <- loadQueue project
+        setting <- traverse (effectiveSetting . Project.projectWorkspaceId . DB.entity) p
         let
           runs = [r | r <- held, E.runProjectId (DB.entity r) == project]
           engineer = DB.entity e
           -- Explicit Stop withdraws prior answers. A fresh answer grants one run.
           allowed run = Engineer.engineerIntent engineer /= Schedule.Idle || isNothing (Engineer.engineerIntentBy engineer) || E.runAnswerRevision run == Just (Engineer.engineerIntentRevision engineer)
+          configured = case (setting, main) of
+            (Just settings, Just primary) -> effectiveRoles settings accounts (Just engineer) (DB.entityKey primary)
+            _ -> []
+          continuation = listToMaybe [r | r <- runs, E.runStage (DB.entity r) == Paused, allowed (DB.entity r)]
+          bound = continuation >>= E.runRoles . DB.entity
+          incident = listToMaybe [reason | config <- engineeringRoles (fromMaybe configured bound), a <- accounts, DB.entityKey a == S.configAccount config, Just reason <- [S.accountIncident (DB.entity a)]]
           next = nextEligible queue >>= \u -> L.find ((== u) . DB.entityKey) (queueUnits queue)
           skipped =
             [ (u, waits)
@@ -521,11 +542,12 @@ scheduleOf stateDirectory vm claimant = do
                   , stateRuns = runs
                   , stateWriting = Set.member project writing
                   , stateQueue = queue
-                  , stateContinuation = listToMaybe [r | r <- runs, E.runStage (DB.entity r) == Paused, allowed (DB.entity r)]
+                  , stateContinuation = continuation
                   , stateNext = next
                   , stateSkipped = skipped
                   , stateAllocation = effectiveAllocation vm (DB.entity e)
                   , stateHeld = heldBy vm writingSizes (DB.entity e)
+                  , stateIncident = incident
                   , stateDecision = Wait Working
                   }
             )
@@ -543,6 +565,7 @@ scheduleOf stateDirectory vm claimant = do
             , candidateWork =
                 case stateContinuation s of
                   -- What was just refused is not proposed again at once, so it takes no capacity from others.
+                  _ | isJust (stateIncident s) -> Nothing
                   _ | isJust (refusedNow s) && not (claiming s) -> Nothing
                   Just r -> Just (ContinueRun (DB.entityKey r))
                   Nothing -> StartUnit . DB.entityKey <$> stateNext s
@@ -556,7 +579,7 @@ scheduleOf stateDirectory vm claimant = do
           let
             engineer = DB.entity (stateEngineer s)
           in
-            if maybe False (> now) (Engineer.engineerRefusedUntil engineer) then Just (Engineer.engineerRefusal engineer) else Nothing
+            stateIncident s <|> if maybe False (> now) (Engineer.engineerRefusedUntil engineer) then Just (Engineer.engineerRefusal engineer) else Nothing
         decided s =
           let
             decision = fromMaybe (stateDecision s) (L.lookup (DB.entityKey (stateProject s)) decisions)
@@ -755,6 +778,7 @@ what its run may still use (@runRemaining@). Its key, or why it waits.
 admitInvocation :: O.MonadOrville m => ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
 admitInvocation account runRemaining invocation =
   O.withTransaction $ do
+    incident <- lockRoute account invocation
     found <- O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock)
     case found of
       Nothing -> pure (Left (T.pack "The provider account this run was configured with no longer exists."))
@@ -808,6 +832,7 @@ admitInvocation account runRemaining invocation =
               , E.invocationBudgetMicros = if metered then Just cap else Nothing
               }
         case (providerAdmits now state, reserveAllowance allowance runRemaining) of
+          _ | Just reason <- incident -> pure (Left reason)
           _ | not (S.accountConnected a) -> pure (Left (T.pack "Waiting: the account " <> S.accountLabel a <> T.pack " is not connected, so nothing is sent on it. Connect it, or choose another account in Settings."))
           _ | Just reason <- spendRefusal -> pure (Left reason)
           (Left ProviderUnsettled, _) -> pure (Left (waitingText (GateClosed ProviderUncertain)))
@@ -905,7 +930,7 @@ nothing is recorded or reserved.
 admitGated :: O.MonadOrville m => FilePath -> ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
 admitGated stateDirectory account runRemaining invocation =
   O.withTransaction $ do
-    lockAccount account
+    void (lockRoute account invocation)
     found <- lockInstallationLimit
     case found of
       Nothing -> pure (Left (T.pack "Waiting: the installation's limits are not set up yet."))
@@ -924,6 +949,44 @@ neither, and a limit's hold is in force before its slot is free.
 lockAccount :: O.MonadOrville m => ProviderAccountId -> m ()
 lockAccount account =
   void (O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock))
+
+-- Keep the configured primary on the pending record until admission replaces
+-- it with the actual runtime. A fallback cannot race past a new primary hold.
+lockRoute :: O.MonadOrville m => ProviderAccountId -> E.Invocation -> m (Maybe T.Text)
+lockRoute selected invocation = do
+  let
+    primary = fromMaybe selected (E.invocationAccount invocation)
+  for_ (L.nub (L.sort [primary, selected])) lockAccount
+  configured <- accountOf primary
+  chosen <- accountOf selected
+  pure $ case configured of
+    Nothing -> Just (T.pack "The configured account no longer exists. Choose another in Settings.")
+    Just row -> S.accountIncident (DB.entity row) <|> (chosen >>= S.accountIncident . DB.entity)
+
+engineeringRoles :: [S.RoleConfig] -> [S.RoleConfig]
+engineeringRoles = L.filter (\c -> S.configRole c `L.elem` [Planner, Implementer, Reviewer])
+
+-- If the guest has not settled yet, recovery will see this invocation
+-- again. Persist publication in the same transaction, even if the person
+-- releases the account before the guest can be confirmed stopped.
+storedOutcome :: RoleEnding -> E.InvocationOutcome -> E.InvocationOutcome
+storedOutcome (RoleIntegration _ _) E.OutcomeUnsettled = E.OutcomeIntegration
+storedOutcome _ outcome = outcome
+
+-- Called inside settlement with the account already locked. Publication
+-- shares the installation lock taken before the claim's schedule snapshot.
+recordIntegrationIncident :: O.MonadOrville m => Maybe ProviderAccountId -> RoleEnding -> m ()
+recordIntegrationIncident account ending =
+  case ending of
+    RoleIntegration diagnostic _ -> for_ account $ \key -> do
+      void lockInstallationLimit
+      now <- liftIO Time.getCurrentTime
+      saveAccountOf key $ \a ->
+        a
+          { S.accountIncident = Just (diagnostic <> T.pack ". Check the runtime and bridge in Settings before releasing this account.")
+          , S.accountHeldSince = Just now
+          }
+    _ -> pure ()
 
 accountKeyField :: O.FieldDefinition O.NotNull ProviderAccountId
 accountKeyField =
@@ -961,7 +1024,7 @@ again at once, its limits in a row counted afresh.
 -}
 releaseProviderHold :: O.MonadOrville m => m ()
 releaseProviderHold =
-  saveAccount (\a -> a {S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
+  saveAccount (\a -> if isJust (S.accountIncident a) then a else a {S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
 
 {- | An invocation on the account ended otherwise: the limits in a row start
 again (a hold stays until a person releases it).
@@ -1047,11 +1110,15 @@ never published late). One published is closed only once its receipt
 confirms it ended; until then it may run, and stays open.
 -}
 closeAuthChange :: O.MonadOrville m => ProviderAccountId -> (T.Text -> IO AuthProgress) -> m (Maybe T.Text, Bool)
-closeAuthChange account progress =
+closeAuthChange account = closeExpectedAuthChange account Nothing
+
+closeExpectedAuthChange :: O.MonadOrville m => ProviderAccountId -> Maybe T.Text -> (T.Text -> IO AuthProgress) -> m (Maybe T.Text, Bool)
+closeExpectedAuthChange account expected progress =
   O.withTransaction $ do
     found <- lockedAccount account
     case found of
       Nothing -> pure (Nothing, False)
+      Just row | isJust expected && expected /= S.accountAuthChange (DB.entity row) -> pure (S.accountAuthChange (DB.entity row), False)
       Just row -> do
         let
           stored = DB.entity row
@@ -1117,10 +1184,49 @@ saveAccountOf account change =
       in
         O.updateEntity DB.providerAccountTable (DB.entityKey row) after {S.accountName = S.accountName before, S.accountProvider = S.accountProvider before}
 
--- | A person releases the account held after repeated limits ('releaseProviderHold', for any account).
+-- Only recovery attempts contend on this advisory lock. Do not hold an
+-- account or installation row across the CLI calls. Compare both generations
+-- again under the account lock before applying either result.
+recoverHold :: O.MonadOrville m => ProviderAccountId -> T.Text -> T.Text -> IO (Either T.Text Bool) -> IO Bool -> m (Either T.Text ())
+recoverHold key episode auth status ready =
+  O.withTransaction $ do
+    -- identityText is the canonical rendering of a typed UUID.
+    acquired <-
+      O.executeAndDecode
+        O.SelectQuery
+        (RawSql.fromString ("SELECT pg_try_advisory_xact_lock(4380003, hashtext('" <> T.unpack (identityText key) <> "')) AS acquired"))
+        (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.booleanField "acquired")))
+    before <- accountOf key
+    let
+      matches a = (episodeText <$> S.accountHeldSince a) == Just episode && fromMaybe T.empty (S.accountAuthChange a) == auth && authClosed a
+      stale = Left (T.pack "The hold or sign-in changed. Check the current account and try again.")
+    case before of
+      _ | acquired /= [True] -> pure (Left (T.pack "This account is already being checked."))
+      Just row | matches (DB.entity row) -> do
+        let
+          incident = S.accountIncident (DB.entity row)
+        signed <- if isJust incident then liftIO status else pure (Right True)
+        working <- if isJust incident && signed == Right True then liftIO ready else pure (isNothing incident)
+        current <- lockedAccount key
+        case current of
+          Just c | matches (DB.entity c) && S.accountIncident (DB.entity c) == incident -> do
+            case signed of
+              Left reason -> pure (Left reason)
+              Right ok -> do
+                when (isJust incident) (settleSignIn key (S.accountAuthChange (DB.entity c)) ok)
+                if not ok
+                  then pure (Left (T.pack "Confirm sign-in before releasing the integration hold."))
+                  else
+                    if not working
+                      then pure (Left (T.pack "The Codex configuration or tool bridge check failed. The account remains held."))
+                      else Right () <$ releaseHoldOf key
+          _ -> pure stale
+      _ -> pure stale
+
+-- | Called only after the generation check under the account lock.
 releaseHoldOf :: O.MonadOrville m => ProviderAccountId -> m ()
 releaseHoldOf account =
-  saveAccountOf account (\a -> a {S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
+  saveAccountOf account (\a -> a {S.accountIncident = Nothing, S.accountHeldSince = Nothing, S.accountStrikes = 0, S.accountCooldownUntil = Nothing})
 
 {- | A new account record: its runtime name (fixed: its credentials volume,
 runtime and exchange folder), its label, provider and how it pays. It is not
@@ -1186,13 +1292,34 @@ developmentHeld project =
 
 -- | One Engineer's own models and development VM size, its row locked; its next run uses them.
 configureEngineer :: O.MonadOrville m => ProjectId -> Maybe [S.RoleOverride] -> Maybe Allocation -> m ()
-configureEngineer project overrides size =
+configureEngineer project = configureDefaults project Nothing
+
+configureDefaults :: O.MonadOrville m => ProjectId -> Maybe [S.RoleOverride] -> Maybe [S.RoleOverride] -> Maybe Allocation -> m ()
+configureDefaults project defaults overrides size =
   O.withTransaction $ do
     found <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project) <> rowLock)
     for_ found $ \e ->
-      O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerOverrides = overrides, Engineer.engineerAllocation = size}
+      O.updateEntity DB.engineerTable (DB.entityKey e) (DB.entity e) {Engineer.engineerDefaults = defaults, Engineer.engineerOverrides = overrides, Engineer.engineerAllocation = size}
 
 -- Model configuration ---------------------------------------------------------------------
+
+-- | The workspace's provider setting, or the defaults until the owner saves one.
+effectiveSetting :: O.MonadOrville m => WorkspaceId -> m E.ProviderSetting
+effectiveSetting workspace = do
+  found <- O.findFirstEntityBy DB.providerSettingTable (O.where_ (O.fieldEquals DB.providerWorkspaceField workspace))
+  pure (maybe defaults DB.entity found)
+ where
+  defaults =
+    E.ProviderSetting
+      { E.settingWorkspaceId = workspace
+      , E.settingModel = defaultModel
+      , E.settingEffort = Nothing
+      , E.settingAttempts = fromIntegral (policyAttempts defaultPolicy)
+      , E.settingSupersessions = fromIntegral (policySupersessions defaultPolicy)
+      , E.settingUnreadable = fromIntegral (policyUnreadable defaultPolicy)
+      , E.settingTokens = fromIntegral (policyTokens defaultPolicy)
+      , E.settingRoles = Nothing
+      }
 
 {- | Each activity's account, model, effort and options for a run of the
 Engineer (or for the installation, with no Engineer): its own override, else
@@ -1220,9 +1347,10 @@ effectiveRoles setting accounts engineer main =
     let
       own = engineer >>= overrideFor role . Engineer.engineerOverrides
       installation = overrideFor role (E.settingRoles setting)
-      -- The level a part was chosen at: 2 the Engineer's, 1 the installation's for the activity, 0 its default.
+      defaults = engineer >>= Engineer.engineerDefaults >>= listToMaybe
+      -- The level a part was chosen at: 3 the Engineer's, 1 the installation's for the activity, 0 its default.
       levelOf :: (S.RoleOverride -> Maybe a) -> Maybe (Int, a)
-      levelOf part = ((,) 2 <$> (own >>= part)) <|> ((,) 1 <$> (installation >>= part))
+      levelOf part = ((,) 3 <$> (own >>= part)) <|> ((,) 2 <$> (defaults >>= part)) <|> ((,) 1 <$> (installation >>= part))
       accountLevel = maybe 0 fst (levelOf S.overrideAccount)
       account = maybe main snd (levelOf S.overrideAccount)
       provider = maybe ClaudeCode (S.accountProvider . DB.entity) (L.find ((== account) . DB.entityKey) accounts)
@@ -1237,7 +1365,28 @@ effectiveRoles setting accounts engineer main =
         case wanted of
           Just e | isJust (effortProblem provider e) && effortLevel < accountLevel -> (Nothing, True)
           _ -> (wanted, False)
-      options = mergeOptions (fromMaybe noOptions (own >>= S.overrideOptions)) (fromMaybe noOptions (installation >>= S.overrideOptions))
+      merged = mergeOptions (fromMaybe noOptions (own >>= S.overrideOptions)) (mergeOptions (fromMaybe noOptions (defaults >>= S.overrideOptions)) (fromMaybe noOptions (installation >>= S.overrideOptions)))
+      optionLevel part = maybe 0 fst (levelOf (S.overrideOptions >=> part))
+      dropOutput = provider == Codex && isJust (optionOutputTokens merged) && optionLevel optionOutputTokens < accountLevel
+      dropVerbosity = provider == ClaudeCode && isJust (optionVerbosity merged) && optionLevel optionVerbosity < accountLevel
+      options =
+        merged
+          { optionOutputTokens = if dropOutput then Nothing else optionOutputTokens merged
+          , optionVerbosity = if dropVerbosity then Nothing else optionVerbosity merged
+          }
+      source label level =
+        T.pack (label <> " from ") <> case level of
+          3 -> T.pack "This project's setting"
+          2 -> T.pack "Engineer default"
+          1 -> T.pack "Installation default for " <> T.toLower (activityLabel role)
+          _ -> T.pack "Installation default"
+      guidance o = if T.null (T.strip (optionGuidance o)) then Nothing else Just ()
+      origin =
+        T.intercalate (T.pack " · ") $
+          [source "Account" accountLevel, source "Model" modelLevel, source "Effort" effortLevel, source "Fallback" (maybe 0 fst (levelOf S.overrideFallback))]
+            <> [source label level | (label, level) <- [("Context", optionLevel optionContextTokens), ("Compaction", optionLevel optionCompactTokens), ("Output", optionLevel optionOutputTokens), ("Verbosity", optionLevel optionVerbosity), ("Guidance", optionLevel guidance)], level > 0]
+            <> [T.pack "Inherited Claude output limit omitted because Codex does not support it" | dropOutput]
+            <> [T.pack "Inherited Codex verbosity omitted because Claude Code does not support it" | dropVerbosity]
       fallback =
         case snd <$> levelOf S.overrideFallback of
           Just (S.FallbackTo other) -> Just other
@@ -1251,7 +1400,7 @@ effectiveRoles setting accounts engineer main =
         , S.configOptions = if options == noOptions then Nothing else Just options
         , S.configOrigin =
             Just
-              ( roleOrigin setting engineer role
+              ( origin
                   <> (if substituted then T.pack "; the inherited model is not offered by " <> providerLabel provider <> T.pack ", so its default " <> defaultModelFor provider <> T.pack " is used" else T.empty)
                   <> (if effortDropped then T.pack "; the inherited effort is not offered by " <> providerLabel provider <> T.pack ", so the CLI's default is used" else T.empty)
               )
@@ -1308,11 +1457,3 @@ overridableRoles =
 overrideFor :: Role -> Maybe [S.RoleOverride] -> Maybe S.RoleOverride
 overrideFor role =
   (>>= L.find ((== role) . S.overrideRole))
-
--- | Where an activity's model comes from, for a person.
-roleOrigin :: E.ProviderSetting -> Maybe Engineer.Engineer -> Role -> T.Text
-roleOrigin setting engineer role
-  -- A project has one Engineer: its override is set on the project's Settings.
-  | isJust (engineer >>= overrideFor role . Engineer.engineerOverrides) = T.pack "This project's setting (its Engineer's)"
-  | isJust (overrideFor role (E.settingRoles setting)) = T.pack "Installation default for " <> T.toLower (activityLabel role)
-  | otherwise = T.pack "Installation default"

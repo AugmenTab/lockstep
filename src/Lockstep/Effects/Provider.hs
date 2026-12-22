@@ -20,6 +20,7 @@ module Lockstep.Effects.Provider
   , instructionsAdded
   , prepareRun
   , Login (..)
+  , prepareBridgeCheck
   , prepareStatus
   , prepareLogin
   , prepareLogout
@@ -221,6 +222,11 @@ data Login
   = LoginSubscription
   | LoginMetered
 
+-- | Isolated configuration and stdio check, without authentication or inference.
+prepareBridgeCheck :: Exchange -> IO (Either T.Text ())
+prepareBridgeCheck exchange =
+  prepare exchange (simple exchange "bridge-check" 45 [])
+
 -- | Whether the account's CLI is signed in (@claude auth status --json@, @codex login status@).
 prepareStatus :: Exchange -> IO (Either T.Text ())
 prepareStatus exchange =
@@ -278,6 +284,7 @@ data Ending
   | EndedTimedOut
   | -- | the provider container stopped while it ran: the process is gone, its effect unknown
     EndedLost
+  | EndedIntegration T.Text
   | EndedRefused T.Text
   | {- | an @exit.json@ that cannot be read, or does not say the invocation's
     processes are gone (@"settled": true@): not proof that it ended
@@ -312,6 +319,7 @@ invocationEnding exchange = do
                   | t == T.pack "cancelled" -> EndedCancelled
                   | t == T.pack "timed-out" -> EndedTimedOut
                   | t == T.pack "lost" -> EndedLost
+                  | t == T.pack "integration-failed" -> EndedIntegration (fromMaybe (T.pack "Codex bridge failure") (textAt "detail" o))
                   | t == T.pack "refused" -> EndedRefused (fromMaybe T.empty (textAt "detail" o))
                 _ -> EndedUnknown
         _ -> EndedUnknown

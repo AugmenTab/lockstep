@@ -15,6 +15,8 @@ module Lockstep.Engine.Machinery
   , liveMachinery
   , Deadlines (..)
   , liveDeadlines
+  , invokeWith
+  , ToolPlace (..)
   , invokeLive
   , converseLive
   , CommitView (..)
@@ -115,6 +117,7 @@ data RoleEnding
     RoleUncertain T.Text
   | -- | the provider could not run it (not signed in, a usage limit, an error)
     RoleFailed T.Text
+  | RoleIntegration T.Text (Maybe T.Text) -- trusted receipt and any independent failure to settle the place
   | {- | the invocation, or a process it started, could not be confirmed ended:
     it is quarantined until it is ('confirmEnded')
     -}
@@ -553,6 +556,7 @@ invokeWith deadlines place request shouldCancel = do
         ending =
           case (outcome, settled) of
             (Nothing, _) -> RoleUnsettled (T.pack "The provider did not confirm that the invocation and every process it started ended, even after it was cancelled.")
+            (Just (EndedIntegration detail), Left reason) -> RoleIntegration detail (Just reason)
             (Just _, Left reason) -> RoleUnsettled (T.pack "A process the role started could not be confirmed ended (" <> reason <> T.pack ").")
             (Just how, Right ()) -> endingOf how stream
         usage = maybe (streamUsage stream) (\how -> endingUsage how started (streamUsage stream)) outcome
@@ -618,6 +622,7 @@ endingOf how stream =
     EndedTimedOut -> RoleTimedOut
     EndedLost -> RoleUncertain (T.pack "The provider stopped while the role was running.")
     EndedUnknown -> RoleUncertain (T.pack "How the provider ended could not be read.")
+    EndedIntegration detail -> RoleIntegration detail Nothing
     EndedRefused detail -> RoleFailed (T.pack "The provider refused the request: " <> detail)
     EndedExited code
       | code /= 0 ->

@@ -60,9 +60,9 @@ import Text.Show (show)
 
 import Lockstep.Bard (bardSystem)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
-import Lockstep.Effects.Provider (Exchange (..), RoleRequest (..), Stream (..), endingConfirmed, endingCost, endingUsage, invocationEnding, invocationStarted, prepareRun, readStream)
-import Lockstep.Effects.Vm (foundPrograms)
-import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), confirmProviderEnded, converseLive, endingOf, recoveredUsage)
+import Lockstep.Effects.Provider (Exchange (..), RoleRequest (..), Stream (..), ToolCall (..), endingConfirmed, endingCost, endingUsage, invocationEnding, invocationStarted, prepareRun, readStream)
+import Lockstep.Effects.Vm (Account (..), foundPrograms)
+import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), ToolPlace (..), confirmProviderEnded, converseLive, endingOf, invokeWith, recoveredUsage, roleAccount)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Reported (..), Role (..), Usage (..), noUsage)
 import Lockstep.Kernel.Identity (ProjectId (..), identityText)
@@ -272,7 +272,34 @@ fixtureMachinery fixture =
     , fetchFrom = \slot path -> shared (guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] Nothing)
     , invoke = \place request shouldCancel -> do
         live <- readIORef (fixtureExchange fixture)
-        if live then exchanged request else scripted (roleOf request) (workspace fixture place) request shouldCancel
+        case live of
+          True
+            | exchangeRuntime (requestExchange request) == "codex" ->
+                let
+                  user = case roleAccount (requestTools request) of
+                    Engineer -> "engineer"
+                    Checker -> "check"
+                  runTool exchange call =
+                    shared
+                      ( guest
+                          (Just user)
+                          [ "--workspace"
+                          , workspace fixture place
+                          , "--invocation"
+                          , T.unpack (exchangeName exchange)
+                          , "--op"
+                          , T.unpack (callOperation call)
+                          , "--limit-seconds"
+                          , "10"
+                          , "--output-limit"
+                          , "65536"
+                          ]
+                          (Just (callRequest call))
+                      )
+                in
+                  invokeWith exchangeDeadlines (ToolPlace runTool (\_ _ -> pure ()) (pure (Right ()))) request shouldCancel
+          True -> exchanged request
+          False -> scripted (roleOf request) (workspace fixture place) request shouldCancel
     , converse = \view request shouldCancel -> do
         atomicModifyIORef' (fixtureViews fixture) (\v -> (v <> [view], ()))
         live <- readIORef (fixtureExchange fixture)

@@ -139,7 +139,9 @@ import Lockstep.Capacity
   , developmentReleased
   , effectiveAllocation
   , effectiveRoles
+  , effectiveSetting
   , engineerOf
+  , engineeringRoles
   , engineersInOrder
   , holdingDevelopment
   , leases
@@ -148,11 +150,13 @@ import Lockstep.Capacity
   , mainAccount
   , openInvocations
   , providerAccounts
+  , recordIntegrationIncident
   , recordProviderLimit
   , recordRefusal
   , recordSignInNeeded
   , releaseLease
   , saveInstallationLimit
+  , storedOutcome
   , toVmAllocation
   )
 import Lockstep.Data.Dependency qualified as Dependency
@@ -190,7 +194,7 @@ import Lockstep.Effects.GitSupervisor
   , writeSnapshot
   )
 import Lockstep.Effects.Process (RunResult (..))
-import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
+import Lockstep.Effects.Provider (Ending (..), RoleRequest (..), instructionsAdded, invocationEnding)
 import Lockstep.Engine.Binding (currentBinding, runBindingProblem)
 import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..))
 import Lockstep.Engine.Prompts
@@ -212,7 +216,6 @@ import Lockstep.Kernel.Engineering
   , Model
   , Next (..)
   , Obligations (..)
-  , Policy (..)
   , ReviewVerdict (..)
   , Revision (..)
   , Role (..)
@@ -230,7 +233,6 @@ import Lockstep.Kernel.Engineering
   , contractRefusal
   , declaredOutputs
   , defaultModel
-  , defaultPolicy
   , failsAsStated
   , inScope
   , projectChecks
@@ -490,73 +492,72 @@ settleOpen engine i = do
     (Just _, Nothing) -> pure False
     _ -> do
       ended <- confirmEnded (engineMachinery engine) (maybe SettleProvider (\r -> settleOf (E.runProjectId (DB.entity r)) invocation) owner) (E.invocationExchangeOf invocation)
-      now <- Time.getCurrentTime
-      let
-        recorded = E.invocationUsage invocation
-        complete = reportedComplete (endedUsage ended)
-        usage = laterUsage recorded (reportedUsage (endedUsage ended))
-        report
-          | complete = E.UsageFinal
-          | isJust usage = E.UsagePartial
-          | otherwise = E.UsageNone
-        added = maybe 0 usageTotal usage - maybe 0 usageTotal recorded
-        usageNote =
-          case usage of
-            _ | complete -> ""
-            Nothing -> " Its usage is unknown: the provider reported none."
-            Just _ -> " Its whole usage is unknown: the provider reported only part of it."
-        settledWhere =
-          case (E.invocationPlaceStopped invocation, E.invocationLease invocation) of
-            (Just stopped, _) -> " (by the provider; the verifier it worked in was confirmed stopped at " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M:%S UTC" stopped) <> ")"
-            (Nothing, Just _) -> " (by the provider, and in the verifier as started for its lease)"
-            _ -> ""
-        {- What is not known stays unknown (R2-B6): the run sends nothing more
-        until a person authorizes it. An invocation not yet confirmed ended
-        (still running, or already unsettled) may still be spending, so every
-        incomplete account of it keeps the run's usage unknown, even after a
-        person authorized a new allowance past it: each Resume past it asks
-        again. -}
-        counted current =
-          current
-            { E.runTokens = E.runTokens current + fromIntegral (max 0 added)
-            , E.runUsageUnknown = E.runUsageUnknown current || (not complete && E.invocationState invocation /= E.InvocationSettled)
-            }
-      if endedConfirmed ended
-        then do
-          db engine . O.withTransaction $ do
-            for_ (E.invocationAccount invocation) lockAccount
-            withInvocation (DB.entityKey i) $ \current ->
+      receipt <- invocationEnding (E.invocationExchangeOf invocation)
+      -- The input may predate another recovery or an acknowledgement. Decide
+      -- consumption and usage deltas only from the current locked invocation.
+      db engine . O.withTransaction $ do
+        for_ (E.invocationAccount invocation) lockAccount
+        found <-
+          O.findFirstEntityBy DB.invocationTable $
+            O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) (DB.entityKey i))
+              <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
+        case DB.entity <$> found of
+          Nothing -> pure False
+          Just current | E.invocationState current == E.InvocationSettled -> pure True
+          Just current -> do
+            now <- liftIO Time.getCurrentTime
+            let
+              confirmed = endedConfirmed ended
+              recorded = E.invocationUsage current
+              complete = reportedComplete (endedUsage ended)
+              usage = laterUsage recorded (reportedUsage (endedUsage ended))
+              report
+                | complete = E.UsageFinal
+                | isJust usage = E.UsagePartial
+                | otherwise = E.UsageNone
+              added = maybe 0 usageTotal usage - maybe 0 usageTotal recorded
+              usageNote
+                | complete = ""
+                | isNothing usage = " Its usage is unknown: the provider reported none."
+                | otherwise = " Its whole usage is unknown: the provider reported only part of it."
+              settledWhere =
+                case (E.invocationPlaceStopped current, E.invocationLease current) of
+                  (Just stopped, _) -> " (by the provider; the verifier it worked in was confirmed stopped at " <> T.pack (Time.formatTime Time.defaultTimeLocale "%H:%M:%S UTC" stopped) <> ")"
+                  (Nothing, Just _) -> " (by the provider, and in the verifier as started for its lease)"
+                  _ -> ""
+              published = E.invocationOutcome current == E.OutcomeIntegration
+              incident = case receipt of
+                Just (EndedIntegration reason) | not published -> Just reason
+                _ -> Nothing
+              outcome
+                | published || isJust incident = E.OutcomeIntegration
+                | not confirmed = E.OutcomeUnsettled
+                | E.invocationState current == E.InvocationRunning = E.OutcomeInterrupted
+                | otherwise = E.invocationOutcome current
+              note
+                | confirmed = "\nLockstep cancelled it and confirmed it ended" <> settledWhere <> "." <> usageNote
+                | E.invocationState current == E.InvocationRunning = "\nLockstep could not confirm that this invocation, and every process it started, ended. Nothing new runs until it can."
+                | otherwise = ""
+              counted run =
+                run
+                  { E.runTokens = E.runTokens run + fromIntegral (max 0 added)
+                  , E.runUsageUnknown = E.runUsageUnknown run || not complete
+                  }
+            O.updateEntity DB.invocationTable (DB.entityKey i) $
               (withUsage usage current)
-                { E.invocationState = E.InvocationSettled
-                , E.invocationOutcome = if E.invocationState current == E.InvocationRunning then E.OutcomeInterrupted else E.invocationOutcome current
-                , E.invocationDetail = E.invocationDetail current <> "\nLockstep cancelled it and confirmed it ended" <> settledWhere <> "." <> usageNote
-                , E.invocationFinishedAt = Just now
+                { E.invocationState = if confirmed then E.InvocationSettled else E.InvocationUnsettled
+                , E.invocationOutcome = outcome
+                , E.invocationDetail = E.invocationDetail current <> maybe "" ("\n" <>) incident <> note
+                , E.invocationFinishedAt = if confirmed then Just now else Nothing
                 , E.invocationReported = Just report
                 , E.invocationCostMicros = endedCostMicros ended <|> E.invocationCostMicros current
                 }
-            for_ owner (\r -> withRun (DB.entityKey r) counted)
-          pure True
-        else do
-          db engine . O.withTransaction $ do
-            for_ (E.invocationAccount invocation) lockAccount
-            withInvocation (DB.entityKey i) $ \current ->
-              (withUsage usage current)
-                { E.invocationState = E.InvocationUnsettled
-                , E.invocationOutcome = E.OutcomeUnsettled
-                , E.invocationDetail = "Lockstep could not confirm that this invocation, and every process it started, ended. Nothing new runs until it can."
-                , E.invocationReported = Just report
-                }
-            for_ owner (\r -> withRun (DB.entityKey r) counted >> recordProviderWarning (DB.entityKey r) unconfirmedEnd)
-          pure False
-
--- | Changes the invocation as it is now, its row locked (what its lease's end recorded is kept).
-withInvocation :: O.MonadOrville m => E.InvocationId -> (E.Invocation -> E.Invocation) -> m ()
-withInvocation key change = do
-  found <-
-    O.findFirstEntityBy DB.invocationTable $
-      O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) key)
-        <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)
-  for_ found $ \current -> O.updateEntity DB.invocationTable key (change (DB.entity current))
+            for_ owner $ \r -> do
+              withRun (DB.entityKey r) counted
+              unless confirmed (recordProviderWarning (DB.entityKey r) unconfirmedEnd)
+            for_ incident $ \reason ->
+              recordIntegrationIncident (E.invocationAccount current) (RoleIntegration reason Nothing)
+            pure confirmed
 
 -- | The usage known now: the later report, never less than what was recorded.
 laterUsage :: Maybe Usage -> Maybe Usage -> Maybe Usage
@@ -1815,6 +1816,7 @@ chooseAccount engine primary fallback model = do
   case found of
     -- Admission says it no longer exists.
     Nothing -> pure (Right (primary, ""))
+    Just p | Just reason <- S.accountIncident (DB.entity p) -> pure (Left reason)
     Just p -> do
       ready <- runtimeReady (engineMachinery engine) (S.accountRuntime (DB.entityKey p) (DB.entity p))
       let
@@ -1894,6 +1896,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         _ -> Nothing
     (outcome, detail) =
       case (roleEnding result, decoded) of
+        (RoleIntegration diagnostic (Just d), _) -> (E.OutcomeUnsettled, diagnostic <> "\n" <> d)
         (RoleUnsettled d, _) -> (E.OutcomeUnsettled, d)
         (_, _) | Just d <- overSpent -> (E.OutcomeOverLimit, d)
         (_, _) | overLimit -> (E.OutcomeOverLimit, "The run's token allowance was reached.")
@@ -1914,6 +1917,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         (RoleCancelled, _) -> (E.OutcomeCancelled, "")
         (RoleTimedOut, _) -> (E.OutcomeTimedOut, "The role did not finish within " <> T.pack (show (timeout `div` 60)) <> " minutes.")
         (RoleUncertain d, _) -> (E.OutcomeUncertain, d)
+        (RoleIntegration d Nothing, _) -> (E.OutcomeFailed, d)
         (RoleFailed d, _) -> (E.OutcomeFailed, d)
     answerText =
       case roleEnding result of
@@ -1930,7 +1934,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
     O.updateEntity DB.invocationTable (DB.entityKey invocation) $
       (withUsage usage (DB.entity invocation))
         { E.invocationState = if outcome == E.OutcomeUnsettled then E.InvocationUnsettled else E.InvocationSettled
-        , E.invocationOutcome = outcome
+        , E.invocationOutcome = storedOutcome (roleEnding result) outcome
         , E.invocationDetail = T.unlines (L.filter (not . T.null) [E.invocationDetail (DB.entity invocation)] <> (detail : "" : "Activity:" : roleActivity result))
         , E.invocationAnswer = answerText
         , E.invocationFinishedAt = if outcome == E.OutcomeUnsettled then Nothing else Just now
@@ -1945,6 +1949,10 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         , E.runUsageUnknown = E.runUsageUnknown current || not complete
         }
     -- The account's limits in a row: one more, or none once an invocation ends otherwise.
+    recordIntegrationIncident account (roleEnding result)
+    case roleEnding result of
+      RoleIntegration diagnostic _ -> recordProviderWarning key diagnostic
+      _ -> pure ()
     when signedOut $
       for_ account recordSignInNeeded
     case account of
@@ -2327,24 +2335,6 @@ unitBrief engine run binding = do
 
 -- Settings -----------------------------------------------------------------------------
 
--- | The workspace's provider setting, or the defaults until the owner saves one.
-effectiveSetting :: O.MonadOrville m => WorkspaceId -> m E.ProviderSetting
-effectiveSetting workspace = do
-  found <- O.findFirstEntityBy DB.providerSettingTable (O.where_ (O.fieldEquals DB.providerWorkspaceField workspace))
-  pure (maybe defaults DB.entity found)
- where
-  defaults =
-    E.ProviderSetting
-      { E.settingWorkspaceId = workspace
-      , E.settingModel = defaultModel
-      , E.settingEffort = Nothing
-      , E.settingAttempts = fromIntegral (policyAttempts defaultPolicy)
-      , E.settingSupersessions = fromIntegral (policySupersessions defaultPolicy)
-      , E.settingUnreadable = fromIntegral (policyUnreadable defaultPolicy)
-      , E.settingTokens = fromIntegral (policyTokens defaultPolicy)
-      , E.settingRoles = Nothing
-      }
-
 saveSetting :: O.MonadOrville m => E.ProviderSetting -> m ()
 saveSetting setting = do
   found <- O.findFirstEntityBy DB.providerSettingTable (O.where_ (O.fieldEquals DB.providerWorkspaceField (E.settingWorkspaceId setting)))
@@ -2519,7 +2509,7 @@ rolesFor workspace project = do
     (Just e, Just m) -> do
       -- Each activity's Skills as they are now, fixed with the run.
       configured <- withSkills project (effectiveRoles setting accounts (Just (DB.entity e)) (DB.entityKey m))
-      pure $ case L.concatMap (configProblems accounts) configured of
+      pure $ case L.concatMap (configProblems accounts) (engineeringRoles configured) of
         [] -> Right configured
         problems -> Left (T.unwords problems <> " Change it in Settings → Model configuration, or connect the account.")
     _ -> pure (Left "The installation's provider account is not set up yet; try again in a moment.")
@@ -2529,6 +2519,7 @@ configProblems :: [DB.Entity S.ProviderAccount] -> S.RoleConfig -> [T.Text]
 configProblems accounts config =
   case L.find ((== S.configAccount config) . DB.entityKey) accounts of
     Just a
+      | Just reason <- S.accountIncident (DB.entity a) -> [reason]
       | not (S.accountConnected (DB.entity a)) -> [activityLabel (S.configRole config) <> ": the account " <> S.accountLabel (DB.entity a) <> " is not connected."]
     _ -> configurationProblems accounts config
 
