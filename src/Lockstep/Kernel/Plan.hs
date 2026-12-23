@@ -308,7 +308,7 @@ reconcileWith previous linked draft =
     let
       governed = fmap fst (wanted e <> L.concatMap wanted (L.filter ((== entryKey e) . entryKey) previous))
     in
-      L.sort [edge | edge@(unit, _) <- factPrerequisites facts, L.elem unit governed]
+      L.sort [edge | edge@(unit, _) <- factPrerequisites facts, unit `L.elem` governed]
   differs e facts =
     T.strip (entryTitle e) /= T.strip (factTitle facts)
       || T.strip (entryDescription e) /= T.strip (factDescription facts)

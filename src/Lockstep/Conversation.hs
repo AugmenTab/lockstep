@@ -57,11 +57,12 @@ import Data.Aeson qualified as Aeson
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.Either (rights)
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -208,7 +209,7 @@ while the thread's last reply is still open, and for a plan, until the
 project has approved requirements.
 -}
 sendMessage :: O.MonadOrville m => HumanId -> ProjectId -> Thread -> Asked -> T.Text -> T.Text -> m (Either T.Text MessageId)
-sendMessage human project thread asked body submission = submitMessage human project thread asked Nothing body submission
+sendMessage human project thread asked = submitMessage human project thread asked Nothing
 
 -- The route has scoped the selected message to its project and thread.
 -- Copy only server-held content, preserving the original mixed proposal indexes.
@@ -477,9 +478,9 @@ decodePart attempt =
 continuation :: [E.Invocation] -> T.Text
 continuation attempts =
   let
-    parts = [part | Right part <- fmap decodePart attempts]
+    parts = rights (fmap decodePart attempts)
   in
-    T.unlines (["", "Continue with part " <> T.pack (show (1 + L.length parts)) <> " of " <> T.pack (show (fromMaybe 1 (partCount =<< L.find (const True) parts))) <> ". Already received (do not repeat):"] <> [unitDocId u <> " · " <> unitDocTitle u <> " requires " <> T.intercalate ", " (fmap dependencyDocId (unitDocDependencies u)) | part <- parts, u <- partUnits part])
+    T.unlines (["", "Continue with part " <> T.pack (show (1 + L.length parts)) <> " of " <> T.pack (show (fromMaybe 1 (partCount =<< listToMaybe parts))) <> ". Already received (do not repeat):"] <> [unitDocId u <> " · " <> unitDocTitle u <> " requires " <> T.intercalate ", " (fmap dependencyDocId (unitDocDependencies u)) | part <- parts, u <- partUnits part])
 
 assemble :: [E.Invocation] -> Either T.Text (Maybe PlanDocument)
 assemble attempts = do
@@ -492,7 +493,7 @@ assemble attempts = do
       first : _ -> fromMaybe 1 (partCount first)
       [] -> 0
     numbered i part = (partNumber part == Just i && partCount part == Just total) || (total == 1 && isNothing (partNumber part) && isNothing (partCount part))
-    summary = T.intercalate "\n" [s | Just s <- fmap partSummary parts]
+    summary = T.intercalate "\n" (catMaybes (fmap partSummary parts))
   if total < 1 || total > 10 || count > total || not (L.and (L.zipWith numbered [1 ..] parts)) || L.any (L.null . partUnits) parts
     then Left "Missing, empty or conflicting plan part. No partial plan was saved."
     else

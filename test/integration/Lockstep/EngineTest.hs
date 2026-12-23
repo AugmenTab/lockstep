@@ -87,7 +87,7 @@ import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathFromText)
 import Lockstep.Data.Human (ProgressNotices (..))
 import Lockstep.Data.Notice (Notice (..), NoticeKind (..), episodeText, noticeKindText)
-import Lockstep.Data.Planning (Decision (..), Plan (..), Requirements (..))
+import Lockstep.Data.Planning (Decision (..), Plan (..), PlanDocument (..), Requirements (..))
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
@@ -209,6 +209,9 @@ tests =
     , testCase "B5: an allowance set while an uncapped call runs: no other call is admitted until that call's usage is counted" capSetWhileRunning
     , testCase "B5: while an invocation's end is not confirmed, other active runs still verify but send nothing" uncertaintyGate
     , testCase "R4: the Engineer answers a conversation from the project's commit, read-only, with no run; its proposals are recorded only by the person; a reply is cancelled and sent again" talksAndRecords
+    , testCase "Phase C review: convert a long indexed reply, assemble five phases and reject missing or conflicting parts" convertedPlan
+    , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
+    , testCase "Phase C review: real proposal and plan bounds" planBounds
     , testCase "42 linked units stage together from one guided plan" completePlan
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
@@ -4110,7 +4113,7 @@ uncertaintyGate =
 
 talkTo :: Setup -> ProjectId -> String -> [(String, String)] -> IO Reply
 talkTo setup project action fields = do
-  fence <- if L.elem action ["add-and-start", "add-all-and-start"] then reviewFields setup project fields else pure []
+  fence <- if action `L.elem` ["add-and-start", "add-all-and-start"] then reviewFields setup project fields else pure []
   post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk/" <> action) (fields <> fence)
 
 reviewFields :: Setup -> ProjectId -> [(String, String)] -> IO [(String, String)]
@@ -4124,7 +4127,7 @@ reviewFields setup project fields
 
 planningDo :: Setup -> ProjectId -> String -> [(String, String)] -> IO Reply
 planningDo setup project action fields = do
-  fence <- if L.elem action ["approve-plan", "approve-and-start", "start-staged"] then reviewFields setup project fields else pure []
+  fence <- if action `L.elem` ["approve-plan", "approve-and-start", "start-staged"] then reviewFields setup project fields else pure []
   post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/planning/" <> action) (fields <> fence)
 
 documentsOf :: Setup -> ProjectId -> IO Documents
@@ -4284,6 +4287,108 @@ talksAndRecords =
     after <- checkout path
     assertEqual "the owner's checkout is untouched" before after
 
+convertedPlan :: Assertion
+convertedPlan = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Converted"
+  let
+    fixture = setupFixture setup
+    propose n = Aeson.object ["kind" Aeson..= ("work" :: T.Text), "title" Aeson..= ("Outcome " <> T.pack (show (n :: Int))), "text" Aeson..= T.replicate 230 "x", "acceptance" Aeson..= ("verify " <> T.pack (show n))]
+    item phase key title deps = Aeson.object ["phase" Aeson..= T.pack (show (phase :: Int)), "subphase" Aeson..= ("1" :: T.Text), "id" Aeson..= (key :: T.Text), "title" Aeson..= (title :: T.Text), "description" Aeson..= ("Requirement " <> key <> " · " <> title), "acceptance" Aeson..= ("Check " <> title), "dependencies" Aeson..= [Aeson.object ["id" Aeson..= (dep :: T.Text), "kind" Aeson..= ("technical" :: T.Text)] | dep <- deps]]
+    part n units = answering (Aeson.object ["part" Aeson..= (n :: Int), "parts" Aeson..= (2 :: Int), "summary" Aeson..= ("Root pins tools independently. Omission: device evidence." :: T.Text), "units" Aeson..= units])
+    tools = item 1 "tools" "Pin toolchain" []
+    scaffold = item 2 "scaffold" "Create scaffold" ["tools"]
+  script fixture [(Conversation, answering (engineerAnswer "Original breakdown" (fmap propose [1 .. 42])))]
+  void (talkTo setup project "send" [("submission", "original"), ("body", "Suggest units")])
+  source <- lastReply =<< replied setup project ProjectThread
+  assertEqual "42 persisted suggestions" 42 (L.length (messageProposals (DB.entity source)))
+  let
+    convert = talkTo setup project "ask-plan" [("submission", "convert"), ("message", T.unpack (identityText (DB.entityKey source)))]
+  assertEqual "retained request" 303 . replyStatus =<< convert
+  pending <- lastReply =<< replied setup project ProjectThread
+  assertEqual "requires approval" (replyText ReplyFailed) (stateIn pending)
+  assertEqual "same submission" 303 . replyStatus =<< convert
+  assertEqual "no duplicate messages" 4 . L.length =<< replied setup project ProjectThread
+  approvesRequirements setup project "Pin tools, scaffold, build, test and package."
+  script fixture [(Conversation, part 1 [scaffold]), (Conversation, part 2 [tools, item 3 "build" "First build" ["scaffold"], item 4 "test" "Verify build" ["build"], item 5 "release" "Package" ["test"], item 5 "notes" "Publish notes" []])]
+  void (talkTo setup project "send-again" [("message", T.unpack (identityText (DB.entityKey pending)))])
+  result <- lastReply =<< replied setup project ProjectThread
+  assertEqual (T.unpack (messageDetail (DB.entity result))) (replyText ReplyAnswered) (stateIn result)
+  prompts <- promptsTo fixture Conversation
+  for_ ["Proposal 41", "Outcome 42", "verify 42", "Continue with part 2", identityText (DB.entityKey source)] $ \needle ->
+    assertBool "source and continuation" (L.any (T.isInfixOf needle) prompts)
+  draft <- planDraftOf setup project
+  assertEqual "assembled" 6 (L.length (documentUnits (planDocument (DB.entity draft))))
+  rendered <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk")
+  for_ ["Pin toolchain", "Create scaffold", "First build", "Omission", "Outcome 42"] $ \needle -> assertBool "rendered" (T.isInfixOf needle (replyBody rendered))
+  for_ [("missing", [part 2 [tools]]), ("conflict", [part 1 [tools], part 2 [tools]])] $ \(token, answers) -> do
+    script fixture (fmap (\a -> (Conversation, a)) answers)
+    void (talkTo setup project "ask-plan" [("submission", token)])
+    rejected <- lastReply =<< replied setup project ProjectThread
+    assertEqual "fail closed" (replyText ReplyFailed) (stateIn rejected)
+    assertEqual "draft untouched" (DB.entityKey draft) . DB.entityKey =<< planDraftOf setup project
+  assertBool "no partial queue" . L.null . queueUnits . viewQueue =<< loadView (setupService setup) project
+
+planBounds :: Assertion
+planBounds = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Bounds"
+  approvesRequirements setup project "Build each outcome."
+  let
+    fixture = setupFixture setup
+    key n = "unit-" <> T.pack (show (n :: Int))
+    answer action token value = do
+      script fixture [(Conversation, answering value)]
+      void (talkTo setup project action [("submission", token), ("body", "Plan")])
+      lastReply =<< replied setup project ProjectThread
+  for_ [6, 42, 60, 61] $ \n -> do
+    response <- answer "send" ("proposal-" <> show n) (engineerAnswer "Suggestions" [proposalJson "work" (key i) "Build" | i <- [1 .. n]])
+    assertEqual "whole response" (if n > 60 then 0 else n) (L.length (messageProposals (DB.entity response)))
+    assertEqual "proposal state" (replyText (if n > 60 then ReplyFailed else ReplyAnswered)) (stateIn response)
+  for_ [(60, 20), (61, 20), (60, 21)] $ \(n, degree) -> do
+    let
+      units = [planUnitJson (key i) (T.pack (show i)) (key i) [(key j, "technical") | i == n, j <- [1 .. degree]] | i <- [1 .. n]]
+    response <- answer "ask-plan" ("plan-" <> show n <> "-" <> show degree) (Aeson.object ["units" Aeson..= units])
+    assertEqual "graph bound" (replyText (if n > 60 || degree > 20 then ReplyFailed else ReplyAnswered)) (stateIn response)
+    assertEqual "valid 60 preserved" 60 . L.length . documentUnits . planDocument . DB.entity =<< planDraftOf setup project
+
+graphReview :: Assertion
+graphReview = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Graph"
+  (other, _) <- readyProject setup "Elsewhere"
+  approvesRequirements setup project "Build graph"
+  external <- addUnit setup project "External"
+  foreignUnit <- addUnit setup other "Elsewhere"
+  let
+    service = setupService setup
+    ref u = "existing-" <> identityText u
+    queueNow = viewQueue <$> loadView service project
+    submit deps = do
+      let
+        value = Aeson.object ["units" Aeson..= [planUnitJson "first" "1" "First" deps, planUnitJson "second" "2" "Second" []]]
+      void (planningDo setup project "import-plan" [("body", T.unpack (TE.decodeUtf8 (LBS.toStrict (Aeson.encode value))))])
+      draftFieldsOf <$> planDraftOf setup project
+    approve = planningDo setup project "approve-plan"
+    reject deps = do
+      fields <- submit deps
+      before <- queueNow
+      assertEqual "graph rejected" 409 . replyStatus =<< approve fields
+      after <- queueNow
+      assertEqual "no mutation" (queueRevision before, fmap DB.entityKey (queueDependencies before)) (queueRevision after, fmap DB.entityKey (queueDependencies after))
+    desired = [(ref external, "technical")]
+  reject [(ref foreignUnit, "technical")]
+  assertEqual "valid external" 303 . replyStatus =<< (approve =<< submit desired)
+  first <- unitNamed service project "First"
+  second <- unitNamed service project "Second"
+  fields <- submit desired
+  fence <- reviewFields setup project fields
+  void (addDependency service (setupCookie setup) second first)
+  assertEqual "stale after manual edit" 409 . replyStatus =<< approve (fields <> fence)
+  assertEqual "reconcile" 303 . replyStatus =<< approve fields
+  assertEqual "manual edge retained" 2 . L.length . queueDependencies =<< queueNow
+  reject [(ref external, "human")]
+  bridge <- addUnit setup project "Bridge"
+  void (addDependency service (setupCookie setup) bridge second)
+  reject [(ref bridge, "technical")]
+
 completePlan :: Assertion
 completePlan =
   withEngine $ \setup -> do
@@ -4304,6 +4409,16 @@ completePlan =
     shown <- reviewFields setup project fields
     let
       stage = planningDo setup project "approve-plan" (fields <> shown)
+    let
+      ddl = orville setup . O.executeVoid O.SelectQuery . RawSql.fromString
+    ddl "CREATE FUNCTION fail_last() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF (SELECT count(*) FROM work_unit_dependency) = 40 THEN RAISE EXCEPTION 'late edge'; END IF; RETURN NEW; END $$"
+    ddl "CREATE TRIGGER late_edge BEFORE INSERT ON work_unit_dependency FOR EACH ROW EXECUTE FUNCTION fail_last()"
+    failure <- tryAny stage
+    assertBool "late failure reached HTTP boundary" (either (const True) ((>= 500) . replyStatus) failure)
+    rolled <- viewQueue <$> loadView (setupService setup) project
+    assertBool "late insert rolls back every unit and edge" (L.null (queueUnits rolled) && L.null (queueDependencies rolled))
+    assertEqual "draft remains" (DB.entityKey draft) . DB.entityKey =<< planDraftOf setup project
+    ddl "DROP TRIGGER late_edge ON work_unit_dependency"
     (left, right) <- concurrently stage stage
     assertEqual "one concurrent writer" [303, 409] (L.sort (fmap replyStatus [left, right]))
     queue <- viewQueue <$> loadView (setupService setup) project
@@ -4318,12 +4433,23 @@ completePlan =
       selected = ("draft", T.unpack (identityText (DB.entityKey draft))) : [("unit", T.unpack (identityText u)) | u <- ids]
     assertEqual "no dispatch before start" [] =<< promptsTo fixture Planner
     assertEqual "closure required" 409 . replyStatus =<< planningDo setup project "start-staged" (L.take 1 selected <> L.drop 2 selected)
+    beforeStop <- reviewFields setup project selected
+    person <- DB.entityKey . ownerHuman <$> owner setup
+    orville setup (stopEngineer person project)
+    assertEqual "later Stop wins" 409 . replyStatus =<< planningDo setup project "start-staged" (selected <> beforeStop)
     reviewed <- reviewFields setup project selected
+    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = True}))
     script fixture [(Planner, simpleContract "first" "test -f first" "tests/first.sh" ["first"]), (Implementer, answering (implementerJson "decision-needed" "Confirm toolchain?"))]
     let
       startGroup = planningDo setup project "start-staged" (selected <> reviewed)
     assertEqual "start staged" 303 . replyStatus =<< startGroup
     assertEqual "no second start" 409 . replyStatus =<< startGroup
+    serviceRestart (setupService setup)
+    void (applyFolders (setupService setup))
+    assertEqual "held across service restart" [] =<< promptsTo fixture Planner
+    held <- viewQueue <$> loadView (setupService setup) project
+    assertEqual "same ordered group under hold" ids (fmap DB.entityKey (queueUnits held))
+    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = False}))
     untilWithin 30 "one foundation claim" (not . L.null <$> promptsTo fixture Planner)
     reloaded <- viewQueue <$> loadView (setupService setup) project
     assertEqual "identity and Ready order" (L.drop 1 ids) [DB.entityKey row | row <- queueUnits reloaded, WorkUnit.workUnitColumn (DB.entity row) == Ready]
@@ -4576,6 +4702,11 @@ addsAndStartsFromTheConversation =
     let
       messageFields = [("message", T.unpack (identityText (DB.entityKey reply)))]
       firstFields = messageFields <> [("proposal", "0"), ("title", "Parse input"), ("body", "Parse a file.")]
+    delayed <- reviewFields setup project firstFields
+    person <- DB.entityKey . ownerHuman <$> owner setup
+    orville setup (stopEngineer person project)
+    assertEqual "old capture cannot override Stop" 409 . replyStatus =<< talkTo setup project "add-and-start" (firstFields <> delayed)
+    assertEqual "old batch cannot override Stop" 409 . replyStatus =<< talkTo setup project "add-all-and-start" (messageFields <> delayed)
     invalid <- talkTo setup project "add-and-start" (messageFields <> [("proposal", "0"), ("title", " ")])
     assertEqual "a Work Unit without a title is refused" 409 (replyStatus invalid)
     first <- talkTo setup project "add-and-start" firstFields

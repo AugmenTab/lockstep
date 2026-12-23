@@ -46,6 +46,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Traversable (for)
@@ -266,7 +267,7 @@ applyPlan human plan project column previous planned = do
       for_ planned $ \p ->
         for_ (unitOf (plannedKey p)) $ \unit -> do
           let
-            current = [d | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit, L.elem (DB.entityKey d) obsolete]
+            current = [d | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit, DB.entityKey d `L.elem` obsolete]
             target = [(u, kind) | (k, kind) <- plannedPrerequisites p, Just u <- [unitOf k]]
             stale = [d | d <- current, (Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) `L.notElem` target]
             missing = [t | t <- target, t `L.notElem` [(Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit]]
@@ -301,16 +302,20 @@ planGraph queue previous planned
   local = [(plannedKey p, u) | p <- planned, Just u <- [plannedUnitOf (plannedChange p)]]
   node key = maybe (Left key) Right (existingUnit key <|> L.lookup key local)
   references = [u | p <- planned, (k, _) <- plannedPrerequisites p, Just u <- [existingUnit k]]
-  external = Set.fromList [DB.entityKey u | u <- queueUnits queue, WorkUnit.governingPlan (DB.entity u) == Nothing]
+  external = Set.fromList [DB.entityKey u | u <- queueUnits queue, isNothing (WorkUnit.governingPlan (DB.entity u))]
   unknown u = Set.notMember u external
-  recorded = [(DB.entityKey row, ((Right (Dependency.dependencyUnitId d), Right (Dependency.dependencyPrerequisiteId d)), Dependency.dependencyKind d)) | row <- queueDependencies queue, let
-                                                                                                                                                                                            d = DB.entity row]
+  recorded = fmap recordedEdge (queueDependencies queue)
+  recordedEdge row =
+    let
+      d = DB.entity row
+    in
+      (DB.entityKey row, ((Right (Dependency.dependencyUnitId d), Right (Dependency.dependencyPrerequisiteId d)), Dependency.dependencyKind d))
   prior = [((node (entryKey p), node (dependsOn d)), dependsKind d) | p <- previous, d <- entryDependencies p]
   desired = [((node (plannedKey p), node k), kind) | p <- planned, (k, kind) <- plannedPrerequisites p]
   pairs = fmap fst desired
   conflict (_, (pair, kind)) = L.any (/= kind) [k | (p, k) <- desired <> prior, p == pair]
-  obsolete = [i | (i, edge) <- recorded, L.elem edge prior, not (L.elem edge desired)]
-  graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- pairs <> [pair | (i, (pair, _)) <- recorded, not (L.elem i obsolete)]]
+  obsolete = [i | (i, edge) <- recorded, edge `L.elem` prior, edge `L.notElem` desired]
+  graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- pairs <> [pair | (i, (pair, _)) <- recorded, i `L.notElem` obsolete]]
 
 data UnitEdit
   = UnitEdit

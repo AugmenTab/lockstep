@@ -191,7 +191,7 @@ sectionOf action =
 change :: Owner -> ProjectView -> PlanningAction -> PlanningForm -> Respond
 change owner view action form = do
   outcome <- O.withTransaction $ do
-    valid <- if L.elem action [ApproveStartAction, StartStagedAction, ApprovePlanAction] then reviewedQueue project (formIntent form) (formQueue form) (action == ApprovePlanAction || formResume form == T.pack "resume") else pure True
+    valid <- if action `L.elem` [ApproveStartAction, StartStagedAction, ApprovePlanAction] then reviewedQueue project (formIntent form) (formQueue form) (action == ApprovePlanAction || formResume form == T.pack "resume") else pure True
     if valid then perform action else pure (Left stale)
   case outcome of
     Right () ->

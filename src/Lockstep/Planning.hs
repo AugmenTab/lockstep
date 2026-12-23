@@ -618,7 +618,7 @@ stagedUnits current queue = L.filter eligible (queueUnits queue)
   keys = maybe [] (fmap unitDocId . documentUnits . planDocument . DB.entity) current
   eligible row =
     WorkUnit.workUnitColumn (DB.entity row) == Backlog && case WorkUnit.workUnitSource (DB.entity row) of
-      WorkUnit.PlanSource _ _ key -> L.elem (Plan.entryKeyText key) keys
+      WorkUnit.PlanSource _ _ key -> Plan.entryKeyText key `L.elem` keys
       WorkUnit.ConversationSource {} -> True
       _ -> False
 
@@ -630,9 +630,9 @@ startStaged human project plan selected = O.withTransaction $ do
   basis <- currentBasis project
   queue <- loadQueue project
   let
-    chosen = L.filter (\u -> L.elem (DB.entityKey u) selected) (stagedUnits current queue)
-    unavailable = [DB.entityKey u | u <- queueUnits queue, WorkUnit.workUnitColumn (DB.entity u) == Backlog, not (L.elem (DB.entityKey u) selected)]
-    missing = [edge | edge <- queueEdges queue, L.elem (edgeUnit edge) selected, L.elem (edgePrerequisite edge) unavailable]
+    chosen = L.filter (\u -> DB.entityKey u `L.elem` selected) (stagedUnits current queue)
+    unavailable = [DB.entityKey u | u <- queueUnits queue, WorkUnit.workUnitColumn (DB.entity u) == Backlog, DB.entityKey u `L.notElem` selected]
+    missing = [edge | edge <- queueEdges queue, edgeUnit edge `L.elem` selected, edgePrerequisite edge `L.elem` unavailable]
     changed = maybe False (\p -> not (L.null (basisChanges (DB.entity p) basis {basisPlanRevision = planExtends (DB.entity p)}))) current
   if isJust draft || changed || fmap DB.entityKey current /= plan || L.null selected || fmap DB.entityKey chosen /= selected
     then pure (Left (T.pack "Review the current plan, requirements and Backlog selection in order before starting."))
@@ -640,7 +640,7 @@ startStaged human project plan selected = O.withTransaction $ do
       if not (L.null missing)
         then pure (Left (T.pack "Select all required Backlog prerequisites or move them to Ready first."))
         else do
-          for_ selected (\unit -> engineeringMove unit Ready)
+          for_ selected (`engineeringMove` Ready)
           setIntent human project Schedule.Running
           pure (Right ())
 
