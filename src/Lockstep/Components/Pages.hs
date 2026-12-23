@@ -280,7 +280,7 @@ data ProjectTab
   = OverviewTab (Maybe Installation)
   | QueueTab (Maybe Installation)
   | -- | the documents, the section shown, and a one-time key for asking the Engineer for a plan
-    DocumentsTab Documents DocSection T.Text
+    DocumentsTab Documents DocSection T.Text [T.Text]
   | ReviewTab [RunSummary] (Maybe RunEvidence) ReviewContext
   | -- | one changed file of a result
     FileTab Result FileView
@@ -298,7 +298,7 @@ projectPage view tab =
     project = projectKey view
     origin = case tab of
       QueueTab _ -> Common.projectQueueLink project
-      DocumentsTab _ section _ -> Common.documentsLink project section
+      DocumentsTab _ section _ _ -> Common.documentsLink project section
       ReviewTab _ chosen _ -> maybe (Common.projectReviewLink project) (Common.runLink project . DB.entityKey . summaryRun . evidenceSummary) chosen
       FileTab {} -> Common.projectReviewLink project
       GroupTab _ -> Common.projectReviewLink project
@@ -342,7 +342,7 @@ projectPageFrom origin problem view tab message =
       QueueTab found ->
         [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
           <> board ReturnQueue (engineerStateOf found (projectKey view)) (projectKey view) (viewQueue view) message
-      DocumentsTab docs section submission -> planningTab view docs section submission message
+      DocumentsTab docs section submission implications -> planningTab view docs section submission implications message
       ReviewTab runs chosen context -> feedback "feedback" message : reviewTab view runs chosen context
       FileTab result file -> filePage (projectKey view) result file message
       GroupTab waiting -> groupPage (projectKey view) waiting message

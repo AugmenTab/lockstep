@@ -1,5 +1,41 @@
 # Queue recovery
 
+## Private review
+
+Read the private review JSON before preparing a delta. The rows preserve the source message and indexed proposal, position, any explicit G phase, captured prerequisite clause, run decisions and per-ID transition. The owner review lists uncertain roots, conflicts and gates together. Candidate edges use explicit numbered references in the captured text. Treat their technical kind as provisional. An earlier outline can use the same numbers for different deliverables. Check the source title, requirements state and external device or signing conditions. Never adopt an earlier graph by ordinal. The first Ready entry is a queue observation only. Read the Engineer decision in Lockstep for the actual continuation, provider hold and next claim.
+
+The retained private rehearsal found 42 conversation Work Units, 52 runs, zero current edges and no approved requirements revision in the database. Of the 42, 26 need attention, 12 are in review and four are in Backlog. There are no Ready units. Only the four Backlog units are candidates for immediate link edits. The earlier outline differs from the captured batches. All inferred links require owner review.
+
+## Later cutover under separate owner authority
+
+1. In the installation controls enable Pause all, confirm no executing or unsettled process and keep the hold across service restarts. Check the Engineer's existing intent and paused continuations. Preserve a fresh database and repository backup before transitions. For each reviewed changed binding use Cancel on that Work Unit, wait for confirmed settlement and verify its original ID in Backlog. For unchanged bindings review the pending question and explicit Resume separately. Do not resume during recovery. Leave accepted results untouched.
+2. With dispatch still held, stop application writers while retaining PostgreSQL. Check the launcher identity and take a new capture after any approved transitions. Verify the repository refs and preserve the corresponding bundle. Compare with the prior private manifest and account for every changed field. The additional installation_limit table records the durable hold. Review any migration differences explicitly.
+3. Edit the new private delta and review the complete ID list, reasons and kinds. Rehearse on a fresh restore. A reviewed rehearsal requires Pause all in the backup and emits a private guarded transaction after rollback, commit, compare and replay checks. Check its SHA-256 against transaction_sha256 in the matching receipt. The transaction embeds sensitive records. Keep every generated file private.
+4. Only after independent authorization, verify the stopped application, exact original container and volume against instance.json, approved file digest, and current backup. The following commands illustrate the sequence. Use the verified instance name and private paths. Never use a rehearsal receipt as proof of a live write.
+
+```sh
+scripts/queue-evidence capture "$INSTANCE" Caesura .local/cutover
+# Review and explicitly approve the new delta.json before continuing.
+scripts/queue-evidence rehearse .local/cutover
+shasum -a 256 ".local/cutover/guarded-$APPROVED_DIGEST.sql"
+# Separate owner-authorized offline step only, after exact digest and identity review.
+docker exec -i "$VERIFIED_DB" psql -X -U lockstep -d lockstep -v ON_ERROR_STOP=1 < ".local/cutover/guarded-$APPROVED_DIGEST.sql"
+scripts/queue-evidence capture "$INSTANCE" Caesura .local/after
+scripts/queue-evidence compare .local/cutover/manifest.json .local/after/manifest.json --report .local/diff.json
+# Independently review changed IDs, endpoints, revisions and timestamps.
+scripts/queue-evidence compare .local/cutover/manifest.json .local/after/manifest.json --allow .local/approved-fields.json
+```
+
+The first comparison exits nonzero for any change. The transaction checks the entire snapshot before and after the edit under lock. Any mismatch aborts. If the result is uncertain, keep dispatch paused and re-export before deciding anything. A stale transaction cannot apply twice. Archive the comparison and actual timestamps separately. Restart the application under Pause all and verify the held decision and queue again. A prior Running intent may dispatch on release. Explicitly review all projects and continuations before authorizing a separate release and Start. Restore only through the isolated rollback procedure below.
+
+## Rehearsal commands
+
+The first restore creates a project-bound `delta.json` with no changes. Run `scripts/queue-evidence rehearse .local/snapshot` again after editing it. Each preview is a private JSON file with the proposed links, source, history and eligibility of every ID. Unknown phases remain null. No edge follows merely from the order of a conversation.
+
+For each addition supply `unit`, `requires`, `revision`, `kind` (technical or human-approval) and a nonempty `reason` citing reviewed source material. Confirm every reference by ID against the manifest. Only mark `reviewed` true after reviewing the exact proposal. Rehearsal then injects a late failure, compares rollback, applies the addition in a locked transaction, compares the exact expected fields, restarts the isolated database, and checks replay. Save the receipt with the matching preview. The container has no dispatcher or network and is discarded. A receipt describes the disposable copy only.
+
+Keep active or accepted work and waiting questions held. If the recorded contract is unchanged, review resumption separately. A changed contract requires explicit cancellation of that run, confirmation of its end and a fresh attempt on the same ID. Never use project Stop as a repair. For a later cutover, first review the full delta, inhibit dispatch across restart, back up and compare again. Rehearse any changed baseline anew. This tool deliberately has no live write mode. Keep starting work a separate owner action.
+
 From the launcher checkout run `scripts/queue-evidence capture reset Caesura .local/snapshot` with a new private directory. Keep the dump, digest and JSON private. Preserve the repository independently with `git bundle create /private/path/refs.bundle --all` in the verified checkout and verify with `git bundle verify /private/path/refs.bundle`. Check accepted and basis objects separately before relying on these refs.
 
 Run `scripts/queue-evidence rehearse .local/snapshot` for a second digest-checked restore with no network, app, host mounts or reused database. Compare two exports with `scripts/queue-evidence compare BEFORE.json AFTER.json`. Expect zero differences. Confirm the project, repository and exact original IDs independently. Never restore over live state during rehearsal.

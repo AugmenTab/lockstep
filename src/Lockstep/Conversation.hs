@@ -36,6 +36,7 @@ module Lockstep.Conversation
   , loadThread
   , threadOf
   , sendMessage
+  , convertMessage
   , cancelReply
   , sendAgain
   , runConversations
@@ -60,7 +61,7 @@ import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -98,20 +99,22 @@ import Lockstep.Data.Conversation
   , DraftSeen (..)
   , EngineerAnswer (..)
   , Message (..)
+  , Proposal (..)
   , ReplyState (..)
   , Thread (..)
-  , boundedProposals
   , emptyBasis
   , engineerAnswerSchema
   , maxMessageLength
+  , proposalKindLabel
   , replyOpen
   , threadKind
+  , validProposals
   )
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToFilePath)
 import Lockstep.Data.JsonSchema (jsonSchema)
-import Lockstep.Data.Planning (Decision (..), DependencyDoc (..), DocState (..), Plan (..), PlanDocument (..), PlanUnitDoc (..), Requirements (..), planDocumentSchema)
+import Lockstep.Data.Planning (Decision (..), DependencyDoc (..), DocState (..), Plan (..), PlanDocument (..), PlanPart (..), PlanUnitDoc (..), Requirements (..), planEntries, planPartSchema)
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
 import Lockstep.Data.Repository qualified as Repository
@@ -123,21 +126,22 @@ import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (..))
 import Lockstep.Effects.GitSupervisor (branchCommit, holdsCommit)
 import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
-import Lockstep.Engine (Engine (..), chooseAccount, effectiveSetting, settleOpen, trySync, withUsage)
+import Lockstep.Engine (Engine (..), chooseAccount, effectiveSetting, lockEngineer, settleOpen, trySync, withUsage)
 import Lockstep.Engine.Machinery (Checkpoint (..), Machinery (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conversationSystem, planPrompt, planSystem)
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText, commitIdText)
-import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId)
+import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId (..), identityText)
+import Lockstep.Kernel.Plan (entryKeyText, maxEntries, planProblems)
 import Lockstep.Kernel.Provider (Provider (..), noOptions)
-import Lockstep.Kernel.Queue (columnLabel)
+import Lockstep.Kernel.Queue (Edge (..), columnLabel, dependencyKindText)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
 import Lockstep.Notices (recordPlanNotice)
 import Lockstep.Planning (PlanBasis (..), agreedDecisions, approvedPlan, approvedRequirements, basisChanges, currentBasis, draftSeen, recordProposedPlan)
 import Lockstep.Projects (lockFolders, seenGitDirectory)
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), runEvidence)
 import Lockstep.Skills (instructionsOf)
-import Lockstep.WorkQueue (Queue (..), loadQueue)
+import Lockstep.WorkQueue (Queue (..), loadQueue, queueEdges)
 
 -- | A form's one-time key: the same form sent twice is one message.
 newSubmissionKey :: IO T.Text
@@ -204,9 +208,21 @@ while the thread's last reply is still open, and for a plan, until the
 project has approved requirements.
 -}
 sendMessage :: O.MonadOrville m => HumanId -> ProjectId -> Thread -> Asked -> T.Text -> T.Text -> m (Either T.Text MessageId)
-sendMessage human project thread asked body submission
+sendMessage human project thread asked = submitMessage human project thread asked Nothing
+
+-- The route has scoped the selected message to its project and thread.
+-- Copy only server-held content, preserving the original mixed proposal indexes.
+convertMessage :: O.MonadOrville m => HumanId -> ProjectId -> MessageId -> Message -> T.Text -> m (Either T.Text MessageId)
+convertMessage human project key source token
+  | messageProjectId source /= project || messageState source /= Just ReplyAnswered || T.null token = pure (Left "Select an answered message in this project.")
+  | otherwise = submitMessage human project ProjectThread AskedPlan (Just key) guidance (T.take 20 token <> "-plan-" <> identityText key)
+ where
+  guidance = T.unlines (["Selected reply " <> identityText key, messageBody source] <> [T.unlines ["Proposal " <> T.pack (show i) <> " · " <> proposalKindLabel (proposalKind p), proposalTitle p, proposalText p, "Acceptance: " <> fromMaybe "" (proposalAcceptance p)] | (i, p) <- L.zip [0 :: Int ..] (messageProposals source)])
+
+submitMessage :: O.MonadOrville m => HumanId -> ProjectId -> Thread -> Asked -> Maybe MessageId -> T.Text -> T.Text -> m (Either T.Text MessageId)
+submitMessage human project thread asked source body submission
   | T.null (T.strip body) && asked == AskedDiscussion = pure (Left "Write a message first.")
-  | T.length body > maxMessageLength = pure (Left (T.pack ("A message must be no longer than " <> show maxMessageLength <> " characters.")))
+  | isNothing source && T.length body > maxMessageLength = pure (Left (T.pack ("A message must be no longer than " <> show maxMessageLength <> " characters.")))
   | T.null submission || T.length submission > 64 = pure (Left "The form is out of date. Reload the page and send it again.")
   | otherwise =
       O.withTransaction $ do
@@ -216,12 +232,12 @@ sendMessage human project thread asked body submission
         requirements <- approvedRequirements project
         case already of
           Just m
-            | messageProjectId (DB.entity m) == project -> pure (Right (DB.entityKey m))
+            | messageProjectId (DB.entity m) == project && messageReplyTo (DB.entity m) == source -> pure (Right (DB.entityKey m))
             | otherwise -> pure (Left "The form is out of date. Reload the page and send it again.")
           Nothing
             | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
                 pure (Left "The Engineer has not finished answering the last message. Wait for it, or cancel it.")
-            | asked == AskedPlan && isNothing requirements ->
+            | asked == AskedPlan && isNothing requirements && isNothing source ->
                 pure (Left "Approve the requirements first: the plan is made from them.")
             | otherwise -> do
                 sent <-
@@ -232,7 +248,7 @@ sendMessage human project thread asked body submission
                       , messageAuthor = HumanAuthor human
                       , messageAsked = asked
                       , messageBody = if T.null (T.strip body) then "Propose an implementation plan from the approved requirements." else T.strip body
-                      , messageReplyTo = Nothing
+                      , messageReplyTo = source
                       , messageState = Nothing
                       , messageDetail = ""
                       , messageBasis = Nothing
@@ -445,18 +461,114 @@ answerOnce engine key = do
         closed -> waitingBecause engine key (waitingText (GateClosed closed))
     _ -> pure ()
 
+-- Only settled answers to this exact reply participate. Rate-limit attempts
+-- count against the shared ledger but do not consume a part number.
+answeredParts :: [E.Invocation] -> [E.Invocation]
+answeredParts = L.sortOn E.invocationAttempt . L.filter ((== E.OutcomeAnswered) . E.invocationOutcome)
+
+decodePart :: E.Invocation -> Either T.Text PlanPart
+decodePart attempt =
+  case E.invocationAnswer attempt of
+    Nothing -> Left "Missing plan part."
+    Just raw -> case FA.decode planPartSchema (LBS.fromStrict (TE.encodeUtf8 raw)) of
+      Left problem -> Left ("The plan does not have the required shape: " <> T.pack problem)
+      Right part -> Right part
+
+continuation :: [E.Invocation] -> T.Text
+continuation attempts =
+  let
+    parts = rights (fmap decodePart attempts)
+  in
+    T.unlines (["", "Continue with part " <> T.pack (show (1 + L.length parts)) <> " of " <> T.pack (show (fromMaybe 1 (partCount =<< listToMaybe parts))) <> ". Already received (do not repeat):"] <> [unitDocId u <> " · " <> unitDocTitle u <> " requires " <> T.intercalate ", " (fmap dependencyDocId (unitDocDependencies u)) | part <- parts, u <- partUnits part])
+
+assemble :: [E.Invocation] -> Either T.Text (Maybe PlanDocument)
+assemble attempts = do
+  parts <- traverse decodePart attempts
+  let
+    count = fromIntegral (L.length parts)
+    units = L.concatMap partUnits parts
+    keys = fmap (T.strip . unitDocId) units
+    total = case parts of
+      first : _ -> fromMaybe 1 (partCount first)
+      [] -> 0
+    numbered i part = (partNumber part == Just i && partCount part == Just total) || (total == 1 && isNothing (partNumber part) && isNothing (partCount part))
+    summary = T.intercalate "\n" (mapMaybe partSummary parts)
+  if total < 1 || total > 10 || count > total || not (L.and (L.zipWith numbered [1 ..] parts)) || L.any (L.null . partUnits) parts
+    then Left "Missing, empty or conflicting plan part. No partial plan was saved."
+    else
+      if L.length keys /= L.length (L.nub keys) || L.length units > maxEntries || L.any ((> 20) . L.length . unitDocDependencies) units
+        then Left "Duplicate keys or plan exceeds 60 units or 20 prerequisites per unit."
+        else if count < total then Right Nothing else Right (Just (PlanDocument (if T.null summary then Nothing else Just summary) units))
+
 data Prepared
   = Prepared
   { preparedView :: CommitView
   , preparedBasis :: Basis
   , preparedBrief :: ConversationBrief
   , preparedAsker :: HumanId
+  , preparedRepository :: DB.Entity Repository.Repository
   }
+
+staleAssembly :: T.Text
+staleAssembly = "Plan basis, draft or routing changed. No partial plan was published."
+
+-- Called with folders, project and reply locked. Recheck the actual input
+-- even after the last call, when there will be no next admission.
+assemblyCurrent :: O.MonadOrville m => ProjectId -> Prepared -> E.Invocation -> [E.Invocation] -> m Bool
+assemblyCurrent project prepared actual prior = do
+  engineer <- lockEngineer project
+  found <- O.findEntity DB.projectTable project
+  repository <- repositoryOf project
+  main <- mainAccount
+  case (found, repository, main) of
+    (Just row, Just repo, Just primary) -> do
+      let
+        projectRow = DB.entity row
+        Project.QueueRevision version = Project.projectQueueRevision projectRow
+        basis = preparedBasis prepared
+        matches a =
+          E.invocationAccount a == E.invocationAccount actual
+            && E.invocationModel a == E.invocationModel actual
+            && E.invocationEffort a == E.invocationEffort actual
+            && E.invocationOptions a == E.invocationOptions actual
+            && E.invocationInstructions a == E.invocationInstructions actual
+      now <- currentBasis project
+      seen <- draftSeen project
+      let
+        draft = maybe (DraftSeen Nothing 0) (\(plan, edits) -> DraftSeen (Just plan) edits) seen
+      setting <- effectiveSetting (Project.projectWorkspaceId projectRow)
+      accounts <- providerAccounts
+      skills <- instructionsText <$> instructionsOf project Planner
+      let
+        config = L.find ((== Planner) . S.configRole) (effectiveRoles setting accounts (fmap DB.entity engineer) (DB.entityKey primary))
+        options = config >>= S.configOptions
+        added = instructionsAdded skills (fromMaybe noOptions options)
+        configured = maybe (DB.entityKey primary) S.configAccount config
+        allowed = Just configured == E.invocationAccount actual || (isJust (E.invocationAccount actual) && E.invocationAccount actual == (config >>= S.configFallback))
+      authorized <- liftIO (checkRepository (preparedRepository prepared) repository)
+      commit <- case authorized of
+        Left reason -> pure (Left reason)
+        Right () -> liftIO (conversationCommit (hostPathToFilePath (Repository.repositoryPath (DB.entity repo))) (Project.projectConfiguration projectRow) (DB.entity repo) Nothing)
+      pure
+        ( L.all matches prior
+            && allowed
+            && E.invocationModel actual == maybe (E.settingModel setting) S.configModel config
+            && E.invocationEffort actual == maybe (E.settingEffort setting) S.configEffort config
+            && E.invocationOptions actual == options
+            && E.invocationInstructions actual == (if T.null added then Nothing else Just added)
+            && basisQueueRevision basis == Just version
+            && basisCommit basis == either (const Nothing) Just commit
+            && basisDraft basis == Just draft
+            && basisRequirements basis == basisRequirementsRevision now
+            && basisPlan basis == basisPlanRevision now
+            && basisDecisions basis == basisDecisionIds now
+        )
+    _ -> pure False
 
 -- | How a reply's admission ended.
 data Admission
   = -- | admitted: the reply is being answered, against this basis, within what is left of its allowance
-    Admitted (DB.Entity E.Invocation) Basis Int
+    Admitted (DB.Entity E.Invocation) Basis Int T.Text
   | -- | not admitted (nothing recorded or reserved): why it waits
     Waits T.Text
   | -- | not sent again by itself: why (the reply ends; a person may send it again)
@@ -502,19 +614,31 @@ earlier attempts recorded it ('replyLedger'), whatever the account's own cap:
 a reply whose allowance is used up, or whose earlier attempt's whole usage is
 unknown, is not sent again by itself ('NotResent').
 -}
-admitReply :: O.MonadOrville m => FilePath -> MessageId -> Basis -> ProviderAccountId -> E.Invocation -> m Admission
-admitReply stateDirectory key basis account record =
+admitReply :: O.MonadOrville m => FilePath -> ProjectId -> MessageId -> Prepared -> ProviderAccountId -> E.Invocation -> m Admission
+admitReply stateDirectory project key prepared account record =
   O.withTransaction $ do
     lockFolders
+    lockProjectRow project
     current <- lockedMessage key
     case current of
       Just m
         | messageState (DB.entity m) == Just ReplyWaiting && not (messageCancelRequested (DB.entity m)) -> do
             attempts <- fmap DB.entity <$> O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just key)))
             let
+              basis = preparedBasis prepared
               asked = messageAsked (DB.entity m)
               allowance = replyAllowance asked
+              prior = answeredParts attempts
+              saved = messageBasis (DB.entity m)
+              continuing = asked == AskedPlan && not (L.null prior)
+              frozen = basis {basisDraft = basisDraft =<< saved}
+              reminder = if continuing then continuation prior else ""
+            currentPart <-
+              if continuing
+                then assemblyCurrent project prepared {preparedBasis = frozen} record {E.invocationAccount = Just account} prior
+                else pure True
             case replyLedger attempts of
+              _ | continuing && (saved /= Just frozen || not currentPart) -> pure (NotResent staleAssembly)
               Nothing -> pure (NotResent (notResent asked "An earlier attempt at this reply ended without its whole usage reported, so what it may still use cannot be known;"))
               Just used
                 | used >= allowance -> pure (NotResent (notResent asked ("Its attempts used its whole allowance of " <> T.pack (show allowance) <> " tokens,")))
@@ -526,7 +650,7 @@ admitReply stateDirectory key basis account record =
                         let
                           stored = basis {basisDraft = basisDraft =<< messageBasis (DB.entity m)}
                         O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyAnswering, messageDetail = "", messageBasis = Just stored}
-                        pure (Admitted invocation stored (allowance - used))
+                        pure (Admitted invocation stored (allowance - used) reminder)
       _ -> pure NoLongerWaiting
 
 prepare :: Engine -> MessageId -> Message -> IO ()
@@ -560,6 +684,7 @@ prepareChecked engine key reply = do
   prepared <- briefFor engine reply
   case prepared of
     Left reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
+    Right p | messageAsked reply == AskedPlan && isNothing (basisRequirements (preparedBasis p)) -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = "Request saved. Approve requirements, then send again."})
     Right p -> do
       found <- db engine (O.findEntity DB.projectTable (messageProjectId reply))
       engineer <- db engine (engineerOf (messageProjectId reply))
@@ -629,12 +754,12 @@ prepareChecked engine key reply = do
               chosen <- chooseAccount engine accountKey (config >>= S.configFallback) model
               case chosen of
                 Left reason -> pure (Waits reason)
-                Right (sendOn, note) -> db engine (admitReply (engineState engine) key (preparedBasis p) sendOn record {E.invocationDetail = if activity == Planner then T.strip (note <> "\nPlan proposal using Planner routing and read-only conversation tools.") else note})
+                Right (sendOn, note) -> db engine (admitReply (engineState engine) (messageProjectId reply) key p sendOn record {E.invocationDetail = if activity == Planner then T.strip (note <> "\nPlan proposal using Planner routing and read-only conversation tools.") else note})
           case admitted of
             Waits reason -> waitingBecause engine key reason
             NotResent reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
             NoLongerWaiting -> pure ()
-            Admitted invocation stored left -> invokeReply engine key reply p {preparedBasis = stored} left (model, effort, skills) invocation
+            Admitted invocation stored left reminder -> invokeReply engine key reply p {preparedBasis = stored, preparedBrief = (preparedBrief p) {talkMessage = talkMessage (preparedBrief p) <> reminder}} left (model, effort, skills) invocation
         _ -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = "The project or its provider account no longer exists."})
 
 -- | The model call and how it ended, recorded on the invocation and the reply.
@@ -651,7 +776,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
         , requestOptions = fromMaybe noOptions (E.invocationOptions (DB.entity invocation))
         , requestBudgetMicros = E.invocationBudgetMicros (DB.entity invocation)
         , requestTools = roleTools Conversation
-        , requestSchema = if plan then jsonSchema planDocumentSchema else jsonSchema engineerAnswerSchema
+        , requestSchema = if plan then jsonSchema planPartSchema else jsonSchema engineerAnswerSchema
         , requestSystem = if plan then planSystem else conversationSystem
         , requestInstructions = skills
         , requestPrompt = if plan then planPrompt (preparedBrief p) else conversationPrompt (preparedBrief p)
@@ -718,6 +843,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
   publication or after it, never in between, and a proposed plan, its notice
   and the reply that says so are recorded together or not at all. -}
   db engine . O.withTransaction $ do
+    when plan lockFolders
     lockProjectRow (messageProjectId reply)
     current <- lockedMessage key
     for_ current $ \m ->
@@ -743,16 +869,33 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
               | limited || signedOut ->
                   O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyWaiting, messageDetail = "Waiting: " <> T.take 300 detail}
             (E.OutcomeAnswered, Just value)
-              | plan -> publishPlan (preparedAsker p) (messageProjectId reply) key (preparedBasis p) value finish failed
+              | plan -> do
+                  attempts <- fmap DB.entity <$> O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just key)))
+                  let
+                    parts = answeredParts attempts
+                    project = messageProjectId reply
+                    basis = preparedBasis p
+                  case assemble parts of
+                    Left problem -> failed problem
+                    Right assembled -> do
+                      valid <-
+                        if L.length parts > 1 || isNothing assembled
+                          then assemblyCurrent project p (DB.entity invocation) parts
+                          else pure True
+                      case assembled of
+                        _ | not valid -> failed staleAssembly
+                        Nothing -> O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyWaiting, messageDetail = "Plan parts received: " <> T.pack (show (L.length parts)) <> ". Waiting for the complete graph."}
+                        Just document -> publishPlan (preparedAsker p) project key basis document finish failed
               | otherwise ->
                   case FA.decode engineerAnswerSchema (Aeson.encode value) of
                     Left problem -> failed ("The answer does not have the required shape: " <> T.pack problem)
+                    Right answer | not (validProposals (answerProposals answer)) -> failed "Invalid suggestions. Return at most 60, with nonempty titles up to 200 characters and descriptions and acceptance up to 8000 characters. No suggestions were added."
                     Right answer ->
                       finish $ \x ->
                         x
                           { messageState = Just ReplyAnswered
                           , messageBody = T.strip (answerReply answer)
-                          , messageProposals = boundedProposals (answerProposals answer)
+                          , messageProposals = answerProposals answer
                           , messageDetail = ""
                           }
             (E.OutcomeUnsettled, _) -> failed ("Lockstep could not confirm that the model call ended: " <> detail <> " Nothing new is sent to the provider until it can.")
@@ -776,14 +919,13 @@ publishPlan ::
   ProjectId ->
   MessageId ->
   Basis ->
-  Aeson.Value ->
+  PlanDocument ->
   ((Message -> Message) -> m ()) ->
   (T.Text -> m ()) ->
   m ()
-publishPlan asker project key basis value finish failed =
-  case FA.decode planDocumentSchema (Aeson.encode value) of
-    Left problem -> failed ("The plan does not have the required shape: " <> T.pack problem)
-    Right document -> do
+publishPlan asker project key basis document finish failed
+  | problems@(_ : _) <- either id planProblems (planEntries document) = failed ("Plan validation failed. " <> T.unwords problems)
+  | otherwise = do
       let
         units = documentUnits document
         phases = L.length (L.nub (fmap (T.strip . unitDocPhase) units))
@@ -807,6 +949,7 @@ publishPlan asker project key basis value finish failed =
             }
       recorded <- recordProposedPlan asker project key seen generated document
       case recorded of
+        Left reason | T.isPrefixOf "Plan validation failed." reason -> failed reason
         Left reason ->
           finish $ \x ->
             x
@@ -853,11 +996,11 @@ briefFor engine reply = do
           case commit of
             Left reason -> pure (Left reason)
             Right c -> do
-              records <- db engine (projectRecords project)
+              records <- db engine (O.withTransaction (lockProjectRow project >> projectRecords project))
               focus <- db engine (focusOf project (messageThread reply))
               history <- db engine (historyBefore project (messageThread reply) (DB.entityKey question))
               let
-                (requirements, draft, agreed, plan, queue) = records
+                (requirements, draft, agreed, plan, queue, revisionSeen) = records
                 decisions = [(decisionTitle d, decisionBody d) | d <- fmap DB.entity agreed]
                 unitRevision =
                   case focus of
@@ -886,9 +1029,10 @@ briefFor engine reply = do
                     , basisPlan = fst <$> plan
                     , basisUnitRevision = unitRevision
                     , basisDecisions = L.sort (fmap DB.entityKey agreed)
+                    , basisQueueRevision = if messageAsked reply == AskedPlan then Just revisionSeen else Nothing
                     , basisDraft = Nothing
                     }
-              pure (Right (Prepared (CommitView path c authorize) basis brief human))
+              pure (Right (Prepared (CommitView path c authorize) basis brief human r))
     (_, Nothing, _) -> pure (Left "The project has no repository to read.")
     _ -> pure (Left "The message this reply answers is gone.")
 
@@ -910,6 +1054,10 @@ even one holding the same commits, is a different directory, and is refused.
 readAuthorized :: Engine -> DB.Entity Repository.Repository -> IO (Either T.Text ())
 readAuthorized engine authorized = do
   now <- db engine (O.findEntity DB.repositoryTable (DB.entityKey authorized))
+  checkRepository authorized now
+
+checkRepository :: DB.Entity Repository.Repository -> Maybe (DB.Entity Repository.Repository) -> IO (Either T.Text ())
+checkRepository authorized now = do
   seen <- seenGitDirectory (Repository.repositoryPath before)
   pure $ case now of
     Nothing -> Left "The project's repository is no longer set up, so the Engineer cannot read it."
@@ -959,7 +1107,7 @@ conversationCommit path config repository reviewed
 projectRecords ::
   O.MonadOrville m =>
   ProjectId ->
-  m (Maybe Requirements, Maybe T.Text, [DB.Entity Decision], Maybe (Int32, [T.Text]), [T.Text])
+  m (Maybe Requirements, Maybe T.Text, [DB.Entity Decision], Maybe (Int32, [T.Text]), [T.Text], Int32)
 projectRecords project = do
   requirements <- fmap DB.entity <$> approvedRequirements project
   draft <-
@@ -974,9 +1122,12 @@ projectRecords project = do
       [ unitDocPhase u <> "." <> unitDocSubphase u <> " [" <> unitDocId u <> "] " <> unitDocTitle u <> dependsText (fmap dependencyKey (unitDocDependencies u))
       | u <- documentUnits document
       ]
+    queueKey unit = case WorkUnit.workUnitSource . DB.entity <$> L.find ((== unit) . DB.entityKey) (queueUnits queue) of
+      Just (WorkUnit.PlanSource _ _ key) -> entryKeyText key
+      _ -> "existing-" <> identityText unit
     queueLines =
-      [ "- [" <> columnLabel (WorkUnit.workUnitColumn (DB.entity u)) <> "] " <> titleOf u
-      | u <- L.take 80 (queueUnits queue)
+      [ "- " <> queueKey (DB.entityKey u) <> " [" <> columnLabel (WorkUnit.workUnitColumn (DB.entity u)) <> "] " <> titleOf u <> " requires " <> T.intercalate ", " [dependencyKindText (edgeKind edge) <> " " <> queueKey (edgePrerequisite edge) | edge <- queueEdges queue, edgeUnit edge == DB.entityKey u]
+      | u <- queueUnits queue
       ]
   pure
     ( requirements
@@ -984,6 +1135,7 @@ projectRecords project = do
     , decisions
     , (\x -> (fromMaybe 0 (planNumber x), planLines (planDocument x))) <$> plan
     , queueLines
+    , let Project.QueueRevision version = queueRevision queue in version
     )
  where
   dependsText keys =

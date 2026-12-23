@@ -21,14 +21,17 @@ import Flipstone.Prelude
 import Orb qualified
 import Orville.PostgreSQL qualified as O
 
+import Lockstep.Capacity (EngineerState (..), Installation (..), ScheduleView (..))
+import Lockstep.Components.Capacity (decisionText, skippedText)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPage)
 import Lockstep.Conversation (newSubmissionKey)
+import Lockstep.Data.Identity (identityValidator)
 import Lockstep.Data.Planning (ApprovalMode (..), DependencyDoc (..), DependencyKindDoc (..), PlanUnitDoc (..))
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
-import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), parseIdentity)
+import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), WorkUnitId (..), parseIdentity)
 import Lockstep.Planning
   ( approvePlan
   , approveRequirements
@@ -39,15 +42,17 @@ import Lockstep.Planning
   , rebasePlan
   , recordDecision
   , removePlanUnit
+  , reviewedQueue
   , savePlanUnit
   , saveRequirements
   , startPlanDraft
+  , startStaged
   , withdrawDecision
   )
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), PlanningAction (..))
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, ownerHandler, ownerPage, redirect, viewName, withProject)
+import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, installation, ownerHandler, ownerPage, redirect, viewName, withProject)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
@@ -79,6 +84,11 @@ instance Orb.HasHandler DocumentsGet where
 documentsPage :: (E.HTML -> Respond) -> Owner -> ProjectView -> DocSection -> Maybe (Bool, T.Text) -> Respond
 documentsPage status owner view section message = do
   docs <- loadDocuments (DB.entityKey (viewProject view))
+  found <- installation
+  let
+    implications = case found >>= L.find ((== DB.entityKey (viewProject view)) . DB.entityKey . stateProject) . viewEngineers . installationSchedule of
+      Nothing -> [T.pack "Schedule unavailable. Check capacity before starting."]
+      Just state -> decisionText state : (maybe [] pure (stateIncident state) <> skippedText state)
   submission <- liftIO newSubmissionKey
   status
     =<< ownerPage
@@ -87,7 +97,7 @@ documentsPage status owner view section message = do
       (viewName view)
       [T.pack "Projects", viewName view, T.pack "Requirements & plan"]
       Nothing
-      (projectPage view (DocumentsTab docs section submission) message)
+      (projectPage view (DocumentsTab docs section submission implications) message)
 
 data PlanningPost
   = PlanningPost
@@ -102,7 +112,11 @@ planningPost =
 -- | Every field a planning form sends; each action reads the ones it needs.
 data PlanningForm
   = PlanningForm
-  { formDraft :: Maybe T.Text
+  { formIntent :: Maybe Int32
+  , formUnits :: [WorkUnitId]
+  , formResume :: T.Text
+  , formQueue :: Maybe Int32
+  , formDraft :: Maybe T.Text
   , formEdits :: Maybe Int32
   , formBody :: T.Text
   , formFileName :: T.Text
@@ -131,7 +145,11 @@ instance Orb.HasHandler PlanningPost where
     formHandler
       "Planning.Change"
       ( PlanningForm
-          <$> V.optional F.draftField V.text
+          <$> V.optional F.revisionField V.integral
+          <*> V.withDefault [] (V.optional F.unitField (V.list identityValidator))
+          <*> V.optionalText F.confirmField
+          <*> V.optional F.queueRevisionField V.integral
+          <*> V.optional F.draftField V.text
           <*> V.optional F.editsField V.integral
           <*> V.optionalText F.bodyField
           <*> V.optionalText F.fileNameField
@@ -172,14 +190,16 @@ sectionOf action =
 
 change :: Owner -> ProjectView -> PlanningAction -> PlanningForm -> Respond
 change owner view action form = do
-  outcome <- O.withTransaction (perform action)
+  outcome <- O.withTransaction $ do
+    valid <- if action `L.elem` [ApproveStartAction, StartStagedAction, ApprovePlanAction] then reviewedQueue project (formIntent form) (formQueue form) (action == ApprovePlanAction || formResume form == T.pack "resume") else pure True
+    if valid then perform action else pure (Left stale)
   case outcome of
     Right () ->
       redirect $
         if action == ApproveStartAction
           then Common.projectLink project
           else Common.documentsLink project (sectionOf action)
-    Left reason -> documentsPage Orb.return409 owner view (sectionOf action) (Just (True, reason))
+    Left reason -> withProject owner project $ \fresh -> documentsPage Orb.return409 owner fresh (sectionOf action) (Just (True, reason))
  where
   project = DB.entityKey (viewProject view)
   human = DB.entityKey (ownerHuman owner)
@@ -232,6 +252,7 @@ change owner view action form = do
           Just decisions' -> withShown parseIdentity (\(key, edits) -> rebasePlan project key edits (formShownRequirements form) decisions')
       ApprovePlanAction ->
         withShown parseIdentity (\(key, edits) -> approvePlan human project key edits ApproveQueue)
+      StartStagedAction -> startStaged human project (formDraft form >>= parseIdentity) (formUnits form)
       ApproveStartAction ->
         withShown parseIdentity (\(key, edits) -> approvePlan human project key edits ApproveStart)
       DiscardPlanAction ->

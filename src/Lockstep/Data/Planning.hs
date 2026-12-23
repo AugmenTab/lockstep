@@ -29,6 +29,8 @@ module Lockstep.Data.Planning
   , DependencyDoc (..)
   , DependencyKindDoc (..)
   , planDocumentSchema
+  , PlanPart (..)
+  , planPartSchema
   , planUnitsSchema
   , planEntries
   , entryDocument
@@ -235,6 +237,23 @@ planDocumentSchema =
     $ FC.constructor PlanDocument
       #+ FC.optional "summary" documentSummary (described "Two or three sentences: how the plan builds the product." FC.text)
       #+ FC.required "units" documentUnits (described "The Work Units, in phase order." planUnitsSchema)
+
+-- Numbering belongs to the exchange only. Drafts always hold complete documents.
+data PlanPart = PlanPart
+  { partNumber :: Maybe Int32
+  , partCount :: Maybe Int32
+  , partSummary :: Maybe T.Text
+  , partUnits :: [PlanUnitDoc]
+  }
+
+planPartSchema :: FC.Fleece t => FC.Schema t PlanPart
+planPartSchema =
+  FC.object $
+    FC.constructor PlanPart
+      #+ FC.optional "part" partNumber FC.int32
+      #+ FC.optional "parts" partCount FC.int32
+      #+ FC.optional "summary" partSummary FC.text
+      #+ FC.required "units" partUnits planUnitsSchema
 
 planUnitsSchema :: FC.Fleece t => FC.Schema t [PlanUnitDoc]
 planUnitsSchema =

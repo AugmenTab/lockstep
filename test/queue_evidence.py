@@ -42,6 +42,33 @@ class Preservation(unittest.TestCase):
             receipt = folder/'receipt'
             def command(*args):
                 return api['run']('scripts/queue-evidence',*map(str,args))
+            # Rehearse a new transitive prerequisite on a disposable restore.
+            command('rehearse', folder)
+            delta = json.loads((folder/'delta.json').read_text())
+            units = before['work_unit']
+            backlog = sorted([k for k,v in units.items() if v['queue_column']=='backlog'],key=lambda k:units[k]['position'])
+            u,v = backlog[-1],backlog[0]
+            delta.update(reviewed=True,add=[dict(unit=u,requires=v,kind='technical',revision=units[u]['revision'],reason='synthetic test')])
+            validate = api['preview']
+            link = delta['add'][0]
+            for invalid in [dict(delta,project='other'),dict(delta,baseline='stale'),
+                            dict(delta,add=[dict(link,reason=' ')]),dict(delta,add=[dict(link,revision=-1)]),
+                            dict(delta,add=[dict(link,requires='missing')]),dict(delta,add=[link,link]),
+                            dict(delta,add=[dict(link,unit=v,requires=u,revision=units[v]['revision'])]),
+                            dict(delta,add=[dict(link,kind='unknown')]),dict(delta,unresolved=['ambiguous'])]:
+                with self.assertRaises(ValueError):
+                    validate(before,invalid)
+            review = api['evidence'](before,validate(before,delta))
+            self.assertEqual(len(review['rows']),42)
+            self.assertTrue(any('Preserve accepted' in row['transition'] for row in review['rows']))
+            (folder/'delta.json').write_text(json.dumps(delta))
+            command('rehearse',folder)
+            self.assertEqual(len(list(folder.glob('receipt-*.json'))),1)
+            command('rehearse',folder)
+            self.assertEqual(len(list(folder.glob('receipt-*.json'))),1)
+            audited=json.loads(next(folder.glob('receipt-*.json')).read_text())
+            self.assertTrue((folder/('guarded-'+audited['transaction_sha256']+'.sql')).exists())
+            self.assertTrue(audited['rollback_verified'])
             command('restore',folder,receipt)
             try:
                 cid = api['verify'](json.loads(receipt.read_text()))

@@ -29,6 +29,10 @@ module Lockstep.WorkQueue
   , PlannedUnit (..)
   , PlannedChange (..)
   , applyPlan
+  , planGraph
+  , stagedBlocker
+  , insertUnit
+  , advanceQueue
   , lockProject
   , UnitEdit (..)
   , saveUnit
@@ -38,10 +42,12 @@ module Lockstep.WorkQueue
   , engineeringMove
   ) where
 
+import Control.Applicative ((<|>))
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Traversable (for)
@@ -54,16 +60,17 @@ import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Kernel.Identity (DependencyId, HumanId, PlanId, ProjectId, WorkUnitId, WorkspaceId)
-import Lockstep.Kernel.Plan (EntryKey, findCycle)
+import Lockstep.Kernel.Plan (EntryKey, PlanDependency (..), PlanEntry (..), existingUnit, findCycle)
 import Lockstep.Kernel.Queue
   ( Card (..)
   , Column (..)
   , DependencyKind
-  , Edge
+  , Edge (..)
   , dependencyRefusal
   , firstEligible
   , moveRefusal
   , placeAt
+  , reachable
   , renderDependencyRefusal
   , renderMoveRefusal
   )
@@ -228,19 +235,12 @@ governing revision: approving a later one never changes the authority of
 work already done or under way. Refused, before anything is written, when
 the plan's prerequisites with the queue's would form a cycle.
 -}
-applyPlan :: O.MonadOrville m => HumanId -> PlanId -> ProjectId -> Column -> [PlannedUnit] -> m (Either T.Text [WorkUnitId])
-applyPlan human plan project column planned = do
+applyPlan :: O.MonadOrville m => HumanId -> PlanId -> ProjectId -> Column -> [PlanEntry] -> [PlannedUnit] -> m (Either T.Text [WorkUnitId])
+applyPlan human plan project column previous planned = do
   queue <- loadQueue project
-  let
-    planUnits = Set.fromList [u | u <- fmap DB.entityKey (queueUnits queue), Just _ <- [planEntryOf queue u]]
-    keep e = not (Set.member (Dependency.dependencyPrerequisiteId e) planUnits && Set.member (Dependency.dependencyUnitId e) planUnits)
-    nodeOf key = maybe (Left key) Right (L.lookup key [(plannedKey p, u) | p <- planned, Just u <- [plannedUnitOf (plannedChange p)]])
-    kept = [(Right (Dependency.dependencyUnitId e), Right (Dependency.dependencyPrerequisiteId e)) | e <- fmap DB.entity (queueDependencies queue), keep e]
-    wanted = [(nodeOf (plannedKey p), nodeOf k) | p <- planned, (k, _) <- plannedPrerequisites p]
-    graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- kept <> wanted]
-  case findCycle graph of
-    Just _ -> pure (Left (T.pack "The plan's prerequisites, with those already recorded in the queue, would form a cycle. Remove the prerequisite in the queue or in the plan."))
-    Nothing -> do
+  case planGraph queue previous planned of
+    Left problem -> pure (Left problem)
+    Right (obsolete, _) -> do
       made <-
         for planned $ \p ->
           case plannedChange p of
@@ -265,15 +265,14 @@ applyPlan human plan project column planned = do
               unit <- insertUnit now (WorkUnit.PlanSource human plan (plannedKey p)) project (NewUnit (plannedTitle p) (plannedDescription p) (plannedAcceptance p) column)
               pure (plannedKey p, unit)
       let
-        unitOf key = L.lookup key made
-        allPlanUnits = Set.union planUnits (Set.fromList (fmap snd made))
+        unitOf key = existingUnit key <|> L.lookup key made
       for_ planned $ \p ->
         for_ (unitOf (plannedKey p)) $ \unit -> do
           let
-            current = [d | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit, Set.member (Dependency.dependencyPrerequisiteId (DB.entity d)) allPlanUnits]
+            current = [d | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit, DB.entityKey d `L.elem` obsolete]
             target = [(u, kind) | (k, kind) <- plannedPrerequisites p, Just u <- [unitOf k]]
             stale = [d | d <- current, (Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) `L.notElem` target]
-            missing = [t | t <- target, t `L.notElem` [(Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) | d <- current]]
+            missing = [t | t <- target, t `L.notElem` [(Dependency.dependencyPrerequisiteId (DB.entity d), Dependency.dependencyKind (DB.entity d)) | d <- queueDependencies queue, Dependency.dependencyUnitId (DB.entity d) == unit]]
           for_ stale (O.deleteEntity DB.dependencyTable . DB.entityKey)
           for_ missing $ \(prerequisite, kind) ->
             O.insertEntity DB.dependencyTable $
@@ -291,11 +290,56 @@ applyPlan human plan project column planned = do
       after <- loadQueue project
       advanceQueue project after
       pure (Right (fmap snd made))
+
+-- Only an exact link from the preceding approval can be removed. A changed
+-- kind may be a manual override and requires explicit queue reconciliation.
+planGraph :: Queue -> [PlanEntry] -> [PlannedUnit] -> Either T.Text ([DependencyId], Maybe T.Text)
+planGraph queue previous planned
+  | L.any unknown references = Left (T.pack "Unknown or ambiguous existing Work Unit. Use local keys for plan entries and project IDs for other work.")
+  | L.any conflict recorded = Left (T.pack "A recorded prerequisite has a different kind. Review and reconcile the link in the queue.")
+  | L.length pairs /= L.length (L.nub pairs) = Left (T.pack "Duplicate resolved prerequisite.")
+  | Just _ <- findCycle graph = Left (T.pack "The plan's prerequisites, with those already recorded in the queue, would form a cycle. Remove the prerequisite in the queue or in the plan.")
+  | otherwise = Right (obsolete, backlogBlocker queue Right starting graph)
  where
-  planEntryOf queue unit =
-    case WorkUnit.workUnitSource . DB.entity <$> L.find ((== unit) . DB.entityKey) (queueUnits queue) of
-      Just (WorkUnit.PlanSource _ _ key) -> Just key
-      _ -> Nothing
+  local = [(plannedKey p, u) | p <- planned, Just u <- [plannedUnitOf (plannedChange p)]]
+  node key = maybe (Left key) Right (existingUnit key <|> L.lookup key local)
+  references = [u | p <- planned, (k, _) <- plannedPrerequisites p, Just u <- [existingUnit k]]
+  external = Set.fromList [DB.entityKey u | u <- queueUnits queue, isNothing (WorkUnit.governingPlan (DB.entity u))]
+  unknown u = Set.notMember u external
+  recorded = fmap recordedEdge (queueDependencies queue)
+  recordedEdge row =
+    let
+      d = DB.entity row
+    in
+      (DB.entityKey row, ((Right (Dependency.dependencyUnitId d), Right (Dependency.dependencyPrerequisiteId d)), Dependency.dependencyKind d))
+  prior = [((node (entryKey p), node (dependsOn d)), dependsKind d) | p <- previous, d <- entryDependencies p]
+  desired = [((node (plannedKey p), node k), kind) | p <- planned, (k, kind) <- plannedPrerequisites p]
+  starting = [Left (plannedKey p) | p <- planned, PlannedNew <- [plannedChange p]]
+  pairs = fmap fst desired
+  conflict (_, (pair, kind)) = maybe False (/= kind) (L.lookup pair desired)
+  obsolete = [i | (i, edge) <- recorded, edge `L.elem` prior, edge `L.notElem` desired]
+  graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- pairs <> [pair | (i, (pair, _)) <- recorded, i `L.notElem` obsolete]]
+
+-- An approval only moves new entries. An explicit staged start can also
+-- select existing Backlog units. Both must cover the full prerequisite path.
+stagedBlocker :: Queue -> [WorkUnitId] -> Maybe T.Text
+stagedBlocker queue selected =
+  backlogBlocker queue id selected (Map.fromListWith (<>) [(edgeUnit e, [edgePrerequisite e]) | e <- queueEdges queue])
+
+backlogBlocker :: Ord a => Queue -> (WorkUnitId -> a) -> [a] -> Map.Map a [a] -> Maybe T.Text
+backlogBlocker queue node selected graph =
+  let
+    required = reachable (\key -> Map.findWithDefault [] key graph) selected
+    missing =
+      [ WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row))
+      | row <- unitsIn Backlog queue
+      , let
+          key = node (DB.entityKey row)
+      , Set.member key required
+      , key `L.notElem` selected
+      ]
+  in
+    if L.null missing then Nothing else Just (T.pack "Required work remains in Backlog: " <> T.intercalate (T.pack ", ") missing <> T.pack ". Stage the plan in Backlog and select all prerequisites together, or move the prerequisites to Ready first.")
 
 data UnitEdit
   = UnitEdit
@@ -331,7 +375,7 @@ saveUnit unit revision edit =
             (Just (O.fieldEquals unitKeyField unit))
           when (from /= to) $ do
             reposition queue unit to (L.length (L.filter ((/= unit) . DB.entityKey) (unitsIn to queue)))
-            advanceQueue (WorkUnit.workUnitProjectId (DB.entity current)) queue
+          advanceQueue (WorkUnit.workUnitProjectId (DB.entity current)) queue
           pure Applied
 
 {- | Moves the unit to the index within the column (clamped), if the rules
@@ -374,6 +418,7 @@ addDependency unit revision prerequisite kind =
             , Dependency.dependencyKind = kind
             }
         bumpRevision unit revision
+        advanceQueue (WorkUnit.workUnitProjectId (DB.entity current)) queue
         pure Applied
 
 removeDependency :: O.MonadOrville m => WorkUnitId -> WorkUnit.Revision -> DependencyId -> m Outcome
@@ -386,6 +431,7 @@ removeDependency unit revision dependency =
         | otherwise -> do
             O.deleteEntity DB.dependencyTable dependency
             bumpRevision unit revision
+            advanceQueue (WorkUnit.workUnitProjectId (DB.entity current)) queue
             pure Applied
 
 engagedPrerequisites :: T.Text

@@ -31,17 +31,20 @@ import Orville.PostgreSQL qualified as O
 import Lockstep.Components.Conversation (Dock (..), conversationDock)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPageFrom)
-import Lockstep.Conversation (ThreadView (..), cancelReply, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
+import Lockstep.Conversation (ThreadView (..), cancelReply, convertMessage, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
 import Lockstep.Data.Conversation (Asked (..), Author (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
+import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
 import Lockstep.Data.Identity (identityValidator)
 import Lockstep.Data.Planning (Plan (planNumber), Requirements (..))
+import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Identity (MessageId (..), ProjectId, RunId, WorkUnitId)
-import Lockstep.Planning (ProposedUnit (..), addProposedUnits, approvedPlan, approvedRequirements, captureRequirements, planDraft, recordDecision)
+import Lockstep.Kernel.Schedule qualified as Schedule
+import Lockstep.Planning (ProposedUnit (..), addProposedUnits, approvedPlan, approvedRequirements, captureRequirements, planDraft, recordDecision, reviewedQueue)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
@@ -175,6 +178,9 @@ talkPage status owner view thread message = do
               , basisPlan = planNumber . DB.entity =<< plan
               }
         , dockMessage = message
+        , dockPaused = Engineer.engineerIntent (DB.entity (viewEngineer view)) == Schedule.Paused
+        , dockIntentRevision = Engineer.engineerIntentRevision (DB.entity (viewEngineer view))
+        , dockQueueRevision = let Project.QueueRevision n = queueRevision (viewQueue view) in n
         , dockDraft = draft
         }
   status
@@ -209,6 +215,9 @@ talkPost =
 data TalkForm
   = TalkForm
   { formUnit :: Maybe WorkUnitId
+  , formIntent :: Maybe Int32
+  , formQueue :: Maybe Int32
+  , formResume :: T.Text
   , formRun :: Maybe RunId
   , formBody :: T.Text
   , formSubmission :: T.Text
@@ -229,6 +238,9 @@ instance Orb.HasHandler TalkPost where
       "Talk.Change"
       ( TalkForm
           <$> V.optional F.unitField identityValidator
+          <*> V.optional F.revisionField V.integral
+          <*> V.optional F.queueRevisionField V.integral
+          <*> V.optionalText F.confirmField
           <*> V.optional F.runField identityValidator
           <*> V.optionalText F.bodyField
           <*> V.optionalText F.submissionField
@@ -252,7 +264,7 @@ instance Orb.HasHandler TalkPost where
                 back = threadLink project thread
                 -- The Work Unit as the person reviewed it in the form.
                 formUnit' index = ProposedUnit index (formTitle form) (formBody form) (formAcceptance form)
-                refused reason = talkPage Orb.return409 owner view thread (Just (True, reason))
+                refused reason = withProject owner project $ \fresh -> talkPage Orb.return409 owner fresh thread (Just (True, reason))
                 -- The message acted on, only of this thread.
                 withMessage act =
                   case formMessage form of
@@ -267,12 +279,14 @@ instance Orb.HasHandler TalkPost where
                     Just i | i >= 0 -> listToMaybe (L.drop i (messageProposals m))
                     _ -> Nothing
                 addUnits key start units = do
-                  result <- addProposedUnits human project key start units
+                  result <- O.withTransaction $ do
+                    current <- if start then reviewedQueue project (formIntent form) (formQueue form) (formResume form == T.pack "resume") else pure True
+                    if current then addProposedUnits human project key start units else pure (Left (T.pack "Queue or Engineer intent changed. Review before starting."))
                   case result of
                     Left reason -> refused reason
                     Right [] -> redirect (Common.projectQueueLink project)
                     Right skipped ->
-                      talkPage Orb.return200 owner view thread (Just (False, T.pack "Added the remaining Work Units. Already added: " <> T.intercalate (T.pack ", ") skipped))
+                      withProject owner project $ \fresh -> talkPage Orb.return200 owner fresh thread (Just (False, T.pack "Added the remaining Work Units. Already added: " <> T.intercalate (T.pack ", ") skipped))
                 addOne start key m =
                   case (messageAuthor m, formProposal form, proposalOf m) of
                     (HumanAuthor _, Nothing, _) -> addUnits key start [formUnit' Nothing]
@@ -285,7 +299,12 @@ instance Orb.HasHandler TalkPost where
                 SendAction ->
                   outcome back =<< sendMessage human project thread AskedDiscussion (formBody form) (formSubmission form)
                 AskPlanAction ->
-                  outcome (Common.projectTalkLink project) =<< sendMessage human project ProjectThread AskedPlan T.empty (formSubmission form)
+                  let
+                    ask guidance = outcome (Common.projectTalkLink project) =<< sendMessage human project ProjectThread AskedPlan guidance (formSubmission form)
+                  in
+                    case formMessage form of
+                      Nothing -> ask (formBody form)
+                      Just _ -> withMessage (\key m -> outcome (Common.projectTalkLink project) =<< convertMessage human project key m (formSubmission form))
                 CancelReplyAction ->
                   withMessage (\key _ -> outcome back =<< cancelReply project key)
                 SendAgainAction ->
@@ -306,6 +325,7 @@ instance Orb.HasHandler TalkPost where
                       _ -> refused (T.pack "That proposal is not a decision.")
                 AddWorkAction -> withMessage (addOne False)
                 AddStartWorkAction -> withMessage (addOne True)
+                AddAllWorkAction -> withMessage (\key m -> addUnits key False (proposedWork m))
                 AddAllStartWorkAction ->
                   withMessage $ \key m -> addUnits key True (proposedWork m)
 
