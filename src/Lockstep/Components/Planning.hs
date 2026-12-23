@@ -49,12 +49,13 @@ import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), WorkUnitId (..), identityText)
 import Lockstep.Kernel.Plan (Change (..), EntryKey, Reconciled (..), UnitFacts (..), entryKeyFromText, maxEntries)
-import Lockstep.Kernel.Queue (Column (..), columnLabel)
-import Lockstep.Planning (Documents (..), PlanBasis (..), assessPlan, basisChanges)
+import Lockstep.Kernel.Queue (Column (..), Edge (..), columnLabel, dependencyKindText)
+import Lockstep.Kernel.Schedule qualified as Schedule
+import Lockstep.Planning (Documents (..), PlanBasis (..), assessPlan, basisChanges, stagedUnits)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), PlanningAction (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.WorkQueue (Queue (..))
+import Lockstep.WorkQueue (Queue (..), queueEdges)
 
 type Content = [E.ChildHTML E.Division E.Main]
 
@@ -71,8 +72,8 @@ dateText =
   T.pack . Time.formatTime Time.defaultTimeLocale "%Y-%m-%d %H:%M UTC"
 
 -- | The tab's body: the section's navigation, the result of the last change, and the section.
-planningTab :: ProjectView -> Documents -> DocSection -> T.Text -> Maybe (Bool, T.Text) -> Content
-planningTab view docs section submission message =
+planningTab :: ProjectView -> Documents -> DocSection -> T.Text -> [T.Text] -> Maybe (Bool, T.Text) -> Content
+planningTab view docs section submission implications message =
   [ E.div
       [classes "planning-area"]
       ( [ E.nav
@@ -85,7 +86,7 @@ planningTab view docs section submission message =
         ]
           <> case section of
             RequirementsSection -> requirementsView view docs
-            PlanSection -> planView view docs submission
+            PlanSection -> fmap (\t -> E.p [classes "small"] [E.text t]) (T.pack "Starting authorizes all eligible Ready work, including earlier work and paused continuations. Current scheduler decision" : implications) <> planView view docs submission
             DecisionsSection -> decisionsView view docs
       )
   ]
@@ -427,7 +428,10 @@ planView view docs submission =
                     ]
                 ]
             ]
-              <> maybe [] (\s -> [E.p [] [E.text s]]) (documentSummary . planDocument . DB.entity =<< shown)
+              <> [ E.p [] [E.strong [] [E.text (T.pack "Coverage and unresolved omissions · ")], E.text (fromMaybe (T.pack "No summary supplied. Check every requirement against the outcomes.") (documentSummary (planDocument (DB.entity p))))]
+                 | p <- maybe [] pure shown
+                 ]
+              <> [E.details [] [E.summary [] [E.text (T.pack "Compare against approved requirements")], E.p [] [E.text (requirementsBody (DB.entity req))]] | req <- L.take 1 (documentsRequirements docs)]
               <> counts
               <> phases
               <> approval
@@ -475,7 +479,7 @@ planView view docs submission =
           , countBox (L.length units) "Work Units"
           , countBox (L.sum (fmap (L.length . unitDocDependencies) units)) "Dependencies"
           ]
-            <> maybe [] (\c -> [countBox (checkNew c) "New to queue"]) check
+            <> maybe [] (\c -> [countBox (checkNew c) "New to queue", countBox (checkChanged c) "Change", countBox (L.length units - checkChanged c - checkNew c) "Keep"]) check
         )
     | not (L.null units)
     ]
@@ -535,11 +539,12 @@ planView view docs submission =
                        (postTo (Common.planningLink project ApprovePlanAction))
                        [ draftFields d
                        , hiddenField F.revisionField (number (Engineer.engineerIntentRevision (DB.entity (viewEngineer view))))
+                       , hiddenField F.confirmField resumeValue
                        , hiddenField F.queueRevisionField (number queueVersion)
                        , E.div
                            [classes "actions"]
                            [ E.button ([submitType, classes "outline"] <> [A.disabled | blocked c]) [E.text (T.pack "Approve plan to Backlog")]
-                           , actionButton "primary" (Common.planningLink project ApproveStartAction) "Approve & start" [A.disabled | blocked c]
+                           , actionButton "primary" (Common.planningLink project ApproveStartAction) (if paused then "Approve, Resume & start" else "Approve & start") [A.disabled | blocked c]
                            , actionButton "" (Common.planningLink project DiscardPlanAction) "Discard draft" []
                            ]
                        ]
@@ -547,24 +552,23 @@ planView view docs submission =
             )
         ]
       _ ->
-        case approved of
-          Just a ->
-            let
-              staged = [WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity u)) | u <- queueUnits (viewQueue view), WorkUnit.workUnitColumn (DB.entity u) == Backlog, WorkUnit.PlanSource _ source _ <- [WorkUnit.workUnitSource (DB.entity u)], source == DB.entityKey a]
-            in
-              [ E.form
-                  (postTo (Common.planningLink project StartStagedAction))
-                  [ hiddenField F.draftField (identityText (DB.entityKey a))
-                  , hiddenField F.revisionField (number (Engineer.engineerIntentRevision (DB.entity (viewEngineer view))))
-                  , hiddenField F.queueRevisionField (number queueVersion)
-                  , E.p [] [E.text (T.pack "Selected in Backlog order · " <> T.intercalate (T.pack ", ") staged)]
-                  , E.p [] [E.text (T.pack "Starts all eligible Ready work. Paused continuations and earlier Ready work take precedence.")]
-                  , E.button [submitType, classes "primary"] [E.text (T.pack "Move selected to Ready & start")]
-                  ]
-              | not (L.null staged)
-              ]
-                <> [E.div [classes "plan-approval"] [E.a [classes "primary", A.href (Common.projectQueueLink project)] [E.text (T.pack "View work queue "), icon Arrow]]]
-          Nothing -> []
+        [ E.form
+            (postTo (Common.planningLink project StartStagedAction))
+            ( [hiddenField F.draftField (identityText (DB.entityKey a)) | Just a <- [approved]]
+                <> [ hiddenField F.revisionField (number (Engineer.engineerIntentRevision (DB.entity (viewEngineer view))))
+                   , hiddenField F.queueRevisionField (number queueVersion)
+                   , hiddenField F.confirmField resumeValue
+                   , E.p [] [E.text (T.pack "Select in Backlog order, including required prerequisites. Conversation captures are optional.")]
+                   ]
+                <> [E.label [] [E.input ([A.type_ HTML.InputCheckbox, A.name F.unitField, valueText (identityText (DB.entityKey row))] <> [A.checked | isJust (WorkUnit.governingPlan (DB.entity row))]), E.text (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row)) <> T.pack " · " <> identityText (DB.entityKey row))] | row <- staged]
+                <> [E.button [submitType, classes "primary"] [E.text (T.pack (if paused then "Move selected to Ready, Resume & start" else "Move selected to Ready & start"))]]
+            )
+        | not (L.null staged)
+        ]
+          <> [E.div [classes "plan-approval"] [E.a [classes "primary", A.href (Common.projectQueueLink project)] [E.text (T.pack "View work queue "), icon Arrow]]]
+  staged = stagedUnits approved (viewQueue view)
+  paused = Engineer.engineerIntent (DB.entity (viewEngineer view)) == Schedule.Paused
+  resumeValue = if paused then T.pack "resume" else T.empty
   Project.QueueRevision queueVersion = queueRevision (viewQueue view)
   blocked c =
     not (L.null (checkProblems c)) || (checkNew c == 0 && checkChanged c == 0)
@@ -641,7 +645,7 @@ planRow view linked draft units (index, u) =
         [classes "plan-deps"]
         ( E.span [classes "small"] [E.text (T.pack "Requires:")]
             : if L.null (unitDocDependencies u)
-              then [E.span [classes "small"] [E.text (T.pack " None")]]
+              then [E.span [classes "small"] [E.text (T.pack " Proposed root · verify independent start against the description and current links")]]
               else
                 [ E.span
                     [classes "pill"]
@@ -649,6 +653,7 @@ planRow view linked draft units (index, u) =
                 | d <- unitDocDependencies u
                 ]
         )
+    , E.p [classes "small"] [E.text (T.intercalate (T.pack " · ") [T.pack "Current link " <> dependencyKindText (edgeKind edge) <> T.pack " " <> describe row | Just f <- [facts], edge <- queueEdges (viewQueue view), edgeUnit edge == factUnit f, row <- queueUnits (viewQueue view), DB.entityKey row == edgePrerequisite edge])]
     , E.details [] [E.summary [classes "small"] [E.text (T.pack "Acceptance requirements")], E.p [] [E.text (unitDocAcceptance u)]]
     , E.div
         [classes "actions"]
@@ -666,8 +671,14 @@ planRow view linked draft units (index, u) =
     ]
  where
   facts = (`Map.lookup` linked) =<< either (const Nothing) Just (entryKeyFromText (unitDocId u))
+  describe row = WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row)) <> T.pack " · " <> columnLabel (WorkUnit.workUnitColumn (DB.entity row))
   titleOf key =
-    maybe key unitDocTitle (L.find ((== key) . unitDocId) units)
+    let
+      resolved = either (const Nothing) (\k -> factUnit <$> Map.lookup k linked) (entryKeyFromText key)
+    in
+      case L.find (\row -> Just (DB.entityKey row) == resolved || T.pack "existing-" <> identityText (DB.entityKey row) == key) (queueUnits (viewQueue view)) of
+        Just row -> describe row
+        Nothing -> maybe key ((<> T.pack " · proposed") . unitDocTitle) (L.find ((== key) . unitDocId) units)
 
 -- | Adds a unit to the draft, or changes the one at the index.
 unitForm :: ProjectView -> DB.Entity Plan -> [PlanUnitDoc] -> Maybe Int -> PlanUnitDoc -> E.ChildHTML E.Details grandparent

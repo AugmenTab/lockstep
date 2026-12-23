@@ -4109,12 +4109,23 @@ uncertaintyGate =
 -- R4: conversation, requirements, plans and the Inbox ---------------------------------------
 
 talkTo :: Setup -> ProjectId -> String -> [(String, String)] -> IO Reply
-talkTo setup project action =
-  post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk/" <> action)
+talkTo setup project action fields = do
+  fence <- if L.elem action ["add-and-start", "add-all-and-start"] then reviewFields setup project fields else pure []
+  post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk/" <> action) (fields <> fence)
+
+reviewFields :: Setup -> ProjectId -> [(String, String)] -> IO [(String, String)]
+reviewFields setup project fields
+  | L.any ((== "revision") . fst) fields = pure []
+  | otherwise = do
+      view <- loadView (setupService setup) project
+      let
+        Project.QueueRevision version = queueRevision (viewQueue view)
+      pure [("revision", show (Engineer.engineerIntentRevision (DB.entity (viewEngineer view)))), ("queue_revision", show version)]
 
 planningDo :: Setup -> ProjectId -> String -> [(String, String)] -> IO Reply
-planningDo setup project action =
-  post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/planning/" <> action)
+planningDo setup project action fields = do
+  fence <- if L.elem action ["approve-plan", "approve-and-start", "start-staged"] then reviewFields setup project fields else pure []
+  post (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/planning/" <> action) (fields <> fence)
 
 documentsOf :: Setup -> ProjectId -> IO Documents
 documentsOf setup project =
@@ -4290,7 +4301,11 @@ completePlan =
     draft <- maybe (assertFailure "missing chain") pure . documentsPlanDraft =<< documentsOf setup project
     let
       fields = [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (planEdits (DB.entity draft)))]
-    assertEqual "stage once" 303 . replyStatus =<< planningDo setup project "approve-plan" fields
+    shown <- reviewFields setup project fields
+    let
+      stage = planningDo setup project "approve-plan" (fields <> shown)
+    (left, right) <- concurrently stage stage
+    assertEqual "one concurrent writer" [303, 409] (L.sort (fmap replyStatus [left, right]))
     queue <- viewQueue <$> loadView (setupService setup) project
     let
       ids = fmap DB.entityKey (queueUnits queue)
@@ -4299,6 +4314,20 @@ completePlan =
     assertEqual "all edges by ID" (L.sort (L.zip (L.drop 1 ids) ids)) (L.sort pairs)
     assertEqual "staged only" (L.replicate 42 Backlog) =<< traverse (columnOf setup) ids
     assertEqual "approval cannot replay" 409 . replyStatus =<< planningDo setup project "approve-plan" fields
+    let
+      selected = ("draft", T.unpack (identityText (DB.entityKey draft))) : [("unit", T.unpack (identityText u)) | u <- ids]
+    assertEqual "no dispatch before start" [] =<< promptsTo fixture Planner
+    assertEqual "closure required" 409 . replyStatus =<< planningDo setup project "start-staged" (L.take 1 selected <> L.drop 2 selected)
+    reviewed <- reviewFields setup project selected
+    script fixture [(Planner, simpleContract "first" "test -f first" "tests/first.sh" ["first"]), (Implementer, answering (implementerJson "decision-needed" "Confirm toolchain?"))]
+    let
+      startGroup = planningDo setup project "start-staged" (selected <> reviewed)
+    assertEqual "start staged" 303 . replyStatus =<< startGroup
+    assertEqual "no second start" 409 . replyStatus =<< startGroup
+    untilWithin 30 "one foundation claim" (not . L.null <$> promptsTo fixture Planner)
+    reloaded <- viewQueue <$> loadView (setupService setup) project
+    assertEqual "identity and Ready order" (L.drop 1 ids) [DB.entityKey row | row <- queueUnits reloaded, WorkUnit.workUnitColumn (DB.entity row) == Ready]
+    assertEqual "one planner" 1 . L.length =<< promptsTo fixture Planner
 
 plansIntoTheQueue :: Assertion
 plansIntoTheQueue =

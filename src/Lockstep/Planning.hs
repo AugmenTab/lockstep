@@ -34,6 +34,7 @@ module Lockstep.Planning
   , approvePlan
   , assessPlan
   , startStaged
+  , stagedUnits
   , reviewedQueue
   , discardPlan
   , recordProposedPlan
@@ -72,14 +73,14 @@ import Lockstep.Data.Planning
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
-import Lockstep.Engine (setIntent)
-import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId)
+import Lockstep.Engine (lockEngineer, setIntent)
+import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId, WorkUnitId)
 import Lockstep.Kernel.Plan (Change (..), EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcileWith)
 import Lockstep.Kernel.Plan qualified as Plan
-import Lockstep.Kernel.Queue (Column (..))
+import Lockstep.Kernel.Queue (Column (..), Edge (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (resolvePlan)
-import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), advanceQueue, applyPlan, engineeringMove, insertUnit, loadQueue, lockProject, planGraph)
+import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), advanceQueue, applyPlan, engineeringMove, insertUnit, loadQueue, lockProject, planGraph, queueEdges)
 
 -- | Everything the Requirements & plan page shows of a project.
 data Documents
@@ -603,26 +604,45 @@ would rewrite or drop work already queued ('reconcile'). New Work Units go
 into Backlog ('ApproveQueue'), or into Ready with the Engineer started
 ('ApproveStart'). The approved revision's number.
 -}
-reviewedQueue :: O.MonadOrville m => ProjectId -> Maybe Int32 -> Maybe Int32 -> m Bool
-reviewedQueue project intent revision = do
+reviewedQueue :: O.MonadOrville m => ProjectId -> Maybe Int32 -> Maybe Int32 -> Bool -> m Bool
+reviewedQueue project intent revision resume = do
   lockProject project
-  engineer <- O.findFirstEntityBy DB.engineerTable (O.where_ (O.fieldEquals DB.engineerProjectField project))
+  engineer <- lockEngineer project
   queue <- loadQueue project
-  pure (isJust intent && fmap (Engineer.engineerIntentRevision . DB.entity) engineer == intent && Just (queueRevision queue) == fmap Project.QueueRevision revision)
+  pure (isJust intent && fmap (Engineer.engineerIntentRevision . DB.entity) engineer == intent && Just (queueRevision queue) == fmap Project.QueueRevision revision && (resume || fmap (Engineer.engineerIntent . DB.entity) engineer /= Just Schedule.Paused))
 
-startStaged :: O.MonadOrville m => HumanId -> ProjectId -> PlanId -> m (Either T.Text ())
-startStaged human project plan = O.withTransaction $ do
+-- Plan membership survives adoption by later revisions. Captures are opt-in.
+stagedUnits :: Maybe (DB.Entity Plan) -> Queue -> [DB.Entity WorkUnit.WorkUnit]
+stagedUnits current queue = L.filter eligible (queueUnits queue)
+ where
+  keys = maybe [] (fmap unitDocId . documentUnits . planDocument . DB.entity) current
+  eligible row =
+    WorkUnit.workUnitColumn (DB.entity row) == Backlog && case WorkUnit.workUnitSource (DB.entity row) of
+      WorkUnit.PlanSource _ _ key -> L.elem (Plan.entryKeyText key) keys
+      WorkUnit.ConversationSource {} -> True
+      _ -> False
+
+startStaged :: O.MonadOrville m => HumanId -> ProjectId -> Maybe PlanId -> [WorkUnitId] -> m (Either T.Text ())
+startStaged human project plan selected = O.withTransaction $ do
   lockProject project
   current <- approvedPlan project
+  draft <- planDraft project
+  basis <- currentBasis project
   queue <- loadQueue project
   let
-    selected = [DB.entityKey u | u <- queueUnits queue, WorkUnit.workUnitColumn (DB.entity u) == Backlog, WorkUnit.PlanSource _ source _ <- [WorkUnit.workUnitSource (DB.entity u)], source == plan]
-  if fmap DB.entityKey current /= Just plan || L.null selected
-    then pure (Left (T.pack "This plan has no current staged work."))
-    else do
-      for_ selected (`engineeringMove` Ready)
-      setIntent human project Schedule.Running
-      pure (Right ())
+    chosen = L.filter (\u -> L.elem (DB.entityKey u) selected) (stagedUnits current queue)
+    unavailable = [DB.entityKey u | u <- queueUnits queue, WorkUnit.workUnitColumn (DB.entity u) == Backlog, not (L.elem (DB.entityKey u) selected)]
+    missing = [edge | edge <- queueEdges queue, L.elem (edgeUnit edge) selected, L.elem (edgePrerequisite edge) unavailable]
+    changed = maybe False (\p -> not (L.null (basisChanges (DB.entity p) basis {basisPlanRevision = planExtends (DB.entity p)}))) current
+  if isJust draft || changed || fmap DB.entityKey current /= plan || L.null selected || fmap DB.entityKey chosen /= selected
+    then pure (Left (T.pack "Review the current plan, requirements and Backlog selection in order before starting."))
+    else
+      if not (L.null missing)
+        then pure (Left (T.pack "Select all required Backlog prerequisites or move them to Ready first."))
+        else do
+          for_ selected (\unit -> engineeringMove unit Ready)
+          setIntent human project Schedule.Running
+          pure (Right ())
 
 approvePlan :: O.MonadOrville m => HumanId -> ProjectId -> PlanId -> Int32 -> ApprovalMode -> m (Either T.Text Int32)
 approvePlan human project key edits mode =

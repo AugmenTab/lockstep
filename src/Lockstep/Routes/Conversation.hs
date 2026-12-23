@@ -43,7 +43,8 @@ import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
 import Lockstep.Kernel.Identity (MessageId (..), ProjectId, RunId, WorkUnitId)
-import Lockstep.Planning (ProposedUnit (..), addProposedUnits, approvedPlan, approvedRequirements, captureRequirements, planDraft, recordDecision)
+import Lockstep.Kernel.Schedule qualified as Schedule
+import Lockstep.Planning (ProposedUnit (..), addProposedUnits, approvedPlan, approvedRequirements, captureRequirements, planDraft, recordDecision, reviewedQueue)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
@@ -177,6 +178,7 @@ talkPage status owner view thread message = do
               , basisPlan = planNumber . DB.entity =<< plan
               }
         , dockMessage = message
+        , dockPaused = Engineer.engineerIntent (DB.entity (viewEngineer view)) == Schedule.Paused
         , dockIntentRevision = Engineer.engineerIntentRevision (DB.entity (viewEngineer view))
         , dockQueueRevision = let Project.QueueRevision n = queueRevision (viewQueue view) in n
         , dockDraft = draft
@@ -213,6 +215,9 @@ talkPost =
 data TalkForm
   = TalkForm
   { formUnit :: Maybe WorkUnitId
+  , formIntent :: Maybe Int32
+  , formQueue :: Maybe Int32
+  , formResume :: T.Text
   , formRun :: Maybe RunId
   , formBody :: T.Text
   , formSubmission :: T.Text
@@ -233,6 +238,9 @@ instance Orb.HasHandler TalkPost where
       "Talk.Change"
       ( TalkForm
           <$> V.optional F.unitField identityValidator
+          <*> V.optional F.revisionField V.integral
+          <*> V.optional F.queueRevisionField V.integral
+          <*> V.optionalText F.confirmField
           <*> V.optional F.runField identityValidator
           <*> V.optionalText F.bodyField
           <*> V.optionalText F.submissionField
@@ -271,7 +279,9 @@ instance Orb.HasHandler TalkPost where
                     Just i | i >= 0 -> listToMaybe (L.drop i (messageProposals m))
                     _ -> Nothing
                 addUnits key start units = do
-                  result <- addProposedUnits human project key start units
+                  result <- O.withTransaction $ do
+                    current <- if start then reviewedQueue project (formIntent form) (formQueue form) (formResume form == T.pack "resume") else pure True
+                    if current then addProposedUnits human project key start units else pure (Left (T.pack "Queue or Engineer intent changed. Review before starting."))
                   case result of
                     Left reason -> refused reason
                     Right [] -> redirect (Common.projectQueueLink project)
