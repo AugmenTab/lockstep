@@ -32,13 +32,15 @@ module Lockstep.Kernel.Plan
   , Change (..)
   , changeEntry
   , reconcile
+  , reconcileWith
   , editable
   ) where
 
+import Control.Applicative ((<|>))
 import Data.Char qualified as Char
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isNothing, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Flipstone.Prelude
@@ -290,22 +292,28 @@ work. Prerequisites on units outside the plan (added by a person) are not the
 plan's and are kept as they are.
 -}
 reconcile :: Map.Map EntryKey UnitFacts -> [PlanEntry] -> Reconciled
-reconcile linked draft =
+reconcile = reconcileWith []
+
+reconcileWith :: [PlanEntry] -> Map.Map EntryKey UnitFacts -> [PlanEntry] -> Reconciled
+reconcileWith previous linked draft =
   Reconciled
     { reconciledChanges = fmap change (sortedEntries draft)
     , reconciledRefusals = L.concatMap refusal (sortedEntries draft) <> dropped
     }
  where
-  planUnits = Set.fromList (fmap factUnit (Map.elems linked))
-  unitOf key = factUnit <$> Map.lookup key linked
+  unitOf key = existingUnit key <|> (factUnit <$> Map.lookup key linked)
   wanted e = L.sort [(u, dependsKind d) | d <- entryDependencies e, Just u <- [unitOf (dependsOn d)]]
-  wantsNew e = L.any (\d -> not (Map.member (dependsOn d) linked)) (entryDependencies e)
-  current facts = L.sort (L.filter ((`Set.member` planUnits) . fst) (factPrerequisites facts))
+  wantsNew e = L.any (isNothing . unitOf . dependsOn) (entryDependencies e)
+  current e facts =
+    let
+      governed = fmap fst (wanted e <> L.concatMap wanted (L.filter ((== entryKey e) . entryKey) previous))
+    in
+      L.sort [edge | edge@(unit, _) <- factPrerequisites facts, L.elem unit governed]
   differs e facts =
     T.strip (entryTitle e) /= T.strip (factTitle facts)
       || T.strip (entryDescription e) /= T.strip (factDescription facts)
       || T.strip (entryAcceptance e) /= T.strip (factAcceptance facts)
-      || wanted e /= current facts
+      || wanted e /= current e facts
       || wantsNew e
   change e =
     case Map.lookup (entryKey e) linked of

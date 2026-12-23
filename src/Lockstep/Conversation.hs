@@ -129,7 +129,7 @@ import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conv
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdFromText, commitIdText)
 import Lockstep.Kernel.Identity (HumanId, MessageId (..), ProjectId (..), ProviderAccountId, RunId, WorkUnitId (..), identityText)
-import Lockstep.Kernel.Plan (planProblems)
+import Lockstep.Kernel.Plan (entryKeyText, planProblems)
 import Lockstep.Kernel.Provider (Provider (..), noOptions)
 import Lockstep.Kernel.Queue (Edge (..), columnLabel, dependencyKindText)
 import Lockstep.Kernel.Schedule (Gate (..), Waiting (..), rateLimited, signInRequired, waitingText)
@@ -810,6 +810,7 @@ publishPlan asker project key basis value finish failed =
             }
       recorded <- recordProposedPlan asker project key seen generated document
       case recorded of
+        Left reason | T.isPrefixOf "Plan validation failed." reason -> failed reason
         Left reason ->
           finish $ \x ->
             x
@@ -977,8 +978,11 @@ projectRecords project = do
       [ unitDocPhase u <> "." <> unitDocSubphase u <> " [" <> unitDocId u <> "] " <> unitDocTitle u <> dependsText (fmap dependencyKey (unitDocDependencies u))
       | u <- documentUnits document
       ]
+    queueKey unit = case WorkUnit.workUnitSource . DB.entity <$> L.find ((== unit) . DB.entityKey) (queueUnits queue) of
+      Just (WorkUnit.PlanSource _ _ key) -> entryKeyText key
+      _ -> "existing-" <> identityText unit
     queueLines =
-      [ "- existing-" <> identityText (DB.entityKey u) <> " [" <> columnLabel (WorkUnit.workUnitColumn (DB.entity u)) <> "] " <> titleOf u <> " requires " <> T.intercalate ", " [dependencyKindText (edgeKind edge) <> " existing-" <> identityText (edgePrerequisite edge) | edge <- queueEdges queue, edgeUnit edge == DB.entityKey u]
+      [ "- " <> queueKey (DB.entityKey u) <> " [" <> columnLabel (WorkUnit.workUnitColumn (DB.entity u)) <> "] " <> titleOf u <> " requires " <> T.intercalate ", " [dependencyKindText (edgeKind edge) <> " " <> queueKey (edgePrerequisite edge) | edge <- queueEdges queue, edgeUnit edge == DB.entityKey u]
       | u <- queueUnits queue
       ]
   pure

@@ -32,6 +32,7 @@ module Lockstep.Planning
   , savePlanUnit
   , removePlanUnit
   , approvePlan
+  , assessPlan
   , startStaged
   , reviewedQueue
   , discardPlan
@@ -73,12 +74,12 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Engine (setIntent)
 import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId)
-import Lockstep.Kernel.Plan (Change (..), EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcile)
+import Lockstep.Kernel.Plan (Change (..), EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcileWith)
 import Lockstep.Kernel.Plan qualified as Plan
 import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (resolvePlan)
-import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), applyPlan, createUnitFrom, engineeringMove, loadQueue, lockProject)
+import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), advanceQueue, applyPlan, engineeringMove, insertUnit, loadQueue, lockProject, planGraph)
 
 -- | Everything the Requirements & plan page shows of a project.
 data Documents
@@ -573,8 +574,26 @@ recordProposedPlan human project message seen basis document =
     if now /= seen
       then pure (Left (T.pack "the plan draft was changed after this plan was asked for, so the proposal did not replace it"))
       else do
-        discardDraft human project
-        newDraft human project basis document (T.pack "Proposed by the Engineer") (Just message)
+        queue <- loadQueue project
+        linked <- linkedUnits project
+        previous <- approvedPlan project
+        case assessPlan queue previous linked document of
+          Left problems -> pure (Left (T.pack "Plan validation failed. " <> T.unwords problems))
+          Right _ -> do
+            discardDraft human project
+            newDraft human project basis document (T.pack "Proposed by the Engineer") (Just message)
+
+assessPlan :: Queue -> Maybe (DB.Entity Plan) -> Map.Map EntryKey UnitFacts -> PlanDocument -> Either [T.Text] ([PlanEntry], Reconciled)
+assessPlan queue previous linked document = do
+  entries <- planEntries document
+  prior <- maybe (Right []) (planEntries . planDocument . DB.entity) previous
+  let
+    result = reconcileWith prior linked entries
+  case planProblems entries <> reconciledRefusals result of
+    [] -> case traverse plannedUnit (reconciledChanges result) >>= planGraph queue prior of
+      Left problem -> Left [problem]
+      Right _ -> Right (prior, result)
+    problems -> Left problems
 
 {- | Approves the draft as shown and puts it into the queue, in one
 transaction with the project locked: refused when it changed since the page
@@ -615,43 +634,39 @@ approvePlan human project key edits mode =
       plan = DB.entity d
       latestNumber = basisPlanRevision basis
       revisedSince = basisChanges plan basis {basisPlanRevision = planExtends plan}
-    case planEntries (planDocument plan) of
-      Left problems -> pure (Left (T.intercalate (T.pack " ") problems))
-      Right entries ->
-        let
-          reconciled = reconcile linked entries
-        in
-          case () of
-            _
-              | not (L.null (planProblems entries)) -> pure (Left (T.intercalate (T.pack " ") (planProblems entries)))
-              | not (L.null revisedSince) ->
-                  pure (Left (T.pack "The requirements or the agreed decisions changed after this plan was drafted (" <> T.intercalate (T.pack "; ") revisedSince <> T.pack "). Review the plan against them and confirm it (or ask the Engineer for a new plan) before approving it."))
-              | planExtends plan /= latestNumber ->
-                  pure (Left (T.pack "Another plan revision was approved after this draft was started. Discard this draft and revise the approved plan."))
-              | not (L.null (reconciledRefusals reconciled)) -> pure (Left (T.intercalate (T.pack " ") (reconciledRefusals reconciled)))
-              | otherwise ->
-                  case traverse plannedUnit (reconciledChanges reconciled) of
-                    Left problem -> pure (Left problem)
-                    Right units -> do
-                      applied <- applyPlan human key project (if mode == ApproveStart then Ready else Backlog) units
-                      case applied of
-                        Left reason -> pure (Left reason)
-                        Right _ -> do
-                          let
-                            number = maybe 1 (+ 1) latestNumber
-                          O.updateEntity
-                            DB.planTable
-                            key
-                            plan
-                              { planNumber = Just number
-                              , planState = DocApproved
-                              , planApprovedBy = Just human
-                              , planApprovedAt = Just now
-                              , planMode = Just mode
-                              }
-                          resolvePlan key human (T.pack (if mode == ApproveStart then "Approved, and the Engineer started" else "Approved into the queue"))
-                          when (mode == ApproveStart) (setIntent human project Schedule.Running)
-                          pure (Right number)
+    queue <- loadQueue project
+    previous <- approvedPlan project
+    case assessPlan queue previous linked (planDocument plan) of
+      Left problems -> pure (Left (T.unwords problems))
+      Right (prior, reconciled)
+        | not (L.null revisedSince) ->
+            pure (Left (T.pack "The requirements or the agreed decisions changed after this plan was drafted (" <> T.intercalate (T.pack "; ") revisedSince <> T.pack "). Review the plan against them and confirm it (or ask the Engineer for a new plan) before approving it."))
+        | planExtends plan /= latestNumber ->
+            pure (Left (T.pack "Another plan revision was approved after this draft was started. Discard this draft and revise the approved plan."))
+        | not (L.null (reconciledRefusals reconciled)) -> pure (Left (T.intercalate (T.pack " ") (reconciledRefusals reconciled)))
+        | otherwise ->
+            case traverse plannedUnit (reconciledChanges reconciled) of
+              Left problem -> pure (Left problem)
+              Right units -> do
+                applied <- applyPlan human key project (if mode == ApproveStart then Ready else Backlog) prior units
+                case applied of
+                  Left reason -> pure (Left reason)
+                  Right _ -> do
+                    let
+                      number = maybe 1 (+ 1) latestNumber
+                    O.updateEntity
+                      DB.planTable
+                      key
+                      plan
+                        { planNumber = Just number
+                        , planState = DocApproved
+                        , planApprovedBy = Just human
+                        , planApprovedAt = Just now
+                        , planMode = Just mode
+                        }
+                    resolvePlan key human (T.pack (if mode == ApproveStart then "Approved, and the Engineer started" else "Approved into the queue"))
+                    when (mode == ApproveStart) (setIntent human project Schedule.Running)
+                    pure (Right number)
 
 {- | The entry as the queue gets it: a new unit, the unit an earlier revision
 made amended (never started: 'reconcile' refused otherwise), or kept as it is,
@@ -713,14 +728,13 @@ addProposedUnits human project message start proposed =
         | L.null already -> pure (Left (T.pack "There is no Work Unit to add."))
         | otherwise -> pure (Left (T.pack "Already added: " <> T.intercalate (T.pack ", ") skipped))
       Right units -> do
-        made <- traverse (uncurry add) (L.zip pending units)
-        case sequenceA made of
-          Left reason -> pure (Left reason)
-          Right _ -> do
-            when start (setIntent human project Schedule.Running)
-            pure (Right skipped)
+        for_ (L.zip pending units) $ \(p, unit) -> do
+          current <- loadQueue project
+          void (insertUnit current (WorkUnit.ConversationSource human message (proposedIndex p)) project unit)
+        advanceQueue project queue
+        when start (setIntent human project Schedule.Running)
+        pure (Right skipped)
  where
-  add p = createUnitFrom (WorkUnit.ConversationSource human message (proposedIndex p)) project
   newUnit p =
     case WorkUnit.workUnitTitleFromText (T.strip (proposedTitle p)) of
       Left problem -> Left (T.pack problem)

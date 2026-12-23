@@ -41,7 +41,6 @@ import Lockstep.Data.Planning
   , PlanUnitDoc (..)
   , Requirements (..)
   , decisionStateLabel
-  , planEntries
   )
 import Lockstep.Data.Project qualified as Project
 import Lockstep.Data.ProjectConfiguration (ProjectConfiguration (..))
@@ -49,9 +48,9 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), WorkUnitId (..), identityText)
-import Lockstep.Kernel.Plan (EntryKey, PlanEntry (..), Reconciled (..), UnitFacts (..), entryKeyFromText, maxEntries, planProblems, reconcile)
+import Lockstep.Kernel.Plan (Change (..), EntryKey, Reconciled (..), UnitFacts (..), entryKeyFromText, maxEntries)
 import Lockstep.Kernel.Queue (Column (..), columnLabel)
-import Lockstep.Planning (Documents (..), PlanBasis (..), basisChanges)
+import Lockstep.Planning (Documents (..), PlanBasis (..), assessPlan, basisChanges)
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), PlanningAction (..), TalkAction (..))
 import Lockstep.Routes.Common qualified as Common
@@ -380,20 +379,11 @@ data PlanCheck
   -- ^ queued units the draft amends
   }
 
-planCheck :: Map.Map EntryKey UnitFacts -> PlanDocument -> PlanCheck
-planCheck linked document =
-  case planEntries document of
+planCheck :: Queue -> Maybe (DB.Entity Plan) -> Map.Map EntryKey UnitFacts -> PlanDocument -> PlanCheck
+planCheck queue prior linked document =
+  case assessPlan queue prior linked document of
     Left problems -> PlanCheck problems 0 0
-    Right entries ->
-      let
-        reconciled = reconcile linked entries
-        fresh = L.length [e | e <- entries, isNothing (Map.lookup (entryKey e) linked)]
-        changed = L.length [() | e <- entries, Just f <- [Map.lookup (entryKey e) linked], not (sameAs f e)]
-      in
-        PlanCheck (planProblems entries <> reconciledRefusals reconciled) fresh changed
- where
-  sameAs f e =
-    factTitle f == entryTitle e && factDescription f == entryDescription e && factAcceptance f == entryAcceptance e
+    Right (_, result) -> PlanCheck [] (L.length [() | Added _ <- reconciledChanges result]) (L.length [() | Amended _ _ <- reconciledChanges result])
 
 planView :: ProjectView -> Documents -> T.Text -> [E.ChildHTML E.Division E.Division]
 planView view docs submission =
@@ -469,7 +459,7 @@ planView view docs submission =
   linked = documentsLinked docs
   units = maybe [] (documentUnits . planDocument . DB.entity) shown
   indexed = L.zip [0 :: Int ..] units
-  check = fmap (planCheck linked . planDocument . DB.entity) draft
+  check = fmap (planCheck (viewQueue view) approved linked . planDocument . DB.entity) draft
   planBasis p =
     maybe (T.pack "No requirements revision") (\n -> T.pack "Requirements revision " <> number n) (planRequirements p)
   revisionRow p =
