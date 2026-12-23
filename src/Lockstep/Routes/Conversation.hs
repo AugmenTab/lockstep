@@ -264,7 +264,7 @@ instance Orb.HasHandler TalkPost where
                 back = threadLink project thread
                 -- The Work Unit as the person reviewed it in the form.
                 formUnit' index = ProposedUnit index (formTitle form) (formBody form) (formAcceptance form)
-                refused reason = talkPage Orb.return409 owner view thread (Just (True, reason))
+                refused reason = withProject owner project $ \fresh -> talkPage Orb.return409 owner fresh thread (Just (True, reason))
                 -- The message acted on, only of this thread.
                 withMessage act =
                   case formMessage form of
@@ -286,7 +286,7 @@ instance Orb.HasHandler TalkPost where
                     Left reason -> refused reason
                     Right [] -> redirect (Common.projectQueueLink project)
                     Right skipped ->
-                      talkPage Orb.return200 owner view thread (Just (False, T.pack "Added the remaining Work Units. Already added: " <> T.intercalate (T.pack ", ") skipped))
+                      withProject owner project $ \fresh -> talkPage Orb.return200 owner fresh thread (Just (False, T.pack "Added the remaining Work Units. Already added: " <> T.intercalate (T.pack ", ") skipped))
                 addOne start key m =
                   case (messageAuthor m, formProposal form, proposalOf m) of
                     (HumanAuthor _, Nothing, _) -> addUnits key start [formUnit' Nothing]

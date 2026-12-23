@@ -199,7 +199,7 @@ change owner view action form = do
         if action == ApproveStartAction
           then Common.projectLink project
           else Common.documentsLink project (sectionOf action)
-    Left reason -> documentsPage Orb.return409 owner view (sectionOf action) (Just (True, reason))
+    Left reason -> withProject owner project $ \fresh -> documentsPage Orb.return409 owner fresh (sectionOf action) (Just (True, reason))
  where
   project = DB.entityKey (viewProject view)
   human = DB.entityKey (ownerHuman owner)

@@ -77,7 +77,7 @@ import Lockstep.Engine (lockEngineer, setIntent)
 import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId, WorkUnitId)
 import Lockstep.Kernel.Plan (Change (..), EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcileWith)
 import Lockstep.Kernel.Plan qualified as Plan
-import Lockstep.Kernel.Queue (Column (..), Edge (..))
+import Lockstep.Kernel.Queue (Column (..), reaches)
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (resolvePlan)
 import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), advanceQueue, applyPlan, engineeringMove, insertUnit, loadQueue, lockProject, planGraph, queueEdges)
@@ -632,7 +632,7 @@ startStaged human project plan selected = O.withTransaction $ do
   let
     chosen = L.filter (\u -> DB.entityKey u `L.elem` selected) (stagedUnits current queue)
     unavailable = [DB.entityKey u | u <- queueUnits queue, WorkUnit.workUnitColumn (DB.entity u) == Backlog, DB.entityKey u `L.notElem` selected]
-    missing = [edge | edge <- queueEdges queue, edgeUnit edge `L.elem` selected, edgePrerequisite edge `L.elem` unavailable]
+    missing = [prerequisite | unit <- selected, prerequisite <- unavailable, reaches (queueEdges queue) unit prerequisite]
     changed = maybe False (\p -> not (L.null (basisChanges (DB.entity p) basis {basisPlanRevision = planExtends (DB.entity p)}))) current
   if isJust draft || changed || fmap DB.entityKey current /= plan || L.null selected || fmap DB.entityKey chosen /= selected
     then pure (Left (T.pack "Review the current plan, requirements and Backlog selection in order before starting."))

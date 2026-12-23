@@ -27,7 +27,7 @@ import Data.Time qualified as Time
 import Flipstone.Prelude
 import Text.Show (show)
 
-import Lockstep.Components.Attributes (ariaLabel, classes, placeholderText, submitType, valueText)
+import Lockstep.Components.Attributes (ariaLabel, classes, hx, placeholderText, submitType, valueText)
 import Lockstep.Components.Common (feedback, hiddenField, pill)
 import Lockstep.Components.Icon (Icon (..), icon)
 import Lockstep.Data.Engineer qualified as Engineer
@@ -112,7 +112,7 @@ header title intro actions =
 
 postTo :: B.RelativeURL B.Post -> [A.Attribute E.Form]
 postTo link =
-  [A.customAttribute (T.pack "method") (T.pack "post"), A.action link]
+  [hx "sync" (T.pack "this:drop"), A.customAttribute (T.pack "method") (T.pack "post"), A.action link]
 
 -- | A button that sends its form to another action.
 actionButton :: String -> B.RelativeURL B.Post -> String -> [A.Attribute E.Button] -> E.ChildHTML E.Division grandparent
@@ -479,7 +479,7 @@ planView view docs submission =
           , countBox (L.length units) "Work Units"
           , countBox (L.sum (fmap (L.length . unitDocDependencies) units)) "Dependencies"
           ]
-            <> maybe [] (\c -> [countBox (checkNew c) "New to queue", countBox (checkChanged c) "Change", countBox (L.length units - checkChanged c - checkNew c) "Keep"]) check
+            <> [box | Just c <- [check], L.null (checkProblems c), box <- [countBox (checkNew c) "New to queue", countBox (checkChanged c) "Change", countBox (L.length units - checkChanged c - checkNew c) "Keep"]]
         )
     | not (L.null units)
     ]
@@ -560,13 +560,18 @@ planView view docs submission =
                    , hiddenField F.confirmField resumeValue
                    , E.p [] [E.text (T.pack "Select in Backlog order, including required prerequisites. Conversation captures are optional.")]
                    ]
-                <> [E.label [] [E.input ([A.type_ HTML.InputCheckbox, A.name F.unitField, valueText (identityText (DB.entityKey row))] <> [A.checked | isJust (WorkUnit.governingPlan (DB.entity row))]), E.text (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row)) <> T.pack " · " <> identityText (DB.entityKey row))] | row <- staged]
+                <> [E.label [] [E.input ([A.type_ HTML.InputCheckbox, A.name F.unitField, valueText (identityText (DB.entityKey row))] <> [A.checked | isJust (WorkUnit.governingPlan (DB.entity row))]), E.text (stagedLabel row)] | row <- staged]
                 <> [E.button [submitType, classes "primary"] [E.text (T.pack (if paused then "Move selected to Ready, Resume & start" else "Move selected to Ready & start"))]]
             )
         | not (L.null staged)
         ]
           <> [E.div [classes "plan-approval"] [E.a [classes "primary", A.href (Common.projectQueueLink project)] [E.text (T.pack "View work queue "), icon Arrow]]]
   staged = stagedUnits approved (viewQueue view)
+  stagedLabel row =
+    WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row))
+      <> T.pack " · "
+      <> identityText (DB.entityKey row)
+      <> T.concat [T.pack " · requires " <> WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity prerequisite)) <> T.pack " (" <> dependencyKindText (edgeKind edge) <> T.pack ", " <> columnLabel (WorkUnit.workUnitColumn (DB.entity prerequisite)) <> T.pack ")" | edge <- queueEdges (viewQueue view), edgeUnit edge == DB.entityKey row, prerequisite <- queueUnits (viewQueue view), DB.entityKey prerequisite == edgePrerequisite edge]
   paused = Engineer.engineerIntent (DB.entity (viewEngineer view)) == Schedule.Paused
   resumeValue = if paused then T.pack "resume" else T.empty
   Project.QueueRevision queueVersion = queueRevision (viewQueue view)

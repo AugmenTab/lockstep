@@ -4372,7 +4372,7 @@ graphReview = withEngine $ \setup -> do
       before <- queueNow
       assertEqual "graph rejected" 409 . replyStatus =<< approve fields
       after <- queueNow
-      assertEqual "no mutation" (queueRevision before, fmap DB.entityKey (queueDependencies before)) (queueRevision after, fmap DB.entityKey (queueDependencies after))
+      assertBool "no mutation" (queueRevision before == queueRevision after && fmap DB.entityKey (queueDependencies before) == fmap DB.entityKey (queueDependencies after))
     desired = [(ref external, "technical")]
   reject [(ref foreignUnit, "technical")]
   assertEqual "valid external" 303 . replyStatus =<< (approve =<< submit desired)
