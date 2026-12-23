@@ -107,7 +107,7 @@ import Lockstep.Events (currentBoundary, eventsBetween, recordEvent)
 import Lockstep.Foundation.Filesystem (directoryIdentity)
 import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..), Stage (..), Usage (..), modelText, noUsage, parseModel, stageText, usageTotal)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
-import Lockstep.Kernel.Identity (BriefingId, DeliveryId (..), HumanId (..), MessageId (..), NoticeId (..), PlanId (..), ProjectId (..), RequirementsId (..), RunId, WorkUnitId, identityText, uuidFromWords)
+import Lockstep.Kernel.Identity (BriefingId, DeliveryId (..), DependencyId (..), HumanId (..), MessageId (..), NoticeId (..), PlanId (..), ProjectId (..), RequirementsId (..), RunId, WorkUnitId, identityText, uuidFromWords)
 import Lockstep.Kernel.Inventory (InventoryEntry (..), excluded, included)
 import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider (..), mainRuntime)
 import Lockstep.Kernel.Queue (Column (..), DependencyKind (..))
@@ -4385,6 +4385,25 @@ graphReview = withEngine $ \setup -> do
   assertEqual "reconcile" 303 . replyStatus =<< approve fields
   assertEqual "manual edge retained" 2 . L.length . queueDependencies =<< queueNow
   reject [(ref external, "human")]
+  let
+    recorded = do
+      rows <- queueDependencies <$> queueNow
+      case [DB.entityKey row | row <- rows, Dependency.dependencyUnitId (DB.entity row) == first] of
+        [edge] -> pure edge
+        _ -> assertFailure "expected one external edge"
+    reconcileKind actual requested = do
+      edge <- recorded
+      let
+        path = "/work/" <> T.unpack (identityText first) <> "/dependencies"
+      revision <- revisionOf service first
+      assertEqual "remove old kind" 303 . replyStatus =<< post service (Just (setupCookie setup)) (path <> "/" <> T.unpack (identityText edge) <> "/remove") [("revision", revision)]
+      updated <- revisionOf service first
+      assertEqual "owner sets kind" 303 . replyStatus =<< post service (Just (setupCookie setup)) path [("revision", updated), ("prerequisite", T.unpack (identityText external)), ("dependency_kind", actual)]
+      replacement <- recorded
+      assertEqual "approve matching change" 303 . replyStatus =<< (approve =<< submit [(ref external, requested)])
+      assertEqual "matching edge identity survives" replacement =<< recorded
+  reconcileKind "human-approval" "human"
+  reconcileKind "technical" "technical"
   bridge <- addUnit setup project "Bridge"
   void (addDependency service (setupCookie setup) bridge second)
   reject [(ref bridge, "technical")]

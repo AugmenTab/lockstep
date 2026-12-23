@@ -48,7 +48,7 @@ import Lockstep.Data.WorkUnit qualified as WorkUnit
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), WorkUnitId (..), identityText)
-import Lockstep.Kernel.Plan (Change (..), EntryKey, Reconciled (..), UnitFacts (..), entryKeyFromText, maxEntries)
+import Lockstep.Kernel.Plan (Change (..), EntryKey, Reconciled (..), UnitFacts (..), changeEntry, entryKeyFromText, maxEntries, sortedEntries)
 import Lockstep.Kernel.Queue (Edge (..), columnLabel, dependencyKindText)
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Planning (Documents (..), PlanBasis (..), assessPlan, basisChanges, stagedUnits)
@@ -374,6 +374,7 @@ decisionsView view docs =
 data PlanCheck
   = PlanCheck
   { checkProblems :: [T.Text]
+  , checkRevised :: Bool
   , checkNew :: Int
   -- ^ units that would be added to the queue
   , checkChanged :: Int
@@ -383,8 +384,8 @@ data PlanCheck
 planCheck :: Queue -> Maybe (DB.Entity Plan) -> Map.Map EntryKey UnitFacts -> PlanDocument -> PlanCheck
 planCheck queue prior linked document =
   case assessPlan queue prior linked document of
-    Left problems -> PlanCheck problems 0 0
-    Right (_, result) -> PlanCheck [] (L.length [() | Added _ <- reconciledChanges result]) (L.length [() | Amended _ _ <- reconciledChanges result])
+    Left problems -> PlanCheck problems False 0 0
+    Right (previous, result) -> PlanCheck [] (sortedEntries previous /= fmap changeEntry (reconciledChanges result)) (L.length [() | Added _ <- reconciledChanges result]) (L.length [() | Amended _ _ <- reconciledChanges result])
 
 planView :: ProjectView -> Documents -> T.Text -> [E.ChildHTML E.Division E.Division]
 planView view docs submission =
@@ -576,7 +577,7 @@ planView view docs submission =
   resumeValue = if paused then T.pack "resume" else T.empty
   Project.QueueRevision queueVersion = queueRevision (viewQueue view)
   blocked c =
-    not (L.null (checkProblems c)) || (checkNew c == 0 && checkChanged c == 0)
+    not (L.null (checkProblems c)) || (not (checkRevised c) && checkNew c == 0 && checkChanged c == 0)
   amendedText c =
     if checkChanged c > 0 then " and changes " <> show (checkChanged c) <> " queued ones not started yet" else ""
   addUnit d =

@@ -313,7 +313,7 @@ planGraph queue previous planned
   prior = [((node (entryKey p), node (dependsOn d)), dependsKind d) | p <- previous, d <- entryDependencies p]
   desired = [((node (plannedKey p), node k), kind) | p <- planned, (k, kind) <- plannedPrerequisites p]
   pairs = fmap fst desired
-  conflict (_, (pair, kind)) = L.any (/= kind) [k | (p, k) <- desired <> prior, p == pair]
+  conflict (_, (pair, kind)) = maybe False (/= kind) (L.lookup pair desired)
   obsolete = [i | (i, edge) <- recorded, edge `L.elem` prior, edge `L.notElem` desired]
   graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- pairs <> [pair | (i, (pair, _)) <- recorded, i `L.notElem` obsolete]]
 
