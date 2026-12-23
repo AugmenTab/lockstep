@@ -216,7 +216,7 @@ message dock lastKey entity =
               , DB.entityKey draft == plan ->
                   [planActions draft]
             Just _ -> [E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review the proposed plan "), icon Arrow]]
-            Nothing -> [actionForm AskPlanAction [hiddenField F.submissionField (dockSubmission dock)] "Turn suggestion into a plan"]
+            Nothing -> [actionForm AskPlanAction [hiddenField F.submissionField (T.take 20 (dockSubmission dock) <> T.pack "-plan-" <> identityText key)] "Turn suggestion into a plan"]
       Just s
         | replyOpen s ->
             [ working s

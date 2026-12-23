@@ -49,7 +49,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), WorkUnitId (..), identityText)
 import Lockstep.Kernel.Plan (Change (..), EntryKey, Reconciled (..), UnitFacts (..), entryKeyFromText, maxEntries)
-import Lockstep.Kernel.Queue (Column (..), Edge (..), columnLabel, dependencyKindText)
+import Lockstep.Kernel.Queue (Edge (..), columnLabel, dependencyKindText)
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Planning (Documents (..), PlanBasis (..), assessPlan, basisChanges, stagedUnits)
 import Lockstep.Projects (ProjectView (..))

@@ -31,7 +31,7 @@ import Orville.PostgreSQL qualified as O
 import Lockstep.Components.Conversation (Dock (..), conversationDock)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPageFrom)
-import Lockstep.Conversation (ThreadView (..), cancelReply, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
+import Lockstep.Conversation (ThreadView (..), cancelReply, convertMessage, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
 import Lockstep.Data.Conversation (Asked (..), Author (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
@@ -304,7 +304,7 @@ instance Orb.HasHandler TalkPost where
                   in
                     case formMessage form of
                       Nothing -> ask (formBody form)
-                      Just _ -> withMessage (\_ m -> ask (T.unlines (messageBody m : fmap proposalText (messageProposals m))))
+                      Just _ -> withMessage (\key m -> outcome (Common.projectTalkLink project) =<< convertMessage human project key m (formSubmission form))
                 CancelReplyAction ->
                   withMessage (\key _ -> outcome back =<< cancelReply project key)
                 SendAgainAction ->

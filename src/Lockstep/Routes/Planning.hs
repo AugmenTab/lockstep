@@ -31,7 +31,7 @@ import Lockstep.Data.Planning (ApprovalMode (..), DependencyDoc (..), Dependency
 import Lockstep.Database qualified as DB
 import Lockstep.Fields qualified as F
 import Lockstep.Handler (OwnerSession)
-import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), WorkUnitId, parseIdentity)
+import Lockstep.Kernel.Identity (DecisionId (..), PlanId (..), ProjectId, RequirementsId (..), WorkUnitId (..), parseIdentity)
 import Lockstep.Planning
   ( approvePlan
   , approveRequirements
