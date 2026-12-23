@@ -4388,6 +4388,26 @@ graphReview = withEngine $ \setup -> do
   bridge <- addUnit setup project "Bridge"
   void (addDependency service (setupCookie setup) bridge second)
   reject [(ref bridge, "technical")]
+  void (planningDo setup project "discard-plan" . draftFieldsOf =<< planDraftOf setup project)
+  let
+    fixture = setupFixture setup
+    binding = (WorkUnit.governingPlan . DB.entity =<<) <$> orville setup (O.findEntity DB.workUnitTable first)
+  script fixture [(Planner, simpleContract "external" "test -f dep.txt" "tests/dep.sh" ["dep.txt"]), (Implementer, candidate [("dep.txt", "ready")]), (Reviewer, accept), (Planner, providerFailure "Review foundation")]
+  foundation <- started setup project external
+  void (reaches setup foundation Accepted)
+  plans <- documentsPlans <$> documentsOf setup project
+  plan <- maybe (assertFailure "missing revision") pure (listToMaybe plans)
+  let
+    group = [("draft", T.unpack (identityText (DB.entityKey plan))), ("unit", T.unpack (identityText first))]
+  person <- DB.entityKey . ownerHuman <$> owner setup
+  orville setup (pauseEngineer person project)
+  assertEqual "resume required" 409 . replyStatus =<< planningDo setup project "start-staged" group
+  assertEqual "retained selection" 303 . replyStatus =<< planningDo setup project "start-staged" (("confirm", "resume") : group)
+  untilWithin 30 "external prerequisite satisfied" (not . L.null <$> runsOf setup first)
+  previous <- binding
+  assertEqual "same external on started unit" 303 . replyStatus =<< (approve =<< submit desired)
+  assertEqual "original authority" previous =<< binding
+  assertEqual "unselected retained Backlog" Backlog =<< columnOf setup second
 
 completePlan :: Assertion
 completePlan =

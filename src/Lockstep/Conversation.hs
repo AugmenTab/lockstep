@@ -57,12 +57,11 @@ import Data.Aeson qualified as Aeson
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.Either (rights)
 import Data.Foldable (for_)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -493,7 +492,7 @@ assemble attempts = do
       first : _ -> fromMaybe 1 (partCount first)
       [] -> 0
     numbered i part = (partNumber part == Just i && partCount part == Just total) || (total == 1 && isNothing (partNumber part) && isNothing (partCount part))
-    summary = T.intercalate "\n" (catMaybes (fmap partSummary parts))
+    summary = T.intercalate "\n" (mapMaybe partSummary parts)
   if total < 1 || total > 10 || count > total || not (L.and (L.zipWith numbered [1 ..] parts)) || L.any (L.null . partUnits) parts
     then Left "Missing, empty or conflicting plan part. No partial plan was saved."
     else
