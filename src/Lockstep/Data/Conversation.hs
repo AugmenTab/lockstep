@@ -160,6 +160,8 @@ data Basis
   -- ^ in a Work Unit's thread: the unit's revision
   , basisDecisions :: [DecisionId]
   -- ^ the agreed decisions
+  , basisQueueRevision :: Maybe Int32
+  -- ^ queue used in a planning brief, absent for older replies
   , basisDraft :: Maybe DraftSeen
   {- ^ a plan reply: the plan draft as the person's request found it, recorded
   when they asked (before anything was sent)
@@ -178,7 +180,7 @@ data DraftSeen
 -- | Nothing recorded yet: a reply waiting to be sent.
 emptyBasis :: Basis
 emptyBasis =
-  Basis Nothing Nothing Nothing Nothing [] Nothing
+  Basis Nothing Nothing Nothing Nothing [] Nothing Nothing
 
 basisSchema :: FC.Fleece t => FC.Schema t Basis
 basisSchema =
@@ -189,6 +191,7 @@ basisSchema =
       #+ FC.optional "plan" basisPlan FC.int32
       #+ FC.optional "unit_revision" basisUnitRevision FC.int32
       #+ FC.optional "decisions" (\b -> if L.null (basisDecisions b) then Nothing else Just (basisDecisions b)) (FC.list identitySchema)
+      #+ FC.optional "queue_revision" basisQueueRevision FC.int32
       #+ FC.optional "draft" basisDraft draftSeenSchema
  where
   basis commit requirements plan unit decisions =

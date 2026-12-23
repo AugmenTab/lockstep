@@ -109,7 +109,7 @@ import Lockstep.Kernel.Engineering (ContractCheck (..), Reported (..), Role (..)
 import Lockstep.Kernel.GitBasis (CommitId, commitIdText)
 import Lockstep.Kernel.Identity (BriefingId, DeliveryId (..), DependencyId (..), HumanId (..), MessageId (..), NoticeId (..), PlanId (..), ProjectId (..), RequirementsId (..), RunId, WorkUnitId, identityText, uuidFromWords)
 import Lockstep.Kernel.Inventory (InventoryEntry (..), excluded, included)
-import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Provider (..), mainRuntime)
+import Lockstep.Kernel.Provider (AuthKind (..), AuthProgress (..), Options (..), Provider (..), mainRuntime, noOptions)
 import Lockstep.Kernel.Queue (Column (..), DependencyKind (..))
 import Lockstep.Kernel.Review (FileChange (..), MarkState (..), Side (..), fileIdentity, markState)
 import Lockstep.Kernel.Runner (Limits (..), RunSpec (..), runnerEnvironment)
@@ -209,6 +209,7 @@ tests =
     , testCase "B5: an allowance set while an uncapped call runs: no other call is admitted until that call's usage is counted" capSetWhileRunning
     , testCase "B5: while an invocation's end is not confirmed, other active runs still verify but send nothing" uncertaintyGate
     , testCase "R4: the Engineer answers a conversation from the project's commit, read-only, with no run; its proposals are recorded only by the person; a reply is cancelled and sent again" talksAndRecords
+    , testCase "Phase C review: multipart queue and routing stay frozen through settlement" frozenPlan
     , testCase "Phase C review: convert a long indexed reply, assemble five phases and reject missing or conflicting parts" convertedPlan
     , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
     , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
@@ -4288,6 +4289,56 @@ talksAndRecords =
     after <- checkout path
     assertEqual "the owner's checkout is untouched" before after
 
+frozenPlan :: Assertion
+frozenPlan = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Frozen"
+  approvesRequirements setup project "Plan against this queue."
+  let
+    fixture = setupFixture setup
+    service = setupService setup
+    part n key = answering (Aeson.object ["part" Aeson..= (n :: Int), "parts" Aeson..= (2 :: Int), "units" Aeson..= [planUnitJson key (T.pack (show n)) key []]])
+    ask token = do
+      assertEqual "asked" 303 . replyStatus =<< talkTo setup project "ask-plan" [("submission", token)]
+      until' "settled part" (readIORef (fixtureHeld fixture))
+    pause value = orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = value}))
+  void (planningDo setup project "start-plan" [])
+  draft <- planDraftOf setup project
+  base <- addUnit setup project "Prerequisite"
+  first <- addUnit setup project "One"
+  second <- addUnit setup project "Two"
+  let
+    edit unit = assertEqual "queue edited" 303 . replyStatus =<< addDependency service (setupCookie setup) unit base
+    refused count = do
+      response <- lastReply =<< replied setup project ProjectThread
+      assertEqual (T.unpack (messageDetail (DB.entity response))) (replyText ReplyFailed) (stateIn response)
+      assertBool "stale assembly" (T.isInfixOf "basis" (messageDetail (DB.entity response)))
+      assertEqual "only expected parts" count . L.length =<< replyCalls setup response
+      assertEqual "original draft survives" (draftFieldsOf draft) . draftFieldsOf =<< planDraftOf setup project
+      assertBool "no plan publication" . isNothing . messagePlan . DB.entity $ response
+      assertEqual "no new work" 3 . L.length . queueUnits . viewQueue =<< loadView service project
+    lastPart token change = do
+      atomicModifyIORef' (fixtureHeld fixture) (const (False, ()))
+      script fixture [(Conversation, part 1 "one"), (Conversation, meanwhile (holdAt fixture ReplySettled) (part 2 "two"))]
+      ask token
+      _ <- change `finally` releaseHold fixture
+      refused 2
+  script fixture [(Conversation, part 1 "one")]
+  holdAt fixture ReplySettled
+  ask "between"
+  pause True
+  releaseHold fixture
+  until' "first part waiting for continuation" $ do
+    ThreadView rows <- orville setup (loadThread project ProjectThread)
+    response <- lastReply rows
+    pure (stateIn response == replyText ReplyWaiting)
+  edit first
+  pause False
+  refused 1
+  lastPart "last-edge" (edit second)
+  let
+    options = noOptions {optionGuidance = "Updated Planner instructions"}
+  lastPart "last-route" (orville setup (configureEngineer project (Just [S.RoleOverride Planner Nothing Nothing Nothing (Just options) Nothing]) Nothing))
+
 convertedPlan :: Assertion
 convertedPlan = withEngine $ \setup -> do
   (project, _) <- readyProject setup "Converted"
@@ -4431,7 +4482,7 @@ graphReview = withEngine $ \setup -> do
       case [DB.entityKey row | row <- rows, Dependency.dependencyUnitId (DB.entity row) == first] of
         [edge] -> pure edge
         _ -> assertFailure "expected one external edge"
-    reconcileKind actual requested = do
+    reconcileKind actual planKind = do
       edge <- recorded
       let
         path = "/work/" <> T.unpack (identityText first) <> "/dependencies"
@@ -4440,7 +4491,7 @@ graphReview = withEngine $ \setup -> do
       updated <- revisionOf service first
       assertEqual "owner sets kind" 303 . replyStatus =<< post service (Just (setupCookie setup)) path [("revision", updated), ("prerequisite", T.unpack (identityText external)), ("dependency_kind", actual)]
       replacement <- recorded
-      assertEqual "approve matching change" 303 . replyStatus =<< (approve =<< submit [(ref external, requested)])
+      assertEqual "approve matching change" 303 . replyStatus =<< (approve =<< submit [(ref external, planKind)])
       assertEqual "matching edge identity survives" replacement =<< recorded
   reconcileKind "human-approval" "human"
   reconcileKind "technical" "technical"

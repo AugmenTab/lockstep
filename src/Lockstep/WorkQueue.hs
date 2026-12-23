@@ -330,10 +330,16 @@ backlogBlocker :: Ord a => Queue -> (WorkUnitId -> a) -> [a] -> Map.Map a [a] ->
 backlogBlocker queue node selected graph =
   let
     required = reachable (\key -> Map.findWithDefault [] key graph) selected
-    missing = [WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row)) | row <- unitsIn Backlog queue, let
-                                                                                                                       key = node (DB.entityKey row), Set.member key required, key `L.notElem` selected]
+    missing =
+      [ WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row))
+      | row <- unitsIn Backlog queue
+      , let
+          key = node (DB.entityKey row)
+      , Set.member key required
+      , key `L.notElem` selected
+      ]
   in
-    if L.null missing then Nothing else Just (T.pack "Required work remains in Backlog: " <> T.intercalate (T.pack ", ") missing <> T.pack ". Approve to Backlog, then select the prerequisites with the staged work or move them to Ready first.")
+    if L.null missing then Nothing else Just (T.pack "Required work remains in Backlog: " <> T.intercalate (T.pack ", ") missing <> T.pack ". Stage the plan in Backlog and select all prerequisites together, or move the prerequisites to Ready first.")
 
 data UnitEdit
   = UnitEdit

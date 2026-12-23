@@ -259,7 +259,7 @@ message dock lastKey entity =
           , E.button [submitType] [E.text (T.pack "Approve plan to Backlog")]
           , E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review it first "), icon Arrow]
           ]
-      , E.p [classes "small"] [E.text (T.pack "Approve & start puts its Work Units in Ready and starts the Engineer; Approve plan to Backlog puts them in Backlog.")]
+      , E.p [classes "small"] [E.text (T.pack "Approve & start appends only new units to Ready. Earlier eligible work and continuations can run first. If prerequisites are in Backlog, approve to Backlog and select them together on the plan page.")]
       ]
   planUnit unit =
     E.li

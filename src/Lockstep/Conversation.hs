@@ -126,7 +126,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (..))
 import Lockstep.Effects.GitSupervisor (branchCommit, holdsCommit)
 import Lockstep.Effects.Provider (RoleRequest (..), instructionsAdded)
-import Lockstep.Engine (Engine (..), chooseAccount, effectiveSetting, settleOpen, trySync, withUsage)
+import Lockstep.Engine (Engine (..), chooseAccount, effectiveSetting, lockEngineer, settleOpen, trySync, withUsage)
 import Lockstep.Engine.Machinery (Checkpoint (..), Machinery (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Engine.Prompts (ConversationBrief (..), conversationPrompt, conversationSystem, planPrompt, planSystem)
 import Lockstep.Kernel.Engineering (Effort, Model, Role (..), Usage, reportedComplete, reportedUsage, roleTools, usageTotal)
@@ -506,7 +506,64 @@ data Prepared
   , preparedBasis :: Basis
   , preparedBrief :: ConversationBrief
   , preparedAsker :: HumanId
+  , preparedRepository :: DB.Entity Repository.Repository
   }
+
+staleAssembly :: T.Text
+staleAssembly = "Plan basis, draft or routing changed. No partial plan was published."
+
+-- Called with folders, project and reply locked. Recheck the actual input
+-- even after the last call, when there will be no next admission.
+assemblyCurrent :: O.MonadOrville m => ProjectId -> Prepared -> E.Invocation -> [E.Invocation] -> m Bool
+assemblyCurrent project prepared actual prior = do
+  engineer <- lockEngineer project
+  found <- O.findEntity DB.projectTable project
+  repository <- repositoryOf project
+  main <- mainAccount
+  case (found, repository, main) of
+    (Just row, Just repo, Just primary) -> do
+      let
+        projectRow = DB.entity row
+        Project.QueueRevision version = Project.projectQueueRevision projectRow
+        basis = preparedBasis prepared
+        matches a =
+          E.invocationAccount a == E.invocationAccount actual
+            && E.invocationModel a == E.invocationModel actual
+            && E.invocationEffort a == E.invocationEffort actual
+            && E.invocationOptions a == E.invocationOptions actual
+            && E.invocationInstructions a == E.invocationInstructions actual
+      now <- currentBasis project
+      seen <- draftSeen project
+      let
+        draft = maybe (DraftSeen Nothing 0) (\(plan, edits) -> DraftSeen (Just plan) edits) seen
+      setting <- effectiveSetting (Project.projectWorkspaceId projectRow)
+      accounts <- providerAccounts
+      skills <- instructionsText <$> instructionsOf project Planner
+      let
+        config = L.find ((== Planner) . S.configRole) (effectiveRoles setting accounts (fmap DB.entity engineer) (DB.entityKey primary))
+        options = config >>= S.configOptions
+        added = instructionsAdded skills (fromMaybe noOptions options)
+        configured = maybe (DB.entityKey primary) S.configAccount config
+        allowed = Just configured == E.invocationAccount actual || (isJust (E.invocationAccount actual) && E.invocationAccount actual == (config >>= S.configFallback))
+      authorized <- liftIO (checkRepository (preparedRepository prepared) repository)
+      commit <- case authorized of
+        Left reason -> pure (Left reason)
+        Right () -> liftIO (conversationCommit (hostPathToFilePath (Repository.repositoryPath (DB.entity repo))) (Project.projectConfiguration projectRow) (DB.entity repo) Nothing)
+      pure
+        ( L.all matches prior
+            && allowed
+            && E.invocationModel actual == maybe (E.settingModel setting) S.configModel config
+            && E.invocationEffort actual == maybe (E.settingEffort setting) S.configEffort config
+            && E.invocationOptions actual == options
+            && E.invocationInstructions actual == (if T.null added then Nothing else Just added)
+            && basisQueueRevision basis == Just version
+            && basisCommit basis == either (const Nothing) Just commit
+            && basisDraft basis == Just draft
+            && basisRequirements basis == basisRequirementsRevision now
+            && basisPlan basis == basisPlanRevision now
+            && basisDecisions basis == basisDecisionIds now
+        )
+    _ -> pure False
 
 -- | How a reply's admission ended.
 data Admission
@@ -557,29 +614,31 @@ earlier attempts recorded it ('replyLedger'), whatever the account's own cap:
 a reply whose allowance is used up, or whose earlier attempt's whole usage is
 unknown, is not sent again by itself ('NotResent').
 -}
-admitReply :: O.MonadOrville m => FilePath -> MessageId -> Basis -> ProviderAccountId -> E.Invocation -> m Admission
-admitReply stateDirectory key basis account record =
+admitReply :: O.MonadOrville m => FilePath -> ProjectId -> MessageId -> Prepared -> ProviderAccountId -> E.Invocation -> m Admission
+admitReply stateDirectory project key prepared account record =
   O.withTransaction $ do
     lockFolders
+    lockProjectRow project
     current <- lockedMessage key
     case current of
       Just m
         | messageState (DB.entity m) == Just ReplyWaiting && not (messageCancelRequested (DB.entity m)) -> do
             attempts <- fmap DB.entity <$> O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just key)))
             let
+              basis = preparedBasis prepared
               asked = messageAsked (DB.entity m)
               allowance = replyAllowance asked
               prior = answeredParts attempts
               saved = messageBasis (DB.entity m)
               continuing = asked == AskedPlan && not (L.null prior)
-              changed = saved /= Just basis {basisDraft = basisDraft =<< saved}
-              rerouted = L.any (\a -> E.invocationAccount a /= Just account || E.invocationModel a /= E.invocationModel record) prior
+              frozen = basis {basisDraft = basisDraft =<< saved}
               reminder = if continuing then continuation prior else ""
-            seen <- draftSeen (messageProjectId (DB.entity m))
-            let
-              draft = maybe (DraftSeen Nothing 0) (\(plan, edits) -> DraftSeen (Just plan) edits) seen
+            currentPart <-
+              if continuing
+                then assemblyCurrent project prepared {preparedBasis = frozen} record {E.invocationAccount = Just account} prior
+                else pure True
             case replyLedger attempts of
-              _ | continuing && (changed || rerouted || (basisDraft =<< saved) /= Just draft) -> pure (NotResent "Plan basis, draft or routing changed. No partial plan was published.")
+              _ | continuing && (saved /= Just frozen || not currentPart) -> pure (NotResent staleAssembly)
               Nothing -> pure (NotResent (notResent asked "An earlier attempt at this reply ended without its whole usage reported, so what it may still use cannot be known;"))
               Just used
                 | used >= allowance -> pure (NotResent (notResent asked ("Its attempts used its whole allowance of " <> T.pack (show allowance) <> " tokens,")))
@@ -695,7 +754,7 @@ prepareChecked engine key reply = do
               chosen <- chooseAccount engine accountKey (config >>= S.configFallback) model
               case chosen of
                 Left reason -> pure (Waits reason)
-                Right (sendOn, note) -> db engine (admitReply (engineState engine) key (preparedBasis p) sendOn record {E.invocationDetail = if activity == Planner then T.strip (note <> "\nPlan proposal using Planner routing and read-only conversation tools.") else note})
+                Right (sendOn, note) -> db engine (admitReply (engineState engine) (messageProjectId reply) key p sendOn record {E.invocationDetail = if activity == Planner then T.strip (note <> "\nPlan proposal using Planner routing and read-only conversation tools.") else note})
           case admitted of
             Waits reason -> waitingBecause engine key reason
             NotResent reason -> finishReply engine key (\m -> m {messageState = Just ReplyFailed, messageDetail = reason})
@@ -784,6 +843,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
   publication or after it, never in between, and a proposed plan, its notice
   and the reply that says so are recorded together or not at all. -}
   db engine . O.withTransaction $ do
+    when plan lockFolders
     lockProjectRow (messageProjectId reply)
     current <- lockedMessage key
     for_ current $ \m ->
@@ -815,14 +875,17 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
                     parts = answeredParts attempts
                     project = messageProjectId reply
                     basis = preparedBasis p
-                  nowBasis <- currentBasis project
-                  let
-                    stale = basisRequirementsRevision nowBasis /= basisRequirements basis || basisDecisionIds nowBasis /= basisDecisions basis || basisPlanRevision nowBasis /= basisPlan basis
                   case assemble parts of
                     Left problem -> failed problem
-                    Right _ | L.length parts > 1 && stale -> failed "Plan basis changed. No parts were published."
-                    Right Nothing -> O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyWaiting, messageDetail = "Plan parts received: " <> T.pack (show (L.length parts)) <> ". Waiting for the complete graph."}
-                    Right (Just document) -> publishPlan (preparedAsker p) project key basis document finish failed
+                    Right assembled -> do
+                      valid <-
+                        if L.length parts > 1 || isNothing assembled
+                          then assemblyCurrent project p (DB.entity invocation) parts
+                          else pure True
+                      case assembled of
+                        _ | not valid -> failed staleAssembly
+                        Nothing -> O.updateEntity DB.messageTable key (DB.entity m) {messageState = Just ReplyWaiting, messageDetail = "Plan parts received: " <> T.pack (show (L.length parts)) <> ". Waiting for the complete graph."}
+                        Just document -> publishPlan (preparedAsker p) project key basis document finish failed
               | otherwise ->
                   case FA.decode engineerAnswerSchema (Aeson.encode value) of
                     Left problem -> failed ("The answer does not have the required shape: " <> T.pack problem)
@@ -933,11 +996,11 @@ briefFor engine reply = do
           case commit of
             Left reason -> pure (Left reason)
             Right c -> do
-              records <- db engine (projectRecords project)
+              records <- db engine (O.withTransaction (lockProjectRow project >> projectRecords project))
               focus <- db engine (focusOf project (messageThread reply))
               history <- db engine (historyBefore project (messageThread reply) (DB.entityKey question))
               let
-                (requirements, draft, agreed, plan, queue) = records
+                (requirements, draft, agreed, plan, queue, revisionSeen) = records
                 decisions = [(decisionTitle d, decisionBody d) | d <- fmap DB.entity agreed]
                 unitRevision =
                   case focus of
@@ -966,9 +1029,10 @@ briefFor engine reply = do
                     , basisPlan = fst <$> plan
                     , basisUnitRevision = unitRevision
                     , basisDecisions = L.sort (fmap DB.entityKey agreed)
+                    , basisQueueRevision = if messageAsked reply == AskedPlan then Just revisionSeen else Nothing
                     , basisDraft = Nothing
                     }
-              pure (Right (Prepared (CommitView path c authorize) basis brief human))
+              pure (Right (Prepared (CommitView path c authorize) basis brief human r))
     (_, Nothing, _) -> pure (Left "The project has no repository to read.")
     _ -> pure (Left "The message this reply answers is gone.")
 
@@ -990,6 +1054,10 @@ even one holding the same commits, is a different directory, and is refused.
 readAuthorized :: Engine -> DB.Entity Repository.Repository -> IO (Either T.Text ())
 readAuthorized engine authorized = do
   now <- db engine (O.findEntity DB.repositoryTable (DB.entityKey authorized))
+  checkRepository authorized now
+
+checkRepository :: DB.Entity Repository.Repository -> Maybe (DB.Entity Repository.Repository) -> IO (Either T.Text ())
+checkRepository authorized now = do
   seen <- seenGitDirectory (Repository.repositoryPath before)
   pure $ case now of
     Nothing -> Left "The project's repository is no longer set up, so the Engineer cannot read it."
@@ -1039,7 +1107,7 @@ conversationCommit path config repository reviewed
 projectRecords ::
   O.MonadOrville m =>
   ProjectId ->
-  m (Maybe Requirements, Maybe T.Text, [DB.Entity Decision], Maybe (Int32, [T.Text]), [T.Text])
+  m (Maybe Requirements, Maybe T.Text, [DB.Entity Decision], Maybe (Int32, [T.Text]), [T.Text], Int32)
 projectRecords project = do
   requirements <- fmap DB.entity <$> approvedRequirements project
   draft <-
@@ -1067,6 +1135,7 @@ projectRecords project = do
     , decisions
     , (\x -> (fromMaybe 0 (planNumber x), planLines (planDocument x))) <$> plan
     , queueLines
+    , let Project.QueueRevision version = queueRevision queue in version
     )
  where
   dependsText keys =
