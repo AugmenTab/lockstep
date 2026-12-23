@@ -374,6 +374,7 @@ decisionsView view docs =
 data PlanCheck
   = PlanCheck
   { checkProblems :: [T.Text]
+  , checkStartBlocker :: Maybe T.Text
   , checkRevised :: Bool
   , checkNew :: Int
   -- ^ units that would be added to the queue
@@ -384,8 +385,8 @@ data PlanCheck
 planCheck :: Queue -> Maybe (DB.Entity Plan) -> Map.Map EntryKey UnitFacts -> PlanDocument -> PlanCheck
 planCheck queue prior linked document =
   case assessPlan queue prior linked document of
-    Left problems -> PlanCheck problems False 0 0
-    Right (previous, result) -> PlanCheck [] (sortedEntries previous /= fmap changeEntry (reconciledChanges result)) (L.length [() | Added _ <- reconciledChanges result]) (L.length [() | Amended _ _ <- reconciledChanges result])
+    Left problems -> PlanCheck problems Nothing False 0 0
+    Right (previous, result, blocker) -> PlanCheck [] blocker (sortedEntries previous /= fmap changeEntry (reconciledChanges result)) (L.length [() | Added _ <- reconciledChanges result]) (L.length [() | Amended _ _ <- reconciledChanges result])
 
 planView :: ProjectView -> Documents -> T.Text -> [E.ChildHTML E.Division E.Division]
 planView view docs submission =
@@ -535,7 +536,8 @@ planView view docs submission =
                        revised = basisChanges (DB.entity d) nowBasis {basisPlanRevision = planExtends (DB.entity d)}
                    , not (L.null revised)
                    ]
-                <> [ E.p [classes "small"] [E.text (T.pack ("Approve plan to Backlog adds " <> show (checkNew c) <> " new Work Units to Backlog" <> amendedText c <> ". Approve & start puts them in Ready and starts the Engineer. Work already queued keeps its place and history."))]
+                <> [E.p [classes "planning-notice"] [E.text reason] | Just reason <- [checkStartBlocker c]]
+                <> [ E.p [classes "small"] [E.text (T.pack ("Approve plan to Backlog adds " <> show (checkNew c) <> " new Work Units to Backlog" <> amendedText c <> ". Approve & start appends only new units to Ready. Existing Backlog stays in place. Eligible earlier Ready work and continuations shown above can run first."))]
                    , E.form
                        (postTo (Common.planningLink project ApprovePlanAction))
                        [ draftFields d
@@ -545,7 +547,7 @@ planView view docs submission =
                        , E.div
                            [classes "actions"]
                            [ E.button ([submitType, classes "outline"] <> [A.disabled | blocked c]) [E.text (T.pack "Approve plan to Backlog")]
-                           , actionButton "primary" (Common.planningLink project ApproveStartAction) (if paused then "Approve, Resume & start" else "Approve & start") [A.disabled | blocked c]
+                           , actionButton "primary" (Common.planningLink project ApproveStartAction) (if paused then "Approve, Resume & start" else "Approve & start") [A.disabled | blocked c || isJust (checkStartBlocker c)]
                            , actionButton "" (Common.planningLink project DiscardPlanAction) "Discard draft" []
                            ]
                        ]

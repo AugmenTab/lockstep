@@ -30,6 +30,7 @@ module Lockstep.WorkQueue
   , PlannedChange (..)
   , applyPlan
   , planGraph
+  , stagedBlocker
   , insertUnit
   , advanceQueue
   , lockProject
@@ -64,11 +65,12 @@ import Lockstep.Kernel.Queue
   ( Card (..)
   , Column (..)
   , DependencyKind
-  , Edge
+  , Edge (..)
   , dependencyRefusal
   , firstEligible
   , moveRefusal
   , placeAt
+  , reachable
   , renderDependencyRefusal
   , renderMoveRefusal
   )
@@ -238,7 +240,7 @@ applyPlan human plan project column previous planned = do
   queue <- loadQueue project
   case planGraph queue previous planned of
     Left problem -> pure (Left problem)
-    Right obsolete -> do
+    Right (obsolete, _) -> do
       made <-
         for planned $ \p ->
           case plannedChange p of
@@ -291,13 +293,13 @@ applyPlan human plan project column previous planned = do
 
 -- Only an exact link from the preceding approval can be removed. A changed
 -- kind may be a manual override and requires explicit queue reconciliation.
-planGraph :: Queue -> [PlanEntry] -> [PlannedUnit] -> Either T.Text [DependencyId]
+planGraph :: Queue -> [PlanEntry] -> [PlannedUnit] -> Either T.Text ([DependencyId], Maybe T.Text)
 planGraph queue previous planned
   | L.any unknown references = Left (T.pack "Unknown or ambiguous existing Work Unit. Use local keys for plan entries and project IDs for other work.")
   | L.any conflict recorded = Left (T.pack "A recorded prerequisite has a different kind. Review and reconcile the link in the queue.")
   | L.length pairs /= L.length (L.nub pairs) = Left (T.pack "Duplicate resolved prerequisite.")
   | Just _ <- findCycle graph = Left (T.pack "The plan's prerequisites, with those already recorded in the queue, would form a cycle. Remove the prerequisite in the queue or in the plan.")
-  | otherwise = Right obsolete
+  | otherwise = Right (obsolete, backlogBlocker queue Right starting graph)
  where
   local = [(plannedKey p, u) | p <- planned, Just u <- [plannedUnitOf (plannedChange p)]]
   node key = maybe (Left key) Right (existingUnit key <|> L.lookup key local)
@@ -312,10 +314,26 @@ planGraph queue previous planned
       (DB.entityKey row, ((Right (Dependency.dependencyUnitId d), Right (Dependency.dependencyPrerequisiteId d)), Dependency.dependencyKind d))
   prior = [((node (entryKey p), node (dependsOn d)), dependsKind d) | p <- previous, d <- entryDependencies p]
   desired = [((node (plannedKey p), node k), kind) | p <- planned, (k, kind) <- plannedPrerequisites p]
+  starting = [Left (plannedKey p) | p <- planned, PlannedNew <- [plannedChange p]]
   pairs = fmap fst desired
   conflict (_, (pair, kind)) = maybe False (/= kind) (L.lookup pair desired)
   obsolete = [i | (i, edge) <- recorded, edge `L.elem` prior, edge `L.notElem` desired]
   graph = Map.fromListWith (<>) [(a, [b]) | (a, b) <- pairs <> [pair | (i, (pair, _)) <- recorded, i `L.notElem` obsolete]]
+
+-- An approval only moves new entries. An explicit staged start can also
+-- select existing Backlog units. Both must cover the full prerequisite path.
+stagedBlocker :: Queue -> [WorkUnitId] -> Maybe T.Text
+stagedBlocker queue selected =
+  backlogBlocker queue id selected (Map.fromListWith (<>) [(edgeUnit e, [edgePrerequisite e]) | e <- queueEdges queue])
+
+backlogBlocker :: Ord a => Queue -> (WorkUnitId -> a) -> [a] -> Map.Map a [a] -> Maybe T.Text
+backlogBlocker queue node selected graph =
+  let
+    required = reachable (\key -> Map.findWithDefault [] key graph) selected
+    missing = [WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity row)) | row <- unitsIn Backlog queue, let
+                                                                                                                       key = node (DB.entityKey row), Set.member key required, key `L.notElem` selected]
+  in
+    if L.null missing then Nothing else Just (T.pack "Required work remains in Backlog: " <> T.intercalate (T.pack ", ") missing <> T.pack ". Approve to Backlog, then select the prerequisites with the staged work or move them to Ready first.")
 
 data UnitEdit
   = UnitEdit

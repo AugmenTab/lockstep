@@ -28,6 +28,7 @@ module Lockstep.Kernel.Queue
   , dependencyRefusal
   , renderDependencyRefusal
   , reaches
+  , reachable
   , MoveRefusal (..)
   , moveRefusal
   , renderMoveRefusal
@@ -200,20 +201,18 @@ renderDependencyRefusal refusal =
 
 -- | Whether @from@ depends, directly or transitively, on @to@.
 reaches :: [Edge] -> WorkUnitId -> WorkUnitId -> Bool
-reaches edges from to =
-  let
-    go seen frontier =
-      case frontier of
-        [] -> False
-        next : rest
-          | next == to -> True
-          | Set.member next seen -> go seen rest
-          | otherwise ->
-              go
-                (Set.insert next seen)
-                (fmap edgePrerequisite (L.filter ((== next) . edgeUnit) edges) <> rest)
-  in
-    go Set.empty [from]
+reaches edges from to = Set.member to (reachable prerequisites [from])
+ where
+  prerequisites unit = fmap edgePrerequisite (L.filter ((== unit) . edgeUnit) edges)
+
+-- Shared by recorded dependencies and mixed plan-key / queue-ID graphs.
+reachable :: Ord a => (a -> [a]) -> [a] -> Set.Set a
+reachable adjacent = go Set.empty
+ where
+  go seen [] = seen
+  go seen (next : rest)
+    | Set.member next seen = go seen rest
+    | otherwise = go (Set.insert next seen) (adjacent next <> rest)
 
 data MoveRefusal
   = ActiveWorkUsesControls

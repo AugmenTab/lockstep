@@ -210,6 +210,7 @@ tests =
     , testCase "B5: while an invocation's end is not confirmed, other active runs still verify but send nothing" uncertaintyGate
     , testCase "R4: the Engineer answers a conversation from the project's commit, read-only, with no run; its proposals are recorded only by the person; a reply is cancelled and sent again" talksAndRecords
     , testCase "Phase C review: convert a long indexed reply, assemble five phases and reject missing or conflicting parts" convertedPlan
+    , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
     , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
     , testCase "Phase C review: real proposal and plan bounds" planBounds
     , testCase "42 linked units stage together from one guided plan" completePlan
@@ -4349,6 +4350,45 @@ planBounds = withEngine $ \setup -> do
     response <- answer "ask-plan" ("plan-" <> show n <> "-" <> show degree) (Aeson.object ["units" Aeson..= units])
     assertEqual "graph bound" (replyText (if n > 60 || degree > 20 then ReplyFailed else ReplyAnswered)) (stateIn response)
     assertEqual "valid 60 preserved" 60 . L.length . documentUnits . planDocument . DB.entity =<< planDraftOf setup project
+
+retainedFoundation :: Assertion
+retainedFoundation = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Retained"
+  approvesRequirements setup project "Foundation then feature."
+  let
+    service = setupService setup
+    fixture = setupFixture setup
+    queueNow = viewQueue <$> loadView service project
+    foundation = planUnitJson "base" "1" "Foundation" []
+    feature = planUnitJson "feature" "2" "Feature" [("base", "technical")]
+    stageDraft units = do
+      let
+        value = Aeson.object ["units" Aeson..= units]
+      assertEqual "import" 303 . replyStatus =<< planningDo setup project "import-plan" [("body", T.unpack (TE.decodeUtf8 (LBS.toStrict (Aeson.encode value))))]
+      planDraftOf setup project
+  initial <- stageDraft [foundation]
+  assertEqual "foundation in Backlog" 303 . replyStatus =<< planningDo setup project "approve-plan" (draftFieldsOf initial)
+  base <- unitNamed service project "Foundation"
+  revision <- stageDraft [foundation, feature]
+  before <- queueNow
+  intent <- intentOf setup project
+  refused <- planningDo setup project "approve-and-start" (draftFieldsOf revision)
+  assertEqual "missing closure" 409 (replyStatus refused)
+  assertBool "staging alternative" (T.isInfixOf "Required work remains in Backlog" (replyBody refused))
+  after <- queueNow
+  assertEqual "no new work" [base] (fmap DB.entityKey (queueUnits after))
+  assertBool "no edges or revision change" (L.null (queueDependencies after) && queueRevision before == queueRevision after)
+  assertEqual "intent unchanged" intent =<< intentOf setup project
+  assertEqual "draft unchanged" (DB.entityKey revision) . DB.entityKey =<< planDraftOf setup project
+  assertEqual "approve only" 303 . replyStatus =<< planningDo setup project "approve-plan" (draftFieldsOf revision)
+  dependent <- unitNamed service project "Feature"
+  assertEqual "no calls" [] =<< promptsTo fixture Planner
+  script fixture [(Planner, providerFailure "Review foundation")]
+  let
+    selection = ("draft", T.unpack (identityText (DB.entityKey revision))) : [("unit", T.unpack (identityText u)) | u <- [base, dependent]]
+  assertEqual "start both" 303 . replyStatus =<< planningDo setup project "start-staged" selection
+  untilWithin 30 "retained foundation claimed" (not . L.null <$> runsOf setup base)
+  assertBool "feature still blocked" . L.null =<< runsOf setup dependent
 
 graphReview :: Assertion
 graphReview = withEngine $ \setup -> do

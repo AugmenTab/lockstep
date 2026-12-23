@@ -77,10 +77,10 @@ import Lockstep.Engine (lockEngineer, setIntent)
 import Lockstep.Kernel.Identity (DecisionId, HumanId, MessageId, PlanId, ProjectId, RequirementsId, WorkUnitId)
 import Lockstep.Kernel.Plan (Change (..), EntryKey, PlanDependency (..), PlanEntry (..), Reconciled (..), UnitFacts (..), changeEntry, planProblems, reconcileWith)
 import Lockstep.Kernel.Plan qualified as Plan
-import Lockstep.Kernel.Queue (Column (..), reaches)
+import Lockstep.Kernel.Queue (Column (..))
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (resolvePlan)
-import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), advanceQueue, applyPlan, engineeringMove, insertUnit, loadQueue, lockProject, planGraph, queueEdges)
+import Lockstep.WorkQueue (NewUnit (..), PlannedChange (..), PlannedUnit (..), Queue (..), advanceQueue, applyPlan, engineeringMove, insertUnit, loadQueue, lockProject, planGraph, stagedBlocker)
 
 -- | Everything the Requirements & plan page shows of a project.
 data Documents
@@ -584,7 +584,7 @@ recordProposedPlan human project message seen basis document =
             discardDraft human project
             newDraft human project basis document (T.pack "Proposed by the Engineer") (Just message)
 
-assessPlan :: Queue -> Maybe (DB.Entity Plan) -> Map.Map EntryKey UnitFacts -> PlanDocument -> Either [T.Text] ([PlanEntry], Reconciled)
+assessPlan :: Queue -> Maybe (DB.Entity Plan) -> Map.Map EntryKey UnitFacts -> PlanDocument -> Either [T.Text] ([PlanEntry], Reconciled, Maybe T.Text)
 assessPlan queue previous linked document = do
   entries <- planEntries document
   prior <- maybe (Right []) (planEntries . planDocument . DB.entity) previous
@@ -593,7 +593,7 @@ assessPlan queue previous linked document = do
   case planProblems entries <> reconciledRefusals result of
     [] -> case traverse plannedUnit (reconciledChanges result) >>= planGraph queue prior of
       Left problem -> Left [problem]
-      Right _ -> Right (prior, result)
+      Right (_, blocker) -> Right (prior, result, blocker)
     problems -> Left problems
 
 {- | Approves the draft as shown and puts it into the queue, in one
@@ -631,18 +631,15 @@ startStaged human project plan selected = O.withTransaction $ do
   queue <- loadQueue project
   let
     chosen = L.filter (\u -> DB.entityKey u `L.elem` selected) (stagedUnits current queue)
-    unavailable = [DB.entityKey u | u <- queueUnits queue, WorkUnit.workUnitColumn (DB.entity u) == Backlog, DB.entityKey u `L.notElem` selected]
-    missing = [prerequisite | unit <- selected, prerequisite <- unavailable, reaches (queueEdges queue) unit prerequisite]
     changed = maybe False (\p -> not (L.null (basisChanges (DB.entity p) basis {basisPlanRevision = planExtends (DB.entity p)}))) current
   if isJust draft || changed || fmap DB.entityKey current /= plan || L.null selected || fmap DB.entityKey chosen /= selected
     then pure (Left (T.pack "Review the current plan, requirements and Backlog selection in order before starting."))
-    else
-      if not (L.null missing)
-        then pure (Left (T.pack "Select all required Backlog prerequisites or move them to Ready first."))
-        else do
-          for_ selected (`engineeringMove` Ready)
-          setIntent human project Schedule.Running
-          pure (Right ())
+    else case stagedBlocker queue selected of
+      Just reason -> pure (Left reason)
+      Nothing -> do
+        for_ selected (`engineeringMove` Ready)
+        setIntent human project Schedule.Running
+        pure (Right ())
 
 approvePlan :: O.MonadOrville m => HumanId -> ProjectId -> PlanId -> Int32 -> ApprovalMode -> m (Either T.Text Int32)
 approvePlan human project key edits mode =
@@ -658,7 +655,8 @@ approvePlan human project key edits mode =
     previous <- approvedPlan project
     case assessPlan queue previous linked (planDocument plan) of
       Left problems -> pure (Left (T.unwords problems))
-      Right (prior, reconciled)
+      Right (prior, reconciled, blocker)
+        | mode == ApproveStart, Just reason <- blocker -> pure (Left reason)
         | not (L.null revisedSince) ->
             pure (Left (T.pack "The requirements or the agreed decisions changed after this plan was drafted (" <> T.intercalate (T.pack "; ") revisedSince <> T.pack "). Review the plan against them and confirm it (or ask the Engineer for a new plan) before approving it."))
         | planExtends plan /= latestNumber ->
