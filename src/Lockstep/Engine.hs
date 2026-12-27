@@ -70,6 +70,7 @@ module Lockstep.Engine
   , cancelUnit
   , retryUnit
   , setIntent
+  , lockEngineer
   , requestStop
   , stopQuestion
   , requestPause

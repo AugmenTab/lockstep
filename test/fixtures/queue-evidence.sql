@@ -1,6 +1,7 @@
 -- Extend the repository's R4 service snapshot, including its accepted
 -- run, contracts, invocation ledger and technical edge.
 SET search_path = public;
+UPDATE installation_limit SET paused_all=true;
 ALTER TABLE work_unit ADD COLUMN source_proposal_index integer;
 UPDATE work_unit SET source_kind='conversation', source_plan_id=NULL, plan_entry=NULL,
   source_message_id=(SELECT id FROM message WHERE author_kind='engineer'),

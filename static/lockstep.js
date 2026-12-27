@@ -247,6 +247,37 @@
     }
   });
 
+  // A boosted capture or approval can replace the workspace. Keep only
+  // unsent text in this tab, keyed by the project and conversation thread.
+  // Never restore old revision fields or a submitted request token.
+  var unsent = new Map();
+  function threadKey(form) {
+    return JSON.stringify([form.action, form.elements.unit && form.elements.unit.value,
+      form.elements.run && form.elements.run.value]);
+  }
+  document.addEventListener('htmx:beforeSwap', function (event) {
+    var detail = event.detail;
+    if (detail.target !== document.body || !detail.shouldSwap) { return; }
+    var form = document.querySelector('form.conversation-compose');
+    if (!form) { return; }
+    var source = detail.requestConfig.elt;
+    var submitted = source && (source === form || form.contains(source));
+    var key = threadKey(form);
+    var text = form.elements.body.value;
+    if (!text || (submitted && detail.xhr.status < 400)) {
+      unsent.delete(key);
+    } else {
+      unsent.set(key, text);
+    }
+  });
+  document.addEventListener('htmx:afterSwap', function (event) {
+    if (event.detail.target !== document.body) { return; }
+    var form = document.querySelector('form.conversation-compose');
+    if (!form) { return; }
+    var text = unsent.get(threadKey(form));
+    if (text && !form.elements.body.value) { form.elements.body.value = text; }
+  });
+
   // The conversation keeps its newest message in view, unless the person
   // scrolled up to read an earlier one.
   var keptScroll = null;

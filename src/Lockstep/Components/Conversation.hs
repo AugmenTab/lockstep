@@ -69,6 +69,9 @@ data Dock
   , dockNow :: Basis
   -- ^ the approved requirements and plan now, to say when a reply was answered against older ones
   , dockMessage :: Maybe (Bool, T.Text)
+  , dockPaused :: Bool
+  , dockIntentRevision :: Int32
+  , dockQueueRevision :: Int32
   , dockDraft :: Maybe (DB.Entity Plan)
   -- ^ the project's plan draft, as shown: a plan reply's own draft can be approved from the reply
   }
@@ -111,6 +114,7 @@ conversationDock dock =
                    [classes "actions"]
                    [ E.span [classes "small"] [E.text (T.pack "Uses your provider allowance")]
                    , E.button [submitType, classes "primary"] [E.text (T.pack "Send")]
+                   , E.button [submitType, A.customAttribute (T.pack "formaction") (Common.linkText (Common.talkLink (dockProject dock) AskPlanAction))] [E.text (T.pack "Request plan · 60 units, 20 prerequisites each")]
                    ]
                ]
         )
@@ -212,7 +216,7 @@ message dock lastKey entity =
               , DB.entityKey draft == plan ->
                   [planActions draft]
             Just _ -> [E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review the proposed plan "), icon Arrow]]
-            Nothing -> []
+            Nothing -> [actionForm AskPlanAction [hiddenField F.submissionField (T.take 20 (dockSubmission dock) <> T.pack "-plan-" <> identityText key)] "Turn suggestion into a plan"]
       Just s
         | replyOpen s ->
             [ working s
@@ -242,17 +246,20 @@ message dock lastKey entity =
   planActions draft =
     E.form
       [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "conversation-plan", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.planningLink project ApprovePlanAction)]
-      [ hiddenField F.draftField (identityText (DB.entityKey draft))
+      [ hiddenField F.confirmField (if dockPaused dock then T.pack "resume" else T.empty)
+      , hiddenField F.revisionField (T.pack (show (dockIntentRevision dock)))
+      , hiddenField F.queueRevisionField (T.pack (show (dockQueueRevision dock)))
+      , hiddenField F.draftField (identityText (DB.entityKey draft))
       , hiddenField F.editsField (T.pack (show (planEdits (DB.entity draft))))
       , E.strong [] [E.text (T.pack "Current plan draft")]
       , E.ol [] (fmap planUnit (documentUnits (planDocument (DB.entity draft))))
       , E.div
           [classes "capture-actions"]
-          [ E.button [submitType, classes "primary", A.customAttribute (T.pack "formaction") (Common.linkText (Common.planningLink project ApproveStartAction))] [E.text (T.pack "Approve plan & start")]
-          , E.button [submitType] [E.text (T.pack "Approve & queue")]
+          [ E.button [submitType, classes "primary", A.customAttribute (T.pack "formaction") (Common.linkText (Common.planningLink project ApproveStartAction))] [E.text (T.pack ("Approve plan" <> startLabel))]
+          , E.button [submitType] [E.text (T.pack "Approve plan to Backlog")]
           , E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review it first "), icon Arrow]
           ]
-      , E.p [classes "small"] [E.text (T.pack "Approve & start puts its Work Units in Ready and starts the Engineer; Approve & queue puts them in Backlog.")]
+      , E.p [classes "small"] [E.text (T.pack "Approve & start appends only new units to Ready. Earlier eligible work and continuations can run first. If prerequisites are in Backlog, approve to Backlog and select them together on the plan page.")]
       ]
   planUnit unit =
     E.li
@@ -275,13 +282,15 @@ message dock lastKey entity =
     dependencyDocId dep <> case dependencyDocKind dep of
       TechnicalDoc -> T.pack " (technical)"
       HumanDoc -> T.pack " (human acceptance)"
+  startLabel = if dockPaused dock then ", Resume & start" else " & start"
   workProposals =
     [p | p <- messageProposals m, proposalKind p == ProposeWork]
   addAll =
     [ E.div
         [classes "capture-actions"]
-        [ actionForm AddAllStartWorkAction [] ("Add all " <> show (L.length workProposals) <> " Work Units & start")
-        , E.p [classes "small"] [E.text (T.pack "These Work Units can run independently. For work with prerequisites, ask for a plan.")]
+        [ actionForm AddAllWorkAction [] "Add all to Backlog"
+        , actionForm AddAllStartWorkAction [] ("Add all " <> show (L.length workProposals) <> " Work Units" <> startLabel)
+        , E.p [classes "small"] [E.text (T.pack "Start authorizes all eligible Ready work. These Work Units can run independently. For work with prerequisites, ask for a plan.")]
         ]
     | L.length workProposals > 1
     ]
@@ -311,21 +320,26 @@ message dock lastKey entity =
                 actionForm
                   AddStartWorkAction
                   [ hiddenField F.proposalField (number index)
-                  , hiddenField F.titleField (T.take 200 (proposalTitle p))
+                  , hiddenField F.titleField (proposalTitle p)
                   , hiddenField F.bodyField (proposalText p)
                   , hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))
                   ]
-                  "Add & start"
+                  ("Add" <> startLabel)
+          , case proposalKind p of
+              ProposeWork -> actionForm AddWorkAction [hiddenField F.proposalField (number index), hiddenField F.titleField (proposalTitle p), hiddenField F.bodyField (proposalText p), hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))] "Add to Backlog"
+              _ -> E.noElement
           , case proposalKind p of
               ProposeWork -> workForm (Just index) "Edit, then add" (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
               _ -> E.noElement
           ]
       ]
   -- A small form of its own: the message, and what the action needs.
+  reviewed = [hiddenField F.revisionField (T.pack (show (dockIntentRevision dock))), hiddenField F.queueRevisionField (T.pack (show (dockQueueRevision dock))), hiddenField F.confirmField (if dockPaused dock then T.pack "resume" else T.empty)]
   actionForm action extra label =
     E.form
       [hx "disabled-elt" (T.pack "find button[type=submit]"), classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project action)]
       ( threadFields (dockThread dock)
+          <> reviewed
           <> [hiddenField F.messageField (identityText key)]
           <> extra
           <> [E.button [submitType] [E.text (T.pack label)]]
@@ -338,14 +352,15 @@ message dock lastKey entity =
       , E.form
           [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "plan-editor-fields", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project AddWorkAction)]
           ( threadFields (dockThread dock)
+              <> reviewed
               <> [hiddenField F.proposalField (number i) | i <- maybe [] pure index]
               <> [ hiddenField F.messageField (identityText key)
-                 , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Title")], E.input [A.type_ HTML.InputText, A.name F.titleField, valueText (T.take 200 title), A.required]]
+                 , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Title")], E.input [A.type_ HTML.InputText, A.name F.titleField, valueText title, A.required]]
                  , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Description")], E.textarea [A.name F.bodyField, A.rows 4] description]
                  , E.label [classes "setup-field"] [E.span [] [E.text (T.pack "Acceptance requirements")], E.textarea [A.name F.acceptanceField, A.rows 3] acceptance]
                  , E.div
                      [classes "actions"]
-                     [ E.button [submitType, classes "primary", A.customAttribute (T.pack "formaction") (Common.linkText (Common.talkLink project AddStartWorkAction))] [E.text (T.pack "Add & start")]
+                     [ E.button [submitType, classes "primary", A.customAttribute (T.pack "formaction") (Common.linkText (Common.talkLink project AddStartWorkAction))] [E.text (T.pack ("Add" <> startLabel))]
                      , E.button [submitType] [E.text (T.pack "Add to Backlog")]
                      ]
                  , E.p [classes "small"] [E.text (T.pack "Add & start puts it in Ready and starts the Engineer. In Backlog it waits until you move it.")]

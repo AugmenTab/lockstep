@@ -392,6 +392,7 @@ data PlanningAction
   | RebasePlanAction
   | ApprovePlanAction
   | ApproveStartAction
+  | StartStagedAction
   | DiscardPlanAction
   deriving (Bounded, Enum, Eq)
 
@@ -409,6 +410,7 @@ planningActionText action =
     ImportPlanAction -> "import-plan"
     RebasePlanAction -> "use-current-requirements"
     ApprovePlanAction -> "approve-plan"
+    StartStagedAction -> "start-staged"
     ApproveStartAction -> "approve-and-start"
     DiscardPlanAction -> "discard-plan"
 
@@ -425,12 +427,14 @@ data TalkAction
     AddStartWorkAction
   | -- | every Work Unit the reply proposed into Ready, and the Engineer started
     AddAllStartWorkAction
+  | AddAllWorkAction
   deriving (Bounded, Enum, Eq)
 
 talkActionText :: TalkAction -> T.Text
 talkActionText action =
   case action of
     AddStartWorkAction -> "add-and-start"
+    AddAllWorkAction -> "add-all"
     AddAllStartWorkAction -> "add-all-and-start"
     SendAction -> "send"
     AskPlanAction -> "ask-plan"
