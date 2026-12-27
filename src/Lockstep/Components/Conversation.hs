@@ -92,7 +92,7 @@ conversationDock dock =
         , E.strong [] [E.text (dockFocus dock)]
         , case dockThread dock of
             ProjectThread -> E.span [classes "small"] [E.text (T.pack "To talk about one Work Unit or result, use Discuss on it.")]
-            _ -> E.a [classes "small source-link", A.href (Common.projectTalkLink (dockProject dock))] [E.text (T.pack "Project conversation "), icon Arrow]
+            _ -> E.a [classes "small source-link", A.customData (T.pack "project-thread") T.empty, A.href (Common.projectTalkLink (dockProject dock))] [E.text (T.pack "Project conversation "), icon Arrow]
         , E.span [classes "small"] [E.text (T.pack "The Engineer reads the project as accepted last. What it proposes changes nothing until you add or approve it with the buttons under it.")]
         ]
     , transcript dock

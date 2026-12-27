@@ -216,7 +216,7 @@
     drafts.set(dock.dataset.thread, {
       text: input.value, start: input.selectionStart, end: input.selectionEnd,
       direction: input.selectionDirection, top: input.scrollTop,
-      token: input.form.elements.submission.value
+      token: input.form.dataset.consumed ? null : input.form.elements.submission.value
     });
   }
 
@@ -226,7 +226,9 @@
     if (!saved) { return; }
     var input = dock.querySelector('#conversation-input');
     input.value = saved.text;
-    input.form.elements.submission.value = saved.token;
+    // A confirmed cross-thread plan consumed the old source token. Keep
+    // the newly rendered source form's own token when restoring its text.
+    if (saved.token) { input.form.elements.submission.value = saved.token; }
     input.setSelectionRange(saved.start, saved.end, saved.direction);
     input.scrollTop = saved.top;
     drafts.delete(dock.dataset.thread);
@@ -424,24 +426,36 @@
         if (post) { feedback('No confirmation received. Check the conversation and retry.'); }
         return;
       }
-      if (info.token && ok && sending.get(info.source) === info) {
+      var crossing = other.dataset.thread !== dock.dataset.thread;
+      var projectLink = dock.querySelector('a[data-project-thread]');
+      if (crossing && (!projectLink || projectLink.pathname !== other.dataset.thread)) {
+        d.shouldSwap = false;
+        feedback('Check the project conversation for the requested plan.');
+        return;
+      }
+      if (ok && (info.token || crossing)) {
+        var submitted = info.token || info.source.elements.submission.value;
         var accepted = Array.from(nextTranscript.querySelectorAll('.mine[data-message]')).some(function (row) {
-          return row.dataset.accepted === info.token;
+          return row.dataset.accepted === submitted;
         });
         var token = other.querySelector('.conversation-compose [name=submission]');
-        if (!accepted || !token || info.source.elements.submission.value !== info.token) {
+        if (!accepted || !token || info.source.elements.submission.value !== submitted ||
+            (info.token && sending.get(info.source) !== info)) {
           d.shouldSwap = false;
           feedback('Send not confirmed. Check the conversation and retry.');
           return;
         }
-        info.source.elements.submission.value = token.value;
-        if (info.source.elements.body.value === info.text) { info.source.elements.body.value = ''; }
+        if (info.token) {
+          if (crossing) { info.source.dataset.consumed = 'true'; }
+          else { info.source.elements.submission.value = token.value; }
+          if (info.source.elements.body.value === info.text) { info.source.elements.body.value = ''; }
+        }
       }
-      if (other.dataset.thread !== dock.dataset.thread) {
-        saveDraft(dock);
-        d.target = dock;
-        d.selectOverride = '#conversation-dock';
-        d.swapOverride = 'outerHTML show:none ignoreTitle:true';
+      if (crossing) {
+        // Follow the ordinary boosted link. Its workspace swap records the
+        // source draft, pushes the project URL and installs the right close link.
+        d.shouldSwap = false;
+        projectLink.click();
         return;
       }
       // Finish binding the new actions and restoring the reading position
