@@ -235,9 +235,11 @@ conversationPages =
         , press ".conversation-context a"
         , waitFor "original_draft" "document.querySelector('#conversation-input').value.includes('parser')"
         , step "tab" [str "name" "second"]
+        , viewport 1440 1000 False
         , open "another_tab" (projectPath <> "/talk")
         , waitFor "separate" "document.querySelectorAll('.mine').length===1 && !document.querySelector('#conversation-input').value"
         , step "type" [str "selector" "#conversation-input", str "text" "Question in second tab"]
+        , waitFor "second_input" "document.activeElement.id==='conversation-input' && document.activeElement.value==='Question in second tab'"
         , step "key" [str "key" "Enter"]
         , waitFor "second_terminal" "document.querySelectorAll('.mine').length===2 && document.querySelectorAll('.conversation-failed').length===2"
         , step "tab" [str "name" "main"]
