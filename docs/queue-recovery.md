@@ -70,6 +70,20 @@ An order change requires a separate exact index delta for every displaced ID in 
 
 Phase A adds this nullable integer through the existing schema migration. Existing rows have no answer revision. Rehearse on a disposable copy before any deployment. For rollback, keep dispatch stopped and restore the matching pre-upgrade database and Git refs together in isolation. Compare to the original manifest before switching back. Do not discard later owner changes.
 
+## Workspace upgrade rehearsal
+
+Use the production Orville migration on a fresh, verified disposable restore. Keep the service and dispatcher absent. The reviewed rehearsal used a migration-only executable linked to Lockstep, with a single connection to the restore's loopback PostgreSQL. It ran in the isolated database container's network namespace with no external network. The only database action in that executable was the following call.
+
+```haskell
+O.runOrville pool Lockstep.Database.Migrate.migrate
+```
+
+Require `Right ()`. Export before migration, after migration and after a second migration. Compare both outputs with the original using the same per-ID allowlist. For a pre-A snapshot the only permitted changes are absent to null for `engineering_run.answer_revision`, `engineer.defaults`, `provider_account.incident` and `message.thread_ordinal`. Only include fields that were actually absent on the reviewed baseline. Check every original ID, source index, message, dependency and position. Never populate historical ordinals. Manual SQL shape tests alone cannot verify this migration.
+
+The retained original predates inclusion of installation limits in the manifest. The rehearsal included that table from the untouched restore before comparing and required it to match again after an independent fresh restore. No hold was written to that backup. Isolation came from running the migrator alone. The later cutover still requires the durable Pause all procedure above, a fresh baseline including installation limits and separate review of the actual links. Keep the pre-upgrade revision and its matching dump, repository bundle and any uncommitted files together. On rollback verify all of them offline before restarting under the hold.
+
+Before enabling provider work, review the [provider checks](provider-verification.md) with the owner. Separately authorize any authenticated qualification on a disposable project. Check the selected account, model, VM, read-only tools, invocation settlement and Stop before considering release. A scripted account or offline CLI test cannot establish authenticated operation.
+
 ## Local Engineer controls
 
 The queue header uses the same engineerActions fragment as Engineers. Its forms carry the displayed intent revision and a local return address. The server chooses a known route, reads the current state again on refusal and returns normal HTML. HTMX selects the project-specific controls and related status elements only. The active card and activity panel submit the shared Stop form by ID. A poll yields to Stop. A conflict shows the refreshed controls and a retry message. Without JavaScript, the form still submits and a successful change returns to the originating tab. Keep editable fields and the conversation outside every target.
