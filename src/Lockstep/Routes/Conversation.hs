@@ -170,6 +170,7 @@ talkPage status owner view thread message = do
         , dockFocus = focus
         , dockLink = threadLink project thread
         , dockClose = close
+        , dockCaptured = [(key, index) | unit <- queueUnits (viewQueue view), WorkUnit.ConversationSource _ key index <- [WorkUnit.workUnitSource (DB.entity unit)]]
         , dockMessages = messages
         , dockSubmission = submission
         , dockNow =

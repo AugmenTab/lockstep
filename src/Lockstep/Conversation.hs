@@ -258,7 +258,7 @@ submitMessage human project thread asked source body submission
                 && messageThread (DB.entity m) == thread
                 && messageReplyTo (DB.entity m) == source ->
                 pure (Right (DB.entityKey m))
-            | otherwise -> pure (Left "That submission already recorded a different message. Check the conversation, then copy your draft and reopen the conversation to send it separately.")
+            | otherwise -> pure (Left "That submission already recorded a different message. Check the conversation, then copy your draft and reload the page to send it separately.")
           Nothing
             | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
                 pure (Left "The Engineer has not finished answering the last message. Wait for it, or cancel it.")

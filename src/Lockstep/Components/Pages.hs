@@ -328,7 +328,7 @@ projectPageFrom origin problem view tab message =
           )
       ]
   , E.nav
-      [classes "tabs", ariaLabel (T.pack "Project navigation"), hx "target" (T.pack "#content"), hx "select" (T.pack "#content"), hx "swap" (T.pack "outerHTML show:none"), hx "sync" (T.pack "#content:replace"), hx "push-url" (T.pack "true")]
+      [classes "tabs", ariaLabel (T.pack "Project navigation")]
       [ tabLink isOverview (Common.projectLink (projectKey view)) "Overview"
       , tabLink isQueue (Common.projectQueueLink (projectKey view)) "Work queue"
       , tabLink isDocuments (Common.documentsLink (projectKey view) RequirementsSection) "Requirements & plan"
@@ -340,7 +340,7 @@ projectPageFrom origin problem view tab message =
     <> case tab of
       OverviewTab found -> overview (engineerStateOf found (projectKey view)) view message
       QueueTab found ->
-        [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
+        [E.div [classes "section first-section"] [E.h2 [] [E.text (T.pack "All work")], E.span [A.id (elementId 'q' "ueue-total")] [E.text (count (queueUnits (viewQueue view)) <> T.pack " work units")]]]
           <> board ReturnQueue (engineerStateOf found (projectKey view)) (projectKey view) (viewQueue view) message
       DocumentsTab docs section submission implications -> planningTab view docs section submission implications message
       ReviewTab runs chosen context -> feedback "feedback" message : reviewTab view runs chosen context

@@ -255,10 +255,15 @@ projectTab owner project tab =
       =<< ownerPage
         owner
         (ActiveProject project)
-        (viewName view)
-        [T.pack "Projects", viewName view]
+        (viewName view <> maybe T.empty (T.append (T.pack " · ")) section)
+        ([T.pack "Projects", viewName view] <> maybe [] pure section)
         Nothing
         (projectPage view tab Nothing)
+ where
+  section = case tab of
+    QueueTab _ -> Just (T.pack "Work queue")
+    SettingsTab _ -> Just (T.pack "Settings")
+    _ -> Nothing
 
 -- Configuration ----------------------------------------------------------------
 

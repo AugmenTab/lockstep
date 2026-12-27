@@ -27,7 +27,7 @@ import Text.Show (show)
 
 import Lockstep.Components.Attributes (ariaLabel, buttonType, classes, contentText, elementId)
 import Lockstep.Components.Icon (Icon (..), icon, logo)
-import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Kernel.Identity (ProjectId (..), identityText)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Static qualified as Static
 
@@ -71,7 +71,7 @@ data Drawer
   { drawerLabel :: T.Text
   , drawerClose :: B.RelativeURL B.Get
   , drawerWide :: Bool
-  , drawerContent :: [E.ChildHTML E.Aside E.Body]
+  , drawerContent :: [E.ChildHTML E.Aside E.Main]
   }
 
 renderPage :: E.HTML -> LBS.ByteString
@@ -85,15 +85,16 @@ page shell drawer content =
         [A.class_ (HTML.Class (T.pack (if isJust (shellDock shell) then "app with-conversation" else "app")))]
         ( [ sidebar shell
           , E.main
-              [A.class_ (HTML.Class (T.pack "main"))]
-              [ topbar shell
-              , E.div [classes "content", A.id (elementId 'c' "ontent")] content
-              ]
+              ([classes "main", A.id (elementId 'w' "orkspace")] <> [A.customData (T.pack "project") (identityText project) | ActiveProject project <- [shellActive shell]])
+              ( [ topbar shell
+                , E.div [classes "content", A.id (elementId 'c' "ontent")] content
+                ]
+                  <> maybe [] drawerElements drawer
+              )
           ]
             <> maybe [] pure (shellDock shell)
         )
     ]
-      <> maybe [] drawerElements drawer
 
 -- | A page outside the application shell (opening a session, a session that ended).
 bareDocument :: T.Text -> [E.ChildHTML E.Body E.Html] -> E.HTML
@@ -233,7 +234,7 @@ crumbs active items =
       in
         E.a [A.href link] [E.text item] : icon Arrow : crumbs active rest
 
-drawerElements :: Drawer -> [E.ChildHTML E.Body E.Html]
+drawerElements :: Drawer -> [E.ChildHTML E.Main E.Division]
 drawerElements drawer =
   [ E.a [classes "drawer-mask open", A.href (drawerClose drawer), ariaLabel (T.pack "Close details"), A.tabindex HTML.NotReachable] []
   , E.aside
