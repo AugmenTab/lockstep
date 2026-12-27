@@ -216,6 +216,7 @@ tests =
     , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
     , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
     , testCase "Phase C review: real proposal and plan bounds" planBounds
+    , testCase "Phase D workspace journey stages a reviewed chain, starts its first unit and stops" workspaceJourney
     , testCase "42 linked units stage together from one guided plan" completePlan
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
@@ -4619,6 +4620,84 @@ graphReview = withEngine $ \setup -> do
   assertEqual "original authority" previous =<< binding
   assertEqual "unselected retained Backlog" Backlog =<< columnOf setup second
 
+workspaceJourney :: Assertion
+workspaceJourney = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Field notes"
+  codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+  orville setup (settleSignIn codex Nothing True)
+  orville setup (saveAccount (\a -> a {S.accountSignInNeeded = Just (S.accountAllowanceSince a)}))
+  let
+    service = setupService setup
+    fixture = setupFixture setup
+    route = projectPath project
+    key n = T.pack ("step-" <> show (n :: Int))
+    unit n = planUnitJson (key n) (T.pack (show n)) ("Notebook step " <> T.pack (show n)) [(key (n - 1), "technical") | n > 1]
+    go label path = Browser.step "open" [Browser.str "label" label, Browser.str "url" ("http://127.0.0.1:" <> show (servicePort service) <> path)]
+    check label expression = Browser.step "wait_for" [Browser.str "label" label, Browser.str "expression" expression, "timeout" Aeson..= (25 :: Int)]
+    click selector = Browser.step "press" [Browser.str "selector" selector]
+    evalStep expr = Browser.step "eval" [Browser.str "label" "setup", Browser.str "expression" expr]
+    visit steps = do
+      grant <- orville setup . mintLaunchGrant =<< owner setup
+      void (Browser.drive ([Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)], go "session" ("/session/new#" <> T.unpack grant), check "signed" "location.pathname==='/' && !location.hash"] <> steps <> [Browser.step "errors" [Browser.str "label" "page_error"]]))
+  saved <- post service (Just (setupCookie setup)) (route <> "/engineer") [("default_account", T.unpack (identityText codex))]
+  assertEqual "project default" 303 (replyStatus saved)
+  approvesRequirements setup project "Build a notebook in dependency order."
+  script fixture [(Conversation, answering (engineerAnswer "Optional tasks." [proposalJson "work" title "Review wording." | title <- ["Review headings", "Review captions", "Review index"]])), (Conversation, answering (Aeson.object ["summary" Aeson..= ("Notebook chain" :: T.Text), "units" Aeson..= fmap unit [1 .. 42]]))]
+  void (talkTo setup project "send" [("submission", "ideas"), ("body", "Suggest optional reviews.")])
+  void (replied setup project ProjectThread)
+  void (talkTo setup project "ask-plan" [("submission", "notebook")])
+  void (replied setup project ProjectThread)
+  captured <- planningShot "captures"
+  checks <- planningShot "selection"
+  running <- planningShot "running"
+  visit
+    [ go "talk" (route <> "/talk")
+    , check "draft" "document.querySelectorAll('.conversation-plan li').length>=42"
+    , click ".tabs a:nth-child(2)"
+    , check "board" "document.querySelector('.tabs .active').pathname.endsWith('/queue')"
+    , evalStep "window.filterNode=document.querySelector('#queue-search');window.input=document.querySelector('#conversation-input');input.value='Keep this note';window.rev=document.querySelector('#move-form [name=queue_revision]').value;true"
+    , click ".comm-context form.inline-form[action$='/add-work'] button"
+    , check "individual" "document.querySelectorAll('.work-card').length===1 && document.querySelector('.conversation-plan [name=queue_revision]').value!==rev && document.querySelectorAll('.comm-context form.inline-form[action$=\"/add-work\"]').length===2"
+    , click "form[action$='/add-all'] button"
+    , check "batch" "document.querySelectorAll('.work-card').length===3 && !document.querySelector('.comm-context form.inline-form[action$=\"/add-work\"]') && filterNode.isConnected && input.isConnected && input.value==='Keep this note'"
+    , evalStep "document.querySelector('.comm-context').scrollIntoView({block:'center'})"
+    , captured
+    , click ".conversation-plan button:not([formaction])"
+    , check "stage" "document.querySelectorAll('.work-card').length===45 && !document.querySelector('.conversation-plan') && input.isConnected"
+    ]
+  queue <- viewQueue <$> loadView service project
+  let
+    ids = [DB.entityKey row | row <- queueUnits queue, isJust (WorkUnit.governingPlan (DB.entity row))]
+    edges = [(Dependency.dependencyUnitId d, Dependency.dependencyPrerequisiteId d) | d <- fmap DB.entity (queueDependencies queue)]
+  assertEqual "all units staged once" 42 (L.length ids)
+  assertEqual "all edges" (L.sort (L.zip (L.drop 1 ids) ids)) (L.sort edges)
+  assertEqual "no dispatch" [] =<< promptsTo fixture Planner
+  working <- newIORef False
+  script fixture [(Planner, waitingForCancel working)]
+  visit
+    [ go "review" (route <> "/documents/plan")
+    , check "selection" "document.querySelectorAll('input[name=unit]:checked').length===42 && document.querySelectorAll('input[name=unit]:not(:checked)').length===3"
+    , evalStep "document.querySelector('form[action$=\"/start-staged\"] label').scrollIntoView({block:'center'})"
+    , checks
+    , click "form[action$='/start-staged'] button"
+    , check "started" "!!document.querySelector('.engineer-controls form[action$=\"/engineering/stop\"]')"
+    , click ".tabs a:nth-child(2)"
+    , check "one_claim" "document.querySelectorAll('#board .stop-engineer').length===1 && document.querySelectorAll('[data-column=ready] .work-card').length===41"
+    , running
+    , click "#board .stop-engineer"
+    , check "stopped" "!!document.querySelector('.engineer-controls form[action$=\"/engineering/start\"]') && !document.querySelector('#board .stop-engineer')"
+    ]
+  assertBool "planner really ran" =<< readIORef working
+  first <- maybe (assertFailure "missing first unit") pure (listToMaybe ids)
+  claimed <- runsOf setup first
+  case claimed of
+    [row] -> do
+      void (reaches setup (DB.entityKey row) Stopped)
+      assertEqual "default planner" [Just codex] . fmap E.invocationAccount =<< invocationsIn setup (DB.entityKey row)
+    _ -> assertFailure "expected exactly one foundation claim"
+  assertEqual "no next claim" 1 . L.length =<< promptsTo fixture Planner
+  assertEqual "stop survives" (Just Schedule.Idle) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
+
 completePlan :: Assertion
 completePlan =
   withEngine $ \setup -> do
@@ -4770,6 +4849,11 @@ approveAndStart =
       fixture = setupFixture setup
       service = setupService setup
     (project, _) <- readyProject setup "Started"
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn codex Nothing True)
+    orville setup (saveAccount (\a -> a {S.accountSignInNeeded = Just (S.accountAllowanceSince a)}))
+    saved <- post service (Just (setupCookie setup)) (projectPath project <> "/engineer") [("default_account", T.unpack (identityText codex))]
+    assertEqual "one default" 303 (replyStatus saved)
     approvesRequirements setup project "# Calculator\n\nIt adds two numbers given on the command line."
     working <- newIORef False
     release <- newIORef False
@@ -4803,6 +4887,10 @@ approveAndStart =
     o <- owner setup
     grant <- orville setup (mintLaunchGrant o)
     conversationShot <- planningShot "conversation"
+    answerShot <- planningShot "delivered"
+    narrowShot <- planningShot "workspace-narrow"
+    refusalShot <- planningShot "refused"
+    refreshedShot <- planningShot "refreshed"
     let
       browser = Browser.step
       str = Browser.str
@@ -4823,21 +4911,43 @@ approveAndStart =
         , browser "eval" [str "label" "controls", str "expression" "document.querySelector('.conversation-plan').scrollIntoView({block:'center'})"]
         , conversationShot
         , typeIn "#conversation-input" "Can you confirm?"
-        , press "form.conversation-compose button[type=submit]"
+        , browser "eval" [str "label" "watch", str "expression" "window.composer=document.querySelector('#conversation-input');window.posts=0;window.answers=0;window.skipped=false;document.addEventListener('htmx:beforeSend',e=>{if(e.detail.elt===composer.form){posts++;composer.value='Draft for the next question';composer.setSelectionRange(2,6)}});document.addEventListener('htmx:beforeRequest',e=>{if(!skipped&&e.detail.elt.id==='conversation-transcript'){skipped=true;e.preventDefault()}});document.addEventListener('htmx:afterSwap',e=>{if(e.target.id==='conversation-transcript'&&e.target.innerText.includes('The follow-up is complete.'))answers++})"]
+        , browser "key" [str "key" "Enter"]
         , waitFor "followup_visible" "document.querySelector('.conversation-working') !== null"
+        , press ".tabs a:nth-child(2)"
+        , waitFor "overlap" "document.querySelector('.tabs .active').pathname.endsWith('/queue') && composer.isConnected && composer.value==='Draft for the next question' && composer.selectionStart===2 && composer.selectionEnd===6 && !!document.querySelector('.conversation-working')"
         , press ".comm-context details[data-work-editor] summary"
         , typeIn proposalEditor "Keep this unsaved text."
         , browser "eval" [str "label" "reading_position", str "expression" "document.querySelector('#conversation-transcript').scrollTop = 10; window.readingPosition = document.querySelector('#conversation-transcript').scrollTop"]
         , waitFor "poll_settled" "document.querySelector('#conversation-transcript').textContent.includes('The follow-up is complete.')"
         , waitFor "editor_kept" ("document.activeElement === " <> query proposalEditor <> " && " <> query proposalEditor <> ".value.includes('Keep this unsaved text.') && document.querySelector('#conversation-transcript').scrollTop === window.readingPosition")
+        , waitFor "receipt" "skipped && posts===1 && answers===1 && composer.isConnected && composer.value==='Draft for the next question' && document.querySelectorAll('.mine').length===3 && !document.querySelector('#conversation-transcript[hx-trigger]')"
+        , browser "eval" [str "label" "bottom", str "expression" "document.querySelector('#conversation-transcript').scrollTop=100000"]
+        , answerShot
+        , browser "viewport" ["width" Aeson..= (390 :: Int), "height" Aeson..= (844 :: Int)]
+        , waitFor "fits" "document.documentElement.scrollWidth<=innerWidth+1"
+        , narrowShot
+        , browser "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)]
+        , browser "eval" [str "label" "stale", str "expression" "window.oldForm=document.querySelector('.conversation-plan');oldForm.elements.queue_revision.value='999999';oldForm.scrollIntoView({block:'center'})"]
         , press ".conversation-plan button[formaction]"
-        , waitFor "approved" "document.querySelector('.conversation-plan') === null"
+        , waitFor "refused" "document.querySelector('#talk-feedback').innerText.includes('out of date') && !oldForm.isConnected && !document.querySelector('.work-card') && composer.isConnected"
+        , refusalShot
+        , press ".conversation-plan button[formaction]"
+        , waitFor "approved" "document.querySelector('.conversation-plan') === null && document.querySelectorAll('.work-card').length===2"
+        , waitFor "still_here" "composer.isConnected && composer.value==='Draft for the next question' && location.pathname.endsWith('/queue')"
+        , refreshedShot
+        , browser "errors" [str "label" "page_error"]
         ]
       releaseReply = do
         untilWithin 30 "the browser follow-up to be in progress" (readIORef working)
-        threadDelay 5000000
+        threadDelay 6500000
         atomicModifyIORef' release (const (True, ()))
     _ <- withAsync releaseReply (const (Browser.drive steps))
+    messages <- replied setup project ProjectThread
+    assertEqual "three submissions, three answers" 6 (L.length messages)
+    assertEqual "single terminal answer" 1 (L.length [() | row <- messages, messageBody (DB.entity row) == "The follow-up is complete."])
+    for_ [row | row <- messages, messageState (DB.entity row) == Just ReplyAnswered] $ \row ->
+      assertEqual "Codex conversation and plan" [Just codex] . fmap (E.invocationAccount . DB.entity) =<< orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just (DB.entityKey row)))))
     parse <- unitNamed service project "Parse input"
     add <- unitNamed service project "Add two numbers"
     -- The one scheduler takes the plan's work in its order: the prerequisite first, the dependent unit waits.
@@ -4855,6 +4965,9 @@ approveAndStart =
         _ -> assertFailure "one dependent run was expected"
     held <- reaches setup next Attention
     assertBool "the consequential question waits for a person" ("accepting negative values" `T.isInfixOf` E.runMessage held)
+    for_ [key, next] $ \runKey -> do
+      calls <- invocationsIn setup runKey
+      assertBool "only the default account" (not (L.null calls) && L.all ((== Just codex) . E.invocationAccount) calls)
     assertEqual "the first unit retried and the second asked a question" 3 . L.length =<< promptsTo fixture Implementer
     result <- acceptedOf =<< runOf setup key
     assertEqual "a human accepts the first result separately" (Right ()) =<< accepts setup parse (Decided key result)
