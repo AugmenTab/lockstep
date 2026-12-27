@@ -4334,7 +4334,7 @@ replyProviderHold = withEngine $ \setup -> do
   assertEqual "same account" [Just (DB.entityKey account)] (fmap E.invocationAccount calls)
   incident <- maybe (assertFailure "incident lost") pure (S.accountIncident (DB.entity account))
   notices <- orville setup (O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticeRunField (Just key))))
-  assertBool "provider notice committed" (L.any (\n -> noticeKind n == NoticeProvider && T.isInfixOf diagnostic (noticeBody n)) (fmap DB.entity notices))
+  assertBool "provider notice committed" (L.any (\n -> noticeKind (DB.entity n) == NoticeProvider && T.isInfixOf diagnostic (noticeBody (DB.entity n))) notices)
   untilWithin 10 "reply observes incident" (T.isInfixOf incident . messageDetail . DB.entity <$> currentReply setup project)
   waiting <- currentReply setup project
   assertEqual "still waiting" (replyText ReplyWaiting) (stateIn waiting)
