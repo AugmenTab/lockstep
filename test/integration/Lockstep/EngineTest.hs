@@ -19,7 +19,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List qualified as L
-import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time qualified as Time
@@ -29,6 +29,7 @@ import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
 import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, makeAbsolute, removeFile, removePathForcibly, renameDirectory, renameFile)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO (FilePath)
 import System.IO.Temp (withSystemTempDirectory)
@@ -209,6 +210,7 @@ tests =
     , testCase "B5: an allowance set while an uncapped call runs: no other call is admitted until that call's usage is counted" capSetWhileRunning
     , testCase "B5: while an invocation's end is not confirmed, other active runs still verify but send nothing" uncertaintyGate
     , testCase "R4: the Engineer answers a conversation from the project's commit, read-only, with no run; its proposals are recorded only by the person; a reply is cancelled and sent again" talksAndRecords
+    , testCase "Phase C review: reply admission lets engineering publish a shared provider hold" replyProviderHold
     , testCase "Phase C review: multipart queue and routing stay frozen through settlement" frozenPlan
     , testCase "Phase C review: convert a long indexed reply, assemble five phases and reject missing or conflicting parts" convertedPlan
     , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
@@ -4289,6 +4291,57 @@ talksAndRecords =
     after <- checkout path
     assertEqual "the owner's checkout is untouched" before after
 
+-- Hold the invocation row so actual settlement stalls just after taking
+-- the account. Release only when reply admission is queued behind it.
+replyProviderHold :: Assertion
+replyProviderHold = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Shared incident"
+  unit <- addUnit setup project "Foundation"
+  working <- newIORef False
+  release <- newIORef False
+  let
+    fixture = setupFixture setup
+    diagnostic = "Shared provider integration failure"
+    usage = Usage 17 23 0 0
+    failure _ _ = pure (M.RoleResult (M.RoleIntegration diagnostic Nothing) (ReportedFinal usage) [] Nothing)
+    inspect sql =
+      orville setup $
+        O.executeAndDecode
+          O.SelectQuery
+          (RawSql.fromString sql)
+          (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.unboundedTextField "value")))
+    deadlocks = inspect "SELECT deadlocks::text AS value FROM pg_stat_database WHERE datname=current_database()"
+    blockedAdmission = inspect "SELECT a.pid::text AS value FROM pg_stat_activity a JOIN pg_stat_activity s ON s.pid=ANY(pg_blocking_pids(a.pid)) WHERE a.datname=current_database() AND a.query ILIKE '%provider_account%' AND s.query ILIKE '%invocation%' AND s.wait_event_type='Lock'"
+  before <- deadlocks
+  script fixture [(Planner, heldUntil working release failure)]
+  key <- started setup project unit
+  until' "engineering call started" (readIORef working)
+  let
+    holdInvocation = void (O.findFirstEntityBy DB.invocationTable (O.where_ (DB.invocationOfRun key) <> O.forRowLock (Expr.rowLockingClause Expr.updateStrength Nothing Nothing)))
+  holdingLock setup holdInvocation $ \letGo -> do
+    atomicModifyIORef' release (const (True, ()))
+    untilWithin 10 "settlement waiting on invocation" ((>= 1) <$> lockWaiters setup)
+    sent <- talkTo setup project "send" [("body", "How is it going?"), ("submission", "shared-hold")]
+    assertEqual "reply queued" 303 (replyStatus sent)
+    untilWithin 10 "admission behind settlement" (not . L.null <$> blockedAdmission)
+    letGo
+  run <- reaches setup key Attention
+  assertEqual "run usage charged once" 40 (E.runTokens run)
+  calls <- invocationsIn setup key
+  assertEqual "usage settled" [Just usage] (fmap E.invocationUsage calls)
+  assertBool "no outstanding reservation" (fmap E.invocationState calls == [E.InvocationSettled])
+  account <- theAccount setup
+  assertEqual "same account" [Just (DB.entityKey account)] (fmap E.invocationAccount calls)
+  incident <- maybe (assertFailure "incident lost") pure (S.accountIncident (DB.entity account))
+  notices <- orville setup (O.findEntitiesBy DB.noticeTable (O.where_ (O.fieldEquals DB.noticeRunField (Just key))))
+  assertBool "provider notice committed" (L.any (\n -> noticeKind n == NoticeProvider && T.isInfixOf diagnostic (noticeBody n)) (fmap DB.entity notices))
+  untilWithin 10 "reply observes incident" (T.isInfixOf incident . messageDetail . DB.entity <$> currentReply setup project)
+  waiting <- currentReply setup project
+  assertEqual "still waiting" (replyText ReplyWaiting) (stateIn waiting)
+  assertEqual "no reply reservation" [] =<< replyCalls setup waiting
+  assertEqual "no provider dispatch" [] =<< promptsTo fixture Conversation
+  assertEqual "neither transaction was a deadlock victim" before =<< deadlocks
+
 frozenPlan :: Assertion
 frozenPlan = withEngine $ \setup -> do
   (project, _) <- readyProject setup "Frozen"
@@ -4402,6 +4455,12 @@ planBounds = withEngine $ \setup -> do
     assertEqual "graph bound" (replyText (if n > 60 || degree > 20 then ReplyFailed else ReplyAnswered)) (stateIn response)
     assertEqual "valid 60 preserved" 60 . L.length . documentUnits . planDocument . DB.entity =<< planDraftOf setup project
 
+planningShot :: String -> IO Aeson.Value
+planningShot name = do
+  folder <- fromMaybe ".local/reset/screenshots" <$> lookupEnv "LOCKSTEP_SCREENSHOT_DIR"
+  createDirectoryIfMissing True folder
+  pure (Browser.step "screenshot" [Browser.str "path" (folder <> "/planning-" <> name <> ".png")])
+
 retainedFoundation :: Assertion
 retainedFoundation = withEngine $ \setup -> do
   (project, _) <- readyProject setup "Retained"
@@ -4431,7 +4490,31 @@ retainedFoundation = withEngine $ \setup -> do
   assertBool "no edges or revision change" (L.null (queueDependencies after) && queueRevision before == queueRevision after)
   assertEqual "intent unchanged" intent =<< intentOf setup project
   assertEqual "draft unchanged" (DB.entityKey revision) . DB.entityKey =<< planDraftOf setup project
-  assertEqual "approve only" 303 . replyStatus =<< planningDo setup project "approve-plan" (draftFieldsOf revision)
+  o <- owner setup
+  grant <- orville setup (mintLaunchGrant o)
+  preview <- planningShot "preview"
+  staged <- planningShot "staged"
+  let
+    str = Browser.str
+    open label path = Browser.step "open" [str "label" label, str "url" ("http://127.0.0.1:" <> show (servicePort service) <> path)]
+    waitFor label expression = Browser.step "wait_for" [str "label" label, str "expression" expression]
+    stageButton = "form[action$='/approve-plan'] button:not([formaction])"
+    center label selector = Browser.step "eval" [str "label" label, str "expression" ("document.querySelector(" <> show (selector :: String) <> ").scrollIntoView({block:'center'})")]
+  observed <-
+    Browser.drive
+      [ Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)]
+      , open "session" ("/session/new#" <> T.unpack grant)
+      , waitFor "signed_in" "location.hash === ''"
+      , open "plan" (projectPath project <> "/documents/plan")
+      , waitFor "blocked" "document.body.innerText.includes('Required work remains in Backlog: Foundation') && document.querySelector('button[formaction$=\"/approve-and-start\"]:disabled') && document.querySelector('form[action$=\"/approve-plan\"] button:not([formaction]):enabled')"
+      , center "preview" stageButton
+      , preview
+      , Browser.step "press" [str "selector" stageButton]
+      , waitFor "selected" "document.querySelectorAll('form[action$=\"/start-staged\"] input[name=unit]:checked').length === 2"
+      , center "staged" "form[action$='/start-staged']"
+      , staged
+      ]
+  for_ ["blocked", "selected"] $ \label -> assertEqual label (Just "true") (L.lookup label observed)
   dependent <- unitNamed service project "Feature"
   assertEqual "no calls" [] =<< promptsTo fixture Planner
   script fixture [(Planner, providerFailure "Review foundation")]
@@ -4702,6 +4785,7 @@ approveAndStart =
     assertBool "the stale form starts nothing" . L.null . queueUnits . viewQueue =<< loadView service project
     o <- owner setup
     grant <- orville setup (mintLaunchGrant o)
+    conversationShot <- planningShot "conversation"
     let
       browser = Browser.step
       str = Browser.str
@@ -4718,6 +4802,9 @@ approveAndStart =
         , waitFor "signed_in" "location.hash === ''"
         , open "talk" (projectPath project <> "/talk")
         , waitFor "current_plan" (query ".conversation-plan" <> ".innerText.includes('Add two numbers') && " <> query ".conversation-plan" <> ".textContent.includes('Verify the two-number sum.') && " <> query ".conversation-plan" <> ".textContent.includes('parse')")
+        , browser "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)]
+        , browser "eval" [str "label" "controls", str "expression" "document.querySelector('.conversation-plan').scrollIntoView({block:'center'})"]
+        , conversationShot
         , typeIn "#conversation-input" "Can you confirm?"
         , press "form.conversation-compose button[type=submit]"
         , waitFor "followup_visible" "document.querySelector('.conversation-working') !== null"

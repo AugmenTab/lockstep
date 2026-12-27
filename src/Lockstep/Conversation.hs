@@ -602,7 +602,7 @@ notResent asked why =
 takes in the same order: folder authorization first ('lockFolders': a change
 of folders is published either before this decision, so the gate sees it
 waiting, or after the invocation is recorded, so publication sees it running
-and defers), then the reply's row (a cancellation is decided before admission
+and defers), then the project snapshot and the reply's row (a cancellation is decided before admission
 or after it, never in between), then the account and the installation's gate
 at the claim itself ('admitGated'): a reply that waited for the account while
 Pause all was pressed is not sent. Admitted, it is being answered, with the
@@ -618,7 +618,12 @@ admitReply :: O.MonadOrville m => FilePath -> ProjectId -> MessageId -> Prepared
 admitReply stateDirectory project key prepared account record =
   O.withTransaction $ do
     lockFolders
-    lockProjectRow project
+    -- FOR SHARE excludes queue and basis writers (FOR UPDATE), but permits
+    -- the FK key-share check when settlement holds the account we need and
+    -- inserts a provider notice for this project. Admission never edits it.
+    void . O.findFirstEntityBy DB.projectTable $
+      O.where_ (O.fieldEquals (O.coerceField DB.entityIdField) project)
+        <> O.forRowLock (Expr.rowLockingClause Expr.shareStrength Nothing Nothing)
     current <- lockedMessage key
     case current of
       Just m
