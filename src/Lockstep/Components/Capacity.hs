@@ -86,7 +86,7 @@ a losing revision gets the current forms back with an explicit refusal.
 engineerActions :: ProjectId -> Engineer.Engineer -> Bool -> [DB.Entity Eng.Run] -> B.RelativeURL B.Get -> Maybe T.Text -> [Child grandparent]
 engineerActions project engineer writer runs origin problem =
   [ E.div
-      ([classes "actions engineer-controls", A.id key, A.customAttribute "aria-live" "polite"] <> swapAttributes <> polling)
+      ([classes "actions engineer-controls", A.id key, A.customAttribute "aria-live" "polite"] <> swapAttributes <> [hx "select-oob" related] <> polling)
       ( [pill (if working then "working" else "paused") status]
           <> [E.p [classes "setup-error", A.customAttribute "role" "alert"] [E.text reason] | Just reason <- [problem]]
           <> [E.span [classes "control-failure", A.hidden, A.customAttribute "role" "alert"] [E.text "No confirmation received. Refresh the controls and try again."]]
@@ -127,7 +127,7 @@ engineerActions project engineer writer runs origin problem =
     | otherwise = related
   polling
     | isJust problem = []
-    | otherwise = [hx "get" (Common.linkText origin), hx "trigger" "every 3s", hx "select-oob" related, hx "sync" "this:abort"]
+    | otherwise = [hx "get" (Common.linkText origin), hx "trigger" "every 3s", hx "sync" "this:abort"]
   act action kind label =
     let
       url = Common.engineeringLink project action

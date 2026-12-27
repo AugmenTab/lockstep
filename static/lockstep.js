@@ -288,15 +288,37 @@
       select: '#conversation-transcript', swap: 'outerHTML show:none ignoreTitle:true'});
   }
 
+  // Keep the entire reviewed form (including its original hidden fields).
+  // Check again on response in case typing started during the refresh GET.
+  function keepPlanningEdit(area) {
+    var dirty = Array.from(area.querySelectorAll('textarea, input:not([type=hidden]), select')).some(function (field) {
+      if (field.matches('[type=checkbox], [type=radio]')) { return field.checked !== field.defaultChecked; }
+      if (field.matches('select')) {
+        return Array.from(field.options).some(function (option, index) {
+          var initial = option.defaultSelected || (!index && !field.querySelector('[selected]'));
+          return option.selected !== initial;
+        });
+      }
+      return field.value !== field.defaultValue;
+    });
+    if (dirty) {
+      area.querySelector('.planning-status').textContent =
+        'Unsaved changes kept. Save or copy your edits, then reopen this section to review the latest changes.';
+    }
+    return dirty;
+  }
+
   function refreshView(view) {
     if (!view || !view.isConnected) { return; }
-    var move = view.querySelector('#move-form');
-    if (move) {
-      return htmx.ajax('GET', location.href, {source: move, target: '#board-feedback',
-        select: '#board-feedback', swap: 'outerHTML show:none ignoreTitle:true'});
+    var area = view.querySelector('.planning-area');
+    if (area && !keepPlanningEdit(area)) {
+      return htmx.ajax('GET', location.href, {source: area, target: '#content', select: '#content', swap: 'outerHTML show:none'});
     }
-    if (view.querySelector('.planning-area')) {
-      return htmx.ajax('GET', location.href, {target: '#content', select: '#content', swap: 'outerHTML show:none'});
+    // Reuse the active tab's controls and related queue/status targets.
+    var controls = view.querySelector('.engineer-controls');
+    if (controls) {
+      return htmx.ajax('GET', location.href, {source: controls, target: controls,
+        select: '#' + controls.id, swap: 'outerHTML show:none ignoreTitle:true'});
     }
   }
 
@@ -379,6 +401,10 @@
       return;
     }
     d.ignoreTitle = true;
+    if (target.id === 'content' && info.source.matches('.planning-area') && keepPlanningEdit(info.source)) {
+      d.shouldSwap = false;
+      return;
+    }
     if (target.id === 'talk-feedback') {
       if (info.dock !== dock) { d.shouldSwap = false; return; }
       incoming = new DOMParser().parseFromString(d.serverResponse, 'text/html');
@@ -469,7 +495,7 @@
       setTimeout(function () {
         if (info.capture) { delete lastSent['conversation-transcript']; }
         refreshThread(info.dock);
-        if (info.capture && info.dock.isConnected) { refreshView(workspace()); }
+        if (info.capture && xhrSucceeded(d.xhr) && info.dock.isConnected) { refreshView(workspace()); }
       }, 0);
     }
   });
