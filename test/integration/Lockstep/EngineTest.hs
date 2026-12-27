@@ -78,7 +78,7 @@ import Lockstep.Capacity
   , saveLimits
   , settleSignIn
   )
-import Lockstep.Conversation (ThreadView (..), loadThread)
+import Lockstep.Conversation (ThreadView (..), historyBefore, loadThread)
 import Lockstep.Data.Bard (Briefing (..), BriefingCover (..), BriefingState (..), Checkpoint (..), EventKind (..), ProjectEvent (..))
 import Lockstep.Data.CloneSource (cloneSourceToText)
 import Lockstep.Data.Conversation (Message (..), Proposal (..), ReplyState (..), Thread (..), replyOpen, replyStateText)
@@ -4405,6 +4405,14 @@ convertedPlan = withEngine $ \setup -> do
   script fixture [(Conversation, answering (engineerAnswer "Original breakdown" (fmap propose [1 .. 42])))]
   void (talkTo setup project "send" [("submission", "original"), ("body", "Suggest units")])
   source <- lastReply =<< replied setup project ProjectThread
+  let
+    replay action body = talkTo setup project action [("submission", "original"), ("body", body)]
+  assertEqual "immutable retry" 303 . replyStatus =<< replay "send" " Suggest units "
+  assertEqual "edited replay" 409 . replyStatus =<< replay "send" "Different"
+  assertEqual "different action" 409 . replyStatus =<< replay "ask-plan" "Suggest units"
+  script fixture [(Conversation, answering (engineerAnswer "Between answers" []))]
+  void (talkTo setup project "send" [("submission", "between"), ("body", "Intervening discussion")])
+  intervening <- replied setup project ProjectThread
   assertEqual "42 persisted suggestions" 42 (L.length (messageProposals (DB.entity source)))
   let
     convert = talkTo setup project "ask-plan" [("submission", "convert"), ("message", T.unpack (identityText (DB.entityKey source)))]
@@ -4412,7 +4420,14 @@ convertedPlan = withEngine $ \setup -> do
   pending <- lastReply =<< replied setup project ProjectThread
   assertEqual "requires approval" (replyText ReplyFailed) (stateIn pending)
   assertEqual "same submission" 303 . replyStatus =<< convert
-  assertEqual "no duplicate messages" 4 . L.length =<< replied setup project ProjectThread
+  original <- replied setup project ProjectThread
+  assertEqual "no duplicate messages" 6 (L.length original)
+  orville setup (O.executeVoid O.UpdateQuery (RawSql.fromString "UPDATE message SET thread_ordinal=NULL"))
+  legacy <- replied setup project ProjectThread
+  assertEqual "legacy order" (fmap DB.entityKey original) (fmap DB.entityKey legacy)
+  question <- maybe (assertFailure "missing conversion") pure (messageReplyTo (DB.entity pending))
+  history <- orville setup (historyBefore project ProjectThread question)
+  assertEqual "conversion history" (fmap (messageBody . DB.entity) intervening) (fmap snd history)
   approvesRequirements setup project "Pin tools, scaffold, build, test and package."
   script fixture [(Conversation, part 1 [scaffold]), (Conversation, part 2 [tools, item 3 "build" "First build" ["scaffold"], item 4 "test" "Verify build" ["build"], item 5 "release" "Package" ["test"], item 5 "notes" "Publish notes" []])]
   void (talkTo setup project "send-again" [("message", T.unpack (identityText (DB.entityKey pending)))])
@@ -4422,6 +4437,8 @@ convertedPlan = withEngine $ \setup -> do
   for_ ["Proposal 41", "Outcome 42", "verify 42", "Continue with part 2", identityText (DB.entityKey source)] $ \needle ->
     assertBool "source and continuation" (L.any (T.isInfixOf needle) prompts)
   draft <- planDraftOf setup project
+  mixed <- replied setup project ProjectThread
+  assertEqual "retry appended after legacy rows" (fmap DB.entityKey legacy <> [DB.entityKey result]) (fmap DB.entityKey mixed)
   assertEqual "assembled" 6 (L.length (documentUnits (planDocument (DB.entity draft))))
   rendered <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk")
   for_ ["Pin toolchain", "Create scaffold", "First build", "Omission", "Outcome 42"] $ \needle -> assertBool "rendered" (T.isInfixOf needle (replyBody rendered))

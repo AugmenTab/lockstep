@@ -87,7 +87,7 @@ tests =
     , testCase "the previous Lockstep's database is refused and left untouched" legacyDatabase
     , testCase "a migration that would drop or retype stored data is refused" destructiveMigration
     , testCase "an R3 database is upgraded keeping its runs, their usage and the Work Queue" r3Upgrade
-    , testCase "Phase B review: migrate 42 fixture units with only the two nullable additions" providerUpgrade
+    , testCase "Phase B review: migrate 42 fixture units with only the three nullable additions" providerUpgrade
     , testCase "an R4 database is upgraded keeping its conversation, plan, Inbox, runs and usage, with R5's additions at their defaults" r4Upgrade
     ]
 
@@ -458,6 +458,12 @@ providerUpgrade = do
     -- Reconstruct the pre-B schema on this throwaway database only.
     adminExecute admin database "ALTER TABLE engineer DROP COLUMN defaults"
     adminExecute admin database "ALTER TABLE provider_account DROP COLUMN incident"
+    adminExecute admin database "ALTER TABLE message DROP COLUMN thread_ordinal"
+    -- Clone only synthetic fixture rows. The human request cites the old
+    -- reply, and its cancelled answer and retry share the new timestamp.
+    adminExecute admin database "INSERT INTO message SELECT gen_random_uuid(), inserted_at + interval '1 minute', updated_at, project_id, thread_kind, unit_id, thread_run_id, author_kind, author_human_id, asked, 'Convert original', (SELECT id FROM message WHERE author_kind='engineer' AND reply_to_id IS NOT NULL), state, detail, basis, proposals, 'convert', false, finished_at, plan_id FROM message WHERE submission='plan-1'"
+    adminExecute admin database "INSERT INTO message SELECT gen_random_uuid(), inserted_at + interval '1 minute', updated_at, project_id, thread_kind, unit_id, thread_run_id, author_kind, author_human_id, asked, outcome, (SELECT id FROM message WHERE submission='convert'), outcome, detail, basis, proposals, NULL, false, finished_at, plan_id FROM message CROSS JOIN (VALUES ('cancelled'),('answered')) AS retry(outcome) WHERE author_kind='engineer' AND reply_to_id IS NOT NULL"
+    rowsOf pool "SELECT count(*)::text AS row FROM message WHERE body IN ('Convert original','cancelled','answered')" >>= (@?= [T.pack "3"])
     tables <- tableNames pool
     let
       snapshot = for tables $ \table ->
@@ -469,7 +475,7 @@ providerUpgrade = do
     tableNames pool >>= (@?= tables)
     for_ (L.zip tables before) $ \(table, old) -> do
       let
-        column = L.lookup (T.unpack table) [("engineer", "defaults"), ("provider_account", "incident")]
+        column = L.lookup (T.unpack table) [("engineer", "defaults"), ("provider_account", "incident"), ("message", "thread_ordinal")]
         relation = T.unpack table
         omit = maybe "" (\field -> " - '" <> field <> "'") column
       for_ column $ \field ->

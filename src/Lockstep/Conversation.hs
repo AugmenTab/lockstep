@@ -34,6 +34,7 @@ interrupted and is never sent again by itself: the person sends it again.
 module Lockstep.Conversation
   ( ThreadView (..)
   , loadThread
+  , historyBefore
   , threadOf
   , sendMessage
   , convertMessage
@@ -200,7 +201,14 @@ loadThread project thread = do
     byId = Map.fromList [(DB.entityKey m, m) | m <- messages]
     order m =
       let
-        parent = fromMaybe m (messageReplyTo (DB.entity m) >>= (`Map.lookup` byId))
+        -- A human conversion cites its source as provenance, not a parent.
+        parent
+          | EngineerAuthor <- messageAuthor (DB.entity m)
+          , Just key <- messageReplyTo (DB.entity m)
+          , Just prompt <- Map.lookup key byId
+          , HumanAuthor _ <- messageAuthor (DB.entity prompt) =
+              prompt
+          | otherwise = m
       in
         (messageOrdinal (DB.entity m), DB.entityInsertedAt parent, DB.entityKey parent, DB.entityKey m /= DB.entityKey parent, DB.entityInsertedAt m, DB.entityKey m)
   pure (ThreadView (L.sortOn order messages))
@@ -239,13 +247,18 @@ submitMessage human project thread asked source body submission
         already <- O.findFirstEntityBy DB.messageTable (O.where_ (O.fieldEquals DB.messageSubmissionField (Just submission)))
         existing <- threadMessages <$> loadThread project thread
         requirements <- approvedRequirements project
+        let
+          acceptedBody = if T.null (T.strip body) then "Propose an implementation plan from the approved requirements." else T.strip body
         case already of
           Just m
-            | messageProjectId (DB.entity m) == project
+            | messageAuthor (DB.entity m) == HumanAuthor human
+                && messageAsked (DB.entity m) == asked
+                && messageBody (DB.entity m) == acceptedBody
+                && messageProjectId (DB.entity m) == project
                 && messageThread (DB.entity m) == thread
                 && messageReplyTo (DB.entity m) == source ->
                 pure (Right (DB.entityKey m))
-            | otherwise -> pure (Left "The form is out of date. Reload the page and send it again.")
+            | otherwise -> pure (Left "That submission already recorded a different message. Check the conversation, then copy your draft and reopen the conversation to send it separately.")
           Nothing
             | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
                 pure (Left "The Engineer has not finished answering the last message. Wait for it, or cancel it.")
@@ -259,7 +272,7 @@ submitMessage human project thread asked source body submission
                       , messageThread = thread
                       , messageAuthor = HumanAuthor human
                       , messageAsked = asked
-                      , messageBody = if T.null (T.strip body) then "Propose an implementation plan from the approved requirements." else T.strip body
+                      , messageBody = acceptedBody
                       , messageReplyTo = source
                       , messageState = Nothing
                       , messageDetail = ""
