@@ -4658,12 +4658,15 @@ workspaceJourney = withEngine $ \setup -> do
     , evalStep "window.filterNode=document.querySelector('#queue-search');window.input=document.querySelector('#conversation-input');input.value='Keep this note';window.rev=document.querySelector('#move-form [name=queue_revision]').value;true"
     , click ".comm-context form.inline-form[action$='/add-work'] button"
     , check "individual" "document.querySelectorAll('.work-card').length===1 && document.querySelector('.conversation-plan [name=queue_revision]').value!==rev && document.querySelectorAll('.comm-context form.inline-form[action$=\"/add-work\"]').length===2"
+    , check "capture_settled" "!document.querySelector('#conversation-transcript.htmx-settling,#conversation-transcript.htmx-added,#conversation-dock .htmx-request')"
+    , evalStep "window.batchPosts=0;document.addEventListener('htmx:beforeRequest',e=>{if(e.detail.requestConfig.path.endsWith('/add-all'))batchPosts++});document.querySelector('form[action$=\"/add-all\"] button').scrollIntoView({block:'center'})"
     , click "form[action$='/add-all'] button"
+    , check "batch_sent_once" "batchPosts===1"
     , check "batch" "document.querySelectorAll('.work-card').length===3 && !document.querySelector('.comm-context form.inline-form[action$=\"/add-work\"]') && filterNode.isConnected && input.isConnected && input.value==='Keep this note'"
     , evalStep "document.querySelector('.comm-context').scrollIntoView({block:'center'})"
     , captured
     , click ".conversation-plan button:not([formaction])"
-    , check "stage" "document.querySelectorAll('.work-card').length===45 && !document.querySelector('.conversation-plan') && input.isConnected"
+    , check "stage" "batchPosts===1 && document.querySelectorAll('.work-card').length===45 && !document.querySelector('.conversation-plan') && input.isConnected"
     ]
   queue <- viewQueue <$> loadView service project
   let

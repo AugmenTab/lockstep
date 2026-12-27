@@ -418,6 +418,9 @@
         d.swapOverride = 'outerHTML show:none ignoreTitle:true';
         return;
       }
+      // Finish binding the new actions and restoring the reading position
+      // in the same turn. A delayed settle can scroll a button out from under a click.
+      d.swapOverride = 'outerHTML show:none ignoreTitle:true settle:0ms';
       var markup = transcriptMarkup(nextTranscript);
       if (!post && markup === lastSent[target.id]) { d.shouldSwap = false; return; }
       lastSent[target.id] = markup;
