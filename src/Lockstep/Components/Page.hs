@@ -80,7 +80,8 @@ renderPage =
 
 page :: Shell -> Maybe Drawer -> [E.ChildHTML E.Division E.Main] -> E.HTML
 page shell drawer content =
-  document (shellTitle shell) $
+  document
+    (shellTitle shell)
     [ E.div
         [A.class_ (HTML.Class (T.pack (if isJust (shellDock shell) then "app with-conversation" else "app")))]
         ( [ sidebar shell
