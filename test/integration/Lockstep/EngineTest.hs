@@ -216,6 +216,7 @@ tests =
     , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
     , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
     , testCase "Phase C review: real proposal and plan bounds" planBounds
+    , testCase "Phase D cross-thread plans and unsaved requirements survive dock actions" crossThreadPlans
     , testCase "Phase D workspace journey stages a reviewed chain, starts its first unit and stops" workspaceJourney
     , testCase "42 linked units stage together from one guided plan" completePlan
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
@@ -4620,6 +4621,91 @@ graphReview = withEngine $ \setup -> do
   assertEqual "original authority" previous =<< binding
   assertEqual "unselected retained Backlog" Backlog =<< columnOf setup second
 
+crossThreadPlans :: Assertion
+crossThreadPlans = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Notebook"
+  approvesRequirements setup project "Review and publish a notebook."
+  unit <- addUnit setup project "Review examples"
+  let
+    service = setupService setup
+    route = projectPath project
+    source = "/work/" <> T.unpack (identityText unit) <> "/talk"
+    plan title = answering (Aeson.object ["summary" Aeson..= ("One step" :: T.Text), "units" Aeson..= [planUnitJson "one" "1" title []]])
+    idea title = answering (engineerAnswer title [proposalJson "work" title "Check the sample text."])
+    check label expression = Browser.step "wait_for" [Browser.str "label" label, Browser.str "expression" expression, "timeout" Aeson..= (20 :: Int)]
+    click selector = Browser.step "press" [Browser.str "selector" selector]
+    evaluate expression = Browser.step "eval" [Browser.str "label" "setup", Browser.str "expression" expression]
+    open label path = Browser.step "open" [Browser.str "label" label, Browser.str "url" ("http://127.0.0.1:" <> show (servicePort service) <> path)]
+    typeIn selector value = Browser.step "type" [Browser.str "selector" selector, Browser.str "text" value]
+    send = click ".conversation-compose button:not([formaction])"
+    projectDock = "location.pathname==='" <> route <> "/talk' && q('#conversation-dock').dataset.thread===location.pathname && q('.conversation-head a').pathname==='" <> route <> "' && q('.tabs a:first-child.active')"
+    unitDock = "location.pathname==='" <> source <> "' && q('#conversation-dock').dataset.thread===location.pathname && q('.tabs .active').pathname.endsWith('/queue')"
+    kept = "edit.isConnected && edit.value==='Unsaved notebook requirements' && edit.selectionStart===2 && edit.selectionEnd===9 && edit.form.elements.draft.value===basis && edit.form.elements.edits.value===version"
+  script (setupFixture setup) [(Conversation, plan "Publish the notebook"), (Conversation, idea "Check spelling"), (Conversation, idea "Check the examples"), (Conversation, plan "Verify the examples")]
+  grant <- orville setup . mintLaunchGrant =<< owner setup
+  requestShot <- planningShot "project-request"
+  retained <- planningShot "unsaved"
+  converted <- planningShot "project-conversion"
+  void $
+    Browser.drive
+      [ Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)]
+      , open "session" ("/session/new#" <> T.unpack grant)
+      , check "signed" "location.pathname==='/' && !location.hash"
+      , open "unit" source
+      , evaluate "window.q=s=>document.querySelector(s);window.input=()=>q('#conversation-input');window.token=()=>input().form.elements.submission.value;window.old=token();document.addEventListener('htmx:beforeSend',function later(e){if(e.detail.elt===input().form){input().value='Check my examples';input().setSelectionRange(1,6);document.removeEventListener('htmx:beforeSend',later)}})"
+      , typeIn "#conversation-input" "Plan a notebook release"
+      , click ".conversation-compose button[formaction]"
+      , check "requested" (projectDock <> " && q('.mine').dataset.accepted===old && q('.conversation-plan').innerText.includes('Publish the notebook') && !input().value")
+      , requestShot
+      , evaluate "window.destination=token();true"
+      , click ".conversation-head a"
+      , check "closed" ("location.pathname==='" <> route <> "' && !q('#conversation-dock')")
+      , evaluate "history.back()"
+      , check "returned" projectDock
+      , evaluate "history.forward()"
+      , check "closed_again" "!q('#conversation-dock')"
+      , evaluate "history.back()"
+      , check "restored_project" (projectDock <> " && token()===destination")
+      , typeIn "#conversation-input" "Suggest an optional check"
+      , send
+      , check "project_sent" "q('.comm-context').innerText.includes('Check spelling') && !input().value && token()!==destination"
+      , typeIn "#conversation-input" "Project note"
+      , evaluate "history.back()"
+      , check "restored_unit" (unitDock <> " && input().value==='Check my examples' && input().selectionStart===1 && input().selectionEnd===6 && token()!==old && token()!==destination")
+      , send
+      , check "unit_sent" "q('.comm-context').innerText.includes('Check the examples') && !input().value"
+      , typeIn "#conversation-input" "Unrelated unit note"
+      , evaluate "window.unitToken=token();true"
+      , click "form[action$='/ask-plan'] button"
+      , check "converted" (projectDock <> " && input().value==='Project note' && q('.conversation-plan').innerText.includes('Verify the examples')")
+      , converted
+      , evaluate "history.back()"
+      , check "source_unchanged" (unitDock <> " && input().value==='Unrelated unit note' && token()===unitToken")
+      , evaluate "history.forward()"
+      , check "destination_unchanged" (projectDock <> " && input().value==='Project note'")
+      , click ".tabs a:nth-child(3)"
+      , check "requirements" "q('.doc-nav .active').pathname.endsWith('/requirements')"
+      , click ".planning-area form[action$='/save-requirements'] button"
+      , check "draft" "!!q('textarea.prd-text') && q('.conversation-plan') && !q('.htmx-settling')"
+      , typeIn "textarea.prd-text" "Unsaved notebook requirements"
+      , evaluate "window.edit=q('textarea.prd-text');edit.setSelectionRange(2,9);window.basis=edit.form.elements.draft.value;window.version=edit.form.elements.edits.value;window.previous=q('.conversation-plan').elements.queue_revision.value;true"
+      , click ".comm-context form.inline-form[action$='/add-work'] button"
+      , check "captured" (kept <> " && q('#talk-feedback').innerText.includes('Saved') && q('.planning-area .planning-status').innerText.includes('Unsaved') && q('.conversation-plan').elements.queue_revision.value!==previous")
+      , evaluate "window.stale=q('.conversation-plan');stale.elements.queue_revision.value=previous;stale.scrollIntoView({block:'center'})"
+      , click ".conversation-plan button[formaction]"
+      , check "refused" (kept <> " && !stale.isConnected && q('#talk-feedback').innerText.includes('out of date') && q('.conversation-plan').elements.queue_revision.value!==previous && input().value==='Project note'")
+      , retained
+      , Browser.step "errors" [Browser.str "label" "page_error"]
+      ]
+  sourceRows <- replied setup project (UnitThread unit)
+  projectRows <- replied setup project ProjectThread
+  assertEqual "one unit submission" 2 (L.length sourceRows)
+  assertEqual "plan, discussion and conversion" 6 (L.length projectRows)
+  answer <- lastReply sourceRows
+  assertEqual "conversion provenance" [Just (DB.entityKey answer)] [messageReplyTo m | m <- fmap DB.entity projectRows, isNothing (messageState m), isJust (messageReplyTo m)]
+  assertEqual "capture only" 2 . L.length . queueUnits . viewQueue =<< loadView service project
+  assertEqual "refusal starts nothing" [] =<< promptsTo (setupFixture setup) Planner
+
 workspaceJourney :: Assertion
 workspaceJourney = withEngine $ \setup -> do
   (project, _) <- readyProject setup "Field notes"
@@ -4938,6 +5024,7 @@ approveAndStart =
         , press ".conversation-plan button[formaction]"
         , waitFor "approved" "document.querySelector('.conversation-plan') === null && document.querySelectorAll('.work-card').length===2"
         , waitFor "still_here" "composer.isConnected && composer.value==='Draft for the next question' && location.pathname.endsWith('/queue')"
+        , waitFor "running_header" "!!document.querySelector('.engineer-controls form[action$=\"/engineering/stop\"]') && !document.querySelector('#project-status').innerText.includes('Not started')"
         , refreshedShot
         , browser "errors" [str "label" "page_error"]
         ]
