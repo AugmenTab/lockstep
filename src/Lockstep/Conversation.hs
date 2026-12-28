@@ -34,6 +34,7 @@ interrupted and is never sent again by itself: the person sends it again.
 module Lockstep.Conversation
   ( ThreadView (..)
   , loadThread
+  , historyBefore
   , threadOf
   , sendMessage
   , convertMessage
@@ -192,9 +193,25 @@ threadCondition project thread =
           ReviewThread u r -> O.andExpr (O.fieldEquals DB.messageUnitField (Just u)) (O.fieldEquals DB.messageThreadRunField (Just r))
 
 loadThread :: O.MonadOrville m => ProjectId -> Thread -> m ThreadView
-loadThread project thread =
-  ThreadView
-    <$> O.findEntitiesBy DB.messageTable (threadCondition project thread <> O.orderBy (O.orderByField DB.insertedAtField O.ascendingOrder))
+loadThread project thread = do
+  messages <- O.findEntitiesBy DB.messageTable (threadCondition project thread)
+  let
+    -- Legacy prompts and replies can share a transaction timestamp. Anchor
+    -- each reply to its prompt before ordering retries within that group.
+    byId = Map.fromList [(DB.entityKey m, m) | m <- messages]
+    order m =
+      let
+        -- A human conversion cites its source as provenance, not a parent.
+        parent
+          | EngineerAuthor <- messageAuthor (DB.entity m)
+          , Just key <- messageReplyTo (DB.entity m)
+          , Just prompt <- Map.lookup key byId
+          , HumanAuthor _ <- messageAuthor (DB.entity prompt) =
+              prompt
+          | otherwise = m
+      in
+        (messageOrdinal (DB.entity m), DB.entityInsertedAt parent, DB.entityKey parent, DB.entityKey m /= DB.entityKey parent, DB.entityInsertedAt m, DB.entityKey m)
+  pure (ThreadView (L.sortOn order messages))
 
 -- | Replies of the project still waiting or being answered.
 openReplies :: O.MonadOrville m => ProjectId -> m [DB.Entity Message]
@@ -230,10 +247,18 @@ submitMessage human project thread asked source body submission
         already <- O.findFirstEntityBy DB.messageTable (O.where_ (O.fieldEquals DB.messageSubmissionField (Just submission)))
         existing <- threadMessages <$> loadThread project thread
         requirements <- approvedRequirements project
+        let
+          acceptedBody = if T.null (T.strip body) then "Propose an implementation plan from the approved requirements." else T.strip body
         case already of
           Just m
-            | messageProjectId (DB.entity m) == project && messageReplyTo (DB.entity m) == source -> pure (Right (DB.entityKey m))
-            | otherwise -> pure (Left "The form is out of date. Reload the page and send it again.")
+            | messageAuthor (DB.entity m) == HumanAuthor human
+                && messageAsked (DB.entity m) == asked
+                && messageBody (DB.entity m) == acceptedBody
+                && messageProjectId (DB.entity m) == project
+                && messageThread (DB.entity m) == thread
+                && messageReplyTo (DB.entity m) == source ->
+                pure (Right (DB.entityKey m))
+            | otherwise -> pure (Left "That submission already recorded a different message. Check the conversation, then copy your draft and reload the page to send it separately.")
           Nothing
             | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
                 pure (Left "The Engineer has not finished answering the last message. Wait for it, or cancel it.")
@@ -247,7 +272,7 @@ submitMessage human project thread asked source body submission
                       , messageThread = thread
                       , messageAuthor = HumanAuthor human
                       , messageAsked = asked
-                      , messageBody = if T.null (T.strip body) then "Propose an implementation plan from the approved requirements." else T.strip body
+                      , messageBody = acceptedBody
                       , messageReplyTo = source
                       , messageState = Nothing
                       , messageDetail = ""
@@ -256,9 +281,10 @@ submitMessage human project thread asked source body submission
                       , messageSubmission = Just submission
                       , messageCancelRequested = False
                       , messageFinishedAt = Nothing
+                      , messageOrdinal = Just (fromIntegral (L.length existing) + 1)
                       , messagePlan = Nothing
                       }
-                waitingReply project thread asked (DB.entityKey sent)
+                waitingReply project thread asked (DB.entityKey sent) (L.length existing + 2)
                 pure (Right (DB.entityKey sent))
 
 -- | The project's row, locked: the lock for its conversation too, one change at a time.
@@ -273,8 +299,8 @@ records the plan draft as the request finds it, before anything is sent: the
 plan it proposes never replaces a draft the person changed since
 ('recordProposedPlan').
 -}
-waitingReply :: O.MonadOrville m => ProjectId -> Thread -> Asked -> MessageId -> m ()
-waitingReply project thread asked to = do
+waitingReply :: O.MonadOrville m => ProjectId -> Thread -> Asked -> MessageId -> Int -> m ()
+waitingReply project thread asked to ordinal = do
   seen <- draftSeen project
   O.insertEntity DB.messageTable $
     Message
@@ -294,6 +320,7 @@ waitingReply project thread asked to = do
       , messageSubmission = Nothing
       , messageCancelRequested = False
       , messageFinishedAt = Nothing
+      , messageOrdinal = Just (fromIntegral ordinal)
       , messagePlan = Nothing
       }
 
@@ -340,7 +367,7 @@ sendAgain project key =
                 | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
                     pure (Left "The Engineer has not finished answering the last message. Wait for it, or cancel it.")
                 | DB.entityKey lastOne == key -> do
-                    waitingReply project (messageThread (DB.entity m)) (messageAsked (DB.entity m)) to
+                    waitingReply project (messageThread (DB.entity m)) (messageAsked (DB.entity m)) to (L.length existing + 1)
                     pure (Right ())
               _ -> pure (Left "Only the last message of a conversation can be sent again.")
       _ -> pure (Left "That reply cannot be sent again.")

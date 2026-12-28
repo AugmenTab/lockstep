@@ -63,6 +63,7 @@ data Dock
   -- ^ this page, with the dock open
   , dockClose :: B.RelativeURL B.Get
   -- ^ the same page without it
+  , dockCaptured :: [(MessageId, Maybe Int32)]
   , dockMessages :: [DB.Entity Message]
   , dockSubmission :: T.Text
   -- ^ the message form's one-time key
@@ -79,7 +80,7 @@ data Dock
 conversationDock :: Dock -> E.ChildHTML E.Division E.Body
 conversationDock dock =
   E.aside
-    [classes "conversation-dock", A.id (elementId 'c' "onversation-dock"), ariaLabel (T.pack "Conversation with your Engineer")]
+    [classes "conversation-dock", A.customData (T.pack "close") (Common.linkText (dockClose dock)), A.customData (T.pack "thread") (Common.linkText (dockLink dock)), A.id (elementId 'c' "onversation-dock"), ariaLabel (T.pack "Conversation with your Engineer")]
     [ E.div
         [classes "conversation-head"]
         [ E.div [] [E.span [classes "label"] [E.text (dockProjectName dock)], E.h2 [] [E.text (T.pack "Your Engineer")]]
@@ -91,13 +92,13 @@ conversationDock dock =
         , E.strong [] [E.text (dockFocus dock)]
         , case dockThread dock of
             ProjectThread -> E.span [classes "small"] [E.text (T.pack "To talk about one Work Unit or result, use Discuss on it.")]
-            _ -> E.a [classes "small source-link", A.href (Common.projectTalkLink (dockProject dock))] [E.text (T.pack "Project conversation "), icon Arrow]
+            _ -> E.a [classes "small source-link", A.customData (T.pack "project-thread") T.empty, A.href (Common.projectTalkLink (dockProject dock))] [E.text (T.pack "Project conversation "), icon Arrow]
         , E.span [classes "small"] [E.text (T.pack "The Engineer reads the project as accepted last. What it proposes changes nothing until you add or approve it with the buttons under it.")]
         ]
     , transcript dock
-    , feedback "planning-status" (dockMessage dock)
+    , E.div [A.id (elementId 't' "alk-feedback")] [feedback "planning-status" (dockMessage dock)]
     , E.form
-        [hx "disabled-elt" (T.pack "find button[type=submit]"), classes "conversation-compose", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink (dockProject dock) SendAction)]
+        [hx "push-url" (T.pack "false"), hx "disabled-elt" (T.pack "find button[type=submit]"), classes "conversation-compose", hx "target" (T.pack "#conversation-transcript"), hx "select" (T.pack "#conversation-transcript"), hx "select-oob" (T.pack "#talk-feedback"), hx "swap" (T.pack "outerHTML show:none ignoreTitle:true"), hx "sync" (T.pack "#conversation-dock:queue all"), A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink (dockProject dock) SendAction)]
         ( threadFields (dockThread dock)
             <> [ hiddenField F.submissionField (dockSubmission dock)
                , E.label [classes "small", A.for (elementId 'c' "onversation-input")] [E.text (T.pack "Message your Engineer")]
@@ -130,13 +131,13 @@ threadFields thread =
 transcript :: Dock -> E.ChildHTML E.Aside grandparent
 transcript dock =
   E.div
-    ( [classes "conversation-transcript", A.id (elementId 'c' "onversation-transcript"), A.customAttribute (T.pack "aria-live") (T.pack "polite")]
+    ( [hx "sync" (T.pack "#conversation-dock:abort"), classes "conversation-transcript", A.id (elementId 'c' "onversation-transcript"), A.customAttribute (T.pack "aria-live") (T.pack "polite")]
         <> if waiting
           then
             [ hx "get" (Common.linkText (dockLink dock))
             , hx "select" (T.pack "#conversation-transcript")
             , hx "target" (T.pack "this")
-            , hx "swap" (T.pack "outerHTML")
+            , hx "swap" (T.pack "outerHTML show:none ignoreTitle:true")
             , hx "trigger" (T.pack "every 2s")
             ]
           else []
@@ -176,13 +177,13 @@ message dock lastKey entity =
   case messageAuthor m of
     HumanAuthor _ ->
       E.article
-        [classes "conversation-message mine"]
+        [classes "conversation-message mine", A.customData (T.pack "accepted") (fromMaybe T.empty (messageSubmission m)), A.customData (T.pack "message") (identityText key)]
         [ meta (T.pack "You") (if messageAsked m == AskedPlan then T.pack "Asked for a plan" else T.empty)
         , E.p [] [E.text (messageBody m)]
         , E.div
             [classes "capture-actions"]
             [ actionForm CaptureRequirementAction [hiddenField F.titleField (T.pack "From the conversation")] "+ Requirements draft"
-            , workForm Nothing "+ Work Unit" (firstLine (messageBody m)) (messageBody m) T.empty
+            , if captured Nothing then added else workForm Nothing "+ Work Unit" (firstLine (messageBody m)) (messageBody m) T.empty
             ]
         ]
     EngineerAuthor ->
@@ -245,7 +246,7 @@ message dock lastKey entity =
   -- The preview and version token come from the same draft row.
   planActions draft =
     E.form
-      [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "conversation-plan", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.planningLink project ApprovePlanAction)]
+      [hx "push-url" (T.pack "false"), hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "conversation-plan", hx "target" (T.pack "#talk-feedback"), hx "swap" (T.pack "none"), hx "sync" (T.pack "#conversation-dock:queue all"), A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.planningLink project ApprovePlanAction)]
       [ hiddenField F.confirmField (if dockPaused dock then T.pack "resume" else T.empty)
       , hiddenField F.revisionField (T.pack (show (dockIntentRevision dock)))
       , hiddenField F.queueRevisionField (T.pack (show (dockQueueRevision dock)))
@@ -284,7 +285,10 @@ message dock lastKey entity =
       HumanDoc -> T.pack " (human acceptance)"
   startLabel = if dockPaused dock then ", Resume & start" else " & start"
   workProposals =
-    [p | p <- messageProposals m, proposalKind p == ProposeWork]
+    [p | (i, p) <- L.zip [0 ..] (messageProposals m), proposalKind p == ProposeWork, not (captured (Just i))]
+  captured index = (key, index) `L.elem` dockCaptured dock
+  added :: E.ChildHTML E.Division grandparent
+  added = E.span [classes "small"] [E.text (T.pack "Already added to the queue")]
   addAll =
     [ E.div
         [classes "capture-actions"]
@@ -313,31 +317,35 @@ message dock lastKey entity =
       , maybe E.noElement (\a -> E.p [classes "small"] [E.text (T.pack "Acceptance: " <> a)]) (proposalAcceptance p)
       , E.div
           [classes "capture-actions"]
-          [ case proposalKind p of
-              ProposeRequirement -> actionForm CaptureRequirementAction [hiddenField F.proposalField (number index)] "+ Requirements draft"
-              ProposeDecision -> actionForm CaptureDecisionAction [hiddenField F.proposalField (number index)] "Record as agreed decision"
-              ProposeWork ->
-                actionForm
-                  AddStartWorkAction
-                  [ hiddenField F.proposalField (number index)
-                  , hiddenField F.titleField (proposalTitle p)
-                  , hiddenField F.bodyField (proposalText p)
-                  , hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))
-                  ]
-                  ("Add" <> startLabel)
-          , case proposalKind p of
-              ProposeWork -> actionForm AddWorkAction [hiddenField F.proposalField (number index), hiddenField F.titleField (proposalTitle p), hiddenField F.bodyField (proposalText p), hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))] "Add to Backlog"
-              _ -> E.noElement
-          , case proposalKind p of
-              ProposeWork -> workForm (Just index) "Edit, then add" (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
-              _ -> E.noElement
-          ]
+          ( if proposalKind p == ProposeWork && captured (Just (fromIntegral index))
+              then [added]
+              else
+                [ case proposalKind p of
+                    ProposeRequirement -> actionForm CaptureRequirementAction [hiddenField F.proposalField (number index)] "+ Requirements draft"
+                    ProposeDecision -> actionForm CaptureDecisionAction [hiddenField F.proposalField (number index)] "Record as agreed decision"
+                    ProposeWork ->
+                      actionForm
+                        AddStartWorkAction
+                        [ hiddenField F.proposalField (number index)
+                        , hiddenField F.titleField (proposalTitle p)
+                        , hiddenField F.bodyField (proposalText p)
+                        , hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))
+                        ]
+                        ("Add" <> startLabel)
+                , case proposalKind p of
+                    ProposeWork -> actionForm AddWorkAction [hiddenField F.proposalField (number index), hiddenField F.titleField (proposalTitle p), hiddenField F.bodyField (proposalText p), hiddenField F.acceptanceField (fromMaybe T.empty (proposalAcceptance p))] "Add to Backlog"
+                    _ -> E.noElement
+                , case proposalKind p of
+                    ProposeWork -> workForm (Just index) "Edit, then add" (proposalTitle p) (proposalText p) (fromMaybe T.empty (proposalAcceptance p))
+                    _ -> E.noElement
+                ]
+          )
       ]
   -- A small form of its own: the message, and what the action needs.
   reviewed = [hiddenField F.revisionField (T.pack (show (dockIntentRevision dock))), hiddenField F.queueRevisionField (T.pack (show (dockQueueRevision dock))), hiddenField F.confirmField (if dockPaused dock then T.pack "resume" else T.empty)]
   actionForm action extra label =
     E.form
-      [hx "disabled-elt" (T.pack "find button[type=submit]"), classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project action)]
+      ([hx "push-url" (T.pack "false"), hx "disabled-elt" (T.pack "find button[type=submit]"), classes "inline-form", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project action)] <> if action `L.elem` [CancelReplyAction, SendAgainAction, AskPlanAction] then [hx "target" (T.pack "#conversation-transcript"), hx "select" (T.pack "#conversation-transcript"), hx "select-oob" (T.pack "#talk-feedback"), hx "sync" (T.pack "#conversation-dock:queue all"), hx "swap" (T.pack "outerHTML show:none ignoreTitle:true")] else [hx "target" (T.pack "#talk-feedback"), hx "swap" (T.pack "none"), hx "sync" (T.pack "#conversation-dock:queue all")])
       ( threadFields (dockThread dock)
           <> reviewed
           <> [hiddenField F.messageField (identityText key)]
@@ -350,7 +358,7 @@ message dock lastKey entity =
       [A.customAttribute (T.pack "data-work-editor") (identityText key <> maybe T.empty (T.cons '-' . number) index)]
       [ E.summary [] [E.text (T.pack summary)]
       , E.form
-          [hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "plan-editor-fields", A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project AddWorkAction)]
+          [hx "push-url" (T.pack "false"), hx "disabled-elt" (T.pack "find button[type=submit], find button[formaction]"), classes "plan-editor-fields", hx "target" (T.pack "#talk-feedback"), hx "swap" (T.pack "none"), hx "sync" (T.pack "#conversation-dock:queue all"), A.customAttribute (T.pack "method") (T.pack "post"), A.action (Common.talkLink project AddWorkAction)]
           ( threadFields (dockThread dock)
               <> reviewed
               <> [hiddenField F.proposalField (number i) | i <- maybe [] pure index]

@@ -1,9 +1,8 @@
 {- | The application shell of prototype 07: navigation, the top bar with the
 breadcrumb and theme switch, the page's content and, when open, the drawer.
 
-Links and forms are ordinary HTML that work without JavaScript; htmx's boost
-swaps the body instead of reloading, and 4xx answers (a refused change, shown
-with its reason) are swapped too.
+Links and forms also work without JavaScript. Project tabs and controls select
+content inside the shell. Refusals use the same targets as successful changes.
 -}
 module Lockstep.Components.Page
   ( Shell (..)
@@ -28,7 +27,7 @@ import Text.Show (show)
 
 import Lockstep.Components.Attributes (ariaLabel, buttonType, classes, contentText, elementId)
 import Lockstep.Components.Icon (Icon (..), icon, logo)
-import Lockstep.Kernel.Identity (ProjectId)
+import Lockstep.Kernel.Identity (ProjectId (..), identityText)
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Static qualified as Static
 
@@ -72,7 +71,7 @@ data Drawer
   { drawerLabel :: T.Text
   , drawerClose :: B.RelativeURL B.Get
   , drawerWide :: Bool
-  , drawerContent :: [E.ChildHTML E.Aside E.Body]
+  , drawerContent :: [E.ChildHTML E.Aside E.Main]
   }
 
 renderPage :: E.HTML -> LBS.ByteString
@@ -81,20 +80,22 @@ renderPage =
 
 page :: Shell -> Maybe Drawer -> [E.ChildHTML E.Division E.Main] -> E.HTML
 page shell drawer content =
-  document (shellTitle shell) $
+  document
+    (shellTitle shell)
     [ E.div
         [A.class_ (HTML.Class (T.pack (if isJust (shellDock shell) then "app with-conversation" else "app")))]
         ( [ sidebar shell
           , E.main
-              [A.class_ (HTML.Class (T.pack "main"))]
-              [ topbar shell
-              , E.div [classes "content", A.id (elementId 'c' "ontent")] content
-              ]
+              ([classes "main", A.id (elementId 'w' "orkspace")] <> [A.customData (T.pack "project") (identityText project) | ActiveProject project <- [shellActive shell]])
+              ( [ topbar shell
+                , E.div [classes "content", A.id (elementId 'c' "ontent")] content
+                ]
+                  <> maybe [] drawerElements drawer
+              )
           ]
             <> maybe [] pure (shellDock shell)
         )
     ]
-      <> maybe [] drawerElements drawer
 
 -- | A page outside the application shell (opening a session, a session that ended).
 bareDocument :: T.Text -> [E.ChildHTML E.Body E.Html] -> E.HTML
@@ -135,7 +136,7 @@ inline styles).
 htmxConfig :: T.Text
 htmxConfig =
   T.pack
-    "{\"includeIndicatorStyles\":false,\"responseHandling\":[{\"code\":\"204\",\"swap\":false},{\"code\":\"[23]..\",\"swap\":true},{\"code\":\"4..\",\"swap\":true,\"error\":false},{\"code\":\"...\",\"swap\":false,\"error\":true}]}"
+    "{\"historyCacheSize\":0,\"includeIndicatorStyles\":false,\"responseHandling\":[{\"code\":\"204\",\"swap\":false},{\"code\":\"[23]..\",\"swap\":true},{\"code\":\"4..\",\"swap\":true,\"error\":false},{\"code\":\"...\",\"swap\":false,\"error\":true}]}"
 
 sidebar :: Shell -> E.ChildHTML E.Division E.Body
 sidebar shell =
@@ -205,7 +206,7 @@ topbar shell =
             , A.customAttribute (T.pack "_") (T.pack "on click toggle .visible on #side")
             ]
             [E.text (T.pack "\9776")]
-            : crumbs (shellCrumbs shell)
+            : crumbs (shellActive shell) (shellCrumbs shell)
         )
     , E.div
         [classes "top-right"]
@@ -220,14 +221,21 @@ topbar shell =
         ]
     ]
 
-crumbs :: [T.Text] -> [E.ChildHTML E.Division E.Header]
-crumbs items =
+crumbs :: Active -> [T.Text] -> [E.ChildHTML E.Division E.Header]
+crumbs active items =
   case items of
     [] -> []
     [lastItem] -> [E.strong [] [E.text lastItem]]
-    item : rest -> E.span [] [E.text item] : icon Arrow : crumbs rest
+    item : rest ->
+      let
+        link = case active of
+          ActiveSettings -> Common.settingsLink
+          ActiveProject project | item /= T.pack "Projects" -> Common.projectLink project
+          _ -> Common.homeLink
+      in
+        E.a [A.href link] [E.text item] : icon Arrow : crumbs active rest
 
-drawerElements :: Drawer -> [E.ChildHTML E.Body E.Html]
+drawerElements :: Drawer -> [E.ChildHTML E.Main E.Division]
 drawerElements drawer =
   [ E.a [classes "drawer-mask open", A.href (drawerClose drawer), ariaLabel (T.pack "Close details"), A.tabindex HTML.NotReachable] []
   , E.aside

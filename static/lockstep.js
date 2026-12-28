@@ -43,6 +43,8 @@
       var count = column.querySelector('.column-count');
       if (count) { count.textContent = visible === cards.length ? String(cards.length) : visible + '/' + cards.length; }
     });
+    var heading = document.getElementById('queue-total');
+    if (heading) { heading.textContent = total + ' work units'; }
     var summary = document.getElementById('queue-count');
     if (summary) { summary.textContent = shown + ' of ' + total + ' work units'; }
   }
@@ -66,7 +68,8 @@
     // htmx fixes a boosted form's address when it first sees the form, so the
     // card's own address is given to it here; without htmx the form posts normally.
     if (window.htmx) {
-      htmx.ajax('POST', card.dataset.moveUrl, { source: form, target: 'body', swap: 'innerHTML' });
+      delete lastSent['queue-state'];
+      htmx.ajax('POST', card.dataset.moveUrl, { source: form, target: '#board-feedback', select: '#board-feedback', swap: 'outerHTML show:none ignoreTitle:true' });
     } else {
       form.submit();
     }
@@ -175,6 +178,164 @@
     });
   });
 
+  // Text and selections belong to the mounted form, never shared storage.
+  var sending = new WeakMap();
+  document.addEventListener('keydown', function (event) {
+    var input = event.target;
+    if (input.id !== 'conversation-input' || event.isComposing || event.keyCode === 229) { return; }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat && !sending.has(input.form)) {
+        input.form.requestSubmit(input.form.querySelector('button[type=submit]'));
+      }
+    } else if (event.key === 'ArrowUp' && !input.value) {
+      var previous = input.closest('#conversation-dock').querySelectorAll('.mine > p');
+      if (previous.length) {
+        event.preventDefault();
+        input.value = previous[previous.length - 1].textContent;
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    }
+  });
+
+  var drafts = new Map();
+  var requests = new WeakMap();
+  var navigation = 0;
+  var traversal = null;
+
+  function currentDock() { return document.getElementById('conversation-dock'); }
+  function workspace() { return document.getElementById('workspace'); }
+  function feedback(text) {
+    var panel = document.getElementById('talk-feedback');
+    if (panel) { panel.setAttribute('role', 'status'); panel.textContent = text; }
+  }
+
+  function saveDraft(dock) {
+    if (!dock) { return; }
+    var input = dock.querySelector('textarea#conversation-input');
+    drafts.set(dock.dataset.thread, {
+      text: input.value, start: input.selectionStart, end: input.selectionEnd,
+      direction: input.selectionDirection, top: input.scrollTop,
+      token: input.form.dataset.consumed ? null : input.form.elements.submission.value
+    });
+  }
+
+  function restoreDraft(dock) {
+    if (!dock) { return; }
+    var saved = drafts.get(dock.dataset.thread);
+    if (!saved) { return; }
+    var input = dock.querySelector('#conversation-input');
+    input.value = saved.text;
+    // A confirmed cross-thread plan consumed the old source token. Keep
+    // the newly rendered source form's own token when restoring its text.
+    if (saved.token) { input.form.elements.submission.value = saved.token; }
+    input.setSelectionRange(saved.start, saved.end, saved.direction);
+    input.scrollTop = saved.top;
+    drafts.delete(dock.dataset.thread);
+  }
+
+  // HTMX stamps the previous history entry before pushing the next URL.
+  // Remember only its thread route, never form values or rendered HTML.
+  function rememberRoute() {
+    var dock = currentDock();
+    history.replaceState(Object.assign({}, history.state, {
+      workspaceThread: dock ? dock.dataset.thread : null
+    }), '', location.href);
+  }
+  document.addEventListener('htmx:beforeHistoryUpdate', rememberRoute);
+  document.addEventListener('DOMContentLoaded', rememberRoute);
+  window.addEventListener('popstate', async function (event) {
+    if (!window.htmx || !event.state || !('workspaceThread' in event.state)) { return; }
+    event.stopImmediatePropagation();
+    var url = location.href;
+    var thread = event.state.workspaceThread;
+    var dock = currentDock();
+    var visit = traversal = { thread: thread };
+    try {
+      if (thread && (!dock || dock.dataset.thread !== thread) && location.pathname !== thread) {
+        await htmx.ajax('GET', thread, {target: 'body', swap: 'innerHTML show:none'});
+      }
+      if (visit === traversal && location.href === url) {
+        await htmx.ajax('GET', url, {target: 'body', swap: 'innerHTML show:none'});
+      }
+    } finally {
+      if (visit === traversal) { traversal = null; }
+    }
+  }, true);
+
+  document.addEventListener('htmx:beforeRequest', function (event) {
+    var d = event.detail;
+    var source = d.elt;
+    var dock = currentDock();
+    var moving = d.target === document.body;
+    if (moving) {
+      navigation++;
+      if (d.boosted) { traversal = null; }
+    }
+    var info = { source: source, dock: dock, view: workspace(), navigation: navigation,
+      closing: !!source.closest('.conversation-head a') || (traversal && !traversal.thread) };
+    requests.set(d.xhr, info);
+    if (!source.matches('.conversation-compose')) { return; }
+    if (sending.has(source)) { event.preventDefault(); feedback('Still waiting for confirmation.'); return; }
+    info.text = source.elements.body.value;
+    info.token = source.elements.submission.value;
+    sending.set(source, info);
+    d.xhr.addEventListener('loadend', function () { sending.delete(source); });
+  });
+
+  function refreshThread(dock) {
+    if (!dock || !dock.isConnected) { return; }
+    var transcript = dock.querySelector('#conversation-transcript');
+    return htmx.ajax('GET', dock.dataset.thread, {source: transcript, target: transcript,
+      select: '#conversation-transcript', swap: 'outerHTML show:none ignoreTitle:true'});
+  }
+
+  // Keep the entire reviewed form (including its original hidden fields).
+  // Check again on response in case typing started during the refresh GET.
+  function keepPlanningEdit(area) {
+    var dirty = Array.from(area.querySelectorAll('textarea, input:not([type=hidden]), select')).some(function (field) {
+      if (field.matches('[type=checkbox], [type=radio]')) { return field.checked !== field.defaultChecked; }
+      if (field.matches('select')) {
+        return Array.from(field.options).some(function (option, index) {
+          var initial = option.defaultSelected || (!index && !field.querySelector('[selected]'));
+          return option.selected !== initial;
+        });
+      }
+      return field.value !== field.defaultValue;
+    });
+    if (dirty) {
+      area.querySelector('.planning-status').textContent =
+        'Unsaved changes kept. Save or copy your edits, then reopen this section to review the latest changes.';
+    }
+    return dirty;
+  }
+
+  function refreshView(view) {
+    if (!view || !view.isConnected) { return; }
+    var area = view.querySelector('.planning-area');
+    if (area && !keepPlanningEdit(area)) {
+      return htmx.ajax('GET', location.href, {source: area, target: '#content', select: '#content', swap: 'outerHTML show:none'});
+    }
+    // Reuse the active tab's controls and related queue/status targets.
+    var controls = view.querySelector('.engineer-controls');
+    if (controls) {
+      return htmx.ajax('GET', location.href, {source: controls, target: controls,
+        select: '#' + controls.id, swap: 'outerHTML show:none ignoreTitle:true'});
+    }
+  }
+
+  // Compare immutable server controls and content, ignoring only volatile
+  // conversion nonces, the elapsed clock and HTMX's transient CSS classes.
+  function transcriptMarkup(node) {
+    var copy = node.cloneNode(true);
+    copy.querySelectorAll('[name=submission]').forEach(function (field) { field.removeAttribute('value'); });
+    copy.querySelectorAll('[data-elapsed]').forEach(function (clock) { clock.textContent = ''; });
+    copy.classList.remove('htmx-request', 'htmx-swapping', 'htmx-added', 'htmx-settling');
+    return copy.outerHTML;
+  }
+
+  function xhrSucceeded(xhr) { return xhr.status >= 200 && xhr.status < 300; }
+
   var lastSent = {};
 
   function remember(root) {
@@ -183,7 +344,7 @@
     if (root.querySelectorAll) { root.querySelectorAll('[hx-trigger^="every"][id]').forEach(function (p) { parts.push(p); }); }
     var queue = root.querySelector('#queue-state');
     if (queue) { parts.push(queue); }
-    parts.forEach(function (p) { lastSent[p.id] = p.outerHTML; });
+    parts.forEach(function (p) { lastSent[p.id] = p.id === 'conversation-transcript' ? transcriptMarkup(p) : p.outerHTML; });
   }
 
   // Compare server markup, never Sortable's attributes or filtered columns.
@@ -193,7 +354,8 @@
     var next = event.detail.fragment.firstElementChild;
     if (!target || !next || !target.id) { return; }
     if (target.id === 'queue-state') {
-      if (draggingCard || lastSent[target.id] === next.outerHTML) {
+      var revision = function (root) { return Number(root.querySelector('[name=queue_revision]').value); };
+      if (draggingCard || revision(next) < revision(target) || lastSent[target.id] === next.outerHTML) {
         event.detail.shouldSwap = false;
         return;
       }
@@ -215,6 +377,97 @@
 
   document.addEventListener('htmx:beforeSwap', function (event) {
     var target = event.detail.target;
+    if (!target || !target.isConnected) { event.detail.shouldSwap = false; return; }
+    var d = event.detail;
+    var request = d.requestConfig;
+    var info = requests.get(d.xhr);
+    if (!info || !d.shouldSwap) { return; }
+    var dock = currentDock();
+    var post = request.verb === 'post';
+    var ok = xhrSucceeded(d.xhr);
+    var incoming;
+    if (target === document.body) {
+      if (navigation !== info.navigation || info.view !== workspace()) { d.shouldSwap = false; return; }
+      incoming = new DOMParser().parseFromString(d.serverResponse, 'text/html');
+      var nextView = incoming.getElementById('workspace');
+      var nextDock = incoming.getElementById('conversation-dock');
+      if (info.view && !info.closing && nextView && nextView.dataset.project &&
+          nextView.dataset.project === info.view.dataset.project &&
+          (!nextDock || (dock && nextDock.dataset.thread === dock.dataset.thread))) {
+        d.target = info.view;
+        d.selectOverride = '#workspace';
+        d.swapOverride = 'outerHTML show:none';
+      } else {
+        saveDraft(dock);
+      }
+      return;
+    }
+    d.ignoreTitle = true;
+    if (target.id === 'content' && info.source.matches('.planning-area') && keepPlanningEdit(info.source)) {
+      d.shouldSwap = false;
+      return;
+    }
+    if (target.id === 'talk-feedback') {
+      if (info.dock !== dock) { d.shouldSwap = false; return; }
+      incoming = new DOMParser().parseFromString(d.serverResponse, 'text/html');
+      info.capture = true;
+      var result = incoming.querySelector('#talk-feedback [role=alert], .planning-status.error, #talk-feedback [role=status]');
+      feedback(result && result.textContent || (ok ? 'Saved. Review the updated work.' : 'Change refused. Review the refreshed controls.'));
+      return;
+    }
+    if (target.id === 'conversation-transcript') {
+      if (!dock || dock !== info.dock || !dock.contains(target)) { d.shouldSwap = false; return; }
+      incoming = new DOMParser().parseFromString(d.serverResponse, 'text/html');
+      var other = incoming.getElementById('conversation-dock');
+      var nextTranscript = incoming.getElementById('conversation-transcript');
+      var switchPlan = post && ok && request.path.endsWith('/ask-plan');
+      if (!other || !nextTranscript || (other.dataset.thread !== dock.dataset.thread && !switchPlan)) {
+        d.shouldSwap = false;
+        if (post) { feedback('No confirmation received. Check the conversation and retry.'); }
+        return;
+      }
+      var crossing = other.dataset.thread !== dock.dataset.thread;
+      var projectLink = dock.querySelector('a[data-project-thread]');
+      if (crossing && (!projectLink || projectLink.pathname !== other.dataset.thread)) {
+        d.shouldSwap = false;
+        feedback('Check the project conversation for the requested plan.');
+        return;
+      }
+      if (ok && (info.token || crossing)) {
+        var submitted = info.token || info.source.elements.submission.value;
+        var accepted = Array.from(nextTranscript.querySelectorAll('.mine[data-message]')).some(function (row) {
+          return row.dataset.accepted === submitted;
+        });
+        var token = other.querySelector('.conversation-compose [name=submission]');
+        if (!accepted || !token || info.source.elements.submission.value !== submitted ||
+            (info.token && sending.get(info.source) !== info)) {
+          d.shouldSwap = false;
+          feedback('Send not confirmed. Check the conversation and retry.');
+          return;
+        }
+        if (info.token) {
+          if (crossing) { info.source.dataset.consumed = 'true'; }
+          else { info.source.elements.submission.value = token.value; }
+          if (info.source.elements.body.value === info.text) { info.source.elements.body.value = ''; }
+        }
+      }
+      if (crossing) {
+        // Follow the ordinary boosted link. Its workspace swap records the
+        // source draft, pushes the project URL and installs the right close link.
+        d.shouldSwap = false;
+        projectLink.click();
+        return;
+      }
+      // Finish binding the new actions and restoring the reading position
+      // in the same turn. A delayed settle can scroll a button out from under a click.
+      d.swapOverride = 'outerHTML show:none ignoreTitle:true settle:0ms';
+      var markup = transcriptMarkup(nextTranscript);
+      if (!post && markup === lastSent[target.id]) { d.shouldSwap = false; return; }
+      lastSent[target.id] = markup;
+      keptEditors = captureEditors(target);
+      keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
+      return;
+    }
     var trigger = target && target.getAttribute && target.getAttribute('hx-trigger');
     if (!trigger || trigger.indexOf('every') !== 0 || !target.id) { return; }
     var page = new DOMParser().parseFromString(event.detail.serverResponse || '', 'text/html');
@@ -231,10 +484,6 @@
     }
     // What the server sent, not the page's copy: htmx marks the page's copy while it works.
     if (next) { lastSent[target.id] = next.outerHTML; }
-    if (target.id === 'conversation-transcript') {
-      keptEditors = captureEditors(target);
-      keptScroll = { atEnd: target.scrollHeight - target.scrollTop - target.clientHeight < 40, top: target.scrollTop };
-    }
   });
 
   // A failed request has no server fragment to convey its outcome.
@@ -247,35 +496,33 @@
     }
   });
 
-  // A boosted capture or approval can replace the workspace. Keep only
-  // unsent text in this tab, keyed by the project and conversation thread.
-  // Never restore old revision fields or a submitted request token.
-  var unsent = new Map();
-  function threadKey(form) {
-    return JSON.stringify([form.action, form.elements.unit && form.elements.unit.value,
-      form.elements.run && form.elements.run.value]);
-  }
-  document.addEventListener('htmx:beforeSwap', function (event) {
-    var detail = event.detail;
-    if (detail.target !== document.body || !detail.shouldSwap) { return; }
-    var form = document.querySelector('form.conversation-compose');
-    if (!form) { return; }
-    var source = detail.requestConfig.elt;
-    var submitted = source && (source === form || form.contains(source));
-    var key = threadKey(form);
-    var text = form.elements.body.value;
-    if (!text || (submitted && detail.xhr.status < 400)) {
-      unsent.delete(key);
-    } else {
-      unsent.set(key, text);
+  document.addEventListener('htmx:afterRequest', function (event) {
+    var d = event.detail;
+    var info = requests.get(d.xhr);
+    if (!info || !info.dock || info.dock !== currentDock() || d.requestConfig.verb !== 'post') { return; }
+    requests.delete(d.xhr);
+    if (d.failed && info.dock.contains(info.source)) {
+      feedback('No confirmation received. Check the conversation before retrying.');
+    }
+    if (info.capture || d.target.matches('.engineer-controls') ||
+        d.target.id === 'board-feedback' || info.source.closest('.planning-area') || d.failed) {
+      setTimeout(function () {
+        if (info.capture) { delete lastSent['conversation-transcript']; }
+        refreshThread(info.dock);
+        if (info.capture && xhrSucceeded(d.xhr) && info.dock.isConnected) { refreshView(workspace()); }
+      }, 0);
     }
   });
+
   document.addEventListener('htmx:afterSwap', function (event) {
-    if (event.detail.target !== document.body) { return; }
-    var form = document.querySelector('form.conversation-compose');
-    if (!form) { return; }
-    var text = unsent.get(threadKey(form));
-    if (text && !form.elements.body.value) { form.elements.body.value = text; }
+    var target = event.detail.target;
+    if (!target || (target !== document.body && target.id !== 'workspace' && target.id !== 'conversation-dock')) { return; }
+    var dock = currentDock();
+    if (target.id !== 'workspace') { restoreDraft(dock); }
+    if (dock) {
+      dock.querySelector('.conversation-head a').href = location.pathname === dock.dataset.thread ? dock.dataset.close : location.href;
+    }
+    rememberRoute();
   });
 
   // The conversation keeps its newest message in view, unless the person
@@ -353,6 +600,7 @@
   document.addEventListener('htmx:load', function (event) {
     // A new page (a followed link or a sent form): only its own parts are remembered.
     if (event.target === document.body) { lastSent = {}; remember(document.body); }
+    if (event.target.id === 'workspace') { remember(event.target); }
     loaded(event.target);
   });
   // The page as the server sent it, before anything here changes it.

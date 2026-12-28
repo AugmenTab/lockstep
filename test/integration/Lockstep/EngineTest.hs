@@ -78,7 +78,7 @@ import Lockstep.Capacity
   , saveLimits
   , settleSignIn
   )
-import Lockstep.Conversation (ThreadView (..), loadThread)
+import Lockstep.Conversation (ThreadView (..), historyBefore, loadThread)
 import Lockstep.Data.Bard (Briefing (..), BriefingCover (..), BriefingState (..), Checkpoint (..), EventKind (..), ProjectEvent (..))
 import Lockstep.Data.CloneSource (cloneSourceToText)
 import Lockstep.Data.Conversation (Message (..), Proposal (..), ReplyState (..), Thread (..), replyOpen, replyStateText)
@@ -216,6 +216,8 @@ tests =
     , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
     , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
     , testCase "Phase C review: real proposal and plan bounds" planBounds
+    , testCase "Phase D cross-thread plans and unsaved requirements survive dock actions" crossThreadPlans
+    , testCase "Phase D workspace journey stages a reviewed chain, starts its first unit and stops" workspaceJourney
     , testCase "42 linked units stage together from one guided plan" completePlan
     , testCase "R4: a plan proposed from the approved requirements is queued only on approval, with its prerequisites; a revision amends the linked units without duplicating them" plansIntoTheQueue
     , testCase "R4: the Inbox answers a question bound to its moment, keeps each person's read state, and records the answer" inboxAnswers
@@ -4405,6 +4407,14 @@ convertedPlan = withEngine $ \setup -> do
   script fixture [(Conversation, answering (engineerAnswer "Original breakdown" (fmap propose [1 .. 42])))]
   void (talkTo setup project "send" [("submission", "original"), ("body", "Suggest units")])
   source <- lastReply =<< replied setup project ProjectThread
+  let
+    replay action body = talkTo setup project action [("submission", "original"), ("body", body)]
+  assertEqual "immutable retry" 303 . replyStatus =<< replay "send" " Suggest units "
+  assertEqual "edited replay" 409 . replyStatus =<< replay "send" "Different"
+  assertEqual "different action" 409 . replyStatus =<< replay "ask-plan" "Suggest units"
+  script fixture [(Conversation, answering (engineerAnswer "Between answers" []))]
+  void (talkTo setup project "send" [("submission", "between"), ("body", "Intervening discussion")])
+  intervening <- replied setup project ProjectThread
   assertEqual "42 persisted suggestions" 42 (L.length (messageProposals (DB.entity source)))
   let
     convert = talkTo setup project "ask-plan" [("submission", "convert"), ("message", T.unpack (identityText (DB.entityKey source)))]
@@ -4412,7 +4422,14 @@ convertedPlan = withEngine $ \setup -> do
   pending <- lastReply =<< replied setup project ProjectThread
   assertEqual "requires approval" (replyText ReplyFailed) (stateIn pending)
   assertEqual "same submission" 303 . replyStatus =<< convert
-  assertEqual "no duplicate messages" 4 . L.length =<< replied setup project ProjectThread
+  original <- replied setup project ProjectThread
+  assertEqual "no duplicate messages" 6 (L.length original)
+  orville setup (O.executeVoid O.UpdateQuery (RawSql.fromString "UPDATE message SET thread_ordinal=NULL"))
+  legacy <- replied setup project ProjectThread
+  assertEqual "legacy order" (fmap DB.entityKey original) (fmap DB.entityKey legacy)
+  question <- maybe (assertFailure "missing conversion") pure (messageReplyTo (DB.entity pending))
+  history <- orville setup (historyBefore project ProjectThread question)
+  assertEqual "conversion history" (fmap (messageBody . DB.entity) intervening) (fmap snd history)
   approvesRequirements setup project "Pin tools, scaffold, build, test and package."
   script fixture [(Conversation, part 1 [scaffold]), (Conversation, part 2 [tools, item 3 "build" "First build" ["scaffold"], item 4 "test" "Verify build" ["build"], item 5 "release" "Package" ["test"], item 5 "notes" "Publish notes" []])]
   void (talkTo setup project "send-again" [("message", T.unpack (identityText (DB.entityKey pending)))])
@@ -4422,6 +4439,8 @@ convertedPlan = withEngine $ \setup -> do
   for_ ["Proposal 41", "Outcome 42", "verify 42", "Continue with part 2", identityText (DB.entityKey source)] $ \needle ->
     assertBool "source and continuation" (L.any (T.isInfixOf needle) prompts)
   draft <- planDraftOf setup project
+  mixed <- replied setup project ProjectThread
+  assertEqual "retry appended after legacy rows" (fmap DB.entityKey legacy <> [DB.entityKey result]) (fmap DB.entityKey mixed)
   assertEqual "assembled" 6 (L.length (documentUnits (planDocument (DB.entity draft))))
   rendered <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk")
   for_ ["Pin toolchain", "Create scaffold", "First build", "Omission", "Outcome 42"] $ \needle -> assertBool "rendered" (T.isInfixOf needle (replyBody rendered))
@@ -4602,6 +4621,172 @@ graphReview = withEngine $ \setup -> do
   assertEqual "original authority" previous =<< binding
   assertEqual "unselected retained Backlog" Backlog =<< columnOf setup second
 
+crossThreadPlans :: Assertion
+crossThreadPlans = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Notebook"
+  approvesRequirements setup project "Review and publish a notebook."
+  unit <- addUnit setup project "Review examples"
+  let
+    service = setupService setup
+    route = projectPath project
+    source = "/work/" <> T.unpack (identityText unit) <> "/talk"
+    plan title = answering (Aeson.object ["summary" Aeson..= ("One step" :: T.Text), "units" Aeson..= [planUnitJson "one" "1" title []]])
+    idea title = answering (engineerAnswer title [proposalJson "work" title "Check the sample text."])
+    check label expression = Browser.step "wait_for" [Browser.str "label" label, Browser.str "expression" expression, "timeout" Aeson..= (20 :: Int)]
+    click selector = Browser.step "press" [Browser.str "selector" selector]
+    evaluate expression = Browser.step "eval" [Browser.str "label" "setup", Browser.str "expression" expression]
+    open label path = Browser.step "open" [Browser.str "label" label, Browser.str "url" ("http://127.0.0.1:" <> show (servicePort service) <> path)]
+    typeIn selector value = Browser.step "type" [Browser.str "selector" selector, Browser.str "text" value]
+    send = click ".conversation-compose button:not([formaction])"
+    projectDock = "location.pathname==='" <> route <> "/talk' && q('#conversation-dock').dataset.thread===location.pathname && q('.conversation-head a').pathname==='" <> route <> "' && q('.tabs a:first-child.active')"
+    unitDock = "location.pathname==='" <> source <> "' && q('#conversation-dock').dataset.thread===location.pathname && q('.tabs .active').pathname.endsWith('/queue')"
+    kept = "edit.isConnected && edit.value==='Unsaved notebook requirements' && edit.selectionStart===2 && edit.selectionEnd===9 && edit.form.elements.draft.value===basis && edit.form.elements.edits.value===version"
+  script (setupFixture setup) [(Conversation, plan "Publish the notebook"), (Conversation, idea "Check spelling"), (Conversation, idea "Check the examples"), (Conversation, plan "Verify the examples")]
+  grant <- orville setup . mintLaunchGrant =<< owner setup
+  requestShot <- planningShot "project-request"
+  retained <- planningShot "unsaved"
+  converted <- planningShot "project-conversion"
+  void $
+    Browser.drive
+      [ Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)]
+      , open "session" ("/session/new#" <> T.unpack grant)
+      , check "signed" "location.pathname==='/' && !location.hash"
+      , open "unit" source
+      , evaluate "window.q=s=>document.querySelector(s);window.input=()=>q('#conversation-input');window.token=()=>input().form.elements.submission.value;window.old=token();document.addEventListener('htmx:beforeSend',function later(e){if(e.detail.elt===input().form){input().value='Check my examples';input().setSelectionRange(1,6);document.removeEventListener('htmx:beforeSend',later)}})"
+      , typeIn "#conversation-input" "Plan a notebook release"
+      , click ".conversation-compose button[formaction]"
+      , check "requested" (projectDock <> " && q('.mine').dataset.accepted===old && q('.conversation-plan').innerText.includes('Publish the notebook') && !input().value")
+      , requestShot
+      , evaluate "window.destination=token();true"
+      , click ".conversation-head a"
+      , check "closed" ("location.pathname==='" <> route <> "' && !q('#conversation-dock')")
+      , evaluate "history.back()"
+      , check "returned" projectDock
+      , evaluate "history.forward()"
+      , check "closed_again" "!q('#conversation-dock')"
+      , evaluate "history.back()"
+      , check "restored_project" (projectDock <> " && token()===destination")
+      , typeIn "#conversation-input" "Suggest an optional check"
+      , send
+      , check "project_sent" "q('.comm-context').innerText.includes('Check spelling') && !input().value && token()!==destination"
+      , typeIn "#conversation-input" "Project note"
+      , evaluate "history.back()"
+      , check "restored_unit" (unitDock <> " && input().value==='Check my examples' && input().selectionStart===1 && input().selectionEnd===6 && token()!==old && token()!==destination")
+      , send
+      , check "unit_sent" "q('.comm-context').innerText.includes('Check the examples') && !input().value"
+      , typeIn "#conversation-input" "Unrelated unit note"
+      , evaluate "window.unitToken=token();true"
+      , click "form[action$='/ask-plan'] button"
+      , check "converted" (projectDock <> " && input().value==='Project note' && q('.conversation-plan').innerText.includes('Verify the examples')")
+      , converted
+      , evaluate "history.back()"
+      , check "source_unchanged" (unitDock <> " && input().value==='Unrelated unit note' && token()===unitToken")
+      , evaluate "history.forward()"
+      , check "destination_unchanged" (projectDock <> " && input().value==='Project note'")
+      , click ".tabs a:nth-child(3)"
+      , check "requirements" "q('.doc-nav .active').pathname.endsWith('/requirements')"
+      , click ".planning-area form[action$='/save-requirements'] button"
+      , check "draft" "!!q('textarea.prd-text') && q('.conversation-plan') && !q('.htmx-settling')"
+      , typeIn "textarea.prd-text" "Unsaved notebook requirements"
+      , evaluate "window.edit=q('textarea.prd-text');edit.setSelectionRange(2,9);window.basis=edit.form.elements.draft.value;window.version=edit.form.elements.edits.value;window.previous=q('.conversation-plan').elements.queue_revision.value;true"
+      , click ".comm-context form.inline-form[action$='/add-work'] button"
+      , check "captured" (kept <> " && q('#talk-feedback').innerText.includes('Saved') && q('.planning-area .planning-status').innerText.includes('Unsaved') && q('.conversation-plan').elements.queue_revision.value!==previous")
+      , evaluate "window.stale=q('.conversation-plan');stale.elements.queue_revision.value=previous;stale.scrollIntoView({block:'center'})"
+      , click ".conversation-plan button[formaction]"
+      , check "refused" (kept <> " && !stale.isConnected && q('#talk-feedback').innerText.includes('out of date') && q('.conversation-plan').elements.queue_revision.value!==previous && input().value==='Project note'")
+      , retained
+      , Browser.step "errors" [Browser.str "label" "page_error"]
+      ]
+  sourceRows <- replied setup project (UnitThread unit)
+  projectRows <- replied setup project ProjectThread
+  assertEqual "one unit submission" 2 (L.length sourceRows)
+  assertEqual "plan, discussion and conversion" 6 (L.length projectRows)
+  answer <- lastReply sourceRows
+  assertEqual "conversion provenance" [Just (DB.entityKey answer)] [messageReplyTo m | m <- fmap DB.entity projectRows, isNothing (messageState m), isJust (messageReplyTo m)]
+  assertEqual "capture only" 2 . L.length . queueUnits . viewQueue =<< loadView service project
+  assertEqual "refusal starts nothing" [] =<< promptsTo (setupFixture setup) Planner
+
+workspaceJourney :: Assertion
+workspaceJourney = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Field notes"
+  codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+  orville setup (settleSignIn codex Nothing True)
+  orville setup (saveAccount (\a -> a {S.accountSignInNeeded = Just (S.accountAllowanceSince a)}))
+  let
+    service = setupService setup
+    fixture = setupFixture setup
+    route = projectPath project
+    key n = T.pack ("step-" <> show (n :: Int))
+    unit n = planUnitJson (key n) (T.pack (show n)) ("Notebook step " <> T.pack (show n)) [(key (n - 1), "technical") | n > 1]
+    go label path = Browser.step "open" [Browser.str "label" label, Browser.str "url" ("http://127.0.0.1:" <> show (servicePort service) <> path)]
+    check label expression = Browser.step "wait_for" [Browser.str "label" label, Browser.str "expression" expression, "timeout" Aeson..= (25 :: Int)]
+    click selector = Browser.step "press" [Browser.str "selector" selector]
+    evalStep expr = Browser.step "eval" [Browser.str "label" "setup", Browser.str "expression" expr]
+    visit steps = do
+      grant <- orville setup . mintLaunchGrant =<< owner setup
+      void (Browser.drive ([Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)], go "session" ("/session/new#" <> T.unpack grant), check "signed" "location.pathname==='/' && !location.hash"] <> steps <> [Browser.step "errors" [Browser.str "label" "page_error"]]))
+  saved <- post service (Just (setupCookie setup)) (route <> "/engineer") [("default_account", T.unpack (identityText codex))]
+  assertEqual "project default" 303 (replyStatus saved)
+  approvesRequirements setup project "Build a notebook in dependency order."
+  script fixture [(Conversation, answering (engineerAnswer "Optional tasks." [proposalJson "work" title "Review wording." | title <- ["Review headings", "Review captions", "Review index"]])), (Conversation, answering (Aeson.object ["summary" Aeson..= ("Notebook chain" :: T.Text), "units" Aeson..= fmap unit [1 .. 42]]))]
+  void (talkTo setup project "send" [("submission", "ideas"), ("body", "Suggest optional reviews.")])
+  void (replied setup project ProjectThread)
+  void (talkTo setup project "ask-plan" [("submission", "notebook")])
+  void (replied setup project ProjectThread)
+  captured <- planningShot "captures"
+  checks <- planningShot "selection"
+  running <- planningShot "running"
+  visit
+    [ go "talk" (route <> "/talk")
+    , check "draft" "document.querySelectorAll('.conversation-plan li').length>=42"
+    , click ".tabs a:nth-child(2)"
+    , check "board" "document.querySelector('.tabs .active').pathname.endsWith('/queue')"
+    , evalStep "window.filterNode=document.querySelector('#queue-search');window.input=document.querySelector('#conversation-input');input.value='Keep this note';window.rev=document.querySelector('#move-form [name=queue_revision]').value;true"
+    , click ".comm-context form.inline-form[action$='/add-work'] button"
+    , check "individual" "document.querySelectorAll('.work-card').length===1 && document.querySelector('.conversation-plan [name=queue_revision]').value!==rev && document.querySelectorAll('.comm-context form.inline-form[action$=\"/add-work\"]').length===2"
+    , check "capture_settled" "!document.querySelector('#conversation-transcript.htmx-settling,#conversation-transcript.htmx-added,#conversation-dock .htmx-request')"
+    , evalStep "window.batchPosts=0;document.addEventListener('htmx:beforeRequest',e=>{if(e.detail.requestConfig.path.endsWith('/add-all'))batchPosts++});document.querySelector('form[action$=\"/add-all\"] button').scrollIntoView({block:'center'})"
+    , click "form[action$='/add-all'] button"
+    , check "batch_sent_once" "batchPosts===1"
+    , check "batch" "document.querySelectorAll('.work-card').length===3 && !document.querySelector('.comm-context form.inline-form[action$=\"/add-work\"]') && filterNode.isConnected && input.isConnected && input.value==='Keep this note'"
+    , evalStep "document.querySelector('.comm-context').scrollIntoView({block:'center'})"
+    , captured
+    , click ".conversation-plan button:not([formaction])"
+    , check "stage" "batchPosts===1 && document.querySelectorAll('.work-card').length===45 && !document.querySelector('.conversation-plan') && input.isConnected"
+    ]
+  queue <- viewQueue <$> loadView service project
+  let
+    ids = [DB.entityKey row | row <- queueUnits queue, isJust (WorkUnit.governingPlan (DB.entity row))]
+    edges = [(Dependency.dependencyUnitId d, Dependency.dependencyPrerequisiteId d) | d <- fmap DB.entity (queueDependencies queue)]
+  assertEqual "all units staged once" 42 (L.length ids)
+  assertEqual "all edges" (L.sort (L.zip (L.drop 1 ids) ids)) (L.sort edges)
+  assertEqual "no dispatch" [] =<< promptsTo fixture Planner
+  working <- newIORef False
+  script fixture [(Planner, waitingForCancel working)]
+  visit
+    [ go "review" (route <> "/documents/plan")
+    , check "selection" "document.querySelectorAll('input[name=unit]:checked').length===42 && document.querySelectorAll('input[name=unit]:not(:checked)').length===3"
+    , evalStep "document.querySelector('form[action$=\"/start-staged\"] label').scrollIntoView({block:'center'})"
+    , checks
+    , click "form[action$='/start-staged'] button"
+    , check "started" "!!document.querySelector('.engineer-controls form[action$=\"/engineering/stop\"]')"
+    , click ".tabs a:nth-child(2)"
+    , check "one_claim" "document.querySelectorAll('#board .stop-engineer').length===1 && document.querySelectorAll('[data-column=ready] .work-card').length===41"
+    , running
+    , click "#board .stop-engineer"
+    , check "stopped" "!!document.querySelector('.engineer-controls form[action$=\"/engineering/start\"]') && !document.querySelector('#board .stop-engineer')"
+    ]
+  assertBool "planner really ran" =<< readIORef working
+  first <- maybe (assertFailure "missing first unit") pure (listToMaybe ids)
+  claimed <- runsOf setup first
+  case claimed of
+    [row] -> do
+      void (reaches setup (DB.entityKey row) Stopped)
+      assertEqual "default planner" [Just codex] . fmap E.invocationAccount =<< invocationsIn setup (DB.entityKey row)
+    _ -> assertFailure "expected exactly one foundation claim"
+  assertEqual "no next claim" 1 . L.length =<< promptsTo fixture Planner
+  assertEqual "stop survives" (Just Schedule.Idle) . fmap (Engineer.engineerIntent . DB.entity) =<< orville setup (engineerOf project)
+
 completePlan :: Assertion
 completePlan =
   withEngine $ \setup -> do
@@ -4753,6 +4938,11 @@ approveAndStart =
       fixture = setupFixture setup
       service = setupService setup
     (project, _) <- readyProject setup "Started"
+    codex <- orville setup (addAccount "codex" "Work Codex" Codex Subscription) >>= either (assertFailure . T.unpack) pure
+    orville setup (settleSignIn codex Nothing True)
+    orville setup (saveAccount (\a -> a {S.accountSignInNeeded = Just (S.accountAllowanceSince a)}))
+    saved <- post service (Just (setupCookie setup)) (projectPath project <> "/engineer") [("default_account", T.unpack (identityText codex))]
+    assertEqual "one default" 303 (replyStatus saved)
     approvesRequirements setup project "# Calculator\n\nIt adds two numbers given on the command line."
     working <- newIORef False
     release <- newIORef False
@@ -4786,6 +4976,10 @@ approveAndStart =
     o <- owner setup
     grant <- orville setup (mintLaunchGrant o)
     conversationShot <- planningShot "conversation"
+    answerShot <- planningShot "delivered"
+    narrowShot <- planningShot "workspace-narrow"
+    refusalShot <- planningShot "refused"
+    refreshedShot <- planningShot "refreshed"
     let
       browser = Browser.step
       str = Browser.str
@@ -4806,21 +5000,44 @@ approveAndStart =
         , browser "eval" [str "label" "controls", str "expression" "document.querySelector('.conversation-plan').scrollIntoView({block:'center'})"]
         , conversationShot
         , typeIn "#conversation-input" "Can you confirm?"
-        , press "form.conversation-compose button[type=submit]"
+        , browser "eval" [str "label" "watch", str "expression" "window.composer=document.querySelector('#conversation-input');window.posts=0;window.answers=0;window.skipped=false;document.addEventListener('htmx:beforeSend',e=>{if(e.detail.elt===composer.form){posts++;composer.value='Draft for the next question';composer.setSelectionRange(2,6)}});document.addEventListener('htmx:beforeRequest',e=>{if(!skipped&&e.detail.elt.id==='conversation-transcript'){skipped=true;e.preventDefault()}});document.addEventListener('htmx:afterSwap',e=>{if(e.target.id==='conversation-transcript'&&e.target.innerText.includes('The follow-up is complete.'))answers++})"]
+        , browser "key" [str "key" "Enter"]
         , waitFor "followup_visible" "document.querySelector('.conversation-working') !== null"
+        , press ".tabs a:nth-child(2)"
+        , waitFor "overlap" "document.querySelector('.tabs .active').pathname.endsWith('/queue') && composer.isConnected && composer.value==='Draft for the next question' && composer.selectionStart===2 && composer.selectionEnd===6 && !!document.querySelector('.conversation-working')"
         , press ".comm-context details[data-work-editor] summary"
         , typeIn proposalEditor "Keep this unsaved text."
         , browser "eval" [str "label" "reading_position", str "expression" "document.querySelector('#conversation-transcript').scrollTop = 10; window.readingPosition = document.querySelector('#conversation-transcript').scrollTop"]
         , waitFor "poll_settled" "document.querySelector('#conversation-transcript').textContent.includes('The follow-up is complete.')"
         , waitFor "editor_kept" ("document.activeElement === " <> query proposalEditor <> " && " <> query proposalEditor <> ".value.includes('Keep this unsaved text.') && document.querySelector('#conversation-transcript').scrollTop === window.readingPosition")
+        , waitFor "receipt" "skipped && posts===1 && answers===1 && composer.isConnected && composer.value==='Draft for the next question' && document.querySelectorAll('.mine').length===3 && !document.querySelector('#conversation-transcript[hx-trigger]')"
+        , browser "eval" [str "label" "bottom", str "expression" "document.querySelector('#conversation-transcript').scrollTop=100000"]
+        , answerShot
+        , browser "viewport" ["width" Aeson..= (390 :: Int), "height" Aeson..= (844 :: Int)]
+        , waitFor "fits" "document.documentElement.scrollWidth<=innerWidth+1"
+        , narrowShot
+        , browser "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1100 :: Int)]
+        , browser "eval" [str "label" "stale", str "expression" "window.oldForm=document.querySelector('.conversation-plan');oldForm.elements.queue_revision.value='999999';oldForm.scrollIntoView({block:'center'})"]
         , press ".conversation-plan button[formaction]"
-        , waitFor "approved" "document.querySelector('.conversation-plan') === null"
+        , waitFor "refused" "document.querySelector('#talk-feedback').innerText.includes('out of date') && !oldForm.isConnected && !document.querySelector('.work-card') && composer.isConnected"
+        , refusalShot
+        , press ".conversation-plan button[formaction]"
+        , waitFor "approved" "document.querySelector('.conversation-plan') === null && document.querySelectorAll('.work-card').length===2"
+        , waitFor "still_here" "composer.isConnected && composer.value==='Draft for the next question' && location.pathname.endsWith('/queue')"
+        , waitFor "running_header" "!!document.querySelector('.engineer-controls form[action$=\"/engineering/stop\"]') && !document.querySelector('#project-status').innerText.includes('Not started')"
+        , refreshedShot
+        , browser "errors" [str "label" "page_error"]
         ]
       releaseReply = do
         untilWithin 30 "the browser follow-up to be in progress" (readIORef working)
-        threadDelay 5000000
+        threadDelay 6500000
         atomicModifyIORef' release (const (True, ()))
     _ <- withAsync releaseReply (const (Browser.drive steps))
+    messages <- replied setup project ProjectThread
+    assertEqual "three submissions, three answers" 6 (L.length messages)
+    assertEqual "single terminal answer" 1 (L.length [() | row <- messages, messageBody (DB.entity row) == "The follow-up is complete."])
+    for_ [row | row <- messages, messageState (DB.entity row) == Just ReplyAnswered] $ \row ->
+      assertEqual "Codex conversation and plan" [Just codex] . fmap (E.invocationAccount . DB.entity) =<< orville setup (O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just (DB.entityKey row)))))
     parse <- unitNamed service project "Parse input"
     add <- unitNamed service project "Add two numbers"
     -- The one scheduler takes the plan's work in its order: the prerequisite first, the dependent unit waits.
@@ -4838,6 +5055,9 @@ approveAndStart =
         _ -> assertFailure "one dependent run was expected"
     held <- reaches setup next Attention
     assertBool "the consequential question waits for a person" ("accepting negative values" `T.isInfixOf` E.runMessage held)
+    for_ [key, next] $ \runKey -> do
+      calls <- invocationsIn setup runKey
+      assertBool "only the default account" (not (L.null calls) && L.all ((== Just codex) . E.invocationAccount) calls)
     assertEqual "the first unit retried and the second asked a question" 3 . L.length =<< promptsTo fixture Implementer
     result <- acceptedOf =<< runOf setup key
     assertEqual "a human accepts the first result separately" (Right ()) =<< accepts setup parse (Decided key result)

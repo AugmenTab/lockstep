@@ -182,11 +182,71 @@ conversationPages =
         , open "talk" (projectPath <> "/talk")
         , waitFor "talk_ready" "document.querySelector('#conversation-input') !== null"
         , step "type" [str "selector" "#conversation-input", str "text" "How should the parser be structured?"]
-        , press "form.conversation-compose button[type=submit]"
+        , step "eval" [str "label" "transport", str "expression" "window.input=document.querySelector('#conversation-input');window.sent=0;window.dropped=false;document.addEventListener('htmx:beforeRequest',e=>{if(e.detail.elt===input.form)sent++});document.addEventListener('htmx:beforeSwap',e=>{if(e.detail.target.id==='conversation-transcript'&&!dropped){dropped=true;e.stopImmediatePropagation();e.preventDefault()}},true);input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,isComposing:true}))"]
+        , step "key" [str "key" "Enter", Key.fromString "repeat" .= True]
+        , step "key" [str "key" "Enter", Key.fromString "shift" .= True]
+        , waitFor "newline" "sent===0 && input.value.endsWith('\\n')"
+        , step "key" [str "key" "Enter"]
+        , waitFor "lost" "dropped && sent===1 && input.value.includes('parser') && !input.form.querySelector('button:disabled')"
+        , step "type" [str "selector" "#conversation-input", str "text" "Different question"]
+        , step "key" [str "key" "Enter"]
+        , waitFor "conflict" "sent===2 && input.value==='Different question' && document.querySelector('#talk-feedback').innerText.includes('different message')"
+        , shot "conflict"
+        , step "type" [str "selector" "#conversation-input", str "text" "How should the parser be structured?"]
+        , step "key" [str "key" "Enter"]
+        , waitFor "received" "sent===3 && !input.value && document.querySelectorAll('.mine').length===1"
         , waitFor "message_kept" (shows' "How should the parser be structured?")
-        , waitFor "reply_settled" (reloading (shows' "Send again"))
+        , waitFor "reply_settled" (shows' "Send again")
+        , step "eval" [str "label" "remember_dock", str "expression" "window.keptDock=document.querySelector('#conversation-dock'); window.keptInput=document.querySelector('#conversation-input'); keptInput.value='next draft'; keptInput.setSelectionRange(2,5); true"]
+        , press ".tabs a:nth-child(2)"
+        , waitFor "same_dock" "location.pathname.endsWith('/queue') && keptDock===document.querySelector('#conversation-dock') && keptInput===document.querySelector('#conversation-input') && keptInput.value==='next draft' && keptInput.selectionStart===2 && keptInput.selectionEnd===5"
+        , step "eval" [str "label" "recall", str "expression" "keptInput.value=''; keptInput.focus()"]
+        , step "key" [str "key" "ArrowUp"]
+        , waitFor "recalled" "keptInput.value==='How should the parser be structured?'"
+        , press ".tabs a:nth-child(3)"
+        , waitFor "requirements_tab" "keptDock.isConnected && document.querySelector('.doc-nav .active').pathname.endsWith('/requirements')"
+        , press ".doc-nav a[href$='/plan']"
+        , waitFor "nested" "keptDock.isConnected && document.querySelector('.doc-nav .active').pathname.endsWith('/plan') && document.querySelector('.conversation-head a').href===location.href"
+        , step "eval" [str "label" "history", str "expression" "history.back()"]
+        , waitFor "nested_back" "keptDock.isConnected && document.querySelector('.doc-nav .active').pathname.endsWith('/requirements')"
+        , step "eval" [str "label" "history", str "expression" "history.back()"]
+        , waitFor "queue_back" "keptDock.isConnected && document.querySelector('.tabs .active').pathname.endsWith('/queue') && document.querySelector('.crumb').innerText.includes('Work queue') && !!document.querySelector('#board')"
+        , viewport 390 844 True
+        , step "eval" [str "label" "back", str "expression" "history.back()"]
+        , waitFor "history_dock" "location.pathname.endsWith('/talk') && document.querySelector('.tabs a:first-child.active') && document.querySelector('.crumb').innerText.includes('Talk to Engineer') && keptDock===document.querySelector('#conversation-dock') && keptInput.value==='How should the parser be structured?'"
+        , viewport 1440 1000 False
         , waitFor "failure_shown" "document.querySelector('.conversation-failed') !== null"
         , shot "talk"
+        , step "eval" [str "label" "history", str "expression" "history.forward()"]
+        , waitFor "forward" "keptDock.isConnected && document.querySelector('.tabs .active').pathname.endsWith('/queue') && document.title.includes('Work queue')"
+        , press ".conversation-head a"
+        , waitFor "closed" "!document.querySelector('#conversation-dock') && !!document.querySelector('#board')"
+        , step "eval" [str "label" "history", str "expression" "history.back()"]
+        , waitFor "reopened" "document.querySelector('#conversation-input').value==='How should the parser be structured?' && document.querySelector('.tabs .active').pathname.endsWith('/queue')"
+        , press ".work-card a"
+        , waitFor "details" "!!document.querySelector('#work-form') && document.querySelector('#conversation-input').value.includes('parser')"
+        , press "#drawer a[href$='/talk']"
+        , waitFor "unit_thread" "location.pathname.startsWith('/work/') && !document.querySelector('#conversation-input').value && !document.querySelector('.mine')"
+        , step "type" [str "selector" "#conversation-input", str "text" "Unit draft only"]
+        , press ".conversation-context a"
+        , waitFor "project_again" "location.pathname.startsWith('/projects/') && document.querySelector('#conversation-input').value==='How should the parser be structured?'"
+        , step "eval" [str "label" "history", str "expression" "history.back()"]
+        , waitFor "unit_back" "location.pathname.startsWith('/work/') && document.querySelector('#conversation-input').value==='Unit draft only'"
+        , press ".conversation-context a"
+        , waitFor "original_draft" "document.querySelector('#conversation-input').value.includes('parser')"
+        , step "tab" [str "name" "second"]
+        , viewport 1440 1000 False
+        , open "another_tab" (projectPath <> "/talk")
+        , waitFor "separate" "document.querySelectorAll('.mine').length===1 && !document.querySelector('#conversation-input').value"
+        , step "type" [str "selector" "#conversation-input", str "text" "Question in second tab"]
+        , waitFor "second_input" "document.activeElement.id==='conversation-input' && document.activeElement.value==='Question in second tab'"
+        , step "key" [str "key" "Enter"]
+        , waitFor "second_terminal" "document.querySelectorAll('.mine').length===2 && document.querySelectorAll('.conversation-failed').length===2"
+        , step "tab" [str "name" "main"]
+        , waitFor "draft_intact" "document.querySelector('#conversation-input').value.includes('parser')"
+        , step "type" [str "selector" "#conversation-input", str "text" "Question in first tab"]
+        , step "key" [str "key" "Enter"]
+        , waitFor "causal" "Array.from(document.querySelectorAll('.mine > p'),n=>n.textContent).join('|')==='How should the parser be structured?|Question in second tab|Question in first tab' && document.querySelectorAll('.conversation-failed').length===3"
         , open "requirements" (projectPath <> "/documents/requirements")
         , waitFor "requirements_ready" (shows' "Requirements")
         , shot "requirements"
@@ -215,7 +275,7 @@ conversationPages =
     observed <- withAsync (forever (measureHost service >> tryAny (applyFolders service) >> threadDelay 300000)) (const (drive steps))
     [ key
       | key <-
-          ["home", "talk_ready", "message_kept", "reply_settled", "failure_shown", "requirements_ready", "plan_ready", "inbox_ready", "review_shown", "started", "fits_talk", "fits_inbox", "fits_plan"]
+          ["home", "talk_ready", "message_kept", "reply_settled", "same_dock", "recalled", "history_dock", "failure_shown", "requirements_ready", "plan_ready", "inbox_ready", "review_shown", "started", "fits_talk", "fits_inbox", "fits_plan"]
       , L.lookup key observed /= Just "true"
       ]
       @?= []
@@ -458,7 +518,14 @@ drive steps = do
   let
     observed = [(k, v) | line <- L.lines out, (k, '\t' : v) <- [L.break (== '\t') line]]
   case code of
-    ExitSuccess -> pure observed
+    ExitSuccess -> do
+      let
+        labels = [label | Aeson.Object fields <- steps, AesonTypes.parseMaybe (Aeson..: Key.fromString "op") fields == Just ("wait_for" :: String), Just label <- [AesonTypes.parseMaybe (Aeson..: Key.fromString "label") fields]]
+        failures = [label | label <- L.nub labels, [v | (k, v) <- observed, k == label] /= L.replicate (L.length (L.filter (== label) labels)) "true"]
+      L.lookup "done" observed @?= Just "ok"
+      [errText | ("page_error", errText) <- observed] @?= []
+      failures @?= []
+      pure observed
     ExitFailure _ ->
       assertFailure $
         "the browser driver failed: "

@@ -26,6 +26,8 @@ Steps:
                                              S2's centre, or with at_end just inside its bottom edge
   {"op": "wait_for", "label": L, "expression": JS, "timeout": seconds}
                                              reports L true or false
+  {"op": "tab", "name": "main" | name}      create or switch within this browser profile
+  {"op": "key", "key": "Enter" | "ArrowUp", "shift": bool, "repeat": bool}
   {"op": "eval", "label": L, "expression": JS}
   {"op": "viewport", "width": W, "height": H, "mobile": B}
   {"op": "screenshot", "path": P}            a PNG of the viewport
@@ -222,12 +224,26 @@ class Browser:
         port = open(port_file).read().split()[0]
         targets = json.loads(urllib.request.urlopen("http://127.0.0.1:" + port + "/json/list").read())
         page = next(t for t in targets if t.get("type") == "page")
-        self.cdp = DevTools(WebSocket(page["webSocketDebuggerUrl"]))
+        self.port = port
+        self.tabs = {}
+        self.attach("main", page)
+        emit("browser.version", self.cdp.call("Browser.getVersion").get("product"))
+
+    def tab(self, name):
+        if name in self.tabs:
+            self.cdp = self.tabs[name]
+        else:
+            target = self.cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+            pages = json.loads(urllib.request.urlopen("http://127.0.0.1:" + self.port + "/json/list").read())
+            self.attach(name, next(page for page in pages if page["id"] == target))
+        self.cdp.call("Page.bringToFront")
+
+    def attach(self, name, page):
+        self.cdp = self.tabs[name] = DevTools(WebSocket(page["webSocketDebuggerUrl"]))
         self.cdp.call("Page.enable")
         self.cdp.call("Network.enable")
         self.cdp.call("Runtime.enable")
         self.cdp.call("Log.enable")
-        emit("browser.version", self.cdp.call("Browser.getVersion").get("product"))
 
     def close(self):
         try:
@@ -432,15 +448,26 @@ def main():
                 browser.press(step["selector"])
             elif op == "drag":
                 browser.drag(step["from"], step["to"], step.get("at_end", False))
+            elif op == "tab":
+                browser.tab(step["name"])
+            elif op == "key":
+                key = step["key"]
+                code = {"Enter": 13, "ArrowUp": 38}[key]
+                params = dict(key=key, code=key, windowsVirtualKeyCode=code,
+                              modifiers=8 if step.get("shift") else 0)
+                browser.cdp.call("Input.dispatchKeyEvent", dict(params, type="keyDown",
+                    text="\r" if key == "Enter" else "", autoRepeat=step.get("repeat", False)))
+                browser.cdp.call("Input.dispatchKeyEvent", dict(params, type="keyUp"))
             elif op == "wait_for":
                 browser.wait_for(step["label"], step["expression"], step.get("timeout", 10))
             elif op == "eval":
                 emit(step["label"], browser.cdp.evaluate(step["expression"]))
             elif op == "errors":
-                browser.cdp.pump_until(lambda e: False, 0.3)
-                for text in browser.cdp.errors:
-                    emit(step["label"], text)
-                browser.cdp.errors = []
+                for tab in browser.tabs.values():
+                    tab.pump_until(lambda e: False, 0.3)
+                    for text in tab.errors:
+                        emit(step["label"], text)
+                    tab.errors = []
             elif op == "viewport":
                 browser.viewport(step["width"], step["height"], step.get("mobile", False))
             elif op == "screenshot":

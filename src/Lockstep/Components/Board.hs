@@ -25,7 +25,7 @@ import Flipstone.Prelude
 import Text.Show (show)
 
 import Lockstep.Capacity (EngineerState (..))
-import Lockstep.Components.Attributes (ariaLabel, classes, elementId, placeholderText, submitType, valueText)
+import Lockstep.Components.Attributes (ariaLabel, classes, elementId, hx, placeholderText, submitType, valueText)
 import Lockstep.Components.Capacity (decisionText, stopButton)
 import Lockstep.Components.Common (Option (..), areaField, feedback, hiddenField, pill, selectField, textField)
 import Lockstep.Components.Icon (Icon (..), icon)
@@ -133,7 +133,7 @@ board returnTo state project fallback message =
             , E.a [classes "outline", A.href (Common.newWorkLink project)] [icon Plus, E.text (T.pack "Add work")]
             ]
         ]
-    , feedback "board-feedback" (Just (fromMaybe (False, T.pack "Drag to reorder or request a status change. Open a card for its details and keyboard controls.") message))
+    , E.div [A.id (elementId 'b' "oard-feedback")] [feedback "board-feedback" (Just (fromMaybe (False, T.pack "Drag to reorder or request a status change. Open a card for its details and keyboard controls.") message))]
     , E.div
         [A.id (elementId 'q' "ueue-state")]
         [ maybe E.noElement (\s -> E.p [classes "small", A.id (elementId 'q' "ueue-decision")] [E.text (decisionText s)]) state
@@ -141,7 +141,7 @@ board returnTo state project fallback message =
             [classes "board", A.id (elementId 'b' "oard"), ariaLabel (T.pack "Work queue")]
             (fmap (columnSection project active queue next) allColumns)
         , E.form
-            [A.id (elementId 'm' "ove-form"), A.customAttribute (T.pack "method") (T.pack "post"), A.hidden]
+            [A.id (elementId 'm' "ove-form"), hx "push-url" (T.pack "false"), hx "select-oob" (T.pack "#queue-state,#project-status"), A.customAttribute (T.pack "method") (T.pack "post"), A.hidden]
             [ hiddenField F.columnField T.empty
             , hiddenField F.positionField T.empty
             , hiddenField F.revisionField T.empty
@@ -209,7 +209,7 @@ card project active queue next unit =
 {- | The editor: details, status (only the transitions people may make),
 priority, dependencies, and an honest account of verification.
 -}
-workEditor :: T.Text -> Queue -> Unit -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Aside E.Body]
+workEditor :: T.Text -> Queue -> Unit -> Maybe (Bool, T.Text) -> [E.ChildHTML E.Aside E.Main]
 workEditor projectName queue unit message =
   let
     key = DB.entityKey unit
@@ -358,7 +358,7 @@ workEditor projectName queue unit message =
     ]
 
 -- | The form for a direct request.
-newWorkForm :: T.Text -> ProjectId -> Maybe (Bool, T.Text) -> (T.Text, T.Text, T.Text, Column) -> [E.ChildHTML E.Aside E.Body]
+newWorkForm :: T.Text -> ProjectId -> Maybe (Bool, T.Text) -> (T.Text, T.Text, T.Text, Column) -> [E.ChildHTML E.Aside E.Main]
 newWorkForm projectName project message (titleValue, description, acceptance, column) =
   [ E.div
       [classes "work-editor"]
