@@ -40,6 +40,7 @@ import Lockstep.Kernel.Engineering
   , afterReview
   , afterUnreadable
   , behaviorChecks
+  , checkFailure
   , commandPrograms
   , contractRefusal
   , declaredOutputs
@@ -66,6 +67,14 @@ tests =
   testGroup
     "R2 Supervisor rules"
     [ testCase "a candidate is verified, checks that pass go to review, an approving review is accepted" happyPath
+    , testCase "report the causal error separately from build chatter" $ do
+        let
+          diagnostic = "Unexpected response 403 for http://mirror.invalid/package/data-fix-0.3.4.tar.gz"
+        checkFailure (T.replicate 5000 "Building...\n" <> diagnostic) @?= (True, "Dependency acquisition — " <> diagnostic)
+        for_ ["curl: (56) Received HTTP code 502 from proxy after CONNECT", "No space left on device", "TLS handshake timeout"] $ \line ->
+          fst (checkFailure line) @?= True
+        for_ ["No matching distribution found for bad-pin", "Assertion failed", "foo.hs: error: unknown variable", "res_query: timeout\nTest failed"] $ \line ->
+          fst (checkFailure line) @?= False
     , testCase "failures are retried with their reason while attempts remain, then a person is asked" retries
     , testCase "a Contract defect is revised while revisions remain; the other outcomes ask a person" implementerOutcomes
     , testCase "an unreadable answer asks the same role again, then a person" unreadable

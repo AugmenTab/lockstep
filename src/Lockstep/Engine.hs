@@ -230,6 +230,7 @@ import Lockstep.Kernel.Engineering
   , afterReview
   , afterUnreadable
   , behaviorChecks
+  , checkFailure
   , commandPrograms
   , contractRefusal
   , declaredOutputs
@@ -917,18 +918,21 @@ testFirst engine r contract = do
     (Right basis, checks) -> do
       held <-
         -- A Pause waits until the Contract is bound: the Planner's answer, already paid for, would be lost.
-        withVerifier engine (DB.entityKey r) E.runStopRequested $ \slot -> do
+        retryVerifier engine (DB.entityKey r) E.runStopRequested $ \slot -> do
           restored <- restoreIn machinery (Verifier slot) (encodeFrames basis)
           case restored of
-            Left reason -> pure (Left (TestFirstUnavailable reason))
+            Left reason -> pure (Left reason)
             Right () -> do
               ran <- isolatedChecks engine slot (declaredOutputs (contractObligations contract)) (recordCheck engine slot (DB.entityKey r) 0 (E.runBasis run) BeforeWork) checks
-              pure (first TestFirstUnavailable (fmap (L.zip checks) ran))
+              pure $ do
+                results <- ran
+                case [line | Recorded verdict _ line <- results, verdict `L.elem` [E.CheckError, E.CheckTimedOut]] of
+                  problem : _ -> Left problem
+                  [] -> Right (L.zip checks results)
       pure $ case held of
         VerifierUnavailable reason -> Left (TestFirstUnavailable reason)
         VerifierInterrupted -> Left TestFirstInterrupted
-        Verified (Left problem) -> Left problem
-        Verified (Right results) ->
+        Verified results ->
           let
             passing = [checkName c | (c, Recorded E.CheckPassedFirst _ _) <- results]
             otherwise' = [checkName c <> " (it was to fail with: " <> fromMaybe "" (checkFailsWith c) <> ")" | (c, Recorded E.CheckFailedOtherwise _ _) <- results]
@@ -1003,8 +1007,9 @@ implementingStep engine r = do
                   Right commit -> do
                     now <- Time.getCurrentTime
                     transition engine key $ \current ->
-                      (setCounters after current)
+                      current
                         { E.runStage = Verifying
+                        , E.runPendingAttempt = Just (fromIntegral attempt)
                         , E.runStageSince = now
                         , E.runCandidate = Just commit
                         , E.runMessage = summary
@@ -1126,14 +1131,35 @@ verifyingStep engine r = do
   found <- latestContract engine key
   case (found, E.runCandidate run) of
     (Just c, Just candidate) -> do
-      held <- withVerifier engine key (\current -> E.runStopRequested current || E.runPauseRequested current) (\slot -> verifyHeld engine r slot (DB.entity c) candidate)
+      held <- retryVerifier engine key (\current -> E.runStopRequested current || E.runPauseRequested current) (\slot -> verifyHeld engine r slot (DB.entity c) candidate)
       case held of
-        VerifierUnavailable reason -> toAttention engine key Verifying reason
+        VerifierUnavailable reason -> toAttention engine key Verifying ("Candidate preserved. " <> reason)
         VerifierInterrupted -> pure () -- a person's Stop or Pause: the driver honours it next
         Verified () -> pure ()
     _ -> transition engine key (\current -> current {E.runStage = Implementing})
 
 type role Verification representational
+
+-- Each retry releases the lease first. No model call, workspace or
+-- writable container state crosses this boundary.
+retryVerifier :: Engine -> RunId -> (E.Run -> Bool) -> (Int -> IO (Either T.Text a)) -> IO (Verification a)
+retryVerifier engine key interrupted action =
+  tryAgain [2000000, 8000000]
+ where
+  tryAgain delays = do
+    result <- withVerifier engine key interrupted action
+    case result of
+      VerifierInterrupted -> pure VerifierInterrupted
+      Verified (Right value) -> pure (Verified value)
+      Verified (Left reason) -> failed delays reason
+      VerifierUnavailable reason -> failed delays ("Verifier startup — " <> reason)
+  failed delays reason =
+    case delays of
+      [] -> pure (VerifierUnavailable (reason <> "\nVerification could not finish after three tries. No implementation attempt charged. Check the reported resource or registry. Resume when it is available to retry the same input."))
+      delay : rest -> do
+        setWaiting engine key ("Retrying independent verification. " <> reason)
+        threadDelay delay
+        tryAgain rest
 
 -- | What came of waiting for a verifier slot.
 data Verification a
@@ -1189,64 +1215,68 @@ setWaiting engine key waiting = do
   when (fmap (E.runWaiting . DB.entity) found /= Just waiting && isJust found) $
     transition engine key (\current -> current {E.runWaiting = waiting})
 
-verifyHeld :: Engine -> DB.Entity E.Run -> Int -> E.ContractRevision -> CommitId -> IO ()
+verifyHeld :: Engine -> DB.Entity E.Run -> Int -> E.ContractRevision -> CommitId -> IO (Either T.Text ())
 verifyHeld engine r slot revision candidate = do
   let
     key = DB.entityKey r
     run = DB.entity r
     machinery = engineMachinery engine
     contract = E.contractBody revision
-    attempt = E.runAttempts run
+    attempt = fromMaybe (E.runAttempts run) (E.runPendingAttempt run)
   repository <- repositoryPathOf engine (E.runProjectId run)
   frames <- maybe (pure (Left "the project's repository is missing")) (\path -> first framesProblemText <$> commitFrames path candidate []) repository
   restored <- either (pure . Left) (restoreIn machinery (Verifier slot) . encodeFrames) frames
   case restored of
-    Left reason -> toAttention engine key Verifying ("The verifier could not be prepared: " <> reason)
+    Left reason -> pure (Left ("Verifier preparation — " <> reason))
     Right () -> do
       (results, tampered) <- runChecks engine slot key attempt candidate (declaredOutputs (contractObligations contract)) (contractChecks contract)
-      let
-        failed = [line | Recorded outcome _ line <- results, outcome /= E.CheckPassed] <> maybe [] pure tampered
-      artifact <-
-        case (failed, contractArtifact contract) of
-          ([], Just path) -> fetchArtifact engine slot key attempt candidate (E.contractRevision revision) path
-          _ -> pure (Right Nothing)
-      outputs <- generatedIn machinery (Verifier slot)
-      let
-        failure =
-          case (failed, artifact) of
-            ([], Right _) -> Nothing
-            ([], Left reason) -> Just reason
-            _ -> Just (T.intercalate "\n\n" failed)
-        (next, after) = afterChecks (E.runPolicy run) (E.runCounters run) failure
-        checks = T.unlines [line | Recorded _ _ line <- results]
-      now <- Time.getCurrentTime
-      case next of
-        {- A revalidation whose candidate is the current head itself changes no
-        code: the accepted work passed every check of its Contract again on
-        top of what changed beneath it, and there is nothing new to review. -}
-        Review | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
-          transition engine key . accepting $ \current ->
-            current
-              { E.runStage = Accepting
-              , E.runStageSince = now
-              , E.runArtifact = fromRight Nothing artifact
-              , E.runOutputs = T.unlines outputs
-              , E.runMessage = "Revalidated: every check of its accepted Contract passes on the current development head; no change was needed."
-              }
-        Review -> do
-          transition engine key $ \current ->
-            current
-              { E.runStage = Reviewing
-              , E.runStageSince = now
-              , E.runArtifact = fromRight Nothing artifact
-              , E.runOutputs = T.unlines outputs
-              }
-          reviewWhileHeld engine slot key revision candidate checks (T.unlines outputs)
-        _
-          | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
-              -- The accepted work no longer holds on the current head: the Implementer makes it hold, under the same Contract.
-              decide engine key Implementing (next, after) "Revalidation failed: the accepted work no longer passes its checks on the current development head."
-          | otherwise -> decide engine key Implementing (next, after) "Independent verification failed."
+      case [line | Recorded outcome _ line <- results, outcome `L.elem` [E.CheckError, E.CheckTimedOut]] of
+        reason : _ | isNothing tampered -> pure (Left reason)
+        _ -> do
+          let
+            failed = [line | Recorded outcome _ line <- results, outcome /= E.CheckPassed] <> maybe [] pure tampered
+          artifact <-
+            case (failed, contractArtifact contract) of
+              ([], Just path) -> fetchArtifact engine slot key attempt candidate (E.contractRevision revision) path
+              _ -> pure (Right Nothing)
+          outputs <- generatedIn machinery (Verifier slot)
+          let
+            failure =
+              case (failed, artifact) of
+                ([], Right _) -> Nothing
+                ([], Left reason) -> Just reason
+                _ -> Just (T.intercalate "\n\n" failed)
+            (next, after) = afterChecks (E.runPolicy run) ((E.runCounters run) {countAttempts = fromIntegral attempt}) failure
+            checks = T.unlines [line | Recorded _ _ line <- results]
+          now <- Time.getCurrentTime
+          case next of
+            {- A revalidation whose candidate is the current head itself changes no
+            code: the accepted work passed every check of its Contract again on
+            top of what changed beneath it, and there is nothing new to review. -}
+            Review | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
+              transition engine key . accepting $ \current ->
+                (setCounters after current)
+                  { E.runStage = Accepting
+                  , E.runStageSince = now
+                  , E.runArtifact = fromRight Nothing artifact
+                  , E.runOutputs = T.unlines outputs
+                  , E.runMessage = "Revalidated: every check of its accepted Contract passes on the current development head; no change was needed."
+                  }
+            Review -> do
+              transition engine key $ \current ->
+                (setCounters after current)
+                  { E.runStage = Reviewing
+                  , E.runStageSince = now
+                  , E.runArtifact = fromRight Nothing artifact
+                  , E.runOutputs = T.unlines outputs
+                  }
+              reviewWhileHeld engine slot key revision candidate checks (T.unlines outputs)
+            _
+              | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
+                  -- The accepted work no longer holds on the current head: the Implementer makes it hold, under the same Contract.
+                  decide engine key Implementing (next, after) "Revalidation failed: the accepted work no longer passes its checks on the current development head."
+              | otherwise -> decide engine key Implementing (next, after) "Independent verification failed."
+          pure (Right ())
 
 {- | The checks in order, each followed by confirming that the candidate's
 files are as restored (R2-B4): a check that changed them (or whose effect
@@ -1329,7 +1359,7 @@ recordCheck engine slot key attempt commit phase check = do
   result <- checkIn (engineMachinery engine) slot (checkCommand check) 1200
   let
     beforeWork = phase == BeforeWork
-    (outcome, exitStatus, out, err, millis) =
+    (raw, exitStatus, out, err, millis) =
       case result of
         Left reason -> (E.CheckError, Nothing, "", reason, 0)
         Right res ->
@@ -1342,7 +1372,21 @@ recordCheck engine slot key attempt commit phase check = do
               | failsAsStated check (decoded (resultStdout res) <> "\n" <> decoded (resultStderr res)) -> (E.CheckFailedFirst, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
               | otherwise -> (E.CheckFailedOtherwise, Just n, decoded (resultStdout res), decoded (resultStderr res), resultMillis res)
             other -> (E.CheckError, Nothing, decoded (resultStdout res), T.pack (show other), resultMillis res)
-    shown = outcome == E.CheckPassed || outcome == E.CheckFailedFirst
+    (infrastructure, diagnostic) = checkFailure (out <> "\n" <> err)
+    operation
+      | T.length (checkCommand check) <= 96 && not (T.any (== '\n') (checkCommand check)) = checkName check <> " (" <> checkCommand check <> ")"
+      | otherwise = checkName check
+    outcome
+      | raw `L.elem` [E.CheckFailed, E.CheckFailedOtherwise, E.CheckFailedFirst] && infrastructure = E.CheckError
+      | raw == E.CheckFailed && T.null (T.strip (out <> err)) = E.CheckError
+      | otherwise = raw
+    summary = case outcome of
+      E.CheckPassed -> ""
+      E.CheckFailedFirst -> ""
+      E.CheckTimedOut -> "Execution deadline or process kill. " <> diagnostic
+      E.CheckError | T.null (T.strip (out <> err)) -> "Inconclusive check — no diagnostic was emitted. Inspect the command and its environment."
+      E.CheckError | raw == E.CheckError -> "Execution environment — " <> T.takeEnd 500 err
+      _ -> diagnostic
   db engine . void . O.insertEntity DB.checkResultTable $
     E.CheckResult
       { E.checkRunId = key
@@ -1352,14 +1396,14 @@ recordCheck engine slot key attempt commit phase check = do
       , E.checkCommand = checkCommand check
       , E.checkOutcome = outcome
       , E.checkExit = fmap fromIntegral exitStatus
-      , E.checkStdout = T.takeEnd 65536 out
-      , E.checkStderr = T.takeEnd 65536 err
+      , E.checkStdout = out
+      , E.checkStderr = err
       , E.checkMillis = fromIntegral millis
       }
   pure . Recorded outcome exitStatus $
     T.unlines
-      [ "Check " <> checkName check <> " (" <> checkCommand check <> "): " <> E.checkOutcomeText outcome <> maybe "" (\n -> ", exit status " <> T.pack (show n)) exitStatus
-      , if shown && not beforeWork then "" else "Output (last part):\n" <> T.takeEnd 3000 out <> "\n" <> T.takeEnd 3000 err
+      [ summary
+      , "Check " <> operation <> " — " <> E.checkOutcomeText outcome <> maybe "" (\n -> ", exit status " <> T.pack (show n)) exitStatus
       ]
  where
   decoded = TE.decodeUtf8With lenientDecode
@@ -2039,7 +2083,8 @@ accepting change current =
 setCounters :: Counters -> E.Run -> E.Run
 setCounters counters run =
   run
-    { E.runAttempts = fromIntegral (countAttempts counters)
+    { E.runPendingAttempt = Nothing
+    , E.runAttempts = fromIntegral (countAttempts counters)
     , E.runSupersessions = fromIntegral (countSupersessions counters)
     , E.runUnreadable = fromIntegral (countUnreadable counters)
     }
@@ -2465,6 +2510,7 @@ newRun human setting configured size project unit basis bound revalidates = do
       , E.runCandidate = Nothing
       , E.runAccepted = Nothing
       , E.runAttempts = 0
+      , E.runPendingAttempt = Nothing
       , E.runSupersessions = 0
       , E.runUnreadable = 0
       , E.runLimitAttempts = E.settingAttempts setting
@@ -2835,15 +2881,17 @@ resumeWithEffect workspace key intentRevision episode consent effect resume =
                 setting <- effectiveSetting workspace
                 now <- liftIO Time.getCurrentTime
                 effect run
+                let
+                  retryingCheck = E.runStage resumed == Verifying && isJust (E.runPendingAttempt run)
                 O.updateEntity DB.runTable key $
                   resumed
                     { E.runStage = Paused
                     , E.runAnswerRevision = Just intentRevision
                     , E.runStageSince = now
                     , E.runResumeStage = Just (E.runStage resumed)
-                    , E.runAttempts = 0
+                    , E.runAttempts = if retryingCheck then E.runAttempts run else 0
                     , E.runUnreadable = 0
-                    , E.runLimitTokens = E.runTokens run + E.settingTokens setting
+                    , E.runLimitTokens = if retryingCheck then E.runLimitTokens run else E.runTokens run + E.settingTokens setting
                     , -- Authorized by the person: the gate opens; the invocations' unknown usage stays recorded as unknown.
                       E.runUsageUnknown = False
                     , E.runWaiting = ""

@@ -159,6 +159,8 @@ tests =
   testGroup
     "Supervisor (engine)"
     [ testCase "two Work Units are engineered in turn, each on the last accepted result, and the owner's checkout is never touched" twoUnits
+    , testCase "a temporary registry outage rechecks the same candidate" (registryFailure False)
+    , testCase "a persistent mirror failure holds the candidate without spending an attempt" (registryFailure True)
     , testCase "failed checks, a changed protected test, a file outside the scope, a review asking for changes and unreadable answers are retried with their feedback; exhausted attempts ask a person, who resumes" retries
     , testCase "a Contract defect is answered by a revision that justifies every change, planned on exactly the basis" contractDefect
     , testCase "a revision that drops an obligation binds only once a person approves it" revisionApproval
@@ -641,6 +643,53 @@ twoUnits =
     done <- accepts setup first (Decided one result)
     assertEqual "the person accepts the first" (Right ()) done
     assertEqual "accepted work is Done" Done =<< columnOf setup first
+
+-- The external marker models a registry recovering between clean verifiers.
+registryFailure :: Bool -> Assertion
+registryFailure persistent =
+  withSystemTempDirectory "registry" $ \registry -> do
+    setFileMode registry 0o777
+    withEngine $ \setup -> do
+      (project, _) <- readyProject setup "Registry"
+      unit <- addUnit setup project "Answer"
+      let
+        response = "Unexpected response 403 for http://mirror.invalid/package/data-fix-0.3.4.tar.gz"
+        outage = if persistent then "test -f answer.txt" else "test -f answer.txt && mkdir " <> T.pack registry <> "/first"
+        command = "if " <> outage <> "; then echo '" <> response <> "' >&2; exit 1; fi; test \"$(cat answer.txt)\" = 42"
+      script (setupFixture setup) $
+        [ (Planner, simpleContract "answer" command "tests/answer.sh" ["answer.txt"])
+        , (Implementer, candidate [("answer.txt", "42")])
+        ]
+          <> [(Reviewer, accept) | not persistent]
+      key <- started setup project unit
+      result <- reaches setup key (if persistent then Attention else Accepted)
+      checks <- L.filter ((> 0) . E.checkAttempt) <$> checksOf setup key
+      assertEqual "the failed operations are retained" (if persistent then 3 else 2) (L.length checks)
+      assertEqual "only one implementation" 1 . L.length =<< promptsTo (setupFixture setup) Implementer
+      assertEqual "only a conclusive verification charges the candidate" (if persistent then 0 else 1) (E.runAttempts result)
+      assertBool "same input throughout" (L.all (\check -> Just (E.checkCandidate check) == E.runCandidate result) checks)
+      when persistent $ do
+        assertEqual "resumes verification" (Just Verifying) (E.runResumeStage result)
+        assertBool "diagnostic is prominent" (response `T.isInfixOf` T.take 300 (E.runMessage result))
+        assertBool "the provider charges remain" (E.runTokens result > 0)
+        grant <- orville setup . mintLaunchGrant =<< owner setup
+        shot <- planningShot "mirror-failure"
+        question <- planningShot "verification-retry"
+        let
+          open label path = Browser.step "open" [Browser.str "label" label, Browser.str "url" ("http://127.0.0.1:" <> show (servicePort (setupService setup)) <> path)]
+          waitFor label expression = Browser.step "wait_for" [Browser.str "label" label, Browser.str "expression" expression]
+        void $
+          Browser.drive
+            [ Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1000 :: Int)]
+            , open "session" ("/session/new#" <> T.unpack grant)
+            , waitFor "session ready" "location.hash === ''"
+            , open "evidence" (projectPath project <> "/runs/" <> T.unpack (identityText key) <> "#evidence")
+            , waitFor "failure" "document.body.innerText.includes('No implementation attempt charged')"
+            , shot
+            , open "question" (projectPath project <> "#questions")
+            , waitFor "retry" "document.body.innerText.includes('Resume retries verification')"
+            , question
+            ]
 
 retries :: Assertion
 retries =

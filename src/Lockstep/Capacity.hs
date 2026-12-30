@@ -663,7 +663,12 @@ claimLease run =
       _ | busy >= fromIntegral slots -> pure Nothing
       Nothing -> pure Nothing
       Just free -> do
-        token <- liftIO (TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString))
+        owner <- O.findEntity DB.runTable run
+        nonce <- liftIO (TE.decodeLatin1 . convertToBase Base16 <$> (getRandomBytes 16 :: IO BS.ByteString))
+        let
+          -- Keep all 128 random bits. The launcher can select only the
+          -- requesting project's store, even when slots are reassigned.
+          token = maybe T.empty (T.filter (/= '-') . identityText . E.runProjectId . DB.entity) owner <> nonce
         now <- liftIO Time.getCurrentTime
         O.updateEntity DB.verifierLeaseTable (DB.entityKey free) $
           (DB.entity free)

@@ -419,14 +419,50 @@ def owned_entries(places, owners):
     return found
 
 
+def dependency_home(home):
+    """Drop all writes, including Podman metadata, between independent checks.
+    vdc, when present, is the launcher's read-only dependency disk. The
+    snapshot lives on this verifier's private, size-limited root disk.
+    """
+    if not os.path.exists("/dev/vdc"):
+        return False
+
+    def run(*args):
+        return subprocess.check_output(args, text=True).strip()
+
+    name = "lockstep-deps"
+    state = "/run/lockstep-deps-loop"
+    cow = "/var/lib/lockstep-deps.cow"
+    try:
+        if os.path.exists(state):
+            run("umount", home)
+            run("dmsetup", "remove", name)
+            with open(state) as record:
+                run("losetup", "-d", record.read())
+            os.unlink(state)
+            os.unlink(cow)
+        if run("blockdev", "--getro", "/dev/vdc") != "1":
+            raise OSError("dependency disk must be read only")
+        sectors = run("blockdev", "--getsz", "/dev/vdc")
+        with open(cow, "xb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.truncate(int(sectors) * 512)
+        loop = run("losetup", "--find", "--show", cow)
+        with open(state, "x") as record:
+            record.write(loop)
+        run("dmsetup", "create", name, "--table", f"0 {sectors} snapshot /dev/vdc {loop} N 128")
+        run("mount", "-o", "nodev,nosuid", "/dev/mapper/" + name, home)
+    except subprocess.CalledProcessError as error:
+        raise OSError("dependency snapshot failed: " + str(error)) from error
+    return True
+
+
 def reset_check_account():
     """(root, once the account is settled: nothing of it runs) The check account as the next check
     must find it, so no check's state outside the workspace becomes another's input. Its home is
-    emptied entirely, its rootless containers' storage with it (containers, volumes, networks and
-    every image, pulled or built, and any configuration: nothing of an earlier check's store is
-    trusted as a cache, and no Podman runs for this, so nothing that check configured is used; the
-    next check pulls what it names, as pinned); its entries in the shared writable directories and
-    in its runtime directory are removed. Raises if anything of it is left."""
+    replaced with a fresh snapshot of an independently prepared store, or
+    emptied entirely when there is no seed. Never run an earlier check's
+    Podman or consult its configuration during cleanup."""
     name = "check"
     account = pwd.getpwnam(name)
     ranges = subordinate_ranges(name, account.pw_uid)
@@ -436,14 +472,18 @@ def reset_check_account():
 
     home = account.pw_dir
     runtime = "/run/user/%d" % account.pw_uid
-    for entry in os.listdir(home):
-        remove_entry(os.path.join(home, entry))
+    seeded = dependency_home(home)
+    if not seeded:
+        for entry in os.listdir(home):
+            remove_entry(os.path.join(home, entry))
     for entry in owned_entries(SCRATCH, ours):
         remove_entry(entry)
     if os.path.isdir(runtime) and not os.path.islink(runtime):
         for entry in os.listdir(runtime):
             remove_entry(os.path.join(runtime, entry))
-    left = [os.path.join(home, e) for e in os.listdir(home)] + owned_entries(SCRATCH, ours)
+    left = owned_entries(SCRATCH, ours)
+    if not seeded:
+        left += [os.path.join(home, e) for e in os.listdir(home)]
     if os.path.isdir(runtime) and not os.path.islink(runtime):
         left += [os.path.join(runtime, e) for e in os.listdir(runtime)]
     if left:

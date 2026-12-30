@@ -1334,6 +1334,9 @@ cmd_vm_network() {
   targets=$(vm_allow_targets)
   if [ -n "$targets" ]; then
     say "The VMs may reach the hosts in $vm_allow (HTTPS, and plain HTTP on port 80), at public addresses only."
+    if [[ $targets == *"@public-https:443"* ]]; then
+      say "Public HTTPS is enabled for VMs. Port 443 is open to public DNS hosts, including hosts outside the list."
+    fi
   else
     say "The VMs are offline: $vm_allow allows no host, so every request is refused."
   fi

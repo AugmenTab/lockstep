@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Prepare one project's dependency-only Podman store from operator-supplied
+# build inputs. Never take a store or image from an engineering VM.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+data_dir=${LOCKSTEP_DATA:-$root/.local/reset}
+project=$(printf %s "${1:-}" | tr -d '-')
+[[ $project =~ ^[0-9a-f]{32}$ ]] || { echo 'usage: scripts/vm-cache PROJECT_UUID DIRECTORY DOCKERFILE | PROJECT_UUID status | PROJECT_UUID clear' >&2; exit 2; }
+instance=cache-$project
+provider_image=lockstep-provider:r5
+LOCKSTEP_VM_FIRST_PORT=${LOCKSTEP_CACHE_PORT:-48640}
+log_dir=$data_dir/logs
+state_dir=$data_dir/state
+. "$root/runtime/vm/vms.sh"
+cache=$data_dir/dependencies/$project
+mkdir -p "$cache"
+# Serialize builders and cleanup, including reuse of the loopback port.
+exec 9>> "$data_dir/dependencies/build.lock"
+if command -v flock >/dev/null; then flock -n 9; else lockf -s -t 0 9; fi
+case "$2" in
+  status) du -sh "$cache"; cat "$cache/current"; exit ;;
+  clear) rm -f "$cache/current" "$cache"/*.qcow2; exit ;;
+esac
+context=$(cd "$2" && pwd -P)
+recipe=$3
+[[ $recipe =~ ^[a-zA-Z0-9._/-]+$ && $recipe != /* && $recipe != *..* ]]
+test -f "$context/$recipe"
+test -z "$(find "$context" ! -type d ! -type f -print -quit)"
+test ! -e "$context/.git"
+# Separate launcher, keys, proxy and VM. The only input is a small reviewed
+# dependency context. Only the second disk can ever become a cache.
+live=$vm_dir
+work=$(mktemp -d "$cache/build.XXXXXXXX")
+name=dev-$project
+vm_dir=$work/vm
+mkdir "$vm_dir"
+vm_build_cache=$work/images.qcow2
+cleanup() {
+  if [ "$(vm_stop "$name")" = ok ]; then
+    docker rm -f "$vm_egress" >/dev/null 2>&1 || true
+    rm -rf "$work"
+  fi
+}
+trap cleanup EXIT
+for f in base.img provisioned.img provisioned.sha256 provisioned.packages; do
+  cp -c "$live/$f" "$vm_dir/$f" || cp "$live/$f" "$vm_dir/$f"
+done
+vm_prepare_access
+format="sudo mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 /dev/vdc"
+if [ -f "$cache/current" ] && read -r base old < "$cache/current" &&
+   [ "$base" = "$(cat "$vm_dir/provisioned.sha256")" ] &&
+   [[ $old =~ ^[a-f0-9]{64}$ ]] && [ -f "$cache/$old.qcow2" ] &&
+   [ "$(vm_sha "$cache/$old.qcow2")" = "$old" ]; then
+  cp -c "$cache/$old.qcow2" "$vm_build_cache" || cp "$cache/$old.qcow2" "$vm_build_cache"
+  chmod 600 "$vm_build_cache"
+  format=true
+else
+  qemu-img create -q -f qcow2 "$vm_build_cache" 12G
+fi
+result=$(vm_start dev "$name" 2 2048 16)
+[ "$result" = ok ] || { echo "$result" >&2; exit 1; }
+guest() {
+  ssh -F /dev/null -i "$vm_dir/access/client" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_dir/access/known_hosts" -o HostKeyAlias="$name" -p "$(cat "$vm_dir/$name/port")" lockstep@127.0.0.1 "$@"
+}
+for i in $(seq 1 65); do
+  if vm_forwards_running probe 2>/dev/null; then break; fi
+  sleep 2
+done
+guest "sudo cloud-init status --wait; $format && sudo mount -o nodev,nosuid /dev/vdc /home/check && sudo chown check:check /home/check && sudo install -d -o check -g check /tmp/inputs"
+COPYFILE_DISABLE=1 tar -C "$context" -cf - . | guest 'sudo -iu check tar -C /tmp/inputs -xf - && sudo chown -R root:root /tmp/inputs && sudo chmod -R u=rwX,go=rX /tmp/inputs'
+for try in 1 2 3; do
+  echo "Build $try at $(date -u)"
+  if guest "sudo -iu check timeout 1800 podman build --layers --retry=3 -f /tmp/inputs/$recipe /tmp/inputs" 2>&1 | tee "$work/build.log"; then break; fi
+  if [ "$try" = 3 ] || ! grep -Eiq 'timed out|failed to download|temporary failure|unexpected response|connection reset|502|503|504' "$work/build.log"; then exit 1; fi
+  sleep $((try * 3))
+done
+guest 'sudo -iu check podman images; sudo -iu check podman system migrate && sudo umount /home/check'
+[ "$(vm_stop "$name")" = ok ] || exit 1
+qemu-img check "$vm_build_cache"
+digest=$(vm_sha "$vm_build_cache")
+chmod 400 "$vm_build_cache"
+mv "$vm_build_cache" "$cache/$digest.qcow2"
+echo "$(cat "$vm_dir/provisioned.sha256") $digest" > "$work/current"
+mv "$work/current" "$cache/current"
+for file in "$cache"/*.qcow2; do
+  [ "$file" = "$cache/$digest.qcow2" ] || rm -f "$file"
+done
+echo "Published $digest at $(date -u)"
