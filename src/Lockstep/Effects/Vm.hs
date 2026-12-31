@@ -60,6 +60,7 @@ import Control.Exception (evaluate, throwIO, try)
 import Crypto.Hash qualified as Hash
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
+import Data.Char (isDigit)
 import Data.List qualified as L
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
@@ -562,7 +563,7 @@ transferArtifact program args destination = do
                 _ -> failure ("no length received, " <> show code)
             else case BS8.readInteger header of
               Just (size, rest)
-                | BS.length header == 16 && BS.null rest && BS8.all (\c -> c >= '0' && c <= '9') header ->
+                | BS.length header == 16 && BS.null rest && BS8.all isDigit header ->
                     if size > 2147483648
                       then pure (Left ArtifactTooLarge)
                       else copyBytes source child (fromInteger size) (fromInteger size) Hash.hashInit
