@@ -31,7 +31,6 @@ module Lockstep.Routes.Review
 import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Render.ByteString (renderLazyHTML)
-import Control.Exception (IOException, try)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
@@ -69,7 +68,7 @@ import Lockstep.Routes.Common (CommentAction (..))
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Engineering (reviewResponse)
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
-import Lockstep.Runs (artifactPath, runArtifactOf, sha256Hex)
+import Lockstep.Runs (runArtifactOf, sha256Hex, verifiedArtifact)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
@@ -465,14 +464,14 @@ instance Orb.HasHandler DeliveryGet where
                       bytes <- deliveryBytesOf project r d
                       case bytes of
                         Left reason -> fail' reason
-                        Right content -> do
-                          offered <- offer project key content
+                        Right (digest, size, content) -> do
+                          offered <- offer project key digest size
                           case offered of
                             Left reason -> fail' reason
                             Right () ->
                               Orb.return200WithHeaders
                                 [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> plainFolder (deliveryName d) <> T.pack "\""))]
-                                (LBS.fromStrict content)
+                                content
             _ -> Orb.return404 =<< deliveryNotice owner "Not found" (T.pack "There is no such delivery in your workspace.")
       }
 
@@ -494,8 +493,8 @@ project's row locked (as a correction or acceptance locks it) and then the
 delivery's, its result is checked again ('deliveryAuthority'), and the bytes
 must be those of any earlier offer.
 -}
-offer :: O.MonadOrville m => ProjectId -> DeliveryId -> BS.ByteString -> m (Either T.Text ())
-offer project key content = do
+offer :: O.MonadOrville m => ProjectId -> DeliveryId -> T.Text -> Int64 -> m (Either T.Text ())
+offer project key digest size = do
   now <- liftIO Time.getCurrentTime
   O.withTransaction $ do
     lockProject project
@@ -505,7 +504,6 @@ offer project key content = do
       Just e -> do
         let
           d = DB.entity e
-          digest = sha256Hex content
         refused <- deliveryAuthority d
         case refused of
           Just reason -> pure (Left reason)
@@ -519,7 +517,7 @@ offer project key content = do
                     key
                     d
                       { deliverySha256 = Just digest
-                      , deliveryBytes = Just (fromIntegral (BS.length content))
+                      , deliveryBytes = Just size
                       , deliveryOfferedAt = Just now
                       , deliveryOffers = Just (fromMaybe 0 (deliveryOffers d) + 1)
                       , deliveryFailure = Nothing
@@ -567,7 +565,7 @@ instance Orb.HasHandler DeliveryReceivedPost where
           Left Nothing -> notFound owner
 
 -- | The delivery's bytes: the exact source of the result, or its verified artifact as kept.
-deliveryBytesOf :: ProjectId -> Result -> Delivery -> Lockstep (Either T.Text BS.ByteString)
+deliveryBytesOf :: ProjectId -> Result -> Delivery -> Lockstep (Either T.Text (T.Text, Int64, LBS.ByteString))
 deliveryBytesOf project result d =
   case deliveryKind d of
     SourceArchive -> do
@@ -577,18 +575,17 @@ deliveryBytesOf project result d =
         Right repository -> do
           made <- liftIO (sourceArchive repository (resultOf result) (T.takeWhile (/= '.') (deliveryName d)))
           after <- readable project
-          pure (after >> either (\e -> Left (T.pack "The source archive could not be made: " <> e)) Right made)
+          pure $ do
+            _ <- after
+            content <- either (\e -> Left (T.pack "The source archive could not be made: " <> e)) Right made
+            pure (sha256Hex content, fromIntegral (BS.length content), LBS.fromStrict content)
     VerifiedArtifact -> do
       directory <- stateDirectory
       recorded <- runArtifactOf (resultRun result)
       case recorded of
-        Just artifact
-          | Just path <- artifactPath directory (Eng.artifactRunId artifact) (Eng.artifactSha256 artifact) -> do
-              bytes <- liftIO (try (BS.readFile path))
-              pure $ case bytes of
-                Right content | sha256Hex content == Eng.artifactSha256 artifact -> Right content
-                Right _ -> Left (T.pack "The kept artifact is no longer the one its verification built.")
-                Left (_ :: IOException) -> Left (T.pack "The kept artifact could not be read.")
+        Just artifact -> do
+          bytes <- liftIO (verifiedArtifact directory artifact)
+          pure (fmap (\content -> (Eng.artifactSha256 artifact, Eng.artifactSize artifact, content)) bytes)
         _ -> pure (Left (T.pack "This result has no verified artifact."))
 
 deliveryNotice :: Owner -> String -> T.Text -> Lockstep E.HTML

@@ -256,7 +256,7 @@ protectedWorkspace =
     outputs <- guest Nothing ["--generated", "--workspace", workspace] Nothing
     assertEqual "the outputs are listed" ["build/", "tests/out.log"] (T.lines (stdoutText outputs))
     fetched <- guest (Just "check") ["--fetch", "build/hello.out", "--workspace", workspace] Nothing
-    assertEqual "an output is fetched" "packaged\n" (stdoutText fetched)
+    assertEqual "a framed output is fetched" "0000000000000009packaged\n" (T.take 25 (stdoutText fetched))
     outside <- guest (Just "check") ["--fetch", "../../etc/passwd", "--workspace", workspace] Nothing
     assertBool "nothing outside the workspace is fetched" (exitedWith 4 outside)
     -- What only root could do is still seen.

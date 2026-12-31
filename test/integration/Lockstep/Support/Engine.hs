@@ -61,7 +61,7 @@ import Text.Show (show)
 import Lockstep.Bard (bardSystem)
 import Lockstep.Effects.Process (RunResult (..), newCancel, runDirect, runDirectInput)
 import Lockstep.Effects.Provider (Exchange (..), RoleRequest (..), Stream (..), ToolCall (..), endingConfirmed, endingCost, endingUsage, invocationEnding, invocationStarted, prepareRun, readStream)
-import Lockstep.Effects.Vm (Account (..), foundPrograms)
+import Lockstep.Effects.Vm (Account (..), foundPrograms, transferArtifact)
 import Lockstep.Engine.Machinery (Checkpoint (..), CommitView (..), Deadlines (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..), ToolPlace (..), confirmProviderEnded, converseLive, endingOf, invokeWith, recoveredUsage, roleAccount)
 import Lockstep.Engine.Prompts (implementerSystem, plannerSystem)
 import Lockstep.Kernel.Engineering (Reported (..), Role (..), Usage (..), noUsage)
@@ -269,7 +269,7 @@ fixtureMachinery fixture =
         result <- shared (as (Just "check") ["timeout", "--kill-after=10", show seconds, "bash", "-c", "cd " <> workspace fixture (Verifier slot) <> " && " <> T.unpack command] Nothing)
         settled <- exclusive (asRoot ["--settle", "check"] Nothing)
         pure (either (\reason -> Left ("the check's processes could not be ended: " <> reason)) (const result) settled)
-    , fetchFrom = \slot path -> shared (guest (Just "check") ["--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] Nothing)
+    , fetchFrom = \slot path output -> shared (transferArtifact "/usr/bin/setpriv" ["--reuid=check", "--regid=check", "--init-groups", "--", "python3", fixtureGuest fixture, "--fetch", T.unpack path, "--workspace", workspace fixture (Verifier slot)] output)
     , invoke = \place request shouldCancel -> do
         live <- readIORef (fixtureExchange fixture)
         case live of

@@ -41,7 +41,7 @@ import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Flipstone.Prelude
 import GHC.Clock (getMonotonicTimeNSec)
-import System.IO (FilePath)
+import System.IO (FilePath, Handle)
 import Text.Show (show)
 import UnliftIO.Async qualified as Async
 
@@ -68,6 +68,7 @@ import Lockstep.Effects.Provider
 import Lockstep.Effects.Runtimes (requestRuntimes, runtimeState)
 import Lockstep.Effects.Vm
   ( Account (..)
+  , ArtifactFailure
   , VmAllocation
   , VmName
   , VmSpec (..)
@@ -183,7 +184,7 @@ data Machinery
   -- ^ which of the programs the place's image provides (the readiness check)
   , checkIn :: Int -> T.Text -> Int -> IO (Either T.Text RunResult)
   -- ^ a check's command in the verifier slot, within the seconds given, its processes ended after
-  , fetchFrom :: Int -> T.Text -> IO (Either T.Text BS.ByteString)
+  , fetchFrom :: Int -> T.Text -> Handle -> IO (Either ArtifactFailure (Int64, T.Text))
   -- ^ a file of the verifier slot's workspace
   , invoke :: Place -> RoleRequest -> (Maybe Usage -> IO Bool) -> IO RoleResult
   {- ^ runs the role, its tools in the place as its account, until it ends

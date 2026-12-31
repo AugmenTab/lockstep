@@ -89,7 +89,7 @@ module Lockstep.Engine
 import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar_, readMVar)
-import Control.Exception (SomeAsyncException, SomeException, finally, fromException, throwIO, try)
+import Control.Exception (SomeAsyncException, SomeException, bracket, finally, fromException, throwIO, try)
 import Control.Monad (unless, (<=<))
 import Crypto.Random (getRandomBytes)
 import Data.Aeson qualified as Aeson
@@ -115,9 +115,10 @@ import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Raw.RawSql qualified as RawSql
-import System.Directory (createDirectory, createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive)
-import System.FilePath (takeDirectory, takeFileName)
-import System.IO (FilePath)
+import System.Directory (createDirectory, createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive, removeFile, renameFile)
+import System.FilePath (takeFileName)
+import System.IO (FilePath, hClose, openBinaryTempFile)
+import System.IO.Error (catchIOError, isDoesNotExistError)
 import System.Posix.Files (readSymbolicLink)
 import Text.Show (show)
 
@@ -196,6 +197,7 @@ import Lockstep.Effects.GitSupervisor
   )
 import Lockstep.Effects.Process (RunResult (..))
 import Lockstep.Effects.Provider (Ending (..), RoleRequest (..), instructionsAdded, invocationEnding)
+import Lockstep.Effects.Vm (ArtifactFailure (..))
 import Lockstep.Engine.Binding (currentBinding, runBindingProblem)
 import Lockstep.Engine.Machinery (Checkpoint (..), Ended (..), Machinery (..), Place (..), RoleEnding (..), RoleResult (..), Settle (..))
 import Lockstep.Engine.Prompts
@@ -259,7 +261,7 @@ import Lockstep.Kernel.Schedule (Allocation, Decision (..), Work (..), consecuti
 import Lockstep.Kernel.Schedule qualified as Schedule
 import Lockstep.Notices (Receipt (..), recordAttention, recordProviderWarning, recordReview, recordStarted, recordWhenFinished, resolveRun)
 import Lockstep.Projects (askAboutFolderAgain, lockFolders)
-import Lockstep.Runs (artifactPath, changeDiff, plainName, sha256Hex)
+import Lockstep.Runs (artifactDirectory, artifactPath, changeDiff, plainName)
 import Lockstep.Skills (withSkills)
 import Lockstep.WorkQueue (Queue (..), engineeringMove, loadQueue, nextEligible, queueCards, queueEdges)
 
@@ -1241,44 +1243,52 @@ verifyHeld engine r slot revision candidate = do
             case (failed, contractArtifact contract) of
               ([], Just path) -> fetchArtifact engine slot key attempt candidate (E.contractRevision revision) path
               _ -> pure (Right Nothing)
-          outputs <- generatedIn machinery (Verifier slot)
           let
-            failure =
-              case (failed, artifact) of
-                ([], Right _) -> Nothing
-                ([], Left reason) -> Just reason
-                _ -> Just (T.intercalate "\n\n" failed)
-            (next, after) = afterChecks (E.runPolicy run) ((E.runCounters run) {countAttempts = fromIntegral attempt}) failure
-            checks = T.unlines [line | Recorded _ _ line <- results]
-          now <- Time.getCurrentTime
-          case next of
-            {- A revalidation whose candidate is the current head itself changes no
-            code: the accepted work passed every check of its Contract again on
-            top of what changed beneath it, and there is nothing new to review. -}
-            Review | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
-              transition engine key . accepting $ \current ->
-                (setCounters after current)
-                  { E.runStage = Accepting
-                  , E.runStageSince = now
-                  , E.runArtifact = fromRight Nothing artifact
-                  , E.runOutputs = T.unlines outputs
-                  , E.runMessage = "Revalidated: every check of its accepted Contract passes on the current development head; no change was needed."
-                  }
-            Review -> do
-              transition engine key $ \current ->
-                (setCounters after current)
-                  { E.runStage = Reviewing
-                  , E.runStageSince = now
-                  , E.runArtifact = fromRight Nothing artifact
-                  , E.runOutputs = T.unlines outputs
-                  }
-              reviewWhileHeld engine slot key revision candidate checks (T.unlines outputs)
-            _
-              | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
-                  -- The accepted work no longer holds on the current head: the Implementer makes it hold, under the same Contract.
-                  decide engine key Implementing (next, after) "Revalidation failed: the accepted work no longer passes its checks on the current development head."
-              | otherwise -> decide engine key Implementing (next, after) "Independent verification failed."
-          pure (Right ())
+            operation = "Artifact collection — " <> fromMaybe "" (contractArtifact contract) <> ": "
+          case artifact of
+            Left (TransferFailed reason) -> pure (Left (operation <> reason))
+            Left ArtifactTooLarge -> do
+              toAttention engine key Verifying (operation <> "exceeds the 2 GiB transfer policy. Candidate preserved. No implementation attempt charged. Review the installation limit before resuming verification.")
+              pure (Right ())
+            _ -> do
+              outputs <- generatedIn machinery (Verifier slot)
+              let
+                failure =
+                  case (failed, artifact) of
+                    ([], Right _) -> Nothing
+                    ([], Left _) -> Just ("The check did not produce the required workspace file " <> fromMaybe "" (contractArtifact contract) <> ".")
+                    _ -> Just (T.intercalate "\n\n" failed)
+                (next, after) = afterChecks (E.runPolicy run) ((E.runCounters run) {countAttempts = fromIntegral attempt}) failure
+                checks = T.unlines [line | Recorded _ _ line <- results]
+              now <- Time.getCurrentTime
+              case next of
+                {- A revalidation whose candidate is the current head itself changes no
+                code: the accepted work passed every check of its Contract again on
+                top of what changed beneath it, and there is nothing new to review. -}
+                Review | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
+                  transition engine key . accepting $ \current ->
+                    (setCounters after current)
+                      { E.runStage = Accepting
+                      , E.runStageSince = now
+                      , E.runArtifact = fromRight Nothing artifact
+                      , E.runOutputs = T.unlines outputs
+                      , E.runMessage = "Revalidated: every check of its accepted Contract passes on the current development head; no change was needed."
+                      }
+                Review -> do
+                  transition engine key $ \current ->
+                    (setCounters after current)
+                      { E.runStage = Reviewing
+                      , E.runStageSince = now
+                      , E.runArtifact = fromRight Nothing artifact
+                      , E.runOutputs = T.unlines outputs
+                      }
+                  reviewWhileHeld engine slot key revision candidate checks (T.unlines outputs)
+                _
+                  | isJust (E.runRevalidates run) && candidate == E.runBasis run ->
+                      -- The accepted work no longer holds on the current head: the Implementer makes it hold, under the same Contract.
+                      decide engine key Implementing (next, after) "Revalidation failed: the accepted work no longer passes its checks on the current development head."
+                  | otherwise -> decide engine key Implementing (next, after) "Independent verification failed."
+              pure (Right ())
 
 {- | The checks in order, each followed by confirming that the candidate's
 files are as restored (R2-B4): a check that changed them (or whose effect
@@ -1418,30 +1428,41 @@ directory by its SHA-256 and recorded with the attempt, candidate and
 Contract revision whose verification built it (R2-B4): its file name, or why
 there is none.
 -}
-fetchArtifact :: Engine -> Int -> RunId -> Int32 -> CommitId -> Int32 -> T.Text -> IO (Either T.Text (Maybe T.Text))
-fetchArtifact engine slot key attempt candidate revision path = do
-  fetched <- fetchFrom (engineMachinery engine) slot path
-  case fetched of
-    Left reason -> pure (Left ("The Contract's artifact " <> path <> " was not built: " <> reason))
-    Right bytes -> do
-      let
-        digest = sha256Hex bytes
-      case (plainName (T.pack (takeFileName (T.unpack path))), artifactPath (engineState engine) key digest) of
-        (Just name, Just file) -> do
-          createDirectoryIfMissing True (takeDirectory file)
-          BS.writeFile file bytes
-          db engine . void . O.insertEntity DB.artifactTable $
-            E.Artifact
-              { E.artifactRunId = key
-              , E.artifactAttempt = attempt
-              , E.artifactCandidate = candidate
-              , E.artifactContract = revision
-              , E.artifactName = name
-              , E.artifactSha256 = digest
-              , E.artifactSize = fromIntegral (BS.length bytes)
-              }
-          pure (Right (Just name))
-        _ -> pure (Left ("The Contract's artifact path " <> path <> " names no file."))
+fetchArtifact :: Engine -> Int -> RunId -> Int32 -> CommitId -> Int32 -> T.Text -> IO (Either ArtifactFailure (Maybe T.Text))
+fetchArtifact engine slot key attempt candidate revision path =
+  case plainName (T.pack (takeFileName (T.unpack path))) of
+    Nothing -> pure (Left MissingArtifact)
+    Just name -> do
+      result <- trySync $ do
+        createDirectoryIfMissing True directory
+        bracket (openBinaryTempFile directory ".transfer") cleanup $ \(temporary, output) -> do
+          fetched <- fetchFrom (engineMachinery engine) slot path output
+          case fetched of
+            Left reason -> pure (Left reason)
+            Right (size, digest) ->
+              case artifactPath (engineState engine) key digest of
+                Nothing -> pure (Left (TransferFailed "invalid SHA-256 from verifier"))
+                Just file -> do
+                  hClose output
+                  renameFile temporary file
+                  db engine . void . O.insertEntity DB.artifactTable $
+                    E.Artifact
+                      { E.artifactRunId = key
+                      , E.artifactAttempt = attempt
+                      , E.artifactCandidate = candidate
+                      , E.artifactContract = revision
+                      , E.artifactName = name
+                      , E.artifactSha256 = digest
+                      , E.artifactSize = size
+                      }
+                  pure (Right (Just name))
+      pure $ case result of
+        Left err -> Left (TransferFailed ("transfer or storage failed: " <> T.take 400 (T.pack (show err))))
+        Right stored -> stored
+ where
+  directory = artifactDirectory (engineState engine) key
+  cleanup (temporary, output) =
+    hClose output `finally` catchIOError (removeFile temporary) (\err -> unless (isDoesNotExistError err) (throwIO err))
 
 {- | The Reviewer, in the verifier that holds the candidate, until the run
 leaves review (an unreadable answer asks it again, while the policy allows).

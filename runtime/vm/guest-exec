@@ -41,9 +41,10 @@
 #       (exit 6) if anything is left (--restore --protect does the same)
 #   guest-exec --intact --workspace DIR    (root) refuses (exit 5, the paths) if a file of the
 #                                          baseline was changed or removed
-#   guest-exec --fetch PATH --workspace DIR  prints one regular file of the workspace
+#   guest-exec --fetch PATH --workspace DIR  streams length, one regular workspace file and its SHA-256
 #
 # Derived from the Phase 5 capsule guest executor (scripts/capsule/guest-exec at 2e71f9a).
+import hashlib
 import json
 import os
 import pwd
@@ -729,11 +730,34 @@ def collect(ws):
 def fetch(ws, path):
     real_ws = os.path.realpath(ws)
     full = os.path.realpath(os.path.join(ws, path))
-    if not full.startswith(real_ws + "/") or not os.path.isfile(full):
-        sys.stderr.write("not a file of the workspace: %s\n" % path)
+    if not plain(path) or not full.startswith(real_ws + "/"):
         return 4
-    with open(full, "rb") as f:
-        sys.stdout.buffer.write(f.read(64 * 1024 * 1024 + 1))
+    try:
+        if not stat.S_ISREG(os.stat(full).st_mode):
+            return 4
+        fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return 4
+    with os.fdopen(fd, "rb", closefd=True) as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return 4
+        remaining = info.st_size
+        if remaining > 2 * 1024**3:
+            return 5
+        out = sys.stdout.buffer
+        out.write(f"{remaining:016d}".encode("ascii"))
+        digest = hashlib.sha256()
+        while remaining:
+            chunk = source.read(min(remaining, 65536))
+            if not chunk:
+                return 6
+            remaining -= len(chunk)
+            digest.update(chunk)
+            out.write(chunk)
+        if source.read(1):
+            return 6
+        out.write(digest.hexdigest().encode("ascii"))
     return 0
 
 

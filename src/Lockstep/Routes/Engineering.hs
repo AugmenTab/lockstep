@@ -36,8 +36,6 @@ import Beeline.Routing qualified as R
 import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Render.ByteString (renderLazyHTML)
 import Brigid.Types qualified as B
-import Control.Exception (IOException, try)
-import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
@@ -92,7 +90,7 @@ import Lockstep.Routes.Common (EngineeringAction (..), EveryoneAction (..), Prio
 import Lockstep.Routes.Common qualified as Common
 import Lockstep.Routes.Overrides (RoleFields, defaultValidator, roleFieldsValidator, roleOverrides, wholeNumber)
 import Lockstep.Routes.Respond (PageResponses, Respond, engineerSettings, formHandler, installation, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
-import Lockstep.Runs (RunEvidence (..), RunSummary (..), artifactPath, projectRuns, runArtifactOf, runEvidence, sha256Hex)
+import Lockstep.Runs (RunEvidence (..), RunSummary (..), projectRuns, runArtifactOf, runEvidence, verifiedArtifact)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
@@ -592,18 +590,14 @@ instance Orb.HasHandler RunArtifact where
               Just r | Eng.runProjectId (DB.entity r) == artifactProject route -> runArtifactOf r
               _ -> pure Nothing
           case recorded of
-            Just artifact
-              | Just path <- artifactPath directory (Eng.artifactRunId artifact) (Eng.artifactSha256 artifact) -> do
-                  bytes <- liftIO (try (BS.readFile path))
-                  case bytes of
-                    -- Served only while they are still the bytes that verification built (R2-B4).
-                    Right content
-                      | sha256Hex content == Eng.artifactSha256 artifact ->
-                          Orb.return200WithHeaders
-                            [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> safeName (Eng.artifactName artifact) <> T.pack "\""))]
-                            (LBS.fromStrict content)
-                    Right _ -> Orb.return404 =<< missing owner
-                    Left (_ :: IOException) -> Orb.return404 =<< missing owner
+            Just artifact -> do
+              bytes <- liftIO (verifiedArtifact directory artifact)
+              case bytes of
+                Right content ->
+                  Orb.return200WithHeaders
+                    [(CI.mk (BS8.pack "Content-Disposition"), TE.encodeUtf8 (T.pack "attachment; filename=\"" <> safeName (Eng.artifactName artifact) <> T.pack "\""))]
+                    content
+                Left _ -> Orb.return404 =<< missing owner
             _ -> Orb.return404 =<< missing owner
       }
 

@@ -100,7 +100,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), viewTool)
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
 import Lockstep.Effects.Provider (Ending (..), Stream (..), prepareLogout, runtimeRoot, streamFrom)
-import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
+import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, transferArtifact, vmNameText)
 import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, controlEngineer, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
 import Lockstep.Engine.Machinery qualified as M
@@ -121,7 +121,7 @@ import Lockstep.Planning (Documents (..), loadDocuments)
 import Lockstep.Projects (ProjectView (..), lockFolders, recheckProjectFolder)
 import Lockstep.ProviderAccount (authProgress, exchangeOf, runtimeOf)
 import Lockstep.Review (CommentInput (..), Result (..), Shown (..), addComment, loadResult, toggleMark)
-import Lockstep.Runs (artifactPath, sha256Hex)
+import Lockstep.Runs (artifactDirectory, artifactPath, sha256Hex)
 import Lockstep.Session (Owner (..), findOwner, mintLaunchGrant)
 import Lockstep.Settings (saveNotifications)
 import Lockstep.Support.Engine
@@ -171,6 +171,8 @@ tests =
     , testCase "a Contract defect is answered by a revision that justifies every change, planned on exactly the basis" contractDefect
     , testCase "a revision that drops an obligation binds only once a person approves it" revisionApproval
     , testCase "a check that can never fail, a behavior check that already passes before the work or fails for another reason than the missing behavior, and a skipped project check are refused; the project's own checks bind" contractRules
+    , testCase "artifact stream retries interruption and corruption without reimplementation, then publishes over 64 MiB" streamedArtifact
+    , testCase "artifact stream refuses an oversized deliverable without charging an attempt" oversizedArtifact
     , testCase "a check cannot change the candidate it verifies; generated files are listed, never committed, and the artifact is kept by its digest" generatedFiles
     , testCase "Stop cancels the running invocation; nothing is accepted and the Work Unit is Ready again" stopRun
     , testCase "two Engineers work at the same time and go on by themselves; blocked work is skipped and keeps its place" continuous
@@ -1018,6 +1020,62 @@ contractRules =
     contracts <- contractsOf setup key
     assertBool "the bound Contract holds the project's check" (L.all (L.elem "project test" . fmap checkName . Roles.contractChecks . E.contractBody) contracts)
     assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+artifactBuild :: Setup -> String -> Bool -> IO (ProjectId, RunId)
+artifactBuild setup size succeeds = do
+  (project, _) <- readyProject setup "Package"
+  unit <- addUnit setup project "Binary"
+  let
+    spec = (contract [("build", "truncate -s " <> T.pack size <> " deliverable.bin")] [] ["hello.txt"]) {specArtifact = Just "deliverable.bin"}
+  script (setupFixture setup) $
+    [(Planner, answering (contractJson spec)), (Implementer, candidate [("hello.txt", "package")])]
+      <> [(Reviewer, accept) | succeeds]
+  key <- started setup project unit
+  pure (project, key)
+
+streamedArtifact :: Assertion
+streamedArtifact = do
+  count <- newIORef (0 :: Int)
+  let
+    fault machinery =
+      machinery
+        { M.fetchFrom = \slot path output -> do
+            n <- atomicModifyIORef' count (\i -> (i + 1, i))
+            case n of
+              0 -> transferArtifact "/bin/sh" ["-c", "printf 0000000000000100partial; exit 255"] output
+              1 -> transferArtifact "/bin/sh" ["-c", "printf '0000000000000001x%064d' 0"] output
+              _ -> M.fetchFrom machinery slot path output
+        }
+  withMachinery fault $ \setup -> do
+    (project, key) <- artifactBuild setup "67108865" True
+    run <- reaches setup key Accepted
+    assertEqual "one implementation" 1 . L.length =<< promptsTo (setupFixture setup) Implementer
+    assertEqual "one attempt" 1 (E.runAttempts run)
+    assertEqual "both broken transfers retried" 3 =<< readIORef count
+    let
+      service = setupService setup
+      directory = artifactDirectory (serviceState service) key
+      digest = "91990977345985aaf03af1358f4f989d7eaf985b58529efb72f613c588f6599a"
+      download = get service (Just (setupCookie setup)) (projectPath project <> "/runs/" <> T.unpack (identityText key) <> "/artifact")
+    assertEqual "no incomplete files" [digest] =<< listDirectory directory
+    saved <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.artifactTable (O.where_ (O.fieldEquals DB.artifactRunField key)))
+    assertEqual "only the complete receipt" [(67108865, T.pack digest, E.runAccepted run, 1)] [(E.artifactSize a, E.artifactSha256 a, Just (E.artifactCandidate a), E.artifactContract a) | a <- saved]
+    response <- download
+    assertEqual "large download" 200 (replyStatus response)
+    assertEqual "download digest" (T.pack digest) (sha256Hex (TE.encodeUtf8 (replyBody response)))
+    BS.writeFile (directory <> "/" <> digest) "tampered"
+    assertEqual "corrupt storage refused" 404 . replyStatus =<< download
+
+oversizedArtifact :: Assertion
+oversizedArtifact =
+  withEngine $ \setup -> do
+    (_, key) <- artifactBuild setup "2147483649" False
+    run <- reaches setup key Attention
+    assertEqual "no charge" 0 (E.runAttempts run)
+    assertEqual "resumes verification" (Just Verifying) (E.runResumeStage run)
+    assertBool "specific policy" ("2 GiB" `T.isInfixOf` E.runMessage run)
+    assertEqual "no rewrite" 1 . L.length =<< promptsTo (setupFixture setup) Implementer
+    assertEqual "no partial" [] =<< listDirectory (artifactDirectory (serviceState (setupService setup)) key)
 
 generatedFiles :: Assertion
 generatedFiles =

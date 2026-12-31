@@ -14,7 +14,9 @@ module Lockstep.Runs
   , RunEvidence (..)
   , runEvidence
   , changeDiff
+  , artifactDirectory
   , artifactPath
+  , verifiedArtifact
   , runArtifactOf
   , sha256Hex
   , plainName
@@ -23,9 +25,11 @@ module Lockstep.Runs
   ) where
 
 import Control.Applicative ((<|>))
+import Control.Exception (IOException, bracketOnError, evaluate, try)
 import Crypto.Hash qualified as Hash
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text qualified as T
@@ -35,7 +39,7 @@ import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
 import System.FilePath (takeFileName)
-import System.IO (FilePath)
+import System.IO (FilePath, IOMode (ReadMode), SeekMode (AbsoluteSeek), hClose, hFileSize, hSeek, openBinaryFile)
 
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToFilePath)
@@ -199,8 +203,12 @@ by run, by its SHA-256 (so a later verification never overwrites it).
 artifactPath :: FilePath -> RunId -> T.Text -> Maybe FilePath
 artifactPath stateDirectory key digest =
   if T.length digest == 64 && T.all (`L.elem` ("0123456789abcdef" :: String)) digest
-    then Just (stateDirectory <> "/artifacts/" <> T.unpack (identityText key) <> "/" <> T.unpack digest)
+    then Just (artifactDirectory stateDirectory key <> "/" <> T.unpack digest)
     else Nothing
+
+artifactDirectory :: FilePath -> RunId -> FilePath
+artifactDirectory stateDirectory key =
+  stateDirectory <> "/artifacts/" <> T.unpack (identityText key)
 
 {- | The run's artifact a person may download (R2-B4): the one built by the
 verification of the result (accepted, or else the latest candidate), with its
@@ -217,6 +225,32 @@ runArtifactOf r =
           ( O.where_ (O.andExpr (O.fieldEquals DB.artifactRunField (DB.entityKey r)) (O.fieldEquals DB.artifactCandidateField result))
               <> O.orderBy (O.orderByField DB.insertedAtField O.descendingOrder)
           )
+
+{- | Check the published file in bounded chunks before offering it. Rewind
+the same descriptor so even an atomic replacement cannot change which
+file is served. The lazy HTTP body closes the handle at EOF.
+-}
+verifiedArtifact :: FilePath -> E.Artifact -> IO (Either T.Text LBS.ByteString)
+verifiedArtifact directory artifact =
+  case artifactPath directory (E.artifactRunId artifact) (E.artifactSha256 artifact) of
+    Nothing -> pure (Left invalid)
+    Just file -> do
+      result <- try $ bracketOnError (openBinaryFile file ReadMode) hClose $ \input -> do
+        size <- hFileSize input
+        valid <- if size == toInteger (E.artifactSize artifact) then matches input Hash.hashInit else pure False
+        if valid
+          then hSeek input AbsoluteSeek 0 >> Right <$> LBS.hGetContents input
+          else hClose input >> pure (Left invalid)
+      pure (either unreadable id result)
+ where
+  invalid = "The kept artifact is no longer the one its verification built."
+  unreadable :: IOException -> Either T.Text LBS.ByteString
+  unreadable _ = Left "The kept artifact could not be read."
+  matches input context = do
+    bytes <- BS.hGetSome input 65536
+    if BS.null bytes
+      then pure (TE.decodeLatin1 (convertToBase Base16 (Hash.hashFinalize context :: Hash.Digest Hash.SHA256)) == E.artifactSha256 artifact)
+      else evaluate (Hash.hashUpdate context bytes) >>= matches input
 
 -- | Lowercase hex SHA-256.
 sha256Hex :: BS.ByteString -> T.Text

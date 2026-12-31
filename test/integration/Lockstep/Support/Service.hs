@@ -85,6 +85,7 @@ import Text.Show (show)
 import UnliftIO qualified
 
 import Lockstep.Config (SystemConfig (..), connectionOptions, decodeSystemConfig, renderConfigError)
+import Lockstep.Effects.Vm (ArtifactFailure (..))
 import Lockstep.Engine.Machinery (Ended (..), Machinery (..), RoleEnding (..), RoleResult (..))
 import Lockstep.Kernel.Engineering (Reported (..), noUsage)
 import Lockstep.Server (serveWith)
@@ -189,7 +190,7 @@ inertMachinery =
     , intactIn = const (pure (Left none))
     , programsAt = \_ _ -> pure (Left none)
     , checkIn = \_ _ _ -> pure (Left none)
-    , fetchFrom = \_ _ -> pure (Left none)
+    , fetchFrom = \_ _ _ -> pure (Left (TransferFailed none))
     , invoke = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [] Nothing)
     , converse = \_ _ _ -> pure (RoleResult (RoleFailed none) (ReportedFinal noUsage) [] Nothing)
     , confirmEnded = \_ _ -> pure (Ended True (ReportedFinal noUsage) Nothing)
