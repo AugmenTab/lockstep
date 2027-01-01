@@ -349,7 +349,7 @@ waitingText waiting =
   case waiting of
     NotAuthorized -> T.pack "Not started: it takes no work until you start it."
     PausedByPerson -> T.pack "Paused by you."
-    GateClosed AllPaused -> T.pack "Every Engineer is paused (Pause all)."
+    GateClosed AllPaused -> T.pack "Engineering is paused (Pause all). Chat and plan requests remain available."
     GateClosed Draining -> T.pack "Waiting for running work to finish before a folder change is applied (it restarts Lockstep)."
     GateClosed ProviderUncertain -> T.pack "Waiting: a provider invocation could not be confirmed ended, so nothing new is sent until it is."
     GateClosed Open -> T.pack "Ready."

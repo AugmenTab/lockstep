@@ -142,7 +142,7 @@ An unsupported or out-of-range value is refused when saved and again when the wo
 Fallback is per activity, off by default, and offered only among other non-metered accounts. It
 goes through the same admission as a new invocation once the earlier attempt has settled. Each
 account keeps its own concurrency, cooldown, sign-in state, hold and allowance. The installation's
-Pause all, the hold for an unconfirmed end, and the folder drain stay global.
+Pause all holds engineering and Bard briefings. User-requested conversations and plan drafts can still use the provider. Unconfirmed invocations and folder changes still block all activities.
 
 Each new engineering run counts fresh input, cache writes and output against
 its token allowance. The lifetime total and the provider account also count

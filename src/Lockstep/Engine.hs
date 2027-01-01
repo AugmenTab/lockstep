@@ -3014,7 +3014,7 @@ controlEngineer human project expected intent =
           Schedule.Running -> pure ()
         pure (Right ())
 
-{- | Pause all: nothing new is dispatched anywhere, and every executing run
+{- | Pause all holds engineering and background briefings. Each executing run
 reaches its next safe boundary and waits there; every Engineer keeps its own
 intent, so Resume all lets each go on as it was.
 -}

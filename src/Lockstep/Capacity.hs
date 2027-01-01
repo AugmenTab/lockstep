@@ -24,6 +24,7 @@ module Lockstep.Capacity
   , openInvocations
   , writingProjects
   , gateNow
+  , conversationGate
   , Authority (..)
   , claimRefusal
   , hostRefusal
@@ -354,17 +355,21 @@ heldLimits vm limit = do
     busy = L.length [l | l <- rows, S.leaseState (DB.entity l) /= S.LeaseFree]
   pure limits {limitVerifiers = max (limitVerifiers limits) busy}
 
-{- | What holds every new dispatch now: Pause all, an invocation whose end is
-not confirmed (the shared provider's state is uncertain), or a folder change
-waiting for running work to finish.
--}
+-- | Engineering and background briefings also respect Pause all.
 gateNow :: O.MonadOrville m => FilePath -> S.InstallationLimit -> m Gate
-gateNow stateDirectory limit = do
+gateNow stateDirectory limit
+  | S.limitPausedAll limit = pure AllPaused
+  | otherwise = conversationGate stateDirectory
+
+{- | User-requested replies and plan drafts still require a settled provider
+and stable folder authorization, even when engineering is paused.
+-}
+conversationGate :: O.MonadOrville m => FilePath -> m Gate
+conversationGate stateDirectory = do
   unsettled <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.fieldEquals E.invocationStateField E.InvocationUnsettled))
   draining <- folderChangeWaiting stateDirectory
   pure $ case () of
     _
-      | S.limitPausedAll limit -> AllPaused
       | isJust unsettled -> ProviderUncertain
       | draining -> Draining
       | otherwise -> Open
@@ -953,8 +958,7 @@ microsText micros =
     T.pack ("$" <> show whole <> "." <> (if part < 10 then "0" else "") <> show part)
 
 {- | 'admitInvocation' for a call that no run's own boundaries hold (a
-conversation reply, R4): the installation's gate (Pause all, an invocation
-whose end is unconfirmed, a folder change draining) is decided at the claim
+conversation reply or a Bard briefing): the applicable gate is decided at the claim
 itself, in the same transaction, after the account's row is locked and with
 the installation's limits locked: a call that waited for the account (another
 admission or a settlement held it) is decided on the gate as it is when it
@@ -970,7 +974,10 @@ admitGated stateDirectory account runRemaining invocation =
     case found of
       Nothing -> pure (Left (T.pack "Waiting: the installation's limits are not set up yet."))
       Just row -> do
-        gate <- gateNow stateDirectory (DB.entity row)
+        gate <-
+          if E.invocationRole invocation == Conversation && isJust (E.invocationMessage invocation) && isNothing (E.invocationRunId invocation)
+            then conversationGate stateDirectory
+            else gateNow stateDirectory (DB.entity row)
         case gate of
           Open -> admitInvocation account runRemaining invocation
           closed -> pure (Left (waitingText (GateClosed closed)))

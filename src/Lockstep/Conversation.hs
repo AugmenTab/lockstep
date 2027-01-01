@@ -5,8 +5,8 @@
 A person's message is recorded with the Engineer's reply at once, the reply
 waiting to be sent ('sendMessage'); nothing is sent from the request itself. A
 worker ('runConversations') answers waiting replies, each on its own thread:
-it waits while every Engineer is paused (Pause all), while any invocation's
-end is unconfirmed or a folder change drains, and while the provider account
+it waits while any invocation remains unconfirmed, a folder change drains,
+or the provider account
 does not admit it ('admitGated': the gate is decided at the claim itself,
 under the same account lock, concurrency, cooldown, hold and allowance the
 engineering roles have). The model call is an ordinary invocation bound to the
@@ -79,10 +79,10 @@ import Lockstep.Capacity
   ( admitGated
   , clearProviderLimit
   , configurationProblems
+  , conversationGate
   , costOverrun
   , effectiveRoles
   , engineerOf
-  , gateNow
   , installationLimit
   , lockAccount
   , mainAccount
@@ -481,8 +481,8 @@ answerOnce engine key = do
   found <- db engine (O.findEntity DB.messageTable key)
   limit <- db engine installationLimit
   case (found, limit) of
-    (Just m, Just l) | messageState (DB.entity m) == Just ReplyWaiting -> do
-      gate <- db engine (gateNow (engineState engine) (DB.entity l))
+    (Just m, Just _) | messageState (DB.entity m) == Just ReplyWaiting -> do
+      gate <- db engine (conversationGate (engineState engine))
       case gate of
         Open -> prepare engine key (DB.entity m)
         closed -> waitingBecause engine key (waitingText (GateClosed closed))
@@ -631,8 +631,8 @@ of folders is published either before this decision, so the gate sees it
 waiting, or after the invocation is recorded, so publication sees it running
 and defers), then the project snapshot and the reply's row (a cancellation is decided before admission
 or after it, never in between), then the account and the installation's gate
-at the claim itself ('admitGated'): a reply that waited for the account while
-Pause all was pressed is not sent. Admitted, it is being answered, with the
+at the claim itself ('admitGated'). Chat and plan drafts remain available
+during an engineering pause. An admitted reply is answered with the
 basis of its brief (and, for a plan, the plan draft its request found).
 
 An automatic attempt (after the account's limit or its sign-in) goes on with
