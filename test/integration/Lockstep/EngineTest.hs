@@ -231,6 +231,7 @@ tests =
     , testCase "Phase C review: convert a long indexed reply, assemble five phases and reject missing or conflicting parts" convertedPlan
     , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
     , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
+    , testCase "An oversized discussion keeps its full reply and converts from a legacy failure" oversizedDiscussion
     , testCase "Phase C review: real proposal and plan bounds" planBounds
     , testCase "Phase D cross-thread plans and unsaved requirements survive dock actions" crossThreadPlans
     , testCase "Phase D workspace journey stages a reviewed chain, starts its first unit and stops" workspaceJourney
@@ -4915,6 +4916,50 @@ convertedPlan = withEngine $ \setup -> do
     assertEqual "draft untouched" (DB.entityKey draft) . DB.entityKey =<< planDraftOf setup project
   assertBool "no partial queue" . L.null . queueUnits . viewQueue =<< loadView (setupService setup) project
 
+oversizedDiscussion :: Assertion
+oversizedDiscussion = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Long discussion"
+  let
+    fixture = setupFixture setup
+    long = T.replicate 11483 "x" <> "final dependency"
+    oversized = Aeson.object ["kind" Aeson..= ("work" :: T.Text), "title" Aeson..= ("Five phases" :: T.Text), "text" Aeson..= long, "acceptance" Aeson..= ("Check every phase" :: T.Text)]
+    suggestions = [proposalJson "work" "First" "A valid item", oversized]
+    query action key = talkTo setup project action [("submission", "conversion"), ("message", T.unpack (identityText key))]
+  script fixture [(Conversation, answering (engineerAnswer "Overview" suggestions))]
+  void (talkTo setup project "send" [("submission", "discussion"), ("body", "Suggest a plan")])
+  original <- lastReply =<< replied setup project ProjectThread
+  let
+    key = DB.entityKey original
+    body = messageBody (DB.entity original)
+  assertEqual "readable answer" (replyText ReplyAnswered) (stateIn original)
+  assertBool "no partial indexes" (L.null (messageProposals (DB.entity original)))
+  for_ ["Overview", "A valid item", "Five phases", long, "Check every phase"] $ \needle ->
+    assertBool "complete content" (T.isInfixOf needle body)
+  let
+    legacy = (DB.entity original) {messageState = Just ReplyFailed, messageBody = "", messageDetail = "Invalid suggestions. Return at most 60, with nonempty titles up to 200 characters and descriptions and acceptance up to 8000 characters. No suggestions were added."}
+  orville setup (O.updateEntity DB.messageTable key legacy {messageCancelRequested = True})
+  assertEqual "never expose a cancelled response" (replyText ReplyFailed) . stateIn =<< currentReply setup project
+  orville setup (O.updateEntity DB.messageTable key legacy)
+  assertEqual "same text after recovery" body . messageBody . DB.entity =<< currentReply setup project
+  rendered <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk")
+  assertBool "visible through HTTP" (T.isInfixOf long (replyBody rendered))
+  assertBool "show the prerequisite before conversion" (T.isInfixOf "Add reply to requirements draft" (replyBody rendered) && not (T.isInfixOf "Turn suggestion into a plan" (replyBody rendered)))
+  assertEqual "no duplicate provider call" 409 . replyStatus =<< query "send-again" key
+  assertEqual "one discussion" 1 . L.length =<< promptsTo fixture Conversation
+  assertEqual "capture full text" 303 . replyStatus =<< query "capture-requirement" key
+  draft <- maybe (assertFailure "no requirements draft") pure . documentsRequirementsDraft =<< documentsOf setup project
+  assertBool "entire response in draft" (T.isInfixOf body (requirementsBody (DB.entity draft)))
+  approval <- planningDo setup project "approve-requirements" [("draft", T.unpack (identityText (DB.entityKey draft))), ("edits", show (requirementsEdits (DB.entity draft))), ("body", "Build all phases.")]
+  assertEqual "approve edited draft" 303 (replyStatus approval)
+  approved <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk")
+  assertBool "offer conversion after approval" (T.isInfixOf "Turn suggestion into a plan" (replyBody approved))
+  script fixture [(Conversation, answering (Aeson.object ["units" Aeson..= [planUnitJson "base" "1" "Base" []]]))]
+  assertEqual "convert" 303 . replyStatus =<< query "ask-plan" key
+  plan <- lastReply =<< replied setup project ProjectThread
+  assertEqual "plan answered" (replyText ReplyAnswered) (stateIn plan)
+  assertBool "complete conversion" . L.any (T.isInfixOf long) =<< promptsTo fixture Conversation
+  assertBool "no automatic staging" . L.null . queueUnits . viewQueue =<< loadView (setupService setup) project
+
 planBounds :: Assertion
 planBounds = withEngine $ \setup -> do
   (project, _) <- readyProject setup "Bounds"
@@ -4929,7 +4974,8 @@ planBounds = withEngine $ \setup -> do
   for_ [6, 42, 60, 61] $ \n -> do
     response <- answer "send" ("proposal-" <> show n) (engineerAnswer "Suggestions" [proposalJson "work" (key i) "Build" | i <- [1 .. n]])
     assertEqual "whole response" (if n > 60 then 0 else n) (L.length (messageProposals (DB.entity response)))
-    assertEqual "proposal state" (replyText (if n > 60 then ReplyFailed else ReplyAnswered)) (stateIn response)
+    assertEqual "proposal state" (replyText ReplyAnswered) (stateIn response)
+    when (n > 60) (assertBool "unindexed suggestions remain readable" ("unit-61" `T.isInfixOf` messageBody (DB.entity response)))
   for_ [(60, 20), (61, 20), (60, 21)] $ \(n, degree) -> do
     let
       units = [planUnitJson (key i) (T.pack (show i)) (key i) [(key j, "technical") | i == n, j <- [1 .. degree]] | i <- [1 .. n]]

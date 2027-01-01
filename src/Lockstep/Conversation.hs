@@ -34,6 +34,7 @@ interrupted and is never sent again by itself: the person sends it again.
 module Lockstep.Conversation
   ( ThreadView (..)
   , loadThread
+  , readableReply
   , historyBefore
   , threadOf
   , sendMessage
@@ -192,9 +193,50 @@ threadCondition project thread =
           UnitThread u -> O.fieldEquals DB.messageUnitField (Just u)
           ReviewThread u r -> O.andExpr (O.fieldEquals DB.messageUnitField (Just u)) (O.fieldEquals DB.messageThreadRunField (Just r))
 
+-- Keep proposal indexes atomic. When a set cannot be captured safely, the
+-- entire answer remains readable and available for conversion into a plan.
+discussionReply :: EngineerAnswer -> Message -> Message
+discussionReply answer reply =
+  let
+    proposals = answerProposals answer
+    valid = validProposals proposals
+    inline p = T.intercalate "\n" ([proposalKindLabel (proposalKind p) <> " · " <> proposalTitle p, proposalText p] <> ["Acceptance: " <> a | Just a <- [proposalAcceptance p]])
+  in
+    reply
+      { messageState = Just ReplyAnswered
+      , messageBody = T.intercalate "\n\n" (T.strip (answerReply answer) : if valid then [] else fmap inline proposals)
+      , messageProposals = if valid then proposals else []
+      , messageDetail = if valid then "" else "Suggestions are shown as text because they exceed the limits or lack a title or description. No Work Units were added."
+      }
+
+-- Older versions rejected the entire discussion for invalid suggestions.
+-- Recover only this failure from its own settled answer, without changing
+-- the historical message, invoking a provider or exposing capture actions.
+readableReply :: O.MonadOrville m => DB.Entity Message -> m (DB.Entity Message)
+readableReply row
+  | EngineerAuthor <- messageAuthor m
+  , messageAsked m == AskedDiscussion
+  , messageState m == Just ReplyFailed
+  , not (messageCancelRequested m)
+  , messageDetail m == "Invalid suggestions. Return at most 60, with nonempty titles up to 200 characters and descriptions and acceptance up to 8000 characters. No suggestions were added." = do
+      attempts <- O.findEntitiesBy DB.invocationTable (O.where_ (O.fieldEquals DB.invocationMessageField (Just (DB.entityKey row))))
+      pure $ case answeredParts (fmap DB.entity attempts) of
+        [attempt]
+          | E.invocationState attempt == E.InvocationSettled
+          , E.invocationRole attempt == Conversation
+          , isNothing (E.invocationRunId attempt)
+          , Just raw <- E.invocationAnswer attempt
+          , Right answer <- FA.decode engineerAnswerSchema (LBS.fromStrict (TE.encodeUtf8 raw))
+          , not (validProposals (answerProposals answer)) ->
+              row {DB.entity = discussionReply answer m}
+        _ -> row
+  | otherwise = pure row
+ where
+  m = DB.entity row
+
 loadThread :: O.MonadOrville m => ProjectId -> Thread -> m ThreadView
 loadThread project thread = do
-  messages <- O.findEntitiesBy DB.messageTable (threadCondition project thread)
+  messages <- O.findEntitiesBy DB.messageTable (threadCondition project thread) >>= traverse readableReply
   let
     -- Legacy prompts and replies can share a transaction timestamp. Anchor
     -- each reply to its prompt before ordering retries within that group.
@@ -366,7 +408,7 @@ sendAgain project key =
               lastOne : _
                 | L.any (maybe False replyOpen . messageState . DB.entity) existing ->
                     pure (Left "The Engineer has not finished answering the last message. Wait for it, or cancel it.")
-                | DB.entityKey lastOne == key -> do
+                | DB.entityKey lastOne == key && messageState (DB.entity lastOne) /= Just ReplyAnswered -> do
                     waitingReply project (messageThread (DB.entity m)) (messageAsked (DB.entity m)) to (L.length existing + 1)
                     pure (Right ())
               _ -> pure (Left "Only the last message of a conversation can be sent again.")
@@ -921,15 +963,7 @@ invokeReply engine key reply p allowance (model, effort, skills) invocation = do
               | otherwise ->
                   case FA.decode engineerAnswerSchema (Aeson.encode value) of
                     Left problem -> failed ("The answer does not have the required shape: " <> T.pack problem)
-                    Right answer | not (validProposals (answerProposals answer)) -> failed "Invalid suggestions. Return at most 60, with nonempty titles up to 200 characters and descriptions and acceptance up to 8000 characters. No suggestions were added."
-                    Right answer ->
-                      finish $ \x ->
-                        x
-                          { messageState = Just ReplyAnswered
-                          , messageBody = T.strip (answerReply answer)
-                          , messageProposals = answerProposals answer
-                          , messageDetail = ""
-                          }
+                    Right answer -> finish (discussionReply answer)
             (E.OutcomeUnsettled, _) -> failed ("Lockstep could not confirm that the model call ended: " <> detail <> " Nothing new is sent to the provider until it can.")
             _ -> failed detail
  where
