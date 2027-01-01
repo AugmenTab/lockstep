@@ -1229,12 +1229,14 @@ verifyHeld engine r slot revision candidate = do
   case restored of
     Left reason -> pure (Left ("Verifier preparation — " <> reason))
     Right () -> do
-      (results, tampered) <- runChecks engine slot key attempt candidate (declaredOutputs (contractObligations contract)) (contractChecks contract)
-      case [line | Recorded outcome _ line <- results, outcome `L.elem` [E.CheckError, E.CheckTimedOut]] of
-        reason : _ | isNothing tampered -> pure (Left reason)
+      results <- runChecks engine slot key attempt candidate (declaredOutputs (contractObligations contract)) (contractChecks contract)
+      let
+        rejected = [line | Recorded E.CheckFailed _ line <- results]
+        unavailable = [line | Recorded outcome _ line <- results, outcome `L.elem` [E.CheckError, E.CheckTimedOut]]
+        failed = rejected <> unavailable
+      case (rejected, unavailable) of
+        ([], reason : _) -> pure (Left reason)
         _ -> do
-          let
-            failed = [line | Recorded outcome _ line <- results, outcome /= E.CheckPassed] <> maybe [] pure tampered
           artifact <-
             case (failed, contractArtifact contract) of
               ([], Just path) -> fetchArtifact engine slot key attempt candidate (E.contractRevision revision) path
@@ -1284,29 +1286,32 @@ cannot be confirmed) ends verification, so no later check and no review sees
 anything but the exact candidate. Outputs the checks leave beside it (files
 the candidate does not have) are allowed and listed.
 -}
-runChecks :: Engine -> Int -> RunId -> Int32 -> CommitId -> [T.Text] -> [ContractCheck] -> IO ([Recorded], Maybe T.Text)
+runChecks :: Engine -> Int -> RunId -> Int32 -> CommitId -> [T.Text] -> [ContractCheck] -> IO [Recorded]
 runChecks engine slot key attempt candidate keep =
   go []
  where
   go done checks =
     case checks of
-      [] -> pure (L.reverse done, Nothing)
+      [] -> pure (L.reverse done)
       check : rest -> do
         cleaned <- leftBefore engine slot keep (L.null done) check
         case cleaned of
-          Left reason -> pure (L.reverse done, Just reason)
+          Left reason -> pure (L.reverse (Recorded E.CheckError Nothing reason : done))
           Right () -> do
             recorded <- recordCheck engine slot key attempt candidate OnCandidate check
             intact <- intactIn (engineMachinery engine) (Verifier slot)
             case intact of
               Right [] -> go (recorded : done) rest
               Right changed ->
-                pure
-                  ( L.reverse (recorded : done)
-                  , Just ("The check " <> checkName check <> " changed the candidate's own files (" <> T.intercalate ", " (L.take 20 changed) <> "), so the candidate was not verified as it is. Checks may only add files beside it.")
-                  )
+                let
+                  reason = "The check " <> checkName check <> " changed the candidate's own files (" <> T.intercalate ", " (L.take 20 changed) <> "), so the candidate was not verified as it is. Checks may only add files beside it."
+                in
+                  pure (L.reverse (Recorded E.CheckFailed Nothing reason : recorded : done))
               Left reason ->
-                pure (L.reverse (recorded : done), Just ("Whether the check " <> checkName check <> " changed the candidate could not be confirmed: " <> reason))
+                let
+                  message = "Whether the check " <> checkName check <> " changed the candidate could not be confirmed: " <> reason
+                in
+                  pure (L.reverse (Recorded E.CheckError Nothing message : recorded : done))
 
 {- | The checks in order, as 'runChecks' runs them, each starting from the
 workspace as restored and the declared outputs: what it gives for each check,
@@ -1378,12 +1383,12 @@ recordCheck engine slot key attempt commit phase check = do
       | otherwise = checkName check
     outcome
       | raw `L.elem` [E.CheckFailed, E.CheckFailedOtherwise, E.CheckFailedFirst] && infrastructure = E.CheckError
-      | raw == E.CheckFailed && T.null (T.strip (out <> err)) = E.CheckError
       | otherwise = raw
     summary = case outcome of
       E.CheckPassed -> ""
       E.CheckFailedFirst -> ""
       E.CheckTimedOut -> "Execution deadline or process kill. " <> diagnostic
+      E.CheckFailed | T.null (T.strip (out <> err)) -> "Check failed without diagnostic output."
       E.CheckError | T.null (T.strip (out <> err)) -> "Inconclusive check — no diagnostic was emitted. Inspect the command and its environment."
       E.CheckError | raw == E.CheckError -> "Execution environment — " <> T.takeEnd 500 err
       _ -> diagnostic

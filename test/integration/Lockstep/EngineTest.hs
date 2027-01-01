@@ -159,6 +159,11 @@ tests =
   testGroup
     "Supervisor (engine)"
     [ testCase "two Work Units are engineered in turn, each on the last accepted result, and the owner's checkout is never touched" twoUnits
+    , testCase "mixed verdicts reject once with the outage first" (mixedVerdicts True)
+    , testCase "mixed verdicts reject once with the outage last" (mixedVerdicts False)
+    , testCase "confirmed tampering rejects the candidate immediately" confirmedTampering
+    , testCase "unavailable cleanup retries the saved candidate" (unavailableVerifier True)
+    , testCase "unavailable integrity inspection retries the saved candidate" (unavailableVerifier False)
     , testCase "a temporary registry outage rechecks the same candidate" (registryFailure False)
     , testCase "a persistent mirror failure holds the candidate without spending an attempt" (registryFailure True)
     , testCase "failed checks, a changed protected test, a file outside the scope, a review asking for changes and unreadable answers are retried with their feedback; exhausted attempts ask a person, who resumes" retries
@@ -282,14 +287,17 @@ data Setup
   }
 
 withEngine :: (Setup -> Assertion) -> Assertion
-withEngine action =
+withEngine = withMachinery id
+
+withMachinery :: (M.Machinery -> M.Machinery) -> (Setup -> Assertion) -> Assertion
+withMachinery adjust action =
   withSystemTempDirectory "lockstep-vms" $ \root -> do
     -- The role accounts must reach their workspaces through it, as through /srv/lockstep in a VM.
     setFileMode root 0o755
     fixture <- newFixture (root <> "/vms")
     held <- newMVar False
     measuring <- newIORef True
-    withServiceUsing (const (pure (fixtureMachinery fixture))) $ \service ->
+    withServiceUsing (const (pure (adjust (fixtureMachinery fixture)))) $ \service ->
       {- The launcher's watcher, as ./lockstep runs it: each new request about
       the folders is answered (unless the test holds the answers back), and
       this computer is measured (unless the test stops that). -}
@@ -644,6 +652,91 @@ twoUnits =
     assertEqual "the person accepts the first" (Right ()) done
     assertEqual "accepted work is Done" Done =<< columnOf setup first
 
+mixedVerdicts :: Bool -> Assertion
+mixedVerdicts outageFirst =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Mixed"
+    unit <- addUnit setup project "Answer"
+    let
+      outage = ("registry", "if grep -q 41 answer.txt; then echo 'Unexpected response 403 for http://mirror.invalid/package/x' >&2; exit 1; fi")
+      wrong = ("answer", "grep -q 42 answer.txt || { echo 'Expected: connection refused'; exit 1; }")
+      commands = if outageFirst then [outage, wrong] else [wrong, outage]
+      fixture = setupFixture setup
+    script
+      fixture
+      [ (Planner, answering (contractJson (contract commands [] ["answer.txt"])))
+      , (Implementer, candidate [("answer.txt", "41")])
+      , (Implementer, candidate [("answer.txt", "42")])
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    result <- reaches setup key Accepted
+    assertEqual "one charge per candidate" 2 (E.runAttempts result)
+    assertEqual "no verifier retry" 2 =<< readIORef (fixtureVerifiers fixture)
+    checks <- checksOf setup key
+    assertEqual "both receipts retained" [("answer", E.CheckFailed), ("registry", E.CheckError)] (L.sortOn fst [(E.checkName c, E.checkOutcome c) | c <- checks, E.checkAttempt c == 1])
+    prompts <- promptsTo fixture Implementer
+    case prompts of
+      [_, feedback] -> assertBool "both diagnostics delivered" (T.isInfixOf "Expected: connection refused" feedback && T.isInfixOf "Unexpected response 403" feedback)
+      _ -> assertFailure "expected exactly one correction"
+
+confirmedTampering :: Assertion
+confirmedTampering = do
+  first <- newIORef True
+  let
+    inspect machinery place = do
+      changed <- atomicModifyIORef' first (\pending -> (False, pending))
+      if changed then pure (Right ["answer.txt"]) else M.intactIn machinery place
+  withMachinery (\m -> m {M.intactIn = inspect m}) $ \setup -> do
+    (project, _) <- readyProject setup "Tampering"
+    unit <- addUnit setup project "Answer"
+    let
+      fixture = setupFixture setup
+    script
+      fixture
+      [ (Planner, answering (contractJson (contract [("answer", "test -f answer.txt")] [] ["answer.txt"])))
+      , (Implementer, candidate [("answer.txt", "41")])
+      , (Implementer, candidate [("answer.txt", "42")])
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    result <- reaches setup key Accepted
+    assertEqual "tampering charged once" 2 (E.runAttempts result)
+    assertEqual "no verifier retry" 2 =<< readIORef (fixtureVerifiers fixture)
+    prompts <- promptsTo fixture Implementer
+    assertBool "tampering reported for correction" (L.any (T.isInfixOf "changed the candidate's own files") prompts)
+
+unavailableVerifier :: Bool -> Assertion
+unavailableVerifier cleanup = do
+  first <- newIORef True
+  let
+    interrupt action = do
+      unavailable <- atomicModifyIORef' first (\pending -> (False, pending))
+      if unavailable then pure (Left "verifier disconnected") else action
+    adjust machinery
+      | cleanup = machinery {M.cleanIn = \place keep -> interrupt (M.cleanIn machinery place keep)}
+      | otherwise = machinery {M.intactIn = interrupt . M.intactIn machinery}
+  withMachinery adjust $ \setup -> do
+    (project, _) <- readyProject setup "Unavailable"
+    unit <- addUnit setup project "Answer"
+    let
+      fixture = setupFixture setup
+      commands = [("exists", "test -f answer.txt"), ("answer", "grep -q 42 answer.txt")]
+    script
+      fixture
+      [ (Planner, answering (contractJson (contract commands [] ["answer.txt"])))
+      , (Implementer, candidate [("answer.txt", "42")])
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    result <- reaches setup key Accepted
+    assertEqual "fresh verifier" 2 =<< readIORef (fixtureVerifiers fixture)
+    assertEqual "one implementation" 1 . L.length =<< promptsTo fixture Implementer
+    assertEqual "only the successful verification charged" 1 (E.runAttempts result)
+    checks <- checksOf setup key
+    assertEqual "stopped before the second check and restarted" ["answer", "exists", "exists"] (L.sort (fmap E.checkName checks))
+    assertBool "same candidate throughout" (L.all (\c -> E.checkAttempt c == 1 && Just (E.checkCandidate c) == E.runCandidate result) checks)
+
 -- The external marker models a registry recovering between clean verifiers.
 registryFailure :: Bool -> Assertion
 registryFailure persistent =
@@ -697,11 +790,12 @@ retries =
     (project, path) <- readyProject setup "Retries"
     unit <- addUnit setup project "Answer"
     let
-      check = "test \"$(cat answer.txt)\" = 42"
+      check = "test -f answer.txt || { echo 'answer missing'; exit 1; }; test \"$(cat answer.txt)\" = 42"
+      plan = (contract [("answer", check)] [("tests/answer.sh", "# protected test of answer\n")] ["answer.txt", "NOTES"]) {specFailsWith = Just "answer missing"}
     script
       (setupFixture setup)
       [ (Planner, unreadableAnswer)
-      , (Planner, simpleContract "answer" check "tests/answer.sh" ["answer.txt", "NOTES"])
+      , (Planner, answering (contractJson plan))
       , -- 1: the check fails in the verifier
         (Implementer, candidate [("answer.txt", "41")])
       , -- 2: changes the protected test
@@ -728,6 +822,7 @@ retries =
         assertBool "attempt 3 is told it changed a protected test" ("protected tests" `T.isInfixOf` afterProtected)
       other -> assertFailure ("expected three Implementer attempts, got " <> show (L.length other))
     checks <- checksOf setup key
+    assertEqual "one silent failure, immediately charged once" [(E.CheckFailed, Just 1, "", "")] [(E.checkOutcome c, E.checkExit c, E.checkStdout c, E.checkStderr c) | c <- checks, E.checkAttempt c == 1]
     assertBool "the failed check is recorded with its real exit status" (L.any (\c -> E.checkExit c == Just 1 && E.checkOutcome c == E.CheckFailed) checks)
     resume setup key "Add a short note, then it is fine."
     accepted <- reaches setup key Accepted

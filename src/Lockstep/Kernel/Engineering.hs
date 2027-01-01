@@ -351,18 +351,30 @@ turn a failure into a pass, even for adversarial command output.
 checkFailure :: T.Text -> (Bool, T.Text)
 checkFailure output =
   let
-    lines' = L.reverse (L.filter (not . T.null) (T.lines output))
+    lines' = L.reverse (L.filter (not . T.null) (fmap T.strip (T.lines output)))
     findLine terms = L.find (\line -> L.any (\term -> T.pack term `T.isInfixOf` T.toLower line) terms) lines'
+    starts terms line = L.any (\term -> T.pack term `T.isPrefixOf` T.toLower line) terms
+    -- Bare network phrases also occur in test data and successful retries.
+    acquisition = starts ["failed to download ", "failed to fetch http", "error pulling image", "failed to pull image", "error downloading ", "could not download ", "error fetching ", "failed to get successful http response", "fatal: unable to access 'https://", "e: failed to fetch http", "error: failed to download ", "error: failed to pull image"]
+    registryResponse line =
+      starts ["unexpected response 403 ", "unexpected response 429 ", "unexpected response 5"] line
+        && T.pack " for http" `T.isInfixOf` T.toLower line
+    transport line =
+      starts ["curl: (5)", "curl: (6)", "curl: (7)", "curl: (28)", "curl: (35)", "curl: (52)", "curl: (56)", "curl: (60)", "could not resolve host:", "temporary failure resolving", "npm err! code eai_again", "npm err! code econnreset", "npm err! code etimedout"] line
+        || T.toLower line == T.pack "tls handshake timeout"
     report retryable category diagnostic = (retryable, T.pack category <> T.pack " — " <> T.take 500 (T.strip diagnostic))
   in
     case () of
       _
+        | Just line <- findLine ["assertion failed", "assertionerror", "expected:", "test failed", "tests failed", "assert failed"] -> report False "Acceptance check" line
+        | Just line <- findLine ["syntax error", "not in scope", "compilation failed", "undefined reference"] -> report False "Implementation" line
         | Just line <- findLine ["no space left on device", "cannot allocate memory", "out of memory", "disk quota exceeded", "resource temporarily unavailable"] -> report True "Execution resource" line
         | Just line <- findLine ["could not resolve dependencies", "no matching distribution found", "no matching package version", "no such version", "no matching manifest", "not our ref", "couldn't find remote ref", "no matching version", "unknown package:", "no candidate version", "unable to locate package", "no matching package named", "manifest unknown", "did not match any file"] -> report False "Dependency declaration" line
-        | Just line <- findLine ["unexpected response 403 for http", "failed to download", "failed to fetch http", "error pulling image", "failed to pull image", "error downloading", "could not download", "error fetching", "unable to access 'https://", "failed to get successful http response"] -> report True "Dependency acquisition" (fromMaybe line (findLine ["unexpected response 403 for http", "unexpected response 5", "proxy after connect", "curl: (", "connection reset by peer"]))
-        | Just line <- findLine ["proxy after connect", "curl: (5)", "curl: (6)", "curl: (35)", "curl: (52)", "curl: (60)", "unexpected response 5", "connection timed out while", "operation timed out", "i/o timeout", "network request failed", "certificate verify failed", "eai_again", "econnreset", "etimedout", "429 too many requests", "curl: (7)", "curl: (28)", "curl: (56)", "temporary failure resolving", "temporary failure in name resolution", "tls handshake timeout", "could not resolve host:", "connection refused", "network is unreachable", "502 bad gateway", "503 service unavailable", "504 gateway timeout"] -> report True "Network or registry" line
-        | Just line <- findLine ["assertion", "expected:", "test failed", "tests failed", "failure:", "assert failed"] -> report False "Acceptance check" line
-        | Just line <- findLine ["error:", "syntax error", "not in scope", "compilation failed", "undefined reference"] -> report False "Implementation" line
+        | Just line <- L.find registryResponse lines' -> report True "Dependency acquisition" line
+        | Just line <- L.find acquisition lines' -> report True "Dependency acquisition" (fromMaybe line (findLine ["proxy after connect", "curl: (", "connection reset by peer"]))
+        | line : _ <- lines', transport line -> report True "Network or registry" line
+        | Just line <- findLine ["failure:"] -> report False "Acceptance check" line
+        | Just line <- findLine ["error:"] -> report False "Implementation" line
         | otherwise -> report False "Check failed" (T.takeEnd 500 output)
 
 afterChecks :: Policy -> Counters -> Maybe T.Text -> (Next, Counters)

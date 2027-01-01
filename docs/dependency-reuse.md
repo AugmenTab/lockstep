@@ -67,4 +67,8 @@ failure leaves the candidate available for verification with its original
 budget. Check evidence retains each command, exit status and captured streams
 within the executor's output limits. Diagnostics are heuristic. A failed test,
 a build error or an invalid dependency declaration still goes through the
-normal correction path.
+normal correction path. This includes silent nonzero exits and confirmed
+changes to candidate files. A definitive failure takes precedence over an
+unavailable check in either order. The Supervisor retains both receipts and
+charges the candidate once. If cleanup or file inspection cannot complete
+and no check established a failure, verification retries on a fresh lease.

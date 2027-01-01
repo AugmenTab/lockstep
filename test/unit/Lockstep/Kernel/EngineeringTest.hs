@@ -71,9 +71,15 @@ tests =
         let
           diagnostic = "Unexpected response 403 for http://mirror.invalid/package/data-fix-0.3.4.tar.gz"
         checkFailure (T.replicate 5000 "Building...\n" <> diagnostic) @?= (True, "Dependency acquisition — " <> diagnostic)
-        for_ ["curl: (56) Received HTTP code 502 from proxy after CONNECT", "No space left on device", "TLS handshake timeout"] $ \line ->
+        for_ ["curl: (56) Received HTTP code 502 from proxy after CONNECT", "No space left on device", "TLS handshake timeout", "fatal: unable to access 'https://git.invalid/repo': Connection refused", "E: Failed to fetch https://packages.invalid/pkg", "Failed to download data-fix-0.3.4"] $ \line ->
           fst (checkFailure line) @?= True
         for_ ["No matching distribution found for bad-pin", "Assertion failed", "foo.hs: error: unknown variable", "res_query: timeout\nTest failed"] $ \line ->
+          fst (checkFailure line) @?= False
+    , testCase "incidental network text cannot excuse a failed assertion or build" $ do
+        let
+          diff = "Expected: connection refused"
+        checkFailure ("Failed to download data\n" <> diff <> "\nActual: timeout") @?= (False, "Acceptance check — " <> diff)
+        for_ ["log: connection refused", "previously failed to download a file", "curl: (7) connection refused\nretry succeeded", "foo.hs: error: connection refused", "Expected: failed to download", "Assertion failed: TLS handshake timeout"] $ \line ->
           fst (checkFailure line) @?= False
     , testCase "failures are retried with their reason while attempts remain, then a person is asked" retries
     , testCase "a Contract defect is revised while revisions remain; the other outcomes ask a person" implementerOutcomes
