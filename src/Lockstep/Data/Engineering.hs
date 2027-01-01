@@ -12,6 +12,7 @@ module Lockstep.Data.Engineering
   , stageField
   , runCounters
   , runPolicy
+  , allowanceUsedTokens
   , ContractRevision (..)
   , ContractId (..)
   , Invocation (..)
@@ -110,6 +111,9 @@ data Run
   , runLimitUnreadable :: Int32
   , runLimitTokens :: Int32
   , runTokens :: Int32
+  -- ^ Lifetime reported usage, including all cache reads.
+  , runAllowanceUsed :: Maybe Int32
+  -- ^ Since Start or Resume. Older runs retain their original terms until Resume.
   , runModel :: Model
   , runEffort :: Maybe Effort
   , runMessage :: T.Text
@@ -173,6 +177,9 @@ runCounters run =
     , countSupersessions = fromIntegral (runSupersessions run)
     , countUnreadable = fromIntegral (runUnreadable run)
     }
+
+allowanceUsedTokens :: Run -> Int32
+allowanceUsedTokens run = fromMaybe (runTokens run) (runAllowanceUsed run)
 
 runPolicy :: Run -> Policy
 runPolicy run =

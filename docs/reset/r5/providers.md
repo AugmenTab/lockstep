@@ -143,3 +143,12 @@ Fallback is per activity, off by default, and offered only among other non-meter
 goes through the same admission as a new invocation once the earlier attempt has settled. Each
 account keeps its own concurrency, cooldown, sign-in state, hold and allowance. The installation's
 Pause all, the hold for an unconfirmed end, and the folder drain stay global.
+
+Each new engineering run and each explicit Resume gets a separate token
+allowance. Fresh input, cache writes and output count toward it. Reusing
+cached input does not. The run retains its lifetime reported total, including
+cached reads. Legacy runs keep their original accounting until Resume.
+Provider account limits, chat limits and cost controls keep their existing
+accounting. These counts do not estimate subscription charges. Usage can
+arrive after the limit is crossed. Missing or partial reports still block
+automatic continuation.

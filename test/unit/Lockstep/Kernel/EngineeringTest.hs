@@ -55,6 +55,7 @@ import Lockstep.Kernel.Engineering
   , policyValid
   , projectChecks
   , revisionOf
+  , runCharge
   , scrutinyOf
   , stageActive
   , trivialCommand
@@ -361,3 +362,8 @@ policyAndUsage = do
   fmap stageActive [Accepted, Attention, Stopped, Failed] @?= [False, False, False, False]
   usageTotal (addUsage (Usage 1 2 3 4) (Usage 10 20 30 40)) @?= 110
   usageTotal noUsage @?= 0
+  let
+    auditor = addUsage (Usage 11211 2717 0 64258) (Usage 16894 2894 0 197716)
+  usageTotal auditor @?= 295690
+  runCharge auditor @?= 33716
+  runCharge (Usage 1 2 3 4) @?= 6

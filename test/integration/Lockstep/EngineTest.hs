@@ -1589,6 +1589,25 @@ attention =
     orville setup $ do
       setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
       saveSetting setting {E.settingTokens = 10000}
+    let
+      cached _ cancel = do
+        let
+          usage = Usage 100 200 300 20000
+        assertBool "cached reads do not trip the run limit" . not =<< cancel (Just usage)
+        pure (M.RoleResult (M.RoleFailed "after cache read") (ReportedFinal usage) [] Nothing)
+    script (setupFixture setup) [(Planner, cached)]
+    cachedKey <- started setup project unit
+    cachedRun <- reaches setup cachedKey Attention
+    assertBool "full report accepted" ("after cache read" `T.isInfixOf` E.runMessage cachedRun)
+    assertEqual "all reported tokens retained" 20600 (E.runTokens cachedRun)
+    assertEqual "run counts fresh input, output and writes" (Just 600) (E.runAllowanceUsed cachedRun)
+    script (setupFixture setup) [(Planner, cached)]
+    resume setup cachedKey ""
+    resumed <- reaches setup cachedKey Attention
+    assertEqual "resumption retains both reports" 41200 (E.runTokens resumed)
+    assertEqual "new allowance starts at zero" (Just 600) (E.runAllowanceUsed resumed)
+    orville setup (requestStop cachedKey)
+    _ <- reaches setup cachedKey Stopped
     script (setupFixture setup) [(Planner, answeringCostly 20000 (contractJson (contract [("ok", "test -f ok.txt")] [] ["ok.txt"])))]
     again <- started setup project unit
     limited <- reaches setup again Attention

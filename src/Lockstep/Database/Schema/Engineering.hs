@@ -85,6 +85,7 @@ runTable =
       <*> O.marshallField Engineering.runLimitUnreadable (O.integerField "limit_unreadable")
       <*> O.marshallField Engineering.runLimitTokens (O.integerField "limit_tokens")
       <*> O.marshallField Engineering.runTokens runTokensField
+      <*> O.marshallField Engineering.runAllowanceUsed (O.nullableField (O.integerField "allowance_used"))
       <*> O.marshallField Engineering.runModel modelField
       <*> O.marshallField Engineering.runEffort effortField
       <*> O.marshallField Engineering.runMessage runMessageField
