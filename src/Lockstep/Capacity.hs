@@ -41,6 +41,7 @@ module Lockstep.Capacity
   , extendReservation
   , admitGated
   , lockAccount
+  , lockRouteAccounts
   , recordIntegrationIncident
   , storedOutcome
   , engineeringRoles
@@ -969,7 +970,7 @@ nothing is recorded or reserved.
 admitGated :: O.MonadOrville m => FilePath -> ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
 admitGated stateDirectory account runRemaining invocation =
   O.withTransaction $ do
-    void (lockRoute account invocation)
+    lockRouteAccounts account invocation
     found <- lockInstallationLimit
     case found of
       Nothing -> pure (Left (T.pack "Waiting: the installation's limits are not set up yet."))
@@ -992,13 +993,20 @@ lockAccount :: O.MonadOrville m => ProviderAccountId -> m ()
 lockAccount account =
   void (O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock))
 
+{- | Lock both accounts before the run or installation limits, even when
+admission selects the fallback. All callers take them in the same order.
+-}
+lockRouteAccounts :: O.MonadOrville m => ProviderAccountId -> E.Invocation -> m ()
+lockRouteAccounts selected invocation =
+  for_ (L.nub (L.sort [fromMaybe selected (E.invocationAccount invocation), selected])) lockAccount
+
 -- Keep the configured primary on the pending record until admission replaces
 -- it with the actual runtime. A fallback cannot race past a new primary hold.
 lockRoute :: O.MonadOrville m => ProviderAccountId -> E.Invocation -> m (Maybe T.Text)
 lockRoute selected invocation = do
   let
     primary = fromMaybe selected (E.invocationAccount invocation)
-  for_ (L.nub (L.sort [primary, selected])) lockAccount
+  lockRouteAccounts selected invocation
   configured <- accountOf primary
   chosen <- accountOf selected
   pure $ case configured of
