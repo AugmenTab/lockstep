@@ -198,6 +198,15 @@ questionPanels state view =
     )
     (waitingRuns state view)
 
+allowanceText :: Eng.Run -> T.Text
+allowanceText run =
+  number (Eng.allowanceUsedTokens run)
+    <> " of "
+    <> number (Eng.runLimitTokens run)
+    <> case Eng.runAllowanceUsed run of
+      Nothing -> " tokens including cached reads (legacy)"
+      Just _ -> " tokens excluding cached reads · " <> number (Eng.runTokens run) <> " reported over the full run"
+
 workingBody :: ProjectView -> RunSummary -> [Child grandparent]
 workingBody view summary =
   let
@@ -208,7 +217,7 @@ workingBody view summary =
     [ E.h2 [] [E.text (unitTitle (viewQueue view) r)]
     , summaryRow "Stage" (stageLabel (Eng.runStage run) <> " for " <> duration (Time.diffUTCTime now (Eng.runStageSince run)))
     , summaryRow "Running for" (duration (Time.diffUTCTime now (DB.entityInsertedAt r)))
-    , summaryRow "Tokens used" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
+    , summaryRow "Run allowance" (allowanceText run)
     , summaryRow "Implementer attempts" (number (Eng.runAttempts run) <> " of " <> number (Eng.runLimitAttempts run))
     , E.div [] (fmap (uncurry summaryRow) (modelRows run))
     , if T.null (Eng.runWaiting run) then E.noElement else summaryRow "Waiting" (Eng.runWaiting run)
@@ -273,7 +282,7 @@ waitingBody view r =
     [ E.h2 [] [E.text (unitTitle (viewQueue view) r)]
     , E.p [classes "setup-error", A.customAttribute "role" "alert"] [E.text (Eng.runMessage run)]
     , summaryRow "Will continue at" (maybe "Planning" stageLabel (Eng.runResumeStage run))
-    , summaryRow "Tokens used" (number (Eng.runTokens run))
+    , summaryRow "Run allowance" (allowanceText run)
     , case Eng.runPendingRevision run of
         Nothing -> E.noElement
         Just revision ->
@@ -291,7 +300,7 @@ waitingBody view r =
             )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" (if isJust (Eng.runPendingAttempt run) then "Resume retries verification of the saved candidate with the remaining allowance. No code change is required." else "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens.") "" []]]
+        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" (if isJust (Eng.runPendingAttempt run) then "Resume retries verification of the saved candidate. It keeps the original token limit, tokens used and attempts already charged." else "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens.") "" []]]
             <> renewal
             <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
         )
@@ -384,7 +393,7 @@ evidence view context found =
         , summaryRow "Basis" (T.take 12 (commitIdText (Eng.runBasis run)))
         , summaryRow "Candidate" (maybe "None yet" (T.take 12 . commitIdText) (Eng.runCandidate run))
         , summaryRow "Result revision" (maybe "Not accepted" (\c -> commitIdText c <> " on lockstep/development") (Eng.runAccepted run))
-        , summaryRow "Tokens" (number (Eng.runTokens run) <> " of " <> number (Eng.runLimitTokens run))
+        , summaryRow "Run allowance" (allowanceText run)
         , -- Each activity's model as the run started with it: a run routed to Codex says Codex's model.
           E.div [] (fmap (uncurry summaryRow) (modelRows run))
         , case (evidenceArtifact found, Eng.runArtifact run) of
@@ -689,7 +698,7 @@ modelSettings accounts setting =
               , textField F.attemptsField "Implementer attempts per run" (number (Eng.settingAttempts setting)) "A first try and its retries." "" [A.required]
               , textField F.supersessionsField "Contract revisions per run" (number (Eng.settingSupersessions setting)) "Revisions after the first Contract." "" [A.required]
               , textField F.unreadableField "Unreadable answers per run" (number (Eng.settingUnreadable setting)) "Answers that do not match the role's form before a person is asked." "" [A.required]
-              , textField F.tokensField "Tokens per run" (number (Eng.settingTokens setting)) "Input, output and cache tokens together; reaching it asks a person." "" [A.required]
+              , textField F.tokensField "Tokens per run" (number (Eng.settingTokens setting)) "New input, output and cache writes count. Retrying verification keeps the remaining allowance. Cached reads remain in reported usage and account limits." "" [A.required]
               ]
           , E.h2 [] [E.text "For each activity"]
           , E.p [classes "small"] [E.text "Every Engineer inherits these unless its own configuration (on its project's Settings) says otherwise; anything left blank is inherited from the line above. A proposed plan is Planning work."]

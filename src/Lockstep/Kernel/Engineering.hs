@@ -71,6 +71,7 @@ module Lockstep.Kernel.Engineering
   , Usage (..)
   , noUsage
   , usageTotal
+  , runCharge
   , addUsage
   , Reported (..)
   , reportedUsage
@@ -1005,7 +1006,14 @@ noUsage :: Usage
 noUsage =
   Usage 0 0 0 0
 
--- | Every kind counts against the allowance.
+{- | Engineering allowances cover new input, output and cache creation.
+Provider account limits and the audit trail still use the full total.
+-}
+runCharge :: Usage -> Int
+runCharge usage =
+  usageInput usage + usageOutput usage + usageCacheWrite usage
+
+-- | Total reported usage, including cache reads.
 usageTotal :: Usage -> Int
 usageTotal usage =
   usageInput usage + usageOutput usage + usageCacheWrite usage + usageCacheRead usage

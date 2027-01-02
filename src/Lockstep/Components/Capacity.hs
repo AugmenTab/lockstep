@@ -231,10 +231,10 @@ currentWork installation state =
       <> " of "
       <> number (Eng.runLimitAttempts run)
       <> " \183 "
-      <> number (Eng.runTokens run)
+      <> number (Eng.allowanceUsedTokens run)
       <> " of "
       <> number (Eng.runLimitTokens run)
-      <> " tokens"
+      <> (if isJust (Eng.runAllowanceUsed run) then " tokens excluding cache reads" else " tokens including cache reads")
       <> (if Eng.runUsageUnknown run then " (some usage unknown)" else "")
       <> maybe "" (" \183 " <>) (activityOf run)
       <> (if T.null (Eng.runWaiting run) then "" else " \183 " <> Eng.runWaiting run)

@@ -98,6 +98,7 @@ import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
@@ -145,6 +146,7 @@ import Lockstep.Capacity
   , engineerOf
   , engineeringRoles
   , engineersInOrder
+  , extendReservation
   , holdingDevelopment
   , leases
   , loadSchedule
@@ -245,6 +247,7 @@ import Lockstep.Kernel.Engineering
   , revisionOf
   , roleLabel
   , roleTools
+  , runCharge
   , scrutinyOf
   , stageActive
   , stageLabel
@@ -520,6 +523,7 @@ settleOpen engine i = do
                 | isJust usage = E.UsagePartial
                 | otherwise = E.UsageNone
               added = maybe 0 usageTotal usage - maybe 0 usageTotal recorded
+              charge = maybe 0 runCharge usage - maybe 0 runCharge recorded
               usageNote
                 | complete = ""
                 | isNothing usage = " Its usage is unknown: the provider reported none."
@@ -545,6 +549,7 @@ settleOpen engine i = do
               counted run =
                 run
                   { E.runTokens = E.runTokens run + fromIntegral (max 0 added)
+                  , E.runAllowanceUsed = (+ fromIntegral (max 0 charge)) <$> E.runAllowanceUsed run
                   , E.runUsageUnknown = E.runUsageUnknown run || not complete
                   }
             O.updateEntity DB.invocationTable (DB.entityKey i) $
@@ -1759,7 +1764,7 @@ askRole engine r role place revision schema system prompt timeout decoder = do
     Just current
       | E.runUsageUnknown (DB.entity current) ->
           Nothing <$ toAttention engine key (E.runStage (DB.entity current)) ("An invocation of this run ended without the provider reporting its whole usage, so what remains of the allowance is not known. " <> renewUsage)
-      | E.runTokens (DB.entity current) >= E.runLimitTokens (DB.entity current) ->
+      | E.allowanceUsedTokens (DB.entity current) >= E.runLimitTokens (DB.entity current) ->
           Nothing <$ toAttention engine key (E.runStage (DB.entity current)) (allowanceUsed (DB.entity current))
       | otherwise -> dispatchRole engine current role place revision schema system prompt timeout decoder
 
@@ -1856,7 +1861,7 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
           case chosen of
             Left reason -> waitOn a reason
             Right (sendOn, note) -> do
-              result <- db engine (admitInvocation sendOn (fromIntegral (E.runLimitTokens (DB.entity f) - E.runTokens (DB.entity f))) record {E.invocationDetail = note})
+              result <- db engine (admitInvocation sendOn (fromIntegral (E.runLimitTokens (DB.entity f) - E.allowanceUsedTokens (DB.entity f))) record {E.invocationDetail = note})
               case result of
                 Right inserted -> Just inserted <$ setWaiting engine key ""
                 Left reason -> waitOn sendOn reason
@@ -1926,6 +1931,9 @@ invokeAdmitted ::
   DB.Entity E.Invocation ->
   IO (Maybe a)
 invokeAdmitted engine r role place _ schema system prompt timeout decoder (model, effort, account) invocation = do
+  -- Polls often repeat the same usage. Only lock the account when the
+  -- full report exceeds the reservation already secured by this call.
+  covered <- newIORef (E.invocationReserved (DB.entity invocation))
   let
     key = DB.entityKey r
     run = DB.entity r
@@ -1945,22 +1953,38 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
         , requestPrompt = prompt
         , requestTimeoutSeconds = timeout
         }
-    spent usage = fromIntegral (E.runTokens run) + maybe 0 usageTotal usage
-    -- What it reserved of its account's allowance (nothing without one): it is not let use more.
-    reserved = fromIntegral (E.invocationReserved (DB.entity invocation))
-    overReserved usage = reserved > 0 && maybe 0 usageTotal usage > reserved
+    charge = if isJust (E.runAllowanceUsed run) then runCharge else usageTotal
+    spent usage = fromIntegral (E.allowanceUsedTokens run) + maybe 0 charge usage
+    reservation usage = do
+      held <- readIORef covered
+      case account of
+        Just provider
+          | isJust (E.runAllowanceUsed run)
+          , held > 0
+          , total > fromIntegral held -> do
+              updated <- db engine (extendReservation provider invocation total)
+              writeIORef covered updated
+              pure updated
+        _ -> pure held
+     where
+      total = maybe 0 usageTotal usage
+    overReserved reserved usage = reserved > 0 && maybe 0 usageTotal usage > fromIntegral reserved
     shouldCancel usage = do
       now <- db engine (O.findEntity DB.runTable key)
-      pure $ case now of
-        Nothing -> True
-        Just f -> E.runStopRequested (DB.entity f) || spent usage > fromIntegral (E.runLimitTokens run) || overReserved usage
+      case now of
+        Just f | not (E.runStopRequested (DB.entity f)) && spent usage <= fromIntegral (E.runLimitTokens run) -> do
+          held <- reservation usage
+          pure (overReserved held usage)
+        _ -> pure True
   result <- invoke (engineMachinery engine) place request shouldCancel
   let
     usage = reportedUsage (roleUsage result)
+  reserved <- reservation usage
+  let
     -- Only a final result reports the whole usage; otherwise what remains of the allowance is unknown.
     complete = reportedComplete (roleUsage result)
     overLimit = spent usage > fromIntegral (E.runLimitTokens run)
-    overAccount = overReserved usage
+    overAccount = overReserved reserved usage
     overSpent = costOverrun (DB.entity invocation) (roleCostMicros result)
     decoded =
       case roleEnding result of
@@ -2006,6 +2030,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
     O.updateEntity DB.invocationTable (DB.entityKey invocation) $
       (withUsage usage (DB.entity invocation))
         { E.invocationState = if outcome == E.OutcomeUnsettled then E.InvocationUnsettled else E.InvocationSettled
+        , E.invocationReserved = reserved
         , E.invocationOutcome = storedOutcome (roleEnding result) outcome
         , E.invocationDetail = T.unlines (L.filter (not . T.null) [E.invocationDetail (DB.entity invocation)] <> (detail : "" : "Activity:" : roleActivity result))
         , E.invocationAnswer = answerText
@@ -2018,6 +2043,7 @@ invokeAdmitted engine r role place _ schema system prompt timeout decoder (model
     withRun key $ \current ->
       current
         { E.runTokens = E.runTokens current + maybe 0 (fromIntegral . usageTotal) usage
+        , E.runAllowanceUsed = (+ maybe 0 (fromIntegral . runCharge) usage) <$> E.runAllowanceUsed current
         , E.runUsageUnknown = E.runUsageUnknown current || not complete
         }
     -- The account's limits in a row: one more, or none once an invocation ends otherwise.
@@ -2174,6 +2200,12 @@ toAttention engine key stage message = do
               { E.runStage = Attention
               , E.runStageSince = now
               , E.runResumeStage = Just (if stage == Reviewing then Verifying else stage)
+              , -- A verifier outage can follow a paused review. Recheck the
+                -- already charged attempt, even though entering review cleared it.
+                E.runPendingAttempt =
+                  if stage == Verifying
+                    then Just (fromMaybe (E.runAttempts run) (E.runPendingAttempt run))
+                    else E.runPendingAttempt run
               , E.runMessage = message
               , E.runPauseRequested = False
               , E.runWaiting = ""
@@ -2545,6 +2577,7 @@ newRun human setting configured size project unit basis bound revalidates = do
       , E.runLimitUnreadable = E.settingUnreadable setting
       , E.runLimitTokens = E.settingTokens setting
       , E.runTokens = 0
+      , E.runAllowanceUsed = Just 0
       , E.runModel = E.settingModel setting
       , E.runEffort = E.settingEffort setting
       , E.runMessage = if isJust revalidates then "Started: revalidating its accepted work, as a prerequisite was corrected." else "Started."
@@ -2782,10 +2815,10 @@ writeIntent human intent e =
       , Engineer.engineerRefusedUntil = Nothing
       }
 
-{- | Resume a run waiting for a person, with their answer: it is Paused,
-to go on from where it stopped with a fresh allowance of attempts, unreadable
-answers and tokens (the person decided it should go on), as soon as its
-Engineer is not paused and capacity admits it ('continueRun', which also
+{- | Resume a run waiting for a person. Retrying verification preserves
+the candidate's attempt and allowance. Other answers renew the allowance
+of attempts, unreadable answers and tokens. The run waits in Paused until
+its Engineer is running and capacity admits it ('continueRun', which also
 decides whether it goes on itself or, its basis or prerequisites having moved
 meanwhile, in a linked fresh run). Other work goes on meanwhile. A Contract
 revision waiting for approval is set aside: the Planner revises again, told
@@ -2917,8 +2950,9 @@ resumeWithEffect workspace key intentRevision episode consent effect resume =
                     , E.runStageSince = now
                     , E.runResumeStage = Just (E.runStage resumed)
                     , E.runAttempts = if retryingCheck then E.runAttempts run else 0
-                    , E.runUnreadable = 0
-                    , E.runLimitTokens = if retryingCheck then E.runLimitTokens run else E.runTokens run + E.settingTokens setting
+                    , E.runUnreadable = if retryingCheck then E.runUnreadable run else 0
+                    , E.runLimitTokens = if retryingCheck then E.runLimitTokens run else E.settingTokens setting
+                    , E.runAllowanceUsed = if retryingCheck then E.runAllowanceUsed run else Just 0
                     , -- Authorized by the person: the gate opens; the invocations' unknown usage stays recorded as unknown.
                       E.runUsageUnknown = False
                     , E.runWaiting = ""

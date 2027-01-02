@@ -182,6 +182,10 @@ tests =
     , testCase "the provider account's concurrency and its limits hold invocations back, visibly, without asking a person" providerSlots
     , testCase "an expired sign-in holds every Engineer, spending no Work Unit, until a person has signed in again" signInExpires
     , testCase "only the project's first eligible Ready Work Unit starts, one run at a time in a project, and no more projects than Engineers allowed at once" startRules
+    , testCase "cached account reservations cover concurrent in-flight reports" (cachedAccounts True)
+    , testCase "cached account reservations cover concurrent final-only reports" (cachedAccounts False)
+    , testCase "review outage retains the charged attempt and allowance across Resume" reviewRetry
+    , testCase "review exhaustion allows an owner renewal through verification" reviewRenewal
     , testCase "a provider failure, the token allowance and an answer without usage ask a person" attention
     , testCase "Stopped dispatch still reports unconfirmed process termination until the writer settles" stoppedUnconfirmed
     , testCase "an invocation whose end cannot be confirmed blocks every dispatch until it is" quarantine
@@ -1547,6 +1551,115 @@ incidentQueue =
     assertEqual "nothing resent" 1 . L.length =<< invocationsIn setup key
     untouched
 
+-- Both invocations have 10,000 fresh tokens. Only the first can also
+-- cover 20,000 cached reads without spending the other's reservation.
+cachedAccounts :: Bool -> Assertion
+cachedAccounts streaming =
+  withEngine $ \setup -> do
+    (a, _) <- readyProject setup "First"
+    (b, _) <- readyProject setup "Second"
+    unitA <- addUnit setup a "A"
+    unitB <- addUnit setup b "B"
+    o <- owner setup
+    now <- Time.getCurrentTime
+    orville setup $ do
+      setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
+      saveSetting setting {E.settingTokens = 10000}
+      saveAccount (\account -> account {S.accountConcurrency = 2, S.accountAllowance = Just 30600, S.accountAllowanceSince = now})
+    working <- newIORef False
+    release <- newIORef False
+    let
+      usage = Usage 100 200 300 20000
+      use = theAccount setup >>= orville setup . accountUse
+      report limited _ cancel = do
+        when streaming $ assertEqual "in-flight account limit" limited =<< cancel (Just usage)
+        pure (M.RoleResult (M.RoleFailed "after cache read") (ReportedFinal usage) [] Nothing)
+    script (setupFixture setup) [(Planner, heldUntil working release (report True)), (Planner, report False)]
+    keyA <- started setup a unitA
+    until' "A holds its reservation" (readIORef working)
+    keyB <- started setup b unitB
+    completed <- reaches setup keyB Attention
+    assertBool "B fits the account" (T.isInfixOf "after cache read" (E.runMessage completed))
+    charged <- use
+    assertEqual "B paid in full while A remains covered" (20600, 10000) (useKnown charged, useReserved charged)
+    atomicModifyIORef' release (const (True, ()))
+    refused <- reaches setup keyA Attention
+    assertBool "A exceeded its account reservation" (T.isInfixOf "than the 10000 it reserved" (E.runMessage refused))
+    for_ [completed, refused] $ \run -> do
+      assertEqual "full lifetime usage" 20600 (E.runTokens run)
+      assertEqual "only fresh usage against run" (Just 600) (E.runAllowanceUsed run)
+    assertEqual "both full reports recorded" 41200 . useKnown =<< use
+
+reviewRetry :: Assertion
+reviewRetry = do
+  starts <- newIORef (0 :: Int)
+  let
+    acquire machinery slot token = do
+      n <- atomicModifyIORef' starts (\i -> (i + 1, i + 1))
+      if n >= 2 && n <= 4 then pure (Left "verifier offline") else M.acquireVerifier machinery slot token
+  withMachinery (\m -> m {M.acquireVerifier = acquire m}) $ \setup -> do
+    (project, _) <- readyProject setup "Retry"
+    unit <- addUnit setup project "Answer"
+    o <- owner setup
+    working <- newIORef False
+    release <- newIORef False
+    let
+      fixture = setupFixture setup
+      pause _ _ = do
+        orville setup (pauseEngineer (DB.entityKey (ownerHuman o)) project)
+        pure (M.RoleResult M.RoleCancelled (ReportedFinal (Usage 100 200 300 20000)) [] Nothing)
+      counters run = (E.runAttempts run, E.runAllowanceUsed run, E.runLimitTokens run, E.runTokens run, E.runCandidate run)
+    script
+      fixture
+      [ (Planner, answering (contractJson (contract [("exists", "test -f answer.txt")] [] ["answer.txt"])))
+      , (Implementer, candidate [("answer.txt", "42")])
+      , (Reviewer, pause)
+      , (Reviewer, heldUntil working release accept)
+      ]
+    key <- started setup project unit
+    paused <- reaches setup key Paused
+    assertEqual "review already charged" (1, Nothing, Just Verifying) (E.runAttempts paused, E.runPendingAttempt paused, E.runResumeStage paused)
+    startsEngineer setup project
+    outage <- reaches setup key Attention
+    assertEqual "all three starts failed" 4 =<< readIORef starts
+    assertEqual "charged work retained" (counters paused, Just 1) (counters outage, E.runPendingAttempt outage)
+    orville setup $ do
+      setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
+      saveSetting setting {E.settingTokens = 10000}
+    resume setup key ""
+    untilWithin 30 "resumed review" (readIORef working)
+    assertEqual "unchanged before review" (counters paused) . counters =<< runOf setup key
+    checks <- checksOf setup key
+    assertEqual "both receipts on the original attempt" [1, 1] (fmap E.checkAttempt checks)
+    atomicModifyIORef' release (const (True, ()))
+    done <- reaches setup key Accepted
+    assertEqual "charged once" 1 (E.runAttempts done)
+    assertEqual "no rewrite" 1 . L.length =<< promptsTo fixture Implementer
+
+reviewRenewal :: Assertion
+reviewRenewal =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Renew"
+    unit <- addUnit setup project "Answer"
+    o <- owner setup
+    orville setup $ do
+      setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
+      saveSetting setting {E.settingTokens = 10000}
+    script
+      (setupFixture setup)
+      [ (Planner, answering (contractJson (contract [("exists", "test -f answer.txt")] [] ["answer.txt"])))
+      , (Implementer, candidate [("answer.txt", "42")])
+      , (Reviewer, answeringCostly 11000 (reviewJson "accept" []))
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    exhausted <- reaches setup key Attention
+    assertEqual "Reviewer renewal, not outage" (Just Verifying, Nothing) (E.runResumeStage exhausted, E.runPendingAttempt exhausted)
+    resume setup key ""
+    done <- reaches setup key Accepted
+    assertEqual "fresh allowance pays for review" (Just 1200) (E.runAllowanceUsed done)
+    assertEqual "lifetime usage retained" (E.runTokens exhausted + 1200) (E.runTokens done)
+
 attention :: Assertion
 attention =
   withEngine $ \setup -> do
@@ -1589,6 +1702,29 @@ attention =
     orville setup $ do
       setting <- effectiveSetting (DB.entityKey (ownerWorkspace o))
       saveSetting setting {E.settingTokens = 10000}
+    let
+      cached _ cancel = do
+        let
+          usage = Usage 100 200 300 20000
+        assertBool "cached reads do not trip the run limit" . not =<< cancel (Just usage)
+        pure (M.RoleResult (M.RoleFailed "after cache read") (ReportedFinal usage) [] Nothing)
+    script (setupFixture setup) [(Planner, cached)]
+    cachedKey <- started setup project unit
+    cachedRun <- reaches setup cachedKey Attention
+    assertBool "full report accepted" ("after cache read" `T.isInfixOf` E.runMessage cachedRun)
+    assertEqual "all reported tokens retained" 20600 (E.runTokens cachedRun)
+    assertEqual "run counts fresh input, output and writes" (Just 600) (E.runAllowanceUsed cachedRun)
+    now <- Time.getCurrentTime
+    orville setup (saveAccount (\account -> account {S.accountAllowance = Just 1000000, S.accountAllowanceSince = now}))
+    script (setupFixture setup) [(Planner, cached)]
+    resume setup cachedKey ""
+    resumed <- reaches setup cachedKey Attention
+    assertBool "ample account accepts the full report" (T.isInfixOf "after cache read" (E.runMessage resumed))
+    assertEqual "full account charge" 20600 . useKnown =<< (theAccount setup >>= orville setup . accountUse)
+    assertEqual "resumption retains both reports" 41200 (E.runTokens resumed)
+    assertEqual "new allowance starts at zero" (Just 600) (E.runAllowanceUsed resumed)
+    orville setup (requestStop cachedKey)
+    _ <- reaches setup cachedKey Stopped
     script (setupFixture setup) [(Planner, answeringCostly 20000 (contractJson (contract [("ok", "test -f ok.txt")] [] ["ok.txt"])))]
     again <- started setup project unit
     limited <- reaches setup again Attention

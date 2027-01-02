@@ -37,6 +37,7 @@ module Lockstep.Capacity
   , releaseLease
   , leases
   , admitInvocation
+  , extendReservation
   , admitGated
   , lockAccount
   , recordIntegrationIncident
@@ -770,6 +771,41 @@ accountUse account = do
       , useSpend = spend
       }
 
+accountAllowance :: S.ProviderAccount -> AccountUse -> Allowance
+accountAllowance account use =
+  Allowance
+    { allowanceTokens = fromIntegral <$> S.accountAllowance account
+    , allowanceKnown = useKnown use
+    , allowanceReserved = useReserved use
+    , allowanceUnknown = useUnknown use
+    }
+
+{- | Cache reads can take a fresh-budget invocation beyond its initial
+reservation. Claim only the shortfall from unreserved account capacity.
+Serialize this with admission and settlement, including other extensions.
+-}
+extendReservation :: O.MonadOrville m => ProviderAccountId -> DB.Entity E.Invocation -> Int -> m Int32
+extendReservation account invocation total =
+  O.withTransaction $ do
+    lockAccount account
+    current <- O.findEntity DB.invocationTable (DB.entityKey invocation)
+    found <- accountOf account
+    let
+      call = DB.entity (fromMaybe invocation current)
+      held = E.invocationReserved call
+      extra = min total (fromIntegral (maxBound :: Int32)) - fromIntegral held
+    case found of
+      Just row | extra > 0 && E.invocationState call == E.InvocationRunning -> do
+        use <- accountUse row
+        case reserveAllowance (accountAllowance (DB.entity row) use) extra of
+          Right additional | additional > 0 -> do
+            let
+              reserved = held + fromIntegral additional
+            O.updateEntity DB.invocationTable (DB.entityKey invocation) call {E.invocationReserved = reserved}
+            pure reserved
+          _ -> pure held
+      _ -> pure held
+
 {- | Admits one invocation on the account, in one transaction with its row
 locked: refused while any invocation's end is not confirmed (the shared
 provider's state is uncertain), while the account is held after repeated
@@ -777,7 +813,7 @@ limits, while its cooldown lasts, while as many of its invocations run as it
 allows, or when its allowance (if the person set one) cannot be established
 or is used or reserved by the invocations running now
 ('reserveAllowance'); otherwise the invocation is recorded as running with
-what it reserves, so the next admission counts both. It is given at most
+what it reserves, so the next admission counts both. The initial reservation covers at most
 what its run may still use (@runRemaining@). Its key, or why it waits.
 -}
 admitInvocation :: O.MonadOrville m => ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
@@ -802,13 +838,7 @@ admitInvocation account runRemaining invocation =
               , providerHeld = isJust (S.accountHeldSince a)
               , providerUncertain = isJust unsettled
               }
-          allowance =
-            Allowance
-              { allowanceTokens = fromIntegral <$> S.accountAllowance a
-              , allowanceKnown = useKnown use
-              , allowanceReserved = useReserved use
-              , allowanceUnknown = useUnknown use
-              }
+          allowance = accountAllowance a use
         spend <- accountSpend row now
         let
           cap = fromMaybe S.defaultInvocationCap (S.accountInvocationCapMicros a)
