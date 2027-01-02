@@ -54,12 +54,11 @@ toolchain. The Contract's rules about this read the commands' text, as a lint;
 the Reviewer and the test-first and verification runs judge what actually runs.
 A project's first container unit can be its toolchain: the Implementer fetches
 the images and dependencies and records them pinned (the Planner cannot fetch,
-so it never guesses a digest), and later units' Planners read the pins. Between
-checks, nothing of an earlier check stays outside the workspace either: the
-checking account's whole home (its containers, volumes, every image and its
-container configuration) and its temporary files are removed, without running
-anything that check configured; the next check pulls what it uses again. The
-Engineers' own containers and caches are kept between their turns.
+so it never guesses a digest), and later units' Planners read the pins. Each
+check gets a clean home and scratch space. Projects can reuse a separately
+prepared, read-only [dependency store](docs/dependency-reuse.md) across
+checks, Work Units and restarts. Changes a check makes to its copy disappear
+before the next check. Engineers retain their own development caches.
 
 The VMs reach the internet only through their egress boundary (a container,
 `lockstep-reset-vm-egress`, on 127.0.0.1 only): HTTPS and plain HTTP to the
@@ -75,7 +74,18 @@ refused), so nothing on this computer or its network is reachable. Edit the file
 line, `*.example.com` for its subdomains), or empty it for an offline policy
 (every request refused); it applies when the next VM starts (an existing file
 is not changed when Lockstep's defaults are). `./lockstep vm-network` lists
-what was refused. A VM's way out is one SSH connection from this computer
+what was refused. The default list includes Hackage and its content host.
+
+For projects with many registries, redirects or third-party distribution
+hosts, a line containing `@public-https` in that file enables CONNECT to
+public DNS names on port 443 for **all development and verification VMs**.
+This permits connections to arbitrary public services, including uploads.
+The proxy cannot inspect encrypted traffic or distinguish package downloads
+from other requests. Use this mode only for trusted workloads. Remove the
+line to return to the explicit host list. Plain HTTP stays limited to
+listed hosts. Provider containers keep their separate, restricted policies.
+
+A VM's way out is one SSH connection from this computer
 (a remote forward, kept up while the VM runs): each of its connections is a
 channel of it, so none starts a process here, and that connection's
 descriptors bound a VM to about 40 at once. The boundary takes at most 128 in

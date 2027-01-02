@@ -96,6 +96,7 @@ vm_allow_defaults() {
 # the VMs are offline: every request is refused (and logged). Changes apply
 # when the next VM starts (or ./lockstep stop, then start). What was refused:
 # ./lockstep vm-network.
+# To permit HTTPS to public DNS hosts across registries, add @public-https.
 
 # Container registries
 *.docker.io
@@ -110,6 +111,42 @@ registry.k8s.io
 public.ecr.aws
 gcr.io
 mirror.gcr.io
+
+# Haskell and related package archives
+hackage.haskell.org
+hackage-content.haskell.org
+hackage-mirror.fpcomplete.com
+# Cabal signed index fallback mirrors also use HTTP
+hackage.fpcomplete.com
+objects-us-east-1.dream.io
+www.stackage.org
+stackage.org
+downloads.haskell.org
+get-ghcup.haskell.org
+
+# Additional package registries
+api.nuget.org
+www.nuget.org
+globalcdn.nuget.org
+repo.hex.pm
+builds.hex.pm
+hex.pm
+repo.scala-sbt.org
+repo.clojars.org
+clojars.org
+packagist.org
+registry.npmjs.com
+cpan.org
+www.cpan.org
+cpan.metacpan.org
+cran.r-project.org
+cloud.r-project.org
+pkg.julialang.org
+*.pkg.julialang.org
+packages.swift.org
+ziglang.org
+releases.llvm.org
+archive.apache.org
 
 # JavaScript
 registry.npmjs.org
@@ -178,6 +215,10 @@ vm_allow_targets() {
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%%#*}
     line=$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')
+    if [ "$line" = @public-https ]; then
+      out="$out,@public-https:443"
+      continue
+    fi
     [[ $line =~ ^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || continue
     out="$out,$line:443,$line:80"
   done < "$vm_allow"
@@ -192,7 +233,7 @@ vm_allow_targets() {
 vm_ensure_egress() {
   local targets digest
   targets=$(vm_allow_targets)
-  digest=$(printf 'public-only %s %s' "$vm_egress_connections" "$targets" | shasum -a 256 2>/dev/null | cut -c 1-16 || true)
+  digest=$(printf 'public-only-v3 %s %s' "$vm_egress_connections" "$targets" | shasum -a 256 2>/dev/null | cut -c 1-16 || true)
   if [ "$(docker container inspect -f '{{.State.Running}} {{index .Config.Labels "lockstep.allow"}}' "$vm_egress" 2>/dev/null || true)" = "true $digest" ]; then
     echo ok
     return
@@ -216,7 +257,15 @@ vm_ensure_egress() {
 
 vm_egress_running() { [ "$(docker container inspect -f '{{.State.Running}}' "$vm_egress" 2>/dev/null || echo false)" = true ]; }
 
-vm_sha() { shasum -a 256 "$1" 2>/dev/null | cut -d ' ' -f 1 || sha256sum "$1" | cut -d ' ' -f 1; }
+vm_sha() {
+  if command -v openssl >/dev/null; then
+    openssl dgst -sha256 < "$1" | awk '{print $NF}'
+  elif command -v sha256sum >/dev/null; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  else
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  fi
+}
 
 vm_accel() {
   case $(uname -s) in
@@ -343,6 +392,10 @@ write_files:
   - path: /etc/environment
     append: true
     content: |
+      CARGO_NET_RETRY=3
+      PIP_RETRIES=3
+      npm_config_fetch_retries=3
+      BUILDAH_LAYERS=true
       http_proxy=$vm_proxy
       https_proxy=$vm_proxy
       HTTP_PROXY=$vm_proxy
@@ -352,6 +405,7 @@ write_files:
   - path: /etc/apt/apt.conf.d/95lockstep-proxy
     permissions: "0644"
     content: |
+      Acquire::Retries "3";
       Acquire::http::Proxy "$vm_proxy";
       Acquire::https::Proxy "$vm_proxy";
   - path: /etc/containers/registries.conf.d/50-lockstep.conf
@@ -537,6 +591,22 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
   [ "$why" = ok ] || { echo "$why"; return; }
   vm_prepare "$name"
   vm_write_access
+  local -a extra_drive=()
+  if [ -n "${vm_build_cache:-}" ]; then
+    extra_drive=(-drive "if=virtio,format=qcow2,file=$vm_build_cache")
+  elif [ "$kind" = verify ] && [ "${#token}" = 64 ]; then
+    local store=$data_dir/dependencies/${token:0:32} base digest
+    if [ -f "$store/current" ] && read -r base digest < "$store/current" &&
+       [ "$base" = "$(cat "$vm_dir/provisioned.sha256")" ] &&
+       [[ $digest =~ ^[a-f0-9]{64}$ ]] && [ ! -L "$store/$digest.qcow2" ]; then
+      if [ -f "$store/$digest.qcow2" ] && [ "$(vm_sha "$store/$digest.qcow2")" = "$digest" ]; then
+        extra_drive=(-drive "if=virtio,format=qcow2,readonly=on,file=$store/$digest.qcow2")
+        echo "$name dependency store $digest" >> "$log_dir/vm-cache.log"
+      else
+        echo "$name rejected dependency store $digest (missing or corrupt)" >> "$log_dir/vm-cache.log"
+      fi
+    fi
+  fi
   vm_write_seed "$name" "$token" || { echo "the VM's first-boot configuration could not be made"; return; }
   # A verifier always starts from the clean image; a development VM's disk is
   # made again when the image or its size changed (it holds nothing a run
@@ -554,6 +624,7 @@ vm_start() { # KIND NAME CPUS MEMORY-MIB DISK-GIB [TOKEN]
     -bios edk2-aarch64-code.fd -nodefaults -monitor none -display none \
     -serial "file:$d/serial.log" -drive "if=virtio,file=$d/disk.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$d/seed.iso" \
+    ${extra_drive[@]+"${extra_drive[@]}"} \
     -netdev "user,id=n,restrict=on,ipv6=off,net=$vm_net,hostfwd=tcp:127.0.0.1:$(cat "$d/port")-:22" \
     -device virtio-net-pci,netdev=n -device virtio-balloon-pci,free-page-reporting=on \
     -daemonize -pidfile "$d/qemu.pid" > "$d/qemu.log" 2>&1 8>&- 9>&- ||

@@ -102,6 +102,7 @@ data Run
   , runCandidate :: Maybe CommitId
   , runAccepted :: Maybe CommitId
   , runAttempts :: Int32
+  , runPendingAttempt :: Maybe Int32
   , runSupersessions :: Int32
   , runUnreadable :: Int32
   , runLimitAttempts :: Int32

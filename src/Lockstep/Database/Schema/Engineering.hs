@@ -77,6 +77,7 @@ runTable =
       <*> O.marshallField Engineering.runCandidate runCandidateField
       <*> O.marshallField Engineering.runAccepted runAcceptedField
       <*> O.marshallField Engineering.runAttempts attemptsField
+      <*> O.marshallField Engineering.runPendingAttempt (O.nullableField (O.integerField "pending_attempt"))
       <*> O.marshallField Engineering.runSupersessions supersessionsField
       <*> O.marshallField Engineering.runUnreadable unreadableField
       <*> O.marshallField Engineering.runLimitAttempts (O.integerField "limit_attempts")

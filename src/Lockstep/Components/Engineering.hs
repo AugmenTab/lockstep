@@ -291,7 +291,7 @@ waitingBody view r =
             )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens." "" []]]
+        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" (if isJust (Eng.runPendingAttempt run) then "Resume retries verification of the saved candidate with the remaining allowance. No code change is required." else "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens.") "" []]]
             <> renewal
             <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
         )
