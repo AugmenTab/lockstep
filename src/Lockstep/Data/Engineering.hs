@@ -104,6 +104,7 @@ data Run
   , runAccepted :: Maybe CommitId
   , runAttempts :: Int32
   , runPendingAttempt :: Maybe Int32
+  -- ^ Candidate attempt awaiting verification, including a charged attempt being rechecked after an outage.
   , runSupersessions :: Int32
   , runUnreadable :: Int32
   , runLimitAttempts :: Int32

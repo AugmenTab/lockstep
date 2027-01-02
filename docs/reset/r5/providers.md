@@ -144,11 +144,17 @@ goes through the same admission as a new invocation once the earlier attempt has
 account keeps its own concurrency, cooldown, sign-in state, hold and allowance. The installation's
 Pause all, the hold for an unconfirmed end, and the folder drain stay global.
 
-Each new engineering run and each explicit Resume gets a separate token
-allowance. Fresh input, cache writes and output count toward it. Reusing
-cached input does not. The run retains its lifetime reported total, including
-cached reads. Legacy runs keep their original accounting until Resume.
-Provider account limits, chat limits and cost controls keep their existing
-accounting. These counts do not estimate subscription charges. Usage can
-arrive after the limit is crossed. Missing or partial reports still block
-automatic continuation.
+Each new engineering run counts fresh input, cache writes and output against
+its token allowance. The lifetime total and the provider account also count
+cached reads. Admission reserves up to the remaining run budget. When a usage
+report exceeds that reservation, the service can reserve more for the account
+under the same lock, using only capacity left after usage and other calls’
+reservations. This applies to in-flight reports and final results. Usage can
+arrive after a limit is crossed. Missing or partial reports still block
+automatic continuation. These counts do not estimate subscription charges.
+
+Resume after a verification outage retries the saved candidate with its
+original limit, usage and attempt number, even if review had already begun.
+Resume after exhausting a role’s budget, including the Reviewer’s, grants
+fresh attempts and the current token limit from Settings. Legacy runs keep
+their original accounting until a renewal. Chat and cost controls are unchanged.

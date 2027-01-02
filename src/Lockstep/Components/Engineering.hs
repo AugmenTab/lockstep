@@ -300,7 +300,7 @@ waitingBody view r =
             )
     , postForm
         (Common.engineeringLink (projectKey view) ResumeAction)
-        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" (if isJust (Eng.runPendingAttempt run) then "Resume retries verification of the saved candidate with the remaining allowance. No code change is required." else "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens.") "" []]]
+        ( [hiddenField F.revisionField intentRevision, hiddenField F.runField (identityText (DB.entityKey r)), hiddenField F.episodeField (episodeText (Eng.runStageSince run)), E.div [] [areaField F.answerField "Your answer" "" (if isJust (Eng.runPendingAttempt run) then "Resume retries verification of the saved candidate. It keeps the original token limit, tokens used and attempts already charged." else "Told to the next role. Resuming gives the run a fresh allowance of attempts and tokens.") "" []]]
             <> renewal
             <> [E.button [submitType, classes "primary"] [E.text "Answer and resume"]]
         )
@@ -698,7 +698,7 @@ modelSettings accounts setting =
               , textField F.attemptsField "Implementer attempts per run" (number (Eng.settingAttempts setting)) "A first try and its retries." "" [A.required]
               , textField F.supersessionsField "Contract revisions per run" (number (Eng.settingSupersessions setting)) "Revisions after the first Contract." "" [A.required]
               , textField F.unreadableField "Unreadable answers per run" (number (Eng.settingUnreadable setting)) "Answers that do not match the role's form before a person is asked." "" [A.required]
-              , textField F.tokensField "Tokens per run" (number (Eng.settingTokens setting)) "New input, output and cache writes count on Start and Resume. Cached reads remain in reported usage and account limits." "" [A.required]
+              , textField F.tokensField "Tokens per run" (number (Eng.settingTokens setting)) "New input, output and cache writes count. Retrying verification keeps the remaining allowance. Cached reads remain in reported usage and account limits." "" [A.required]
               ]
           , E.h2 [] [E.text "For each activity"]
           , E.p [classes "small"] [E.text "Every Engineer inherits these unless its own configuration (on its project's Settings) says otherwise; anything left blank is inherited from the line above. A proposed plan is Planning work."]
