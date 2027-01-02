@@ -43,6 +43,7 @@ module Lockstep.Planning
   , linkedUnits
   ) where
 
+import Control.Applicative ((<|>))
 import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
 import Data.List qualified as L
@@ -233,39 +234,40 @@ captureRequirements human project message title text =
     latest <- approvedRequirements project
     let
       addition = T.pack "\n\n## " <> T.strip title <> T.pack "\n\n" <> T.strip text <> T.pack "\n"
-    case draft of
-      Just d
-        | T.length (requirementsBody (DB.entity d)) + T.length addition > maxRequirementsLength -> pure (Left (T.pack "The requirements draft is too long to add this."))
-        | otherwise -> do
-            let
-              current = DB.entity d
-            O.updateEntity
-              DB.requirementsTable
-              (DB.entityKey d)
-              current
-                { requirementsBody = T.stripEnd (requirementsBody current) <> addition
-                , requirementsSource = T.pack "Conversation"
-                , requirementsMessage = Just message
-                , requirementsEdits = requirementsEdits current + 1
-                }
-            pure (Right (DB.entityKey d))
-      Nothing -> do
-        created <-
-          O.insertAndReturnEntity DB.requirementsTable $
-            Requirements
-              { requirementsProjectId = project
-              , requirementsNumber = Nothing
-              , requirementsState = DocDraft
-              , requirementsBody = maybe T.empty (T.stripEnd . requirementsBody . DB.entity) latest <> addition
+      body = maybe T.empty (T.stripEnd . requirementsBody . DB.entity) (draft <|> latest) <> addition
+    if T.length body > maxRequirementsLength
+      then pure (Left (T.pack ("Adding this reply would exceed the " <> show maxRequirementsLength <> "-character requirements limit. The full reply is still in the discussion. Approve shorter requirements, then return to the reply and choose “Turn suggestion into a plan”.")))
+      else case draft of
+        Just d -> do
+          let
+            current = DB.entity d
+          O.updateEntity
+            DB.requirementsTable
+            (DB.entityKey d)
+            current
+              { requirementsBody = body
               , requirementsSource = T.pack "Conversation"
               , requirementsMessage = Just message
-              , requirementsBasedOn = requirementsNumber . DB.entity =<< latest
-              , requirementsAuthor = human
-              , requirementsApprovedBy = Nothing
-              , requirementsApprovedAt = Nothing
-              , requirementsEdits = 0
+              , requirementsEdits = requirementsEdits current + 1
               }
-        pure (Right (DB.entityKey created))
+          pure (Right (DB.entityKey d))
+        Nothing -> do
+          created <-
+            O.insertAndReturnEntity DB.requirementsTable $
+              Requirements
+                { requirementsProjectId = project
+                , requirementsNumber = Nothing
+                , requirementsState = DocDraft
+                , requirementsBody = body
+                , requirementsSource = T.pack "Conversation"
+                , requirementsMessage = Just message
+                , requirementsBasedOn = requirementsNumber . DB.entity =<< latest
+                , requirementsAuthor = human
+                , requirementsApprovedBy = Nothing
+                , requirementsApprovedAt = Nothing
+                , requirementsEdits = 0
+                }
+          pure (Right (DB.entityKey created))
 
 {- | Approves the draft as shown: it gets the next revision number. Refused
 when it is empty, changed since the page was shown, or revises a revision

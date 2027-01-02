@@ -212,6 +212,7 @@ library
     , uuid-types
     , vector
     , wai
+    , wai-extra
     , warp
     , zlib
   default-language: GHC2021

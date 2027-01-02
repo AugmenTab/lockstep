@@ -211,12 +211,18 @@ message dock lastKey entity =
     case state of
       Just ReplyAnswered ->
         [E.p [] [E.text (messageBody m)]]
+          <> [E.p [classes "small"] [E.text (messageDetail m)] | not (T.null (messageDetail m))]
           <> case messagePlan m of
             Just plan
               | Just draft <- dockDraft dock
               , DB.entityKey draft == plan ->
                   [planActions draft]
             Just _ -> [E.a [classes "source-link", A.href (Common.documentsLink project PlanSection)] [E.text (T.pack "Review the proposed plan "), icon Arrow]]
+            Nothing
+              | Nothing <- basisRequirements (dockNow dock) ->
+                  [ E.p [classes "small"] [E.text (T.pack "To turn this reply into a plan, first approve the project's "), E.a [classes "source-link", A.href (Common.documentsLink project RequirementsSection)] [E.text (T.pack "product requirements")], E.text (T.pack ". Then return to this reply.")]
+                  , actionForm CaptureRequirementAction [hiddenField F.titleField (T.pack "From the Engineer")] "Add reply to requirements draft"
+                  ]
             Nothing -> [actionForm AskPlanAction [hiddenField F.submissionField (T.take 20 (dockSubmission dock) <> T.pack "-plan-" <> identityText key)] "Turn suggestion into a plan"]
       Just s
         | replyOpen s ->

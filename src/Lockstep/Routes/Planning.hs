@@ -39,6 +39,7 @@ import Lockstep.Planning
   , discardRequirements
   , importPlan
   , loadDocuments
+  , maxRequirementsLength
   , rebasePlan
   , recordDecision
   , removePlanUnit
@@ -52,7 +53,7 @@ import Lockstep.Planning
 import Lockstep.Projects (ProjectView (..))
 import Lockstep.Routes.Common (DocSection (..), PlanningAction (..))
 import Lockstep.Routes.Common qualified as Common
-import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, installation, ownerHandler, ownerPage, redirect, viewName, withProject)
+import Lockstep.Routes.Respond (PageResponses, Respond, installation, ownerHandler, ownerPage, readSizedForm, redirect, viewName, withProject)
 import Lockstep.Session (Owner (..))
 import Lockstep.Types (Lockstep)
 import Lockstep.Validation qualified as V
@@ -136,43 +137,50 @@ data PlanningForm
   }
 
 instance Orb.HasHandler PlanningPost where
-  type HandlerRequestBody PlanningPost = PlanningForm
+  type HandlerRequestBody PlanningPost = Orb.NoRequestBody
   type HandlerResponses PlanningPost = PageResponses
   type HandlerPermissionAction PlanningPost = OwnerSession
   type HandlerMonad PlanningPost = Lockstep
 
   routeHandler =
-    formHandler
-      "Planning.Change"
-      ( PlanningForm
-          <$> V.optional F.revisionField V.integral
-          <*> V.withDefault [] (V.optional F.unitField (V.list identityValidator))
-          <*> V.optionalText F.confirmField
-          <*> V.optional F.queueRevisionField V.integral
-          <*> V.optional F.draftField V.text
-          <*> V.optional F.editsField V.integral
-          <*> V.optionalText F.bodyField
-          <*> V.optionalText F.fileNameField
-          <*> V.optionalText F.titleField
-          <*> V.optional F.decisionField V.text
-          <*> V.optional F.supersedesField V.text
-          <*> V.optional F.indexField V.integral
-          <*> V.optionalText F.unitKeyField
-          <*> V.optionalText F.phaseField
-          <*> V.optionalText F.subphaseField
-          <*> V.optionalText F.descriptionField
-          <*> V.optionalText F.acceptanceField
-          <*> V.withDefault [] (V.optional F.requiresField (V.list V.text))
-          <*> V.withDefault [] (V.optional F.requiresApprovalField (V.list V.text))
-          <*> V.optional F.shownRequirementsField V.integral
-          <*> V.withDefault [] (V.optional F.shownDecisionField (V.list V.text))
-      )
-      $ \req owner -> do
-        let
-          route = Orb.reqRoute req
-          project = planningProject route
-        withProject owner project $ \view ->
-          change owner view (planningAction route) (Orb.reqBody req)
+    ownerHandler "Planning.Change" $ \req owner -> do
+      let
+        route = Orb.reqRoute req
+        action = planningAction route
+        -- Four UTF-8 bytes per character, percent-encoded, plus form metadata.
+        documentBudget = Just (12 * maxRequirementsLength + 4096)
+        budget = case action of
+          SaveRequirementsAction -> documentBudget
+          ApproveRequirementsAction -> documentBudget
+          _ -> Nothing
+      readSizedForm budget planningForm $ \form ->
+        withProject owner (planningProject route) $ \view ->
+          change owner view action form
+
+planningForm :: V.Validator Orb.Form PlanningForm
+planningForm =
+  PlanningForm
+    <$> V.optional F.revisionField V.integral
+    <*> V.withDefault [] (V.optional F.unitField (V.list identityValidator))
+    <*> V.optionalText F.confirmField
+    <*> V.optional F.queueRevisionField V.integral
+    <*> V.optional F.draftField V.text
+    <*> V.optional F.editsField V.integral
+    <*> V.optionalText F.bodyField
+    <*> V.optionalText F.fileNameField
+    <*> V.optionalText F.titleField
+    <*> V.optional F.decisionField V.text
+    <*> V.optional F.supersedesField V.text
+    <*> V.optional F.indexField V.integral
+    <*> V.optionalText F.unitKeyField
+    <*> V.optionalText F.phaseField
+    <*> V.optionalText F.subphaseField
+    <*> V.optionalText F.descriptionField
+    <*> V.optionalText F.acceptanceField
+    <*> V.withDefault [] (V.optional F.requiresField (V.list V.text))
+    <*> V.withDefault [] (V.optional F.requiresApprovalField (V.list V.text))
+    <*> V.optional F.shownRequirementsField V.integral
+    <*> V.withDefault [] (V.optional F.shownDecisionField (V.list V.text))
 
 stale :: T.Text
 stale =
@@ -214,14 +222,16 @@ change owner view action form = do
     maybe (pure (Left stale)) (fmap void . act) (shown parse)
   source =
     if T.null (T.strip (formFileName form)) then T.pack "Written in Lockstep" else T.pack "Imported from " <> T.take 200 (formFileName form)
+  -- Native form submission expands textarea line breaks to CRLF.
+  submittedRequirements = T.replace (T.pack "\r\n") (T.pack "\n") (formBody form)
   perform a =
     case a of
       SaveRequirementsAction ->
-        void <$> saveRequirements human project (shown parseIdentity) (formBody form) source
+        void <$> saveRequirements human project (shown parseIdentity) submittedRequirements source
       ApproveRequirementsAction ->
         withShown parseIdentity $ \(key, edits) -> do
           -- What the page shows is what is approved: its text is saved first.
-          saved <- saveRequirements human project (Just (key, edits)) (formBody form) source
+          saved <- saveRequirements human project (Just (key, edits)) submittedRequirements source
           case saved of
             Left reason -> pure (Left reason)
             Right _ -> approveRequirements human project key (edits + 1)

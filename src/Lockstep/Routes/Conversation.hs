@@ -31,7 +31,7 @@ import Orville.PostgreSQL qualified as O
 import Lockstep.Components.Conversation (Dock (..), conversationDock)
 import Lockstep.Components.Page (Active (..))
 import Lockstep.Components.Pages (ProjectTab (..), projectPageFrom)
-import Lockstep.Conversation (ThreadView (..), cancelReply, convertMessage, loadThread, newSubmissionKey, sendAgain, sendMessage, threadOf)
+import Lockstep.Conversation (ThreadView (..), cancelReply, convertMessage, loadThread, newSubmissionKey, readableReply, sendAgain, sendMessage, threadOf)
 import Lockstep.Data.Conversation (Asked (..), Author (..), Basis (..), Message (..), Proposal (..), ProposalKind (..), Thread (..), emptyBasis)
 import Lockstep.Data.Engineer qualified as Engineer
 import Lockstep.Data.Engineering qualified as Eng
@@ -273,7 +273,7 @@ instance Orb.HasHandler TalkPost where
                     Just key -> do
                       m <- O.findEntity DB.messageTable key
                       case m of
-                        Just e | messageProjectId (DB.entity e) == project && messageThread (DB.entity e) == thread -> act key (DB.entity e)
+                        Just e | messageProjectId (DB.entity e) == project && messageThread (DB.entity e) == thread -> readableReply e >>= act key . DB.entity
                         _ -> refused (T.pack "That message is not part of this conversation.")
                 proposalOf m =
                   case formProposal form of

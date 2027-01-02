@@ -86,6 +86,7 @@ library:
     - uuid-types
     - vector
     - wai
+    - wai-extra
     - warp
     - zlib
 
