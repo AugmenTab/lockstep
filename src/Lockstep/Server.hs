@@ -19,6 +19,7 @@ import Beeline.Routing qualified as R
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newMVar)
 import Control.Monad (forever)
+import Control.Monad.Trans.Resource (runResourceT, withInternalState)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.List qualified as L
@@ -146,15 +147,17 @@ app config orvilleState logger pool request respond =
           case R.recognizeRoute Routes.routes method (Wai.pathInfo request) of
             Left _ -> respond notFound
             Right route ->
-              runLockstep
-                AppContext
-                  { config = config
-                  , orvilleState = orvilleState
-                  , request = request
-                  , respond = respond
-                  , logger = logger
-                  }
-                (Routes.dispatch route)
+              runResourceT $ withInternalState $ \resources ->
+                runLockstep
+                  AppContext
+                    { config = config
+                    , orvilleState = orvilleState
+                    , request = request
+                    , responseResources = resources
+                    , respond = respond
+                    , logger = logger
+                    }
+                  (Routes.dispatch route)
 
 staticAsset :: T.Text -> Wai.Response
 staticAsset name =

@@ -11,6 +11,7 @@ module Lockstep.EngineTest
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
 import Control.Monad (forever, unless)
+import Control.Monad.Trans.Resource (runResourceT)
 import Data.Aeson ((.:))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types (parseMaybe)
@@ -100,7 +101,7 @@ import Lockstep.Database qualified as DB
 import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), viewTool)
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
 import Lockstep.Effects.Provider (Ending (..), Stream (..), prepareLogout, runtimeRoot, streamFrom)
-import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, vmNameText)
+import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, transferArtifact, vmNameText)
 import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, controlEngineer, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
 import Lockstep.Engine.Machinery qualified as M
@@ -121,7 +122,7 @@ import Lockstep.Planning (Documents (..), loadDocuments)
 import Lockstep.Projects (ProjectView (..), lockFolders, recheckProjectFolder)
 import Lockstep.ProviderAccount (authProgress, exchangeOf, runtimeOf)
 import Lockstep.Review (CommentInput (..), Result (..), Shown (..), addComment, loadResult, toggleMark)
-import Lockstep.Runs (artifactPath, sha256Hex)
+import Lockstep.Runs (artifactDirectory, artifactPath, sha256Hex, verifiedArtifact)
 import Lockstep.Session (Owner (..), findOwner, mintLaunchGrant)
 import Lockstep.Settings (saveNotifications)
 import Lockstep.Support.Engine
@@ -171,6 +172,9 @@ tests =
     , testCase "a Contract defect is answered by a revision that justifies every change, planned on exactly the basis" contractDefect
     , testCase "a revision that drops an obligation binds only once a person approves it" revisionApproval
     , testCase "a check that can never fail, a behavior check that already passes before the work or fails for another reason than the missing behavior, and a skipped project check are refused; the project's own checks bind" contractRules
+    , testCase "artifact stream rejects an unreadable output once and delivers the verified snapshot" readableArtifact
+    , testCase "artifact stream retries interruption and corruption without reimplementation, then publishes over 64 MiB" streamedArtifact
+    , testCase "artifact stream refuses an oversized deliverable without charging an attempt" oversizedArtifact
     , testCase "a check cannot change the candidate it verifies; generated files are listed, never committed, and the artifact is kept by its digest" generatedFiles
     , testCase "Stop cancels the running invocation; nothing is accepted and the Work Unit is Ready again" stopRun
     , testCase "two Engineers work at the same time and go on by themselves; blocked work is skipped and keeps its place" continuous
@@ -1018,6 +1022,152 @@ contractRules =
     contracts <- contractsOf setup key
     assertBool "the bound Contract holds the project's check" (L.all (L.elem "project test" . fmap checkName . Roles.contractChecks . E.contractBody) contracts)
     assertEqual "the work is accepted" "on" =<< git path ["show", "refs/heads/lockstep/development:feature.txt"]
+
+artifactBuild :: Setup -> String -> Bool -> IO (ProjectId, RunId)
+artifactBuild setup size succeeds = do
+  (project, _) <- readyProject setup "Package"
+  unit <- addUnit setup project "Binary"
+  let
+    spec = (contract [("build", "truncate -s " <> T.pack size <> " deliverable.bin")] [] ["hello.txt"]) {specArtifact = Just "deliverable.bin"}
+  script (setupFixture setup) $
+    [(Planner, answering (contractJson spec)), (Implementer, candidate [("hello.txt", "package")])]
+      <> [(Reviewer, accept) | succeeds]
+  key <- started setup project unit
+  pure (project, key)
+
+readableArtifact :: Assertion
+readableArtifact =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Readable"
+    unit <- addUnit setup project "Package"
+    let
+      fixture = setupFixture setup
+      build = "truncate -s 131072 output.bin && chmod $(cat mode.txt) output.bin"
+      spec = (contract [("build", build)] [] ["mode.txt"]) {specArtifact = Just "output.bin"}
+    script
+      fixture
+      [ (Planner, answering (contractJson spec))
+      , (Implementer, candidate [("mode.txt", "000")])
+      , (Implementer, candidate [("mode.txt", "600")])
+      , (Reviewer, accept)
+      ]
+    key <- started setup project unit
+    run <- reaches setup key Accepted
+    accepted <- acceptedOf run
+    assertEqual "one rejection and one correction" 2 (E.runAttempts run)
+    assertEqual "no redundant verification" 2 =<< readIORef (fixtureVerifiers fixture)
+    checks <- checksOf setup key
+    assertEqual "both builds succeeded once" [(1, E.CheckPassed), (2, E.CheckPassed)] (L.sortOn fst [(E.checkAttempt c, E.checkOutcome c) | c <- checks])
+    prompts <- promptsTo fixture Implementer
+    case prompts of
+      [_, feedback] -> assertBool "specific correction" (T.isInfixOf "output.bin" feedback && T.isInfixOf "readable by" feedback)
+      _ -> assertFailure "expected one correction"
+    receipts <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.artifactTable (O.where_ (O.fieldEquals DB.artifactRunField key)))
+    case receipts of
+      [artifact] -> do
+        assertEqual "only the readable correction produced a receipt" (2, accepted) (E.artifactAttempt artifact, E.artifactCandidate artifact)
+        assertEqual "accepted for delivery" (Right ()) =<< accepts setup unit (Decided key accepted)
+        snapshotDelivery setup project artifact
+      _ -> assertFailure "expected one artifact receipt"
+
+snapshotDelivery :: Setup -> ProjectId -> E.Artifact -> Assertion
+snapshotDelivery setup project artifact = do
+  let
+    service = setupService setup
+    cookie = Just (setupCookie setup)
+    directory = serviceState service
+    key = E.artifactRunId artifact
+    page = projectPath project <> "/runs/" <> T.unpack (identityText key)
+    digest = E.artifactSha256 artifact
+    original = BS.replicate 131072 0
+    changed = BS.replicate 65536 0 <> BS.replicate 65536 1
+    download = get service cookie (page <> "/artifact")
+    snapshotOpen = do
+      fds <- listDirectory "/proc/self/fd"
+      paths <- for fds $ \fd -> tryAny (readSymbolicLink ("/proc/self/fd/" <> fd))
+      pure (L.any (\path -> T.isInfixOf (identityText key) path && T.isInfixOf ".download" path) [T.pack path | Right path <- paths])
+  file <- maybe (assertFailure "invalid digest") pure (artifactPath directory key digest)
+  prepared <- post service cookie (page <> "/deliveries") [("delivery_kind", "artifact"), ("result", T.unpack (commitIdText (E.artifactCandidate artifact)))]
+  assertEqual "artifact delivery prepared" 303 (replyStatus prepared)
+  delivery <- orville setup (O.findEntitiesBy DB.deliveryTable mempty) >>= maybe (assertFailure "no delivery") pure . listToMaybe
+  let
+    deliveryKey = DB.entityKey delivery
+    deliver = get service cookie (projectPath project <> "/deliveries/" <> T.unpack (identityText deliveryKey))
+    latest = orville setup (O.findEntity DB.deliveryTable deliveryKey) >>= maybe (assertFailure "missing delivery") (pure . DB.entity)
+  for_ [download, deliver] $ \request -> do
+    response <- request
+    assertEqual "verified download" 200 (replyStatus response)
+    assertEqual "exact bytes" digest (sha256Hex (TE.encodeUtf8 (replyBody response)))
+  offered <- latest
+  assertEqual "receipt matches the offered bytes" (Just digest, Just 131072) (deliverySha256 offered, deliveryBytes offered)
+  runResourceT $ do
+    result <- verifiedArtifact directory artifact
+    liftIO $ case result of
+      Left reason -> assertFailure (T.unpack reason)
+      Right body -> do
+        BS.writeFile file changed
+        assertEqual "in-place mutation before consumption cannot change the snapshot" digest (sha256Hex (LBS.toStrict body))
+  assertEqual "same-size corruption refused on run" 404 . replyStatus =<< download
+  assertEqual "same-size corruption refused on delivery" 409 . replyStatus =<< deliver
+  assertEqual "no new offer" (Just 1) . deliveryOffers =<< latest
+  BS.writeFile file original
+  orville setup (O.updateEntity DB.deliveryTable deliveryKey offered {deliverySha256 = Just (sha256Hex changed)})
+  assertEqual "offer refused after snapshot" 409 . replyStatus =<< deliver
+  assertEqual "refused offer closed the snapshot" False =<< snapshotOpen
+  interrupted <- tryAny $ runResourceT $ do
+    result <- verifiedArtifact directory artifact
+    case result of
+      Left _ -> pure ()
+      Right _ -> do
+        opened <- liftIO snapshotOpen
+        when opened (throwString "simulated disconnect")
+  assertBool "interrupted an open snapshot" (either (const True) (const False) interrupted)
+  assertEqual "disconnect closed the snapshot" False =<< snapshotOpen
+  assertEqual "no snapshot left behind" [T.unpack digest] =<< listDirectory (artifactDirectory directory key)
+
+streamedArtifact :: Assertion
+streamedArtifact = do
+  count <- newIORef (0 :: Int)
+  let
+    fault machinery =
+      machinery
+        { M.fetchFrom = \slot path output -> do
+            n <- atomicModifyIORef' count (\i -> (i + 1, i))
+            case n of
+              0 -> transferArtifact "/bin/sh" ["-c", "printf 0000000000000100partial; exit 255"] output
+              1 -> transferArtifact "/bin/sh" ["-c", "printf '0000000000000001x%064d' 0"] output
+              _ -> M.fetchFrom machinery slot path output
+        }
+  withMachinery fault $ \setup -> do
+    (project, key) <- artifactBuild setup "67108865" True
+    run <- reaches setup key Accepted
+    assertEqual "one implementation" 1 . L.length =<< promptsTo (setupFixture setup) Implementer
+    assertEqual "one attempt" 1 (E.runAttempts run)
+    assertEqual "both broken transfers retried" 3 =<< readIORef count
+    let
+      service = setupService setup
+      directory = artifactDirectory (serviceState service) key
+      digest = "91990977345985aaf03af1358f4f989d7eaf985b58529efb72f613c588f6599a"
+      download = get service (Just (setupCookie setup)) (projectPath project <> "/runs/" <> T.unpack (identityText key) <> "/artifact")
+    assertEqual "no incomplete files" [digest] =<< listDirectory directory
+    saved <- fmap DB.entity <$> orville setup (O.findEntitiesBy DB.artifactTable (O.where_ (O.fieldEquals DB.artifactRunField key)))
+    assertEqual "only the complete receipt" [(67108865, T.pack digest, E.runAccepted run, 1)] [(E.artifactSize a, E.artifactSha256 a, Just (E.artifactCandidate a), E.artifactContract a) | a <- saved]
+    response <- download
+    assertEqual "large download" 200 (replyStatus response)
+    assertEqual "download digest" (T.pack digest) (sha256Hex (TE.encodeUtf8 (replyBody response)))
+    BS.writeFile (directory <> "/" <> digest) "tampered"
+    assertEqual "corrupt storage refused" 404 . replyStatus =<< download
+
+oversizedArtifact :: Assertion
+oversizedArtifact =
+  withEngine $ \setup -> do
+    (_, key) <- artifactBuild setup "2147483649" False
+    run <- reaches setup key Attention
+    assertEqual "no charge" 0 (E.runAttempts run)
+    assertEqual "resumes verification" (Just Verifying) (E.runResumeStage run)
+    assertBool "specific policy" ("2 GiB" `T.isInfixOf` E.runMessage run)
+    assertEqual "no rewrite" 1 . L.length =<< promptsTo (setupFixture setup) Implementer
+    assertEqual "no partial" [] =<< listDirectory (artifactDirectory (serviceState (setupService setup)) key)
 
 generatedFiles :: Assertion
 generatedFiles =

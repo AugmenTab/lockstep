@@ -199,6 +199,7 @@ library
     , orb
     , orville-postgresql
     , process
+    , resourcet
     , safe-exceptions
     , scientific
     , shrubbery
@@ -272,6 +273,7 @@ test-suite lockstep-integration
     , network
     , orville-postgresql
     , process
+    , resourcet
     , tasty
     , tasty-hunit
     , temporary

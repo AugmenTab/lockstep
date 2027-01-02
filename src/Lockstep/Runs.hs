@@ -14,7 +14,9 @@ module Lockstep.Runs
   , RunEvidence (..)
   , runEvidence
   , changeDiff
+  , artifactDirectory
   , artifactPath
+  , verifiedArtifact
   , runArtifactOf
   , sha256Hex
   , plainName
@@ -23,9 +25,13 @@ module Lockstep.Runs
   ) where
 
 import Control.Applicative ((<|>))
+import Control.Exception (IOException, evaluate, onException)
+import Control.Exception.Safe (try)
+import Control.Monad.Trans.Resource (ResourceT, allocate)
 import Crypto.Hash qualified as Hash
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text qualified as T
@@ -34,8 +40,9 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time qualified as Time
 import Flipstone.Prelude
 import Orville.PostgreSQL qualified as O
+import System.Directory (removeFile)
 import System.FilePath (takeFileName)
-import System.IO (FilePath)
+import System.IO (FilePath, IOMode (ReadMode), SeekMode (AbsoluteSeek), hClose, hFileSize, hSeek, openBinaryTempFile, withBinaryFile)
 
 import Lockstep.Data.Engineering qualified as E
 import Lockstep.Data.HostPath (hostPathToFilePath)
@@ -199,8 +206,12 @@ by run, by its SHA-256 (so a later verification never overwrites it).
 artifactPath :: FilePath -> RunId -> T.Text -> Maybe FilePath
 artifactPath stateDirectory key digest =
   if T.length digest == 64 && T.all (`L.elem` ("0123456789abcdef" :: String)) digest
-    then Just (stateDirectory <> "/artifacts/" <> T.unpack (identityText key) <> "/" <> T.unpack digest)
+    then Just (artifactDirectory stateDirectory key <> "/" <> T.unpack digest)
     else Nothing
+
+artifactDirectory :: FilePath -> RunId -> FilePath
+artifactDirectory stateDirectory key =
+  stateDirectory <> "/artifacts/" <> T.unpack (identityText key)
 
 {- | The run's artifact a person may download (R2-B4): the one built by the
 verification of the result (accepted, or else the latest candidate), with its
@@ -217,6 +228,45 @@ runArtifactOf r =
           ( O.where_ (O.andExpr (O.fieldEquals DB.artifactRunField (DB.entityKey r)) (O.fieldEquals DB.artifactCandidateField result))
               <> O.orderBy (O.orderByField DB.insertedAtField O.descendingOrder)
           )
+
+{- | Hash exactly the chunks written to a private snapshot. Unlink it
+immediately so only this response can read it. The request scope closes
+the handle even if an offer is refused or the client disconnects.
+-}
+verifiedArtifact :: FilePath -> E.Artifact -> ResourceT IO (Either T.Text LBS.ByteString)
+verifiedArtifact directory artifact =
+  case artifactPath directory (E.artifactRunId artifact) (E.artifactSha256 artifact) of
+    Nothing -> pure (Left invalid)
+    Just file -> do
+      result <- try $ do
+        (_, snapshot) <- allocate openSnapshot hClose
+        liftIO $ withBinaryFile file ReadMode $ \input -> do
+          size <- hFileSize input
+          valid <- if size == toInteger (E.artifactSize artifact) then copy input snapshot size Hash.hashInit else pure False
+          if valid
+            then hSeek snapshot AbsoluteSeek 0 >> Right <$> LBS.hGetContents snapshot
+            else pure (Left invalid)
+      pure (either unreadable id result)
+ where
+  openSnapshot = do
+    (path, output) <- openBinaryTempFile (artifactDirectory directory (E.artifactRunId artifact)) ".download"
+    removeFile path `onException` hClose output
+    pure output
+  invalid = "The kept artifact is no longer the one its verification built."
+  unreadable :: IOException -> Either T.Text LBS.ByteString
+  unreadable _ = Left "The kept artifact could not be read or its download snapshot could not be created."
+  copy input output remaining context = do
+    bytes <- BS.hGetSome input 65536
+    let
+      count = toInteger (BS.length bytes)
+    if BS.null bytes
+      then pure (remaining == 0 && TE.decodeLatin1 (convertToBase Base16 (Hash.hashFinalize context :: Hash.Digest Hash.SHA256)) == E.artifactSha256 artifact)
+      else
+        if count > remaining
+          then pure False
+          else do
+            BS.hPut output bytes
+            evaluate (Hash.hashUpdate context bytes) >>= copy input output (remaining - count)
 
 -- | Lowercase hex SHA-256.
 sha256Hex :: BS.ByteString -> T.Text

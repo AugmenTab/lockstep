@@ -49,14 +49,20 @@ module Lockstep.Effects.Vm
   , toolCall
   , cancelToolCall
   , runCheck
+  , ArtifactFailure (..)
+  , transferArtifact
   , fetchFile
   , shellQuote
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (throwIO, try)
+import Control.Exception (evaluate, throwIO, try)
+import Crypto.Hash qualified as Hash
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BS8
+import Data.Char (isDigit)
 import Data.List qualified as L
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -65,8 +71,11 @@ import Flipstone.Prelude
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Float (Double)
 import System.Directory (doesFileExist, getModificationTime, renameFile)
-import System.IO (FilePath)
+import System.Exit (ExitCode (..))
+import System.IO (FilePath, Handle)
 import System.IO.Error (isDoesNotExistError)
+import System.Process qualified as Process
+import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Text.Show (Show, show)
 
@@ -507,17 +516,82 @@ runCheck name command seconds = do
   settled <- settleAccounts name [Checker]
   pure (either (\reason -> Left (T.pack "the check's processes could not be ended: " <> reason)) (const result) settled)
 
--- | A file of the verifier's workspace (an artifact a check built), read as @check@, at most 64 MiB.
-fetchFile :: VmName -> T.Text -> IO (Either T.Text BS.ByteString)
-fetchFile name path = do
-  result <-
-    ssh
-      name
-      (guestExec (Just Checker) [T.pack "--fetch", path, T.pack "--workspace", workspacePath CheckWorkspace])
-      Nothing
-      120000
-      (64 * 1048576)
-  pure (resultStdout <$ ranOk (T.pack "fetch") result <*> result)
+-- | Only an absent or invalid workspace file is evidence against the candidate.
+data ArtifactFailure = MissingArtifact | UnreadableArtifact | ArtifactTooLarge | TransferFailed T.Text
+  deriving (Eq, Show)
+
+{- | Use the same pinned SSH connection and account as checks. Binary file
+transfer has its own deadline and byte budget, independent of command logs.
+-}
+fetchFile :: VmName -> T.Text -> Handle -> IO (Either ArtifactFailure (Int64, T.Text))
+fetchFile name path =
+  transferArtifact "/usr/bin/ssh" (sshArguments name remote)
+ where
+  remote = guestExec (Just Checker) [T.pack "--fetch", path, T.pack "--workspace", workspacePath CheckWorkspace]
+
+sshArguments :: VmName -> [T.Text] -> [String]
+sshArguments name remote =
+  ["-F", "/vm/ssh_config", T.unpack (vmNameText name), "--", T.unpack (T.unwords (fmap shellQuote remote))]
+
+{- | A 16-digit decimal size, exactly that many bytes, then the guest's
+64-character SHA-256. Require EOF and a successful exit as well.
+-}
+transferArtifact :: FilePath -> [String] -> Handle -> IO (Either ArtifactFailure (Int64, T.Text))
+transferArtifact program args destination = do
+  let
+    spec =
+      (Process.proc program args)
+        { Process.std_in = Process.NoStream
+        , Process.std_out = Process.CreatePipe
+        , Process.std_err = Process.NoStream
+        , Process.close_fds = True
+        , Process.cwd = Just "/"
+        , Process.env = Just [(T.unpack k, T.unpack v) | (k, v) <- runnerEnvironment (T.pack "/tmp")]
+        }
+  result <- timeout 600000000 $
+    Process.withCreateProcess spec $ \_ output _ child ->
+      case output of
+        Nothing -> pure (failure "no transfer pipe")
+        Just source -> do
+          header <- BS.hGet source 16
+          if BS.null header
+            then do
+              code <- Process.waitForProcess child
+              pure $ case code of
+                ExitFailure 4 -> Left MissingArtifact
+                ExitFailure 5 -> Left ArtifactTooLarge
+                ExitFailure 7 -> Left UnreadableArtifact
+                _ -> failure ("no length received, " <> show code)
+            else case BS8.readInteger header of
+              Just (size, rest)
+                | BS.length header == 16 && BS.null rest && BS8.all isDigit header ->
+                    if size > 2147483648
+                      then pure (Left ArtifactTooLarge)
+                      else copyBytes source child (fromInteger size) (fromInteger size) Hash.hashInit
+              _ -> pure (failure "invalid artifact length")
+  pure (fromMaybe (failure "transfer timed out after 600 seconds") result)
+ where
+  failure why = Left (TransferFailed (T.pack why))
+  copyBytes source child size remaining context
+    | remaining == (0 :: Int64) = do
+        trailer <- BS.hGet source 65
+        let
+          digest = show (Hash.hashFinalize context :: Hash.Digest Hash.SHA256)
+        if trailer /= BS8.pack digest
+          then pure (failure "incomplete transfer or SHA-256 mismatch")
+          else do
+            code <- Process.waitForProcess child
+            pure $ case code of
+              ExitSuccess -> Right (size, T.pack digest)
+              _ -> failure ("transfer failed after payload: " <> show code)
+    | otherwise = do
+        chunk <- BS.hGetSome source (fromIntegral (min 65536 remaining))
+        if BS.null chunk
+          then pure (failure ("transfer interrupted with " <> show remaining <> " bytes remaining"))
+          else do
+            BS.hPut destination chunk
+            next <- evaluate (Hash.hashUpdate context chunk)
+            copyBytes source child size (remaining - fromIntegral (BS.length chunk)) next
 
 ranOk :: T.Text -> Either T.Text RunResult -> Either T.Text ()
 ranOk what result =
@@ -537,7 +611,7 @@ ssh name remote input millis outputLimit = do
   let
     spec =
       RunSpec
-        { runArgv = [T.pack "ssh", T.pack "-F", T.pack "/vm/ssh_config", vmNameText name, T.pack "--", T.unwords (fmap shellQuote remote)]
+        { runArgv = fmap T.pack ("ssh" : sshArguments name remote)
         , runDirectory = T.pack "/"
         , runEnvironment = runnerEnvironment (T.pack "/tmp")
         , runLimits = Limits {limitWallMillis = millis, limitStdoutBytes = outputLimit, limitStderrBytes = 262144}

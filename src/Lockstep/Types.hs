@@ -4,6 +4,7 @@
 -- | The request-handling monad: a ReaderT over the application context, with Orville's state.
 module Lockstep.Types
   ( Lockstep
+  , runForResponse
   , runLockstep
   , AppContext (..)
   , getConfig
@@ -12,6 +13,7 @@ module Lockstep.Types
 
 import Control.Exception.Safe (MonadCatch, MonadThrow)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, local, runReaderT)
+import Control.Monad.Trans.Resource (InternalState, ResourceT, runInternalState)
 import Data.String.Interpolate qualified as Interpolate
 import Flipstone.Prelude
 import Network.Wai qualified as Wai
@@ -69,9 +71,18 @@ data AppContext
   { config :: Config.SystemConfig
   , orvilleState :: O.OrvilleState
   , request :: Wai.Request
+  , responseResources :: InternalState
   , respond :: Wai.Response -> IO Wai.ResponseReceived
   , logger :: FL.LogStr -> IO ()
   }
+
+{- | Orb consumes the body after its handler returns. Keep its resources
+until WAI finishes sending the response, including exceptional exits.
+-}
+runForResponse :: ResourceT IO a -> Lockstep a
+runForResponse action = do
+  resources <- asks responseResources
+  liftIO (runInternalState action resources)
 
 getConfig :: (Config.SystemConfig -> a) -> Lockstep a
 getConfig getter =
