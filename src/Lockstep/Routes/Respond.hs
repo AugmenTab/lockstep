@@ -14,6 +14,7 @@ module Lockstep.Routes.Respond
   , pageResponses
   , ownerHandler
   , formHandler
+  , readSizedForm
   , withProject
   , viewName
   , formBody
@@ -31,6 +32,7 @@ import Brigid.HTML.Attributes qualified as A
 import Brigid.HTML.Elements qualified as E
 import Brigid.HTML.Render.ByteString (renderLazyHTML)
 import Brigid.Types qualified as B
+import Control.Exception (try)
 import Data.Bifunctor (first)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -38,6 +40,7 @@ import Data.Time qualified as Time
 import Data.Type.Equality (type (~))
 import Flipstone.Prelude
 import Network.HTTP.Types qualified as HTTP
+import Network.Wai.Parse qualified as Wai
 import Orb qualified
 import Shrubbery qualified
 import System.IO (FilePath)
@@ -148,6 +151,20 @@ problems.
 formBody :: V.Validator Orb.Form body -> Orb.RequestBody body PageResponses
 formBody validator =
   Orb.FormDataRequestBody (first unreadableForm . V.runValidator validator)
+
+{- | Orb's form decoder always uses WAI's default parameter budget.
+Keep the same parser and validation for documents with a larger bound.
+-}
+readSizedForm :: Maybe Int -> V.Validator Orb.Form a -> (a -> Respond) -> Respond
+readSizedForm budget validator handle = do
+  request <- Orb.request
+  let
+    defaults = Wai.defaultParseRequestBodyOptions
+    options = maybe defaults (flip Wai.setMaxRequestParmsSize defaults) budget
+  parsed <- liftIO (try @Wai.RequestParseException (Wai.parseRequestBodyEx options Wai.lbsBackEnd request))
+  case first T.show parsed >>= Orb.getForm of
+    Left reason -> Orb.return400 (Orb.BadRequestMessage reason)
+    Right fields -> either (Orb.return422 . unreadableForm) handle (V.runValidator validator fields)
 
 unreadableForm :: V.FormErrors -> E.HTML
 unreadableForm errors =

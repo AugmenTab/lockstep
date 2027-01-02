@@ -231,6 +231,9 @@ tests =
     , testCase "Phase C review: convert a long indexed reply, assemble five phases and reject missing or conflicting parts" convertedPlan
     , testCase "Phase C review: Approve and start requires retained Backlog closure" retainedFoundation
     , testCase "Phase C review: scoped graph, manual links, prior kinds and stale approval" graphReview
+    , testCase "requirements capture at the limit can be approved unchanged" (captureAtLimit "")
+    , testCase "requirements capture trims an existing draft before checking the limit" (captureAtLimit "Existing")
+    , testCase "requirements capture one character over preserves the full reply for conversion" captureOverflow
     , testCase "An oversized discussion keeps its full reply and converts from a legacy failure" oversizedDiscussion
     , testCase "Phase C review: real proposal and plan bounds" planBounds
     , testCase "Phase D cross-thread plans and unsaved requirements survive dock actions" crossThreadPlans
@@ -4916,6 +4919,64 @@ convertedPlan = withEngine $ \setup -> do
     assertEqual "draft untouched" (DB.entityKey draft) . DB.entityKey =<< planDraftOf setup project
   assertBool "no partial queue" . L.null . queueUnits . viewQueue =<< loadView (setupService setup) project
 
+captureAtLimit :: T.Text -> Assertion
+captureAtLimit prefix = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Capture"
+  unless (T.null prefix) $
+    assertEqual "seed draft" 303 . replyStatus =<< planningDo setup project "save-requirements" [("body", T.unpack prefix <> "   ")]
+  let
+    text = T.replicate (199975 - T.length prefix) "x"
+    expected = prefix <> "\n\n## From the Engineer\n\n" <> text <> "\n"
+    submitted = if T.null prefix then T.replace "\n" "\r\n" expected else expected
+    readDraft = documentsRequirementsDraft <$> documentsOf setup project
+    requireDraft = maybe (assertFailure "no requirements draft") pure =<< readDraft
+  script (setupFixture setup) [(Conversation, answering (engineerAnswer text []))]
+  void (talkTo setup project "send" [("submission", "discussion"), ("body", "Suggest requirements")])
+  original <- lastReply =<< replied setup project ProjectThread
+  let
+    capture = talkTo setup project "capture-requirement" [("message", T.unpack (identityText (DB.entityKey original))), ("title", "From the Engineer")]
+  assertEqual "capture at limit" 303 . replyStatus =<< capture
+  draft <- requireDraft
+  let
+    key = DB.entityKey draft
+    edits = requirementsEdits (DB.entity draft)
+  assertBool "exact body" (T.length expected == 200000 && requirementsBody (DB.entity draft) == expected)
+  assertEqual "refuse overflowing append" 409 . replyStatus =<< capture
+  unchanged <- requireDraft
+  assertBool "same draft and edits" (DB.entityKey unchanged == key && requirementsEdits (DB.entity unchanged) == edits && requirementsBody (DB.entity unchanged) == expected)
+  approval <- planningDo setup project "approve-requirements" [("draft", T.unpack (identityText key)), ("edits", show edits), ("body", T.unpack submitted)]
+  assertEqual "approve unchanged" 303 (replyStatus approval)
+  approved <- listToMaybe . documentsRequirements <$> documentsOf setup project
+  assertBool "approved text is unchanged" ((requirementsBody . DB.entity <$> approved) == Just expected)
+  assertEqual "count inherited revision" 409 . replyStatus =<< capture
+  assertBool "no new draft" . isNothing =<< readDraft
+
+captureOverflow :: Assertion
+captureOverflow = withEngine $ \setup -> do
+  (project, _) <- readyProject setup "Overflow"
+  let
+    fixture = setupFixture setup
+    text = T.replicate 199975 "x" <> "!"
+  script fixture [(Conversation, answering (engineerAnswer text []))]
+  void (talkTo setup project "send" [("submission", "discussion"), ("body", "Suggest requirements")])
+  original <- lastReply =<< replied setup project ProjectThread
+  let
+    query action = talkTo setup project action [("message", T.unpack (identityText (DB.entityKey original))), ("title", "From the Engineer"), ("submission", "conversion")]
+  refusal <- query "capture-requirement"
+  assertEqual "refused" 409 (replyStatus refusal)
+  assertBool "explain recovery" (T.isInfixOf "Approve shorter requirements" (replyBody refusal))
+  assertBool "no draft" . isNothing . documentsRequirementsDraft =<< documentsOf setup project
+  retained <- currentReply setup project
+  assertBool "original reply intact" (DB.entityKey retained == DB.entityKey original && messageBody (DB.entity retained) == text)
+  assertEqual "no dispatch" 1 . L.length =<< promptsTo fixture Conversation
+  assertEqual "manual save enforces the same limit" 409 . replyStatus =<< planningDo setup project "save-requirements" [("body", T.unpack (T.replicate 200001 "x"))]
+  approvesRequirements setup project "Build the plan."
+  script fixture [(Conversation, answering (Aeson.object ["units" Aeson..= [planUnitJson "base" "1" "Base" []]]))]
+  assertEqual "convert separately" 303 . replyStatus =<< query "ask-plan"
+  plan <- lastReply =<< replied setup project ProjectThread
+  assertEqual "plan answered" (replyText ReplyAnswered) (stateIn plan)
+  assertBool "conversion received the entire reply" . L.any (T.isInfixOf text) =<< promptsTo fixture Conversation
+
 oversizedDiscussion :: Assertion
 oversizedDiscussion = withEngine $ \setup -> do
   (project, _) <- readyProject setup "Long discussion"
@@ -4944,6 +5005,20 @@ oversizedDiscussion = withEngine $ \setup -> do
   rendered <- get (setupService setup) (Just (setupCookie setup)) (projectPath project <> "/talk")
   assertBool "visible through HTTP" (T.isInfixOf long (replyBody rendered))
   assertBool "show the prerequisite before conversion" (T.isInfixOf "Add reply to requirements draft" (replyBody rendered) && not (T.isInfixOf "Turn suggestion into a plan" (replyBody rendered)))
+  grant <- orville setup . mintLaunchGrant =<< owner setup
+  shot <- planningShot "recovered"
+  let
+    open label path = Browser.step "open" [Browser.str "label" label, Browser.str "url" ("http://127.0.0.1:" <> show (servicePort (setupService setup)) <> path)]
+    waitFor label expression = Browser.step "wait_for" [Browser.str "label" label, Browser.str "expression" expression]
+  void $
+    Browser.drive
+      [ Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1000 :: Int)]
+      , open "session" ("/session/new#" <> T.unpack grant)
+      , waitFor "session ready" "location.hash === ''"
+      , open "discussion" (projectPath project <> "/talk")
+      , waitFor "recovered action" "Array.from(document.querySelectorAll('button')).some(b => b.innerText.includes('Add reply to requirements draft') && (b.scrollIntoView({block:'center'}), true))"
+      , shot
+      ]
   assertEqual "no duplicate provider call" 409 . replyStatus =<< query "send-again" key
   assertEqual "one discussion" 1 . L.length =<< promptsTo fixture Conversation
   assertEqual "capture full text" 303 . replyStatus =<< query "capture-requirement" key
