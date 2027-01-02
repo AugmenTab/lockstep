@@ -151,6 +151,8 @@ import Lockstep.Capacity
   , leases
   , loadSchedule
   , lockAccount
+  , lockInstallationLimit
+  , lockRouteAccounts
   , mainAccount
   , openInvocations
   , providerAccounts
@@ -1855,16 +1857,38 @@ dispatchRole engine r role place revision schema system prompt timeout decoder =
       case (flags, account) of
         (Just f, _) | E.runStopRequested (DB.entity f) || E.runPauseRequested (DB.entity f) -> Nothing <$ setWaiting engine key ""
         (Nothing, _) -> pure Nothing
-        (_, Nothing) -> Just <$> db engine (O.insertAndReturnEntity DB.invocationTable record)
-        (Just f, Just a) -> do
+        (_, Nothing) -> claim Nothing
+        (_, Just a) -> do
           chosen <- chooseAccount engine a (config >>= S.configFallback) model
           case chosen of
             Left reason -> waitOn a reason
-            Right (sendOn, note) -> do
-              result <- db engine (admitInvocation sendOn (fromIntegral (E.runLimitTokens (DB.entity f) - E.allowanceUsedTokens (DB.entity f))) record {E.invocationDetail = note})
-              case result of
-                Right inserted -> Just inserted <$ setWaiting engine key ""
-                Left reason -> waitOn sendOn reason
+            Right route -> claim (Just route)
+    -- Account selection can wait. Decide again under the account locks,
+    -- then the run (as at settlement), then the limits (as at continuation).
+    -- A folder drain must let an existing writer finish.
+    claim route = do
+      result <- db engine . O.withTransaction $ do
+        for_ route $ \(selected, _) -> lockRouteAccounts selected record
+        current <- lockRun key
+        case DB.entity <$> current of
+          Just active | not (E.runStopRequested active || E.runPauseRequested active) -> do
+            limits <- lockInstallationLimit
+            if maybe True (S.limitPausedAll . DB.entity) limits
+              then do
+                -- Pause all can have committed the limit before flagging this run.
+                O.updateEntity DB.runTable key active {E.runPauseRequested = True}
+                pure (Right Nothing)
+              else case route of
+                Nothing -> Right . Just <$> O.insertAndReturnEntity DB.invocationTable record
+                Just (selected, note) -> do
+                  let
+                    remaining = fromIntegral (E.runLimitTokens active - E.allowanceUsedTokens active)
+                  decision <- admitInvocation selected remaining record {E.invocationDetail = note}
+                  pure (either (Left . (,) selected) (Right . Just) decision)
+          _ -> pure (Right Nothing)
+      case result of
+        Right inserted -> inserted <$ setWaiting engine key ""
+        Left (selected, reason) -> waitOn selected reason
     -- Waits, saying why; a wait only a person can end (sign in, connect, release, spending) is a provider warning too.
     waitOn account' reason = do
       setWaiting engine key reason
@@ -3014,7 +3038,7 @@ controlEngineer human project expected intent =
           Schedule.Running -> pure ()
         pure (Right ())
 
-{- | Pause all: nothing new is dispatched anywhere, and every executing run
+{- | Pause all holds engineering and background briefings. Each executing run
 reaches its next safe boundary and waits there; every Engineer keeps its own
 intent, so Resume all lets each go on as it was.
 -}
@@ -3023,10 +3047,11 @@ pauseAll human = do
   saveInstallationLimit (\l -> l {S.limitPausedAll = True, S.limitPausedBy = Just human})
   executing <- O.findEntitiesBy DB.runTable (O.where_ activeStages)
   for_ executing $ \r ->
-    when (E.runStage (DB.entity r) /= Accepting) $
-      O.withTransaction $ do
-        found <- lockRun (DB.entityKey r)
-        for_ found $ \current -> O.updateEntity DB.runTable (DB.entityKey current) (DB.entity current) {E.runPauseRequested = True}
+    O.withTransaction $ do
+      found <- lockRun (DB.entityKey r)
+      for_ (DB.entity <$> found) $ \current ->
+        when (stageActive (E.runStage current) && E.runStage current /= Accepting) $
+          O.updateEntity DB.runTable (DB.entityKey r) current {E.runPauseRequested = True}
 
 -- | Resume all: dispatch goes on as each Engineer's own intent says.
 resumeAll :: O.MonadOrville m => HumanId -> m ()

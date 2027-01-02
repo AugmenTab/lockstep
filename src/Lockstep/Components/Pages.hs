@@ -114,6 +114,14 @@ nextTitle queue = do
   unit <- L.find ((== key) . DB.entityKey) (queueUnits queue)
   pure (WorkUnit.workUnitTitleToText (WorkUnit.workUnitTitle (DB.entity unit)))
 
+pauseActions :: Maybe Installation -> E.ChildHTML E.Division E.Division -> E.ChildHTML E.Division E.Division
+pauseActions found action =
+  E.div
+    []
+    [ E.div [classes "actions"] [maybe E.noElement (pauseAllControl . installationSchedule) found, action]
+    , E.p [classes "small"] [E.text (T.pack "Chat and plan requests can still use provider allowance while engineering is paused.")]
+    ]
+
 {- | Home: the projects in priority order, what needs the person, and (R5,
 Catch me up across projects) how many changes each project recorded since
 the person's last check-in there, at most 'eventLimit' counted.
@@ -123,11 +131,7 @@ homePage found unordered changes =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Your projects")], E.p [] [E.text (T.pack "See what is being built and what needs your attention.")]]
-      , E.div
-          [classes "actions"]
-          [ maybe E.noElement (pauseAllControl . installationSchedule) found
-          , E.a [classes "primary", A.href Common.newProjectLink] [icon Plus, E.text (T.pack " New project")]
-          ]
+      , pauseActions found (E.a [classes "primary", A.href Common.newProjectLink] [icon Plus, E.text (T.pack " New project")])
       ]
   , E.div
       [classes "stats"]
@@ -709,11 +713,7 @@ engineersPage setting found =
   [ E.div
       [classes "head"]
       [ E.div [] [E.h1 [] [E.text (T.pack "Engineers")], E.p [] [E.text (T.pack "One Engineer per project, in priority order: the first to wait gets capacity first. A working Engineer is never interrupted for another.")]]
-      , E.div
-          [classes "actions"]
-          [ maybe E.noElement (pauseAllControl . installationSchedule) found
-          , E.a [classes "outline", A.href (Common.settingsSectionLink Resources)] [E.text (T.pack "Resource limits "), icon Arrow]
-          ]
+      , pauseActions found (E.a [classes "outline", A.href (Common.settingsSectionLink Resources)] [E.text (T.pack "Resource limits "), icon Arrow])
       ]
   , E.div
       [classes "settings-main"]

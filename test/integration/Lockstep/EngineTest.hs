@@ -102,7 +102,7 @@ import Lockstep.Effects.CommitView (CommitView (viewAuthorized, viewCommit), vie
 import Lockstep.Effects.Process (cancelRun, newCancel, runDirect)
 import Lockstep.Effects.Provider (Ending (..), Stream (..), prepareLogout, runtimeRoot, streamFrom)
 import Lockstep.Effects.Vm (defaultAllocation, developmentSpec, developmentVm, requestVms, transferArtifact, vmNameText)
-import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, controlEngineer, correctWork, effectiveSetting, movePriority, pauseEngineer, requestStop, resumeRun, saveSetting, startRun, stopEngineer)
+import Lockstep.Engine (Decided (..), UsageConsent (..), acceptGroup, acceptWork, cancelUnit, controlEngineer, correctWork, effectiveSetting, movePriority, pauseAll, pauseEngineer, requestStop, resumeAll, resumeRun, saveSetting, startRun, stopEngineer)
 import Lockstep.Engine.Machinery (Checkpoint (..), Place (..))
 import Lockstep.Engine.Machinery qualified as M
 import Lockstep.Events (currentBoundary, eventsBetween, recordEvent)
@@ -247,7 +247,8 @@ tests =
     , testCase "R4 B1: work keeps the plan revision it was approved under; a revision approved while a unit runs amends only waiting units, whose later claims bind it" plansGovernTheirWork
     , testCase "R4 B2: a cancel while an answer or a plan settles, or while the provider refuses, ends the reply; nothing of it is used and its usage is kept" replyPublication
     , testCase "R4 B2: a service stop between a plan's settlement and its publication interrupts it; no draft is made" publicationInterrupted
-    , testCase "R4 B2: a send racing a retry takes one; Pause all pressed while a reply waits for admission holds it, reserving nothing" conversationRaces
+    , testCase "Pause all wins blocked Planner admission and holds queued Bard work" pauseAdmission
+    , testCase "R4 B2: a send racing a retry takes one; a pause during admission still allows the reply" conversationRaces
     , testCase "R4 B3: a conversation reads only the authorized repository: a replacement, even with the same objects, is refused; another project's run goes on" conversationReadGuard
     , testCase "R4 B3: a reply waiting while its repository's setup fails is refused, with no read and no model call" failedSetupRefusesReads
     , testCase "R4 B3: a result's review reads exactly the reviewed commit and is told so" reviewReadsItsCommit
@@ -4816,7 +4817,7 @@ frozenPlan = withEngine $ \setup -> do
     ask token = do
       assertEqual "asked" 303 . replyStatus =<< talkTo setup project "ask-plan" [("submission", token)]
       until' "settled part" (readIORef (fixtureHeld fixture))
-    pause value = orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = value}))
+    cooldown value = orville setup (saveAccount (\a -> a {S.accountCooldownUntil = value}))
   void (planningDo setup project "start-plan" [])
   draft <- planDraftOf setup project
   base <- addUnit setup project "Prerequisite"
@@ -4841,14 +4842,15 @@ frozenPlan = withEngine $ \setup -> do
   script fixture [(Conversation, part 1 "one")]
   holdAt fixture ReplySettled
   ask "between"
-  pause True
+  now <- Time.getCurrentTime
+  cooldown (Just (Time.addUTCTime 3600 now))
   releaseHold fixture
   until' "first part waiting for continuation" $ do
     ThreadView rows <- orville setup (loadThread project ProjectThread)
     response <- lastReply rows
     pure (stateIn response == replyText ReplyWaiting)
   edit first
-  pause False
+  cooldown Nothing
   refused 1
   lastPart "last-edge" (edit second)
   let
@@ -5253,6 +5255,7 @@ completePlan =
   withEngine $ \setup -> do
     (project, _) <- readyProject setup "Complete"
     approvesRequirements setup project "Build and verify the five phases."
+    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = True}))
     let
       key n = T.pack ("entry-" <> show (n :: Int))
       unit n = planUnitJson (key n) (T.pack (show n)) "Repeatable outcome" [(key (n - 1), "technical") | n > 1]
@@ -6163,11 +6166,51 @@ publicationInterrupted =
     assertEqual "nothing waits in the Inbox" 0 . planEntriesIn =<< inboxOf setup
     assertEqual "its call stays settled with its usage" [(E.OutcomeAnswered, E.invocationStateText E.InvocationSettled, Just 1000)] =<< replyCalls setup reply
 
+-- A real Planner reaches the account lock before Pause all. Neither the
+-- waiting Planner nor a queued briefing may claim anything until Resume all.
+pauseAdmission :: Assertion
+pauseAdmission =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Admission"
+    unit <- addUnit setup project "Plan this work"
+    person <- DB.entityKey . ownerHuman <$> owner setup
+    let
+      fixture = setupFixture setup
+      use = theAccount setup >>= orville setup . accountUse
+      accountBlocked =
+        fmap (not . L.null) . orville setup $
+          O.executeAndDecode
+            O.SelectQuery
+            (RawSql.fromString "SELECT pid::text AS pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%provider_account%' AND query ILIKE '%FOR UPDATE%'")
+            (O.annotateSqlMarshallerEmptyAnnotation (O.marshallField id (O.unboundedTextField "pid")))
+    orville setup (saveAccount (\a -> a {S.accountAllowance = Just 1000000}))
+    account <- DB.entityKey <$> theAccount setup
+    script fixture [(Planner, providerFailure "Planner dispatched"), (Bard, answering (briefed "Resumed."))]
+    key <- holdingLock setup (lockAccount account) $ \letGo -> do
+      run <- started setup project unit
+      untilWithin 20 "Planner admission blocked on the account" accountBlocked
+      orville setup (pauseAll person)
+      letGo
+      pure run
+    _ <- reaches setup key Paused
+    briefing <- orville setup (askBriefing person (OneProject project) T.empty) >>= either (assertFailure . T.unpack) pure
+    untilWithin 20 "Bard sees Pause all" $
+      maybe False (\b -> briefingState b == BriefingQueued && T.isInfixOf "Pause all" (briefingDetail b)) <$> briefingNow setup briefing
+    assertEqual "no prompt during pause" [0, 0] =<< for [Planner, Bard] (fmap L.length . promptsTo fixture)
+    assertEqual "no Planner invocation" 0 . L.length =<< invocationsIn setup key
+    paused <- use
+    assertEqual "no call or reservation" (0, 0) (useInvocations paused, useReserved paused)
+    orville setup (resumeAll person)
+    _ <- reaches setup key Attention
+    untilWithin 30 "Bard resumes" ((== Just BriefingComplete) . fmap briefingState <$> briefingNow setup briefing)
+    assertEqual "dispatched exactly once" [1, 1] =<< for [Planner, Bard] (fmap L.length . promptsTo fixture)
+    assertEqual "one Planner invocation" [Planner] . fmap E.invocationRole =<< invocationsIn setup key
+    assertEqual "reservations released" 0 . useReserved =<< use
+
 {- | B2: a new message and a retry of the thread's failed reply, sent while
 the project's row is held, are decided one after the other: one is taken, the
-other refused, never two replies open. Pause all, pressed while a reply waits
-at its admission for the account, is decided at that admission: nothing is
-sent or reserved until Pause all ends.
+other refused, never two replies open. Pausing engineering during admission
+still lets the user's reply through.
 -}
 conversationRaces :: Assertion
 conversationRaces =
@@ -6196,22 +6239,40 @@ conversationRaces =
       "one reply more, answered"
       [replyText ReplyAnswered]
       [stateIn m | m <- L.drop 2 thread, isJust (messageState (DB.entity m))]
+    -- Show the scope of Pause all before the person presses it.
+    grant <- orville setup . mintLaunchGrant =<< owner setup
+    shot <- planningShot "pause-all"
+    let
+      open label path = Browser.step "open" [Browser.str "label" label, Browser.str "url" ("http://127.0.0.1:" <> show (servicePort (setupService setup)) <> path)]
+      waitFor label expression = Browser.step "wait_for" [Browser.str "label" label, Browser.str "expression" expression]
+    void $
+      Browser.drive
+        [ Browser.step "viewport" ["width" Aeson..= (1440 :: Int), "height" Aeson..= (1000 :: Int)]
+        , open "session" ("/session/new#" <> T.unpack grant)
+        , waitFor "session ready" "location.hash === ''"
+        , open "engineers" "/engineers"
+        , waitFor "pause scope" "document.body.innerText.includes('Chat and plan requests can still use provider allowance')"
+        , shot
+        ]
+    person <- DB.entityKey . ownerHuman <$> owner setup
     -- Pause all while a reply waits for its account at admission.
     account <- DB.entityKey <$> theAccount setup
-    script fixture [(Conversation, answering (engineerAnswer "After the pause." []))]
+    script fixture [(Conversation, answering (engineerAnswer "While paused." []))]
     holdingLock setup (lockAccount account) $ \letGo -> do
       sentNow <- talkTo setup project "send" [("body", "And now?"), ("submission", "race-3")]
       assertEqual "the message is sent" 303 (replyStatus sentNow)
       untilWithin 10 "its admission to wait for the account" ((>= 1) <$> lockWaiters setup)
-      orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = True}))
+      orville setup (pauseAll person)
       letGo
-    untilWithin 10 "the reply to wait for Pause all" (("Pause all" `T.isInfixOf`) . messageDetail . DB.entity <$> currentReply setup project)
-    waiting <- currentReply setup project
-    assertEqual "it still waits" (replyText ReplyWaiting) (stateIn waiting)
-    assertEqual "nothing was sent or reserved" [] =<< replyCalls setup waiting
-    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = False}))
     after <- lastReply =<< replied setup project ProjectThread
-    assertEqual "once Pause all ends, it is answered" ("After the pause.", replyText ReplyAnswered) (messageBody (DB.entity after), stateIn after)
+    assertEqual "answered during Pause all" ("While paused.", replyText ReplyAnswered) (messageBody (DB.entity after), stateIn after)
+    assertEqual "one settled call" [(E.OutcomeAnswered, E.invocationStateText E.InvocationSettled, Just 1000)] =<< replyCalls setup after
+    orville setup (pauseEngineer person project)
+    script fixture [(Conversation, answering (engineerAnswer "Still here." []))]
+    _ <- talkTo setup project "send" [("body", "Still there?"), ("submission", "race-4")]
+    paused <- lastReply =<< replied setup project ProjectThread
+    assertEqual "answered with both pauses active" "Still here." (messageBody (DB.entity paused))
+    assertEqual "no engineering dispatched" [] =<< promptsTo fixture Planner
 
 {- | B3: the conversation reads only the repository its folder was authorized
 and recognized with. A Git directory put in its place, even a copy holding
@@ -6296,17 +6357,23 @@ failedSetupRefusesReads =
     hasHead <- isJust . Repository.repositoryDevelopmentHead . DB.entity . viewRepository <$> loadView service project
     assertBool "Lockstep has a development head here" hasHead
     orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = True}))
+    now <- Time.getCurrentTime
+    orville setup (saveAccount (\a -> a {S.accountCooldownUntil = Just (Time.addUTCTime 3600 now)}))
     script fixture [(Conversation, answering (engineerAnswer "Never sent." []))]
     sent <- talkTo setup project "send" [("body", "Still there?"), ("submission", "failed-1")]
     assertEqual "the message is sent" 303 (replyStatus sent)
-    untilWithin 10 "the reply to wait for Pause all" (("Pause all" `T.isInfixOf`) . messageDetail . DB.entity <$> currentReply setup project)
+    untilWithin 10 "the paused reply to respect provider cooldown" (("account reached a limit" `T.isInfixOf`) . messageDetail . DB.entity <$> currentReply setup project)
     renameDirectory (path <> "/.git") (path <> "/.git-away")
     orville setup (recheckProjectFolder (serviceState service) project)
     untilWithin 30 "the setup to fail" (failedNow <$> setupState service project)
-    orville setup (saveInstallationLimit (\l -> l {S.limitPausedAll = False}))
+    orville setup (saveAccount (\a -> a {S.accountCooldownUntil = Nothing}))
     reply <- lastReply =<< replied setup project ProjectThread
     assertEqual "the reply fails" (replyText ReplyFailed) (stateIn reply)
-    assertBool ("because the repository is not ready: " <> T.unpack (messageDetail (DB.entity reply))) ("not ready" `T.isInfixOf` messageDetail (DB.entity reply))
+    -- A cooldown blocks admission but permits the folder check. It can
+    -- reject the missing Git directory before the setup failure is recorded.
+    let
+      detail = messageDetail (DB.entity reply)
+    assertBool ("repository access refused: " <> T.unpack detail) (L.any (`T.isInfixOf` detail) ["not ready", "has not confirmed", "cannot see the project's Git directory"])
     assertEqual "no model call was made" 0 . L.length =<< promptsTo fixture Conversation
     assertEqual "no commit view was given" 0 . L.length =<< readIORef (fixtureViews fixture)
 

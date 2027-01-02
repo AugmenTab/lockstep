@@ -24,6 +24,7 @@ module Lockstep.Capacity
   , openInvocations
   , writingProjects
   , gateNow
+  , conversationGate
   , Authority (..)
   , claimRefusal
   , hostRefusal
@@ -40,6 +41,7 @@ module Lockstep.Capacity
   , extendReservation
   , admitGated
   , lockAccount
+  , lockRouteAccounts
   , recordIntegrationIncident
   , storedOutcome
   , engineeringRoles
@@ -354,17 +356,21 @@ heldLimits vm limit = do
     busy = L.length [l | l <- rows, S.leaseState (DB.entity l) /= S.LeaseFree]
   pure limits {limitVerifiers = max (limitVerifiers limits) busy}
 
-{- | What holds every new dispatch now: Pause all, an invocation whose end is
-not confirmed (the shared provider's state is uncertain), or a folder change
-waiting for running work to finish.
--}
+-- | Engineering and background briefings also respect Pause all.
 gateNow :: O.MonadOrville m => FilePath -> S.InstallationLimit -> m Gate
-gateNow stateDirectory limit = do
+gateNow stateDirectory limit
+  | S.limitPausedAll limit = pure AllPaused
+  | otherwise = conversationGate stateDirectory
+
+{- | User-requested replies and plan drafts still require a settled provider
+and stable folder authorization, even when engineering is paused.
+-}
+conversationGate :: O.MonadOrville m => FilePath -> m Gate
+conversationGate stateDirectory = do
   unsettled <- O.findFirstEntityBy DB.invocationTable (O.where_ (O.fieldEquals E.invocationStateField E.InvocationUnsettled))
   draining <- folderChangeWaiting stateDirectory
   pure $ case () of
     _
-      | S.limitPausedAll limit -> AllPaused
       | isJust unsettled -> ProviderUncertain
       | draining -> Draining
       | otherwise -> Open
@@ -953,8 +959,7 @@ microsText micros =
     T.pack ("$" <> show whole <> "." <> (if part < 10 then "0" else "") <> show part)
 
 {- | 'admitInvocation' for a call that no run's own boundaries hold (a
-conversation reply, R4): the installation's gate (Pause all, an invocation
-whose end is unconfirmed, a folder change draining) is decided at the claim
+conversation reply or a Bard briefing): the applicable gate is decided at the claim
 itself, in the same transaction, after the account's row is locked and with
 the installation's limits locked: a call that waited for the account (another
 admission or a settlement held it) is decided on the gate as it is when it
@@ -965,12 +970,15 @@ nothing is recorded or reserved.
 admitGated :: O.MonadOrville m => FilePath -> ProviderAccountId -> Int -> E.Invocation -> m (Either T.Text (DB.Entity E.Invocation))
 admitGated stateDirectory account runRemaining invocation =
   O.withTransaction $ do
-    void (lockRoute account invocation)
+    lockRouteAccounts account invocation
     found <- lockInstallationLimit
     case found of
       Nothing -> pure (Left (T.pack "Waiting: the installation's limits are not set up yet."))
       Just row -> do
-        gate <- gateNow stateDirectory (DB.entity row)
+        gate <-
+          if E.invocationRole invocation == Conversation && isJust (E.invocationMessage invocation) && isNothing (E.invocationRunId invocation)
+            then conversationGate stateDirectory
+            else gateNow stateDirectory (DB.entity row)
         case gate of
           Open -> admitInvocation account runRemaining invocation
           closed -> pure (Left (waitingText (GateClosed closed)))
@@ -985,13 +993,20 @@ lockAccount :: O.MonadOrville m => ProviderAccountId -> m ()
 lockAccount account =
   void (O.findFirstEntityBy DB.providerAccountTable (O.where_ (O.fieldEquals accountKeyField account) <> rowLock))
 
+{- | Lock both accounts before the run or installation limits, even when
+admission selects the fallback. All callers take them in the same order.
+-}
+lockRouteAccounts :: O.MonadOrville m => ProviderAccountId -> E.Invocation -> m ()
+lockRouteAccounts selected invocation =
+  for_ (L.nub (L.sort [fromMaybe selected (E.invocationAccount invocation), selected])) lockAccount
+
 -- Keep the configured primary on the pending record until admission replaces
 -- it with the actual runtime. A fallback cannot race past a new primary hold.
 lockRoute :: O.MonadOrville m => ProviderAccountId -> E.Invocation -> m (Maybe T.Text)
 lockRoute selected invocation = do
   let
     primary = fromMaybe selected (E.invocationAccount invocation)
-  for_ (L.nub (L.sort [primary, selected])) lockAccount
+  lockRouteAccounts selected invocation
   configured <- accountOf primary
   chosen <- accountOf selected
   pure $ case configured of
