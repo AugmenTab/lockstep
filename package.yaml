@@ -73,6 +73,7 @@ library:
     - orb
     - orville-postgresql
     - process
+    - resourcet
     - safe-exceptions
     - scientific
     - shrubbery
@@ -145,6 +146,7 @@ tests:
       - network
       - orville-postgresql
       - process
+      - resourcet
       - tasty
       - tasty-hunit
       - temporary

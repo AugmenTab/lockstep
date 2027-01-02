@@ -736,6 +736,8 @@ def fetch(ws, path):
         if not stat.S_ISREG(os.stat(full).st_mode):
             return 4
         fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except PermissionError:
+        return 7  # The check account cannot read its declared output.
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return 4
     with os.fdopen(fd, "rb", closefd=True) as source:

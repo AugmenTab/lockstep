@@ -1256,6 +1256,7 @@ verifyHeld engine r slot revision candidate = do
                 failure =
                   case (failed, artifact) of
                     ([], Right _) -> Nothing
+                    ([], Left UnreadableArtifact) -> Just (operation <> "the check account cannot read the output. Make the file readable by that account and its parent directories searchable.")
                     ([], Left _) -> Just ("The check did not produce the required workspace file " <> fromMaybe "" (contractArtifact contract) <> ".")
                     _ -> Just (T.intercalate "\n\n" failed)
                 (next, after) = afterChecks (E.runPolicy run) ((E.runCounters run) {countAttempts = fromIntegral attempt}) failure

@@ -92,7 +92,7 @@ import Lockstep.Routes.Overrides (RoleFields, defaultValidator, roleFieldsValida
 import Lockstep.Routes.Respond (PageResponses, Respond, engineerSettings, formHandler, installation, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Runs (RunEvidence (..), RunSummary (..), projectRuns, runArtifactOf, runEvidence, verifiedArtifact)
 import Lockstep.Session (Owner (..))
-import Lockstep.Types (Lockstep)
+import Lockstep.Types (Lockstep, runForResponse)
 import Lockstep.Validation qualified as V
 import Lockstep.WorkQueue (Queue (..), findOwnedUnit)
 
@@ -591,7 +591,7 @@ instance Orb.HasHandler RunArtifact where
               _ -> pure Nothing
           case recorded of
             Just artifact -> do
-              bytes <- liftIO (verifiedArtifact directory artifact)
+              bytes <- runForResponse (verifiedArtifact directory artifact)
               case bytes of
                 Right content ->
                   Orb.return200WithHeaders

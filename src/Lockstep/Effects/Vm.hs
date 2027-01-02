@@ -517,7 +517,7 @@ runCheck name command seconds = do
   pure (either (\reason -> Left (T.pack "the check's processes could not be ended: " <> reason)) (const result) settled)
 
 -- | Only an absent or invalid workspace file is evidence against the candidate.
-data ArtifactFailure = MissingArtifact | ArtifactTooLarge | TransferFailed T.Text
+data ArtifactFailure = MissingArtifact | UnreadableArtifact | ArtifactTooLarge | TransferFailed T.Text
   deriving (Eq, Show)
 
 {- | Use the same pinned SSH connection and account as checks. Binary file
@@ -560,6 +560,7 @@ transferArtifact program args destination = do
               pure $ case code of
                 ExitFailure 4 -> Left MissingArtifact
                 ExitFailure 5 -> Left ArtifactTooLarge
+                ExitFailure 7 -> Left UnreadableArtifact
                 _ -> failure ("no length received, " <> show code)
             else case BS8.readInteger header of
               Just (size, rest)

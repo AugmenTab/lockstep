@@ -70,7 +70,7 @@ import Lockstep.Routes.Engineering (reviewResponse)
 import Lockstep.Routes.Respond (PageResponses, Respond, formHandler, notFound, ownerHandler, ownerPage, redirect, stateDirectory, viewName, withProject)
 import Lockstep.Runs (runArtifactOf, sha256Hex, verifiedArtifact)
 import Lockstep.Session (Owner (..))
-import Lockstep.Types (Lockstep)
+import Lockstep.Types (Lockstep, runForResponse)
 import Lockstep.Validation qualified as V
 import Lockstep.WorkQueue (lockProject)
 
@@ -584,7 +584,7 @@ deliveryBytesOf project result d =
       recorded <- runArtifactOf (resultRun result)
       case recorded of
         Just artifact -> do
-          bytes <- liftIO (verifiedArtifact directory artifact)
+          bytes <- runForResponse (verifiedArtifact directory artifact)
           pure (fmap (\content -> (Eng.artifactSha256 artifact, Eng.artifactSize artifact, content)) bytes)
         _ -> pure (Left (T.pack "This result has no verified artifact."))
 
