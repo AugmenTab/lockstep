@@ -75,6 +75,14 @@ tests =
           fst (checkFailure line) @?= True
         for_ ["No matching distribution found for bad-pin", "Assertion failed", "foo.hs: error: unknown variable", "res_query: timeout\nTest failed"] $ \line ->
           fst (checkFailure line) @?= False
+    , testCase "Make propagates only the adjacent matching curl failure" $ do
+        let
+          failure = "curl: (7) Failed to connect to 127.0.0.1 port 33027 after 0 ms: Could not connect to server"
+          summary = "make: *** [/tmp/GmuKuiny:2: deps] Error 7"
+          wrapped = failure <> "\n" <> summary
+        checkFailure wrapped @?= (True, "Network or registry — " <> failure)
+        for_ [failure <> "\nmake: *** [Makefile:2: deps] Error 1", failure <> "\nretry succeeded\n" <> summary, failure <> "\nretry succeeded\nTest failed\n" <> summary, "Expected: connection refused\n" <> wrapped, "curl: (3) bad URL\nmake: *** [Makefile:2: deps] Error 3"] $ \line ->
+          fst (checkFailure line) @?= False
     , testCase "incidental network text cannot excuse a failed assertion or build" $ do
         let
           diff = "Expected: connection refused"

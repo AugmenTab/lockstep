@@ -164,6 +164,7 @@ tests =
     , testCase "confirmed tampering rejects the candidate immediately" confirmedTampering
     , testCase "unavailable cleanup retries the saved candidate" (unavailableVerifier True)
     , testCase "unavailable integrity inspection retries the saved candidate" (unavailableVerifier False)
+    , testCase "a persistent wrapped outage preserves the candidate and its attempts" wrappedOutage
     , testCase "a temporary registry outage rechecks the same candidate" (registryFailure False)
     , testCase "a persistent mirror failure holds the candidate without spending an attempt" (registryFailure True)
     , testCase "failed checks, a changed protected test, a file outside the scope, a review asking for changes and unreadable answers are retried with their feedback; exhausted attempts ask a person, who resumes" retries
@@ -736,6 +737,36 @@ unavailableVerifier cleanup = do
     checks <- checksOf setup key
     assertEqual "stopped before the second check and restarted" ["answer", "exists", "exists"] (L.sort (fmap E.checkName checks))
     assertBool "same candidate throughout" (L.all (\c -> E.checkAttempt c == 1 && Just (E.checkCandidate c) == E.runCandidate result) checks)
+
+-- Exercise Make's actual exit status and stderr without relying on a network.
+wrappedOutage :: Assertion
+wrappedOutage =
+  withEngine $ \setup -> do
+    (project, _) <- readyProject setup "Wrapped"
+    unit <- addUnit setup project "Dependencies"
+    let
+      fixture = setupFixture setup
+      diagnostic = "curl: (7) Failed to connect to 127.0.0.1 port 33027 after 0 ms: Could not connect to server"
+      recipe = "deps:\n\t@echo '" <> diagnostic <> "' >&2; exit 7\n"
+    script
+      fixture
+      [ (Planner, answering (contractJson (contract [("dependencies", "make deps")] [] ["Makefile"])))
+      , (Implementer, candidate [("Makefile", recipe)])
+      ]
+    key <- started setup project unit
+    result <- reaches setup key Attention
+    checks <- checksOf setup key
+    assertEqual "three verification executions" 3 (L.length checks)
+    assertEqual "three fresh leases" 3 =<< readIORef (fixtureVerifiers fixture)
+    assertEqual "one implementation" 1 . L.length =<< promptsTo fixture Implementer
+    assertEqual "no attempt charged" 0 (E.runAttempts result)
+    assertEqual "resume verification" (Just Verifying) (E.runResumeStage result)
+    assertBool "curl diagnostic retained" (diagnostic `T.isInfixOf` E.runMessage result)
+    for_ checks $ \receipt -> do
+      assertEqual "same candidate" (E.runCandidate result) (Just (E.checkCandidate receipt))
+      assertEqual "Make exited 2" (Just 2) (E.checkExit receipt)
+      assertEqual "transport failure" E.CheckError (E.checkOutcome receipt)
+      assertBool "Make propagated curl exit 7" ("] Error 7" `T.isInfixOf` E.checkStderr receipt)
 
 -- The external marker models a registry recovering between clean verifiers.
 registryFailure :: Bool -> Assertion
